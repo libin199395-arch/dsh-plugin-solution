@@ -6,7 +6,15 @@ import {
   STAGE_TEXT, elapsed, fmtCny, fmtMin, fmtNum, fmtTok, stageClass,
   type Mod, type Node, type Stage,
 } from './ui-shared.js'
-import { computeTreeHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem, orderedModChildren } from '../headingnum.js'
+import {
+  computeTreeHeadingNumbers,
+  formatTreeHeadingNum,
+  getSameTitleMergedLeaf,
+  isPreludeHeadingItem,
+  orderedModChildren,
+  type HeadingTreeLeafLike,
+  type HeadingTreeModuleLike,
+} from '../headingnum.js'
 import { resolveCoverTreePlacement, WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
 export { clampCtxMenuPos } from './ctxmenu-pos.js'
 
@@ -127,6 +135,17 @@ export function NodeRow(props: {
   onPick: () => void
   indent?: number
   headingNums?: Record<string, string>
+  /** 同名独子单行合并时显式传入外层章编号（优先于 headingNums[n.id]） */
+  headingNum?: string
+  /** 同名独子单行合并时显式指定是否为一级章（true → 第N章） */
+  isTopLevel?: boolean
+  /** 同名独子顶层章附加轻量字重类 .sw-node-merged-top */
+  mergedTop?: boolean
+  /** 同名独子单行合并时透传外层模块 ID 作为整体拖拽与排序落点锚点 */
+  dragNodeId?: string
+  /** 若该行是顶层首个合并章，保留项目累计消耗展示 */
+  totalCostText?: string
+  totalCostTitle?: string
   dragId?: string | null
   /** 同层拖放落点提示：before = 插到这一行上面，after = 插到下面 */
   mark?: 'before' | 'after' | null
@@ -151,6 +170,7 @@ export function NodeRow(props: {
 }): unknown {
   const n = props.n
   const indent = props.indent ?? 1
+  const dragIdSelf = props.dragNodeId ?? n.id
   /** 2026-11-25：双击标题就地改名（Enter/失焦保存，Esc 取消） */
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(n.title)
@@ -204,8 +224,12 @@ export function NodeRow(props: {
   const depText = deps.map((d) => props.titleOf?.(d) ?? d).join('、')
   const hasLivePhase = (n.status === 'doing' || n.stage === 'writing') && typeof n.livePhase === 'string' && n.livePhase !== ''
   const rowEl = h('div', {
-    className: 'sw-node' + (props.on ? ' on' : '') + (props.mark != null ? ' drop-' + props.mark : ''),
+    className: 'sw-node'
+      + (props.mergedTop === true ? ' sw-node-merged-top' : '')
+      + (props.on ? ' on' : '')
+      + (props.mark != null ? ' drop-' + props.mark : ''),
     'data-node-id': n.id,
+    ...(props.dragNodeId != null && props.dragNodeId !== n.id ? { 'data-merged-mod-id': props.dragNodeId } : {}),
     onClick: props.onPick,
     onContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }) => {
       if (props.onContextMenu == null) return
@@ -225,20 +249,20 @@ export function NodeRow(props: {
     onDragOver: (e: { preventDefault(): void; clientY?: number; currentTarget?: EventTarget | null }) => {
       if (props.onDropRow == null) return
       e.preventDefault()
-      props.onDragOverRow?.(n.id, whereOf(e))
+      props.onDragOverRow?.(dragIdSelf, whereOf(e))
     },
-    onDragLeave: () => { props.onDragLeaveRow?.(n.id) },
+    onDragLeave: () => { props.onDragLeaveRow?.(dragIdSelf) },
     onDrop: (e: { preventDefault(): void; clientY?: number; currentTarget?: EventTarget | null; dataTransfer?: { getData(t: string): string } }) => {
       if (props.onDropRow == null) return
       e.preventDefault()
       const id = e.dataTransfer?.getData('text/plain') ?? props.dragId ?? ''
-      if (id === '' || id === n.id) return
-      props.onDropRow(id, n.id, whereOf(e))
+      if (id === '' || id === dragIdSelf) return
+      props.onDropRow(id, dragIdSelf, whereOf(e))
     },
     // v0.17.2：节点行不再挂悬浮提示（老板：按模块视图里光标提示太吵）；id 与拖放说明只在需要时去运行日志看
     onDragStart: (e: { dataTransfer?: { setData(t: string, v: string): void; effectAllowed: string } }) => {
-      props.onDragStartNode?.(n.id)
-      try { e.dataTransfer?.setData('text/plain', n.id); if (e.dataTransfer != null) e.dataTransfer.effectAllowed = 'move' } catch { /* 忽略 */ }
+      props.onDragStartNode?.(dragIdSelf)
+      try { e.dataTransfer?.setData('text/plain', dragIdSelf); if (e.dataTransfer != null) e.dataTransfer.effectAllowed = 'move' } catch { /* 忽略 */ }
     },
   },
     // 无下一级的叶子节点在最左侧保留与 .sw-caret 等宽（16px）的空白槽位，确保与同级子模块编号左边缘笔直对齐
@@ -261,8 +285,9 @@ export function NodeRow(props: {
           onBlur: () => commitRename(),
         })
         : (() => {
-          const rawNum = props.headingNums?.[n.id]
-          const hnum = displayHeadingNum(rawNum, n.title, rawNum != null && !rawNum.includes('.'))
+          const rawNum = props.headingNum !== undefined ? props.headingNum : props.headingNums?.[n.id]
+          const isTop = props.isTopLevel !== undefined ? props.isTopLevel : (rawNum != null && !rawNum.includes('.'))
+          const hnum = displayHeadingNum(rawNum, n.title, isTop)
           return h('span', { className: 'sw-nt' },
             hnum !== '' ? h('span', { className: 'sw-hnum' }, hnum) : null,
             n.title,
@@ -315,6 +340,17 @@ export function NodeRow(props: {
       )
       : null,
     h('span', { className: 'sw-trail' },
+      props.totalCostText != null && props.totalCostText !== ''
+        ? h('span', {
+          className: 'sw-usage sw-mod-total-cost',
+          title: props.totalCostTitle,
+          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+          onDoubleClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+        },
+          h('span', { className: 'sw-mod-total-cost-l' }, '累计消耗：'),
+          h('span', { className: 'sw-mod-total-cost-v' }, props.totalCostText),
+        )
+        : null,
       // 只有状态词没表达"人来做"时才补「人审」（待返工 / 已确认 / 阻塞时才留）
       n.human === true && !humanImplied
         ? h('span', { className: 'sw-human', title: '问答/模板型：不派写手，由人处理（当前状态：' + stageWord + '）' }, '人审')
@@ -475,27 +511,30 @@ export function DepView(props: { nodes: Node[]; all: Node[]; onPick: (id: string
 
 export function Tree(props: {
   mods: Mod[]
+  /** 筛选态传入未过滤的完整模块树，用于校验同名独子单行合并资格；缺省回退 props.mods */
+  fullMods?: Mod[]
   sel: string | null
   onPick: (id: string) => void
   collapsed: Record<string, boolean>
   toggle: (id: string) => void
   headingNums?: Record<string, string>
-  onMove?: (id: string, parent: string) => void
+  onMove?: (id: string, parent: string | null) => void
   onReorder?: (id: string, before: string) => void
   depth?: number
   titleOf?: (id: string) => string
   showDeps?: boolean
   changedUpstreamMap?: Record<string, Record<string, string>>
-  onRename?: (id: string, title: string) => Promise<boolean>
+  onRename?: (id: string, title: string, opts?: { syncMergedParent?: boolean }) => Promise<boolean>
   renameReq?: { kind: 'module' | 'unit'; id: string; tick: number } | null
   onModContextMenu?: (m: Mod, x: number, y: number) => void
-  onNodeContextMenu?: (n: Node, parentId: string | null, x: number, y: number) => void
+  onNodeContextMenu?: (n: Node, parentId: string | null, x: number, y: number, mergedModId?: string | null) => void
   totalCostText?: string
   totalCostTitle?: string
   /** 左侧目录树专属前置「文档封面」项配置（传 null/undefined 时不渲染） */
   coverEntry?: { summary: ProjectCoverSummary | null; filtering?: boolean } | null
 }): unknown {
   const depth = props.depth ?? 0
+  const fullMods = props.fullMods ?? props.mods
   /** 2026-11-25：模块标题也支持双击改名 */
   const [editingMod, setEditingMod] = useState<string | null>(null)
   const [modDraft, setModDraft] = useState('')
@@ -509,6 +548,8 @@ export function Tree(props: {
     if (props.renameReq?.kind === 'module' && props.onRename != null) {
       const target = findModById(props.mods, props.renameReq.id)
       if (target != null) {
+        const fullTarget = findModById(fullMods, target.id) ?? target
+        if (getSameTitleMergedLeaf(fullTarget) != null && getSameTitleMergedLeaf(target) != null) return
         setModDraft(target.title)
         setEditingMod(target.id)
       }
@@ -521,7 +562,7 @@ export function Tree(props: {
     if (v === '' || v === m.title) { setModDraft(m.title); setEditingMod(null); return }
     modCommitting.current = true
     setEditingMod(null)
-    const p = props.onRename?.(m.id, v)
+    const p = props.onRename?.(m.id, v, { syncMergedParent: true })
     if (p == null) { modCommitting.current = false; return }
     void p.then((ok) => { if (!ok) setModDraft(m.title) }).finally(() => { modCommitting.current = false })
   }
@@ -572,8 +613,57 @@ export function Tree(props: {
       ),
     )
   }
-  /** 一个模块 = 标题行 + 自己直属的节点 + 子模块（递归）；层数不限，像 Word 导航窗格 */
-  const renderMod = (m: Mod, level: number, modIdx: number): unknown => {
+  /** 一个模块 = 标题行 + 自己直属的节点 + 子模块（递归）；同名独子章自动单行合并渲染 */
+  const renderMod = (
+    m: Mod,
+    level: number,
+    modIdx: number,
+    parentModId: string | null,
+    nextSiblingId: string | null,
+  ): unknown => {
+    const fullMod = findModById(fullMods, m.id) ?? m
+    const mergedLeaf = getSameTitleMergedLeaf(fullMod) != null ? getSameTitleMergedLeaf(m) : null
+    if (mergedLeaf != null) {
+      const showTotalCost = level === 0 && modIdx === 0 && (props.totalCostText ?? '') !== ''
+      const renameMatch = props.renameReq != null
+        && (props.renameReq.id === mergedLeaf.id || props.renameReq.id === m.id)
+      return h(NodeRow, {
+        key: m.id,
+        n: mergedLeaf,
+        on: props.sel === mergedLeaf.id,
+        onPick: () => props.onPick(mergedLeaf.id),
+        indent: level,
+        headingNum: effectiveHeadingNums[m.id],
+        isTopLevel: level === 0,
+        mergedTop: level === 0,
+        dragNodeId: m.id,
+        totalCostText: showTotalCost ? props.totalCostText : undefined,
+        totalCostTitle: showTotalCost ? props.totalCostTitle : undefined,
+        dragId,
+        headingNums: effectiveHeadingNums,
+        titleOf: props.titleOf,
+        showDeps: props.showDeps,
+        changedDeps: props.changedUpstreamMap?.[mergedLeaf.id],
+        onPickDep: props.onPick,
+        onRename: props.onRename == null
+          ? undefined
+          : (id: string, title: string) => props.onRename!(id, title, { syncMergedParent: true }),
+        renameTick: renameMatch ? props.renameReq!.tick : 0,
+        onContextMenu: props.onNodeContextMenu == null
+          ? undefined
+          : (e) => props.onNodeContextMenu?.(mergedLeaf, parentModId, e.clientX, e.clientY, m.id),
+        mark: place != null && place.id === m.id ? place.where : null,
+        onDragStartNode: (id: string) => { setDragId(id); setOverId(null) },
+        onDragOverRow: (id: string, where: 'before' | 'after') => { setPlace({ id, where }) },
+        onDragLeaveRow: (id: string) => setPlace((cur) => (cur != null && cur.id === id ? null : cur)),
+        onDropRow: (id: string, targetId: string, where: 'before' | 'after') => {
+          setPlace(null); setDragId(null); setOverId(null)
+          if (where === 'before') { props.onReorder?.(id, targetId); return }
+          if (nextSiblingId != null) props.onReorder?.(id, nextSiblingId)
+          else props.onMove?.(id, parentModId)
+        },
+      })
+    }
     const isCollapsed = props.collapsed[m.id] === true
     const total = countNodes(m)
     const done = countDone(m)
@@ -677,8 +767,10 @@ export function Tree(props: {
         const orderedKids = orderedModChildren(m.nodes, m.children)
         return h('div', { className: 'sw-kids' },
           ...orderedKids.map((entry, idx) => {
+            const nextEntry = orderedKids[idx + 1]
+            const nextId = nextEntry != null ? nextEntry.item.id : null
             if (entry.kind === 'mod') {
-              return renderMod(entry.item, level + 1, idx)
+              return renderMod(entry.item, level + 1, idx, m.id === '__other' ? null : m.id, nextId)
             }
             const n = entry.item
             return h(NodeRow, {
@@ -715,13 +807,22 @@ export function Tree(props: {
   }
   return h('div', { className: 'sw-tree', 'data-depth': String(depth) },
     coverPlace.show && coverPlace.targetModId === null ? renderCoverRow(0, true) : null,
-    ...props.mods.map((m, idx) => renderMod(m, 0, idx)),
+    ...props.mods.map((m, idx) => {
+      const nextMod = props.mods[idx + 1]
+      return renderMod(m, 0, idx, null, nextMod != null ? nextMod.id : null)
+    }),
   )
 }
 
 /** 逐级折叠树节点结构（最小接口，便于独立单测与 Mod 复用） */
 export interface ModTreeFoldNode {
   id: string
+  title?: string
+  nodes?: ReadonlyArray<HeadingTreeLeafLike>
+  doc?: boolean
+  deliverable?: boolean
+  prelude?: boolean
+  status?: string
   children?: ReadonlyArray<ModTreeFoldNode>
 }
 
@@ -734,7 +835,7 @@ export interface ModTreeFoldState {
   hasL2Plus: boolean
 }
 
-/** 递归统计工作台目录树各层级折叠状态（顶层章 level = 1，二级模块 level = 2，三级及以上 level >= 3） */
+/** 递归统计工作台目录树各层级折叠状态（顶层章 level = 1，二级模块 level = 2，三级及以上 level >= 3；自动跳过已单行合并的同名独子章） */
 export function computeModTreeFoldState(
   mods: ReadonlyArray<ModTreeFoldNode>,
   collapsed: Record<string, boolean>,
@@ -745,8 +846,15 @@ export function computeModTreeFoldState(
   let hasExpandedL2Plus = false
   let hasL2Plus = false
 
+  const isMerged = (m: ModTreeFoldNode): boolean =>
+    typeof m.title === 'string'
+    && Array.isArray(m.nodes)
+    && m.nodes.length === 1
+    && getSameTitleMergedLeaf(m as HeadingTreeModuleLike) != null
+
   const walk = (list: ReadonlyArray<ModTreeFoldNode>, level: number, ancestorCollapsed: boolean): void => {
     for (const m of list) {
+      if (isMerged(m)) continue
       const isCol = collapsed[m.id] === true
       if (level >= 2) hasL2Plus = true
       if (isCol) {
@@ -766,7 +874,7 @@ export function computeModTreeFoldState(
   return { hasAnyCollapsed, hasCollapsedL1, hasExpandedL1Plus, hasExpandedL2Plus, hasL2Plus }
 }
 
-/** 逐级收起：若存在可见展开的 level >= 2 模块先收起到二级目录；否则将所有 level >= 1 模块全部折叠 */
+/** 逐级收起：若存在可见展开的 level >= 2 模块先收起到二级目录；否则将所有 level >= 1 模块全部折叠（自动跳过已单行合并的同名独子章） */
 export function stepCollapseModTree(
   mods: ReadonlyArray<ModTreeFoldNode>,
   collapsed: Record<string, boolean>,
@@ -775,8 +883,14 @@ export function stepCollapseModTree(
   if (!state.hasExpandedL1Plus) return { ...collapsed }
   const minLevel = state.hasExpandedL2Plus ? 2 : 1
   const next: Record<string, boolean> = { ...collapsed }
+  const isMerged = (m: ModTreeFoldNode): boolean =>
+    typeof m.title === 'string'
+    && Array.isArray(m.nodes)
+    && m.nodes.length === 1
+    && getSameTitleMergedLeaf(m as HeadingTreeModuleLike) != null
   const walk = (list: ReadonlyArray<ModTreeFoldNode>, level: number): void => {
     for (const m of list) {
+      if (isMerged(m)) continue
       if (level >= minLevel) next[m.id] = true
       if (m.children != null && m.children.length > 0) walk(m.children, level + 1)
     }
@@ -785,7 +899,7 @@ export function stepCollapseModTree(
   return next
 }
 
-/** 逐级展开：若存在折叠的 level === 1 且树中存在 level >= 2 模块，先展开到二级目录；否则清空全部折叠 */
+/** 逐级展开：若存在折叠的 level === 1 且树中存在 level >= 2 模块，先展开到二级目录；否则清空全部折叠（自动跳过已单行合并的同名独子章） */
 export function stepExpandModTree(
   mods: ReadonlyArray<ModTreeFoldNode>,
   collapsed: Record<string, boolean>,
@@ -794,8 +908,14 @@ export function stepExpandModTree(
   if (!state.hasAnyCollapsed) return {}
   if (state.hasCollapsedL1 && state.hasL2Plus) {
     const next: Record<string, boolean> = {}
+    const isMerged = (m: ModTreeFoldNode): boolean =>
+      typeof m.title === 'string'
+      && Array.isArray(m.nodes)
+      && m.nodes.length === 1
+      && getSameTitleMergedLeaf(m as HeadingTreeModuleLike) != null
     const walk = (list: ReadonlyArray<ModTreeFoldNode>, level: number): void => {
       for (const m of list) {
+        if (isMerged(m)) continue
         if (level >= 2) next[m.id] = true
         if (m.children != null && m.children.length > 0) walk(m.children, level + 1)
       }
@@ -988,6 +1108,7 @@ export function OutlineDrawer(props: {
           ? h('div', { className: 'sw-outline-empty' }, '没有匹配的节点')
           : h(Tree, {
             mods: shownMods,
+            fullMods: props.mods,
             sel: props.sel,
             onPick: (id: string) => {
               props.onPick(id)
@@ -1034,6 +1155,7 @@ export type CtxMenuState = {
   id: string
   title: string
   parent?: string | null
+  mergedModId?: string
   x: number
   y: number
   childCount?: number

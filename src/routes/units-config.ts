@@ -5,12 +5,14 @@
  * /unit/instruction（GET/POST/DELETE）、/unit/template（GET/POST/DELETE）、
  * /unit/template/preview、/unit/add、/unit/remove、/unit/complete。
  */
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { AvailableModelView, AvailableModelsResponse, AvailableReasoningEffortView } from '../api.js'
 import { outputAbs } from '../artifact.js'
 import { renameSyncRetry } from '../fsretry.js'
-import { hasFreezeEvidence, isProjectInfoForm, type Unit } from '../schema.js'
+import { isPreludeHeadingItem, shouldSkipHeadingNumber } from '../headingnum.js'
+import { hasFreezeEvidence, isDeliverableNode, isProjectInfoForm, type Unit } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { buildGlobalAiModelConfigResponse, clearUnitAlert } from '../driver.js'
 import {
@@ -55,7 +57,7 @@ export interface UnitsConfigCtx {
 }
 
 export type EditProjectUnitResult =
-  | { ok: true; node?: Unit; skipped: Array<{ id: string; reason: string }>; syncedParentId?: string; oldOutput?: string; newOutput?: string; diskRenamed: boolean }
+  | { ok: true; node?: Unit; skipped: Array<{ id: string; reason: string }>; syncedParentId?: string; syncedChildId?: string; oldOutput?: string; newOutput?: string; diskRenamed: boolean }
   | { ok: false; code: number; error: string; extra?: Record<string, unknown> }
 
 /** 编辑节点元数据（改标题时自动安全跟随重命名产物文件并在失败时回滚），供路由与助手同源调用 */
@@ -144,24 +146,113 @@ export async function editProjectUnit(
     }
 
     let syncedParentId: string | undefined
+    let syncedChildId: string | undefined
+    let effectiveOldOut = oldOutNorm
+    let effectiveNewOut = newOutNorm
     if (
       opts?.syncMergedParent === true
       && typeof fields.title === 'string'
       && fields.title.trim() !== ''
       && targetBefore != null
-      && targetBefore.type !== 'module'
-      && targetBefore.parent != null
-      && targetBefore.parent !== ''
     ) {
       const norm = (s: string): string => s.replace(/\s+/g, '').trim()
-      const parentNode = loaded.board.nodes.find((n) => n.id === targetBefore.parent && n.type === 'module')
-      if (parentNode != null && norm(parentNode.title) === norm(oldTitle)) {
+      const nextTitle = fields.title.trim()
+      if (
+        targetBefore.type !== 'module'
+        && targetBefore.parent != null
+        && targetBefore.parent !== ''
+        && targetBefore.figure !== true
+        && targetBefore.form == null
+        && !shouldSkipHeadingNumber(targetBefore)
+      ) {
+        const parentNode = loaded.board.nodes.find((n) => n.id === targetBefore.parent && n.type === 'module')
+        if (
+          parentNode != null
+          && parentNode.status !== 'canceled'
+          && !shouldSkipHeadingNumber(parentNode)
+          && norm(parentNode.title) !== ''
+          && norm(parentNode.title) === norm(oldTitle)
+        ) {
+          const activeChildren = loaded.board.nodes.filter(
+            (n) => n.parent === parentNode.id && n.status !== 'canceled',
+          )
+          if (activeChildren.length === 1 && activeChildren[0].id === id) {
+            parentNode.title = nextTitle
+            parentNode.updatedAt = new Date().toISOString()
+            syncedParentId = parentNode.id
+          }
+        }
+      } else if (
+        targetBefore.type === 'module'
+        && targetBefore.status !== 'canceled'
+        && !shouldSkipHeadingNumber(targetBefore)
+        && norm(oldTitle) !== ''
+      ) {
         const activeChildren = loaded.board.nodes.filter(
-          (n) => n.parent === parentNode.id && n.status !== 'canceled',
+          (n) => n.parent === targetBefore.id && n.status !== 'canceled',
         )
-        if (activeChildren.length === 1 && activeChildren[0].id === id) {
-          parentNode.title = fields.title.trim()
-          syncedParentId = parentNode.id
+        if (activeChildren.length === 1) {
+          const childTask = activeChildren[0]
+          if (
+            childTask.type === 'task'
+            && childTask.figure !== true
+            && childTask.form == null
+            && !shouldSkipHeadingNumber(childTask)
+            && norm(childTask.title) === norm(oldTitle)
+          ) {
+            const childOldTitle = childTask.title
+            const childOldOut = childTask.output ?? ''
+            const childOldOutNorm = childOldOut.trim().replace(/\\/g, '/')
+            const childIsInfoNode = isProjectInfoForm(childTask.id, childTask.form) || childOldOutNorm === INFO_LIST_REL
+            let childNewOutNorm = childOldOutNorm
+            if (childTask.status !== 'doing' && !childIsInfoNode && childOldOutNorm !== '') {
+              const usedOutputs = new Set<string>()
+              for (const other of loaded.board.nodes) {
+                if (other.id !== childTask.id && typeof other.output === 'string' && other.output.trim() !== '') {
+                  usedOutputs.add(other.output.trim().replace(/\\/g, '/').toLowerCase())
+                }
+                for (const p of other.products ?? []) {
+                  if (typeof p === 'string' && p.trim() !== '') {
+                    usedOutputs.add(p.trim().replace(/\\/g, '/').toLowerCase())
+                  }
+                }
+              }
+              const childAutoOut = deriveRenamedOutputRel({
+                id: childTask.id,
+                oldTitle: childOldTitle,
+                newTitle: nextTitle,
+                output: childOldOut,
+                isProjectInfo: childIsInfoNode,
+                usedOutputs,
+              })
+              if (childAutoOut != null) {
+                const childAutoNorm = childAutoOut.trim().replace(/\\/g, '/')
+                if (childAutoNorm !== '' && childAutoNorm !== childOldOutNorm) {
+                  const childOldAbs = outputAbs(project, childOldOutNorm)
+                  const childNewAbs = outputAbs(project, childAutoNorm)
+                  if (childOldAbs !== '' && childNewAbs !== '' && childOldAbs.toLowerCase() !== childNewAbs.toLowerCase() && existsSync(childOldAbs)) {
+                    if (existsSync(childNewAbs)) {
+                      return { ok: false as const, code: 409, error: '目标文件名在磁盘上已存在，请换一个名称：' + childAutoNorm }
+                    }
+                    try {
+                      mkdirSync(dirname(childNewAbs), { recursive: true })
+                      renameSyncRetry(childOldAbs, childNewAbs)
+                      renamedDisk = { from: childOldAbs, to: childNewAbs }
+                    } catch (e) {
+                      return { ok: false as const, code: 500, error: '同步重命名产物文件失败：' + errText(e) }
+                    }
+                  }
+                  childTask.output = childAutoOut
+                  childNewOutNorm = childAutoNorm
+                }
+              }
+            }
+            childTask.title = nextTitle
+            childTask.updatedAt = new Date().toISOString()
+            syncedChildId = childTask.id
+            if (childOldOutNorm !== '') effectiveOldOut = childOldOutNorm
+            if (childNewOutNorm !== '') effectiveNewOut = childNewOutNorm
+          }
         }
       }
     }
@@ -187,8 +278,9 @@ export async function editProjectUnit(
       node,
       skipped: r.skipped,
       ...(syncedParentId != null ? { syncedParentId } : {}),
-      ...(oldOutNorm !== '' ? { oldOutput: oldOutNorm } : {}),
-      ...(newOutNorm !== '' ? { newOutput: newOutNorm } : {}),
+      ...(syncedChildId != null ? { syncedChildId } : {}),
+      ...(effectiveOldOut !== '' ? { oldOutput: effectiveOldOut } : {}),
+      ...(effectiveNewOut !== '' ? { newOutput: effectiveNewOut } : {}),
       diskRenamed: renamedDisk != null,
     }
   })
@@ -407,6 +499,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           node: r.node,
           skipped: r.skipped,
           ...(r.syncedParentId != null ? { syncedParentId: r.syncedParentId } : {}),
+          ...(r.syncedChildId != null ? { syncedChildId: r.syncedChildId } : {}),
         })
       },
     },
@@ -1219,18 +1312,25 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const project = targetOf(body)
         if (project === '') return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
-        const rawIn = (body.node ?? null) as (NewUnit & { templateText?: unknown }) | null
+        const rawIn = (body.node ?? null) as (NewUnit & { templateText?: unknown; wrapModule?: unknown }) | null
         if (rawIn == null || typeof rawIn !== 'object') return sendErr(res, 400, '需要 node（要新增的单元）')
         const tplRaw = typeof body.templateText === 'string'
           ? body.templateText
           : (typeof rawIn.templateText === 'string' ? rawIn.templateText : '')
         const raw: NewUnit = { ...rawIn }
         delete (raw as unknown as Record<string, unknown>).templateText
+        delete (raw as unknown as Record<string, unknown>).wrapModule
         if (rawIn.doc === false) raw.doc = false
         else if (rawIn.doc === true) raw.doc = true
         else delete raw.doc
         if (rawIn.prepend === true) raw.prepend = true
         else delete raw.prepend
+        if (rawIn.lead === true) raw.lead = true
+        else delete raw.lead
+        const wantWrapModule = (body.wrapModule === true || rawIn.wrapModule === true)
+          && raw.type !== 'module'
+          && raw.form == null
+          && raw.figure !== true
         const insertPosition = typeof rawIn.insertPosition === 'string'
           ? rawIn.insertPosition
           : (typeof body.insertPosition === 'string' ? body.insertPosition : undefined)
@@ -1263,17 +1363,108 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
         return await withLock(project, () => {
           const loaded = load(project)
           if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再新增：', { errors: loaded.errors })
+
+          const parentId = typeof raw.parent === 'string' ? raw.parent.trim() : ''
+          const parentMod = parentId !== '' ? loaded.board.nodes.find((n) => n.id === parentId && n.type === 'module') : undefined
+          const normTitle = (s: string): string => String(s ?? '').replace(/\s+/g, '').trim()
+          const shouldWrap = wantWrapModule
+            && parentMod != null
+            && parentMod.doc !== false
+            && !isPreludeHeadingItem(parentMod)
+            && !isDeliverableNode(loaded.board.nodes, parentMod)
+            && normTitle(raw.title) !== ''
+            && normTitle(raw.title) !== normTitle(parentMod.title)
+
+          if (shouldWrap && parentMod != null) {
+            const usedIds = new Set(loaded.board.nodes.map((n) => n.id))
+            if (typeof raw.id === 'string' && raw.id.trim() !== '') usedIds.add(raw.id.trim())
+            let modId = ''
+            for (let i = 0; i < 256; i += 1) {
+              const cand = 'm-' + randomBytes(4).toString('hex')
+              if (!usedIds.has(cand)) { modId = cand; break }
+            }
+            if (modId === '') modId = 'm-' + Date.now().toString(36)
+
+            const modInput: NewUnit = {
+              id: modId,
+              type: 'module',
+              parent: parentMod.id,
+              title: String(raw.title).trim(),
+              ...(raw.insertPosition != null ? { insertPosition: raw.insertPosition } : {}),
+              ...(raw.insertBefore != null ? { insertBefore: raw.insertBefore } : {}),
+              ...(raw.insertAfter != null ? { insertAfter: raw.insertAfter } : {}),
+            }
+            const rMod = addUnit(loaded.board, modInput)
+            if (rMod.changed.length === 0) {
+              return sendErr(res, 400, rMod.skipped[0]?.reason ?? '新增同名标题子章失败', { skipped: rMod.skipped })
+            }
+
+            const taskInput: NewUnit = {
+              ...raw,
+              parent: modId,
+              lead: true,
+            }
+            delete taskInput.insertPosition
+            delete taskInput.insertBefore
+            delete taskInput.insertAfter
+            delete taskInput.prepend
+            const rTask = addUnit(loaded.board, taskInput)
+            if (rTask.changed.length === 0) {
+              return sendErr(res, 400, rTask.skipped[0]?.reason ?? '新增同名内容节点失败', { skipped: rTask.skipped })
+            }
+
+            const newTaskId = rTask.changed[0]
+            let tplWrittenBytes = 0
+            if (raw.mode === 'fixed' && tplRaw.trim() !== '' && isSafeTemplateId(newTaskId)) {
+              try {
+                tplWrittenBytes = writeProjectTemplateText(project, newTaskId, tplRaw)
+              } catch (e) {
+                return sendErr(res, 500, '写入固定模板失败：' + errText(e))
+              }
+            }
+            let saved: ReturnType<typeof save>
+            try {
+              saved = save(project, loaded.board, { actor: 'human:add' })
+            } catch (e) {
+              if (tplWrittenBytes > 0) {
+                try { removeProjectTemplateText(project, newTaskId) } catch { /* ignore */ }
+              }
+              throw e
+            }
+            invalidateStateSnapshot(project)
+            if (tplWrittenBytes > 0) {
+              appendEvent(project, { kind: 'unit_template', id: newTaskId, bytes: tplWrittenBytes, mode: 'save' })
+            }
+            appendEvent(project, { kind: 'board_edit', id: modId, mode: 'add', version: saved.version })
+            appendEvent(project, { kind: 'board_edit', id: newTaskId, mode: 'add', version: saved.version })
+            const node = loaded.board.nodes.find((n) => n.id === newTaskId)
+            const moduleNode = loaded.board.nodes.find((n) => n.id === modId)
+            return sendJson(res, 200, { ok: true, node, moduleNode, skipped: [...rMod.skipped, ...rTask.skipped] })
+          }
+
           const r = addUnit(loaded.board, raw)
           if (r.changed.length === 0) return sendErr(res, 400, r.skipped[0]?.reason ?? '新增失败', { skipped: r.skipped })
-          const saved = save(project, loaded.board, { actor: 'human:add' })
           const newId = r.changed[0]
+          let tplWrittenBytes = 0
           if (raw.mode === 'fixed' && tplRaw.trim() !== '' && isSafeTemplateId(newId)) {
             try {
-              writeProjectTemplateText(project, newId, tplRaw)
-              appendEvent(project, { kind: 'unit_template', id: newId, bytes: Buffer.byteLength(tplRaw, 'utf8'), mode: 'save' })
+              tplWrittenBytes = writeProjectTemplateText(project, newId, tplRaw)
             } catch (e) {
-              return sendErr(res, 500, '节点已创建，但写入固定模板失败：' + errText(e))
+              return sendErr(res, 500, '写入固定模板失败：' + errText(e))
             }
+          }
+          let saved: ReturnType<typeof save>
+          try {
+            saved = save(project, loaded.board, { actor: 'human:add' })
+          } catch (e) {
+            if (tplWrittenBytes > 0) {
+              try { removeProjectTemplateText(project, newId) } catch { /* ignore */ }
+            }
+            throw e
+          }
+          invalidateStateSnapshot(project)
+          if (tplWrittenBytes > 0) {
+            appendEvent(project, { kind: 'unit_template', id: newId, bytes: tplWrittenBytes, mode: 'save' })
           }
           appendEvent(project, { kind: 'board_edit', id: newId, mode: 'add', version: saved.version })
           const node = loaded.board.nodes.find((n) => n.id === newId)

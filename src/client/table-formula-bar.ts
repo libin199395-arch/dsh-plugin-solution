@@ -922,6 +922,7 @@ export interface TableFormulaController {
   barHandleRef: { current: TableFormulaBarHandle | null }
   onBarDraftChange: (draft: string, focused: boolean) => void
   setCellFormulaDraft: (cellKey: string, text: string) => void
+  getPendingFormulaDraft: () => { key: string; text: string } | null
   clearFormulaDraft: () => void
   commitCellInput: (r: number, c: number, nextInlineMd: string) => void
   handleAutoSum: () => void
@@ -939,6 +940,8 @@ export function useTableFormulaController(args: TableFormulaControllerArgs): Tab
   const [showCoords, setShowCoords] = useState<boolean>(() => hasAnyFormulas)
   const [focusedCellKey, setFocusedCellKey] = useState<string | null>(null)
   const [formulaDraft, setFormulaDraft] = useState<{ key: string; text: string } | null>(null)
+  const formulaDraftRef = useRef<{ key: string; text: string } | null>(null)
+  formulaDraftRef.current = formulaDraft
   const [barEditState, setBarEditState] = useState<{ focused: boolean; draft: string }>({ focused: false, draft: '' })
   const [fillPreview, setFillPreview] = useState<FillRangeRect | null>(null)
 
@@ -1130,8 +1133,15 @@ export function useTableFormulaController(args: TableFormulaControllerArgs): Tab
     activeFmt: activeFormulaEntry?.fmt,
     barHandleRef,
     onBarDraftChange: (d, focused) => setBarEditState({ draft: d, focused }),
-    setCellFormulaDraft: (k, text) => setFormulaDraft({ key: k, text }),
-    clearFormulaDraft: () => setFormulaDraft(null),
+    setCellFormulaDraft: (k, text) => {
+      formulaDraftRef.current = { key: k, text }
+      setFormulaDraft({ key: k, text })
+    },
+    getPendingFormulaDraft: () => formulaDraftRef.current,
+    clearFormulaDraft: () => {
+      formulaDraftRef.current = null
+      setFormulaDraft(null)
+    },
     commitCellInput,
     handleAutoSum,
     handleNumberFormat,

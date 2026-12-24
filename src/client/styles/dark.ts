@@ -376,9 +376,11 @@ export const DARK_CSS = `
   box-shadow:0 1px 2px rgba(0,0,0,.45);
 }
 [data-sw-theme="dark"] .sw-mod-t,
-[data-sw-theme="dark"] .sw-mod-t.pre{color:#ececf1}
+[data-sw-theme="dark"] .sw-mod-t.pre,
+[data-sw-theme="dark"] .sw-node-merged-top .sw-nt{color:#ececf1}
 [data-sw-theme="dark"] .sw-hnum{color:#9a9aa3}
-[data-sw-theme="dark"] .sw-mod-t>.sw-hnum{color:inherit}
+[data-sw-theme="dark"] .sw-mod-t>.sw-hnum,
+[data-sw-theme="dark"] .sw-node-merged-top .sw-nt>.sw-hnum{color:inherit}
 [data-sw-theme="dark"] .sw-cascade-wrap{border-color:#2c2c31;background:#18181b}
 [data-sw-theme="dark"] .sw-cascade-summary{background:#1f1f24;border-bottom-color:#2c2c31;color:#d4d4d8}
 [data-sw-theme="dark"] .sw-cascade-col{border-right-color:#2c2c31}
@@ -572,6 +574,7 @@ export const DARK_CSS = `
   border-color:rgba(245,158,11,.28);
   color:#fde68a;
 }
+[data-sw-theme="dark"] .sw-alert-banner.sw-rl-cmp-notice{background:rgba(245,158,11,.12);border-top:none;border-left:none;border-right:none;border-bottom:1px solid rgba(245,158,11,.30);color:#fde68a}
 [data-sw-theme="dark"] .sw-asm-warns-sum{background:rgba(245,158,11,.18);border-color:rgba(245,158,11,.36);color:#fde68a}
 [data-sw-theme="dark"] .sw-inline-sub{color:#fcd34d}
 [data-sw-theme="dark"] .sw-fdm-preset-bar{background:#16161a;border-bottom-color:#2a2a2f}
@@ -1101,6 +1104,10 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-im-confirm-subsum{color:#a1a1aa}
 [data-sw-theme="dark"] .sw-im-row-ok{background:rgba(37,99,235,.16);border-color:rgba(96,165,250,.38);color:#93c5fd}
 [data-sw-theme="dark"] .sw-im-row-ok:hover:not(:disabled){background:rgba(37,99,235,.28);border-color:#60a5fa;color:#dbeafe}
+[data-sw-theme="dark"] .sw-im-row-retry{background:rgba(239,68,68,.16);border-color:rgba(248,113,113,.42);color:#fca5a5}
+[data-sw-theme="dark"] .sw-im-row-retry:hover:not(:disabled){background:rgba(239,68,68,.26);border-color:#f87171;color:#fecaca}
+[data-sw-theme="dark"] .sw-im-row-feedback{background:rgba(37,99,235,.16);border-color:rgba(96,165,250,.42);color:#93c5fd}
+[data-sw-theme="dark"] .sw-im-row-feedback:hover:not(:disabled){background:rgba(37,99,235,.28);border-color:#60a5fa;color:#dbeafe}
 [data-sw-theme="dark"] .sw-im-confirm-group-more{background:#202128;border-top-color:#2e2e36;color:#60a5fa}
 [data-sw-theme="dark"] .sw-im-confirm-group-more:hover{background:rgba(59,130,246,.16);color:#93c5fd}
 [data-sw-theme="dark"] .sw-im-fab-badge{border-color:#141416}

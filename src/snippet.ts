@@ -216,6 +216,59 @@ function formatVarWithBreaks(tpl: string, offset: number, val: string, breaks: R
 }
 
 /**
+ * 定位模板中首个未闭合或嵌套的 `{{` 占位符，返回带压缩上下文片段的精准错误说明（始终包含「未闭合的占位符」子串）。
+ */
+function describeUnclosedPlaceholder(tpl: string, re: RegExp): string {
+  const flags = re.flags.includes('g') ? re.flags : re.flags + 'g'
+  const scanRe = new RegExp(re.source, flags)
+  const spans: Array<{ start: number; end: number }> = []
+  let m: RegExpExecArray | null
+  while ((m = scanRe.exec(tpl)) !== null) {
+    if (m[0].length === 0) {
+      scanRe.lastIndex += 1
+      continue
+    }
+    spans.push({ start: m.index, end: m.index + m[0].length })
+  }
+  const byStart = new Map<number, { start: number; end: number }>()
+  for (const sp of spans) byStart.set(sp.start, sp)
+
+  let badIdx = -1
+  let isNested = false
+  let pos = 0
+  while ((pos = tpl.indexOf('{{', pos)) >= 0) {
+    const sp = byStart.get(pos)
+    if (sp != null) {
+      if (tpl.indexOf('{{', sp.start + 2) >= 0 && tpl.indexOf('{{', sp.start + 2) < sp.end) {
+        badIdx = sp.start
+        isNested = true
+        break
+      }
+      pos = sp.end
+      continue
+    }
+    badIdx = pos
+    const after = tpl.slice(badIdx + 2)
+    const nextOpen = after.indexOf('{{')
+    const nextClose = after.indexOf('}}')
+    isNested = nextOpen >= 0 && (nextClose < 0 || nextOpen < nextClose)
+    break
+  }
+  if (badIdx < 0) badIdx = Math.max(0, tpl.indexOf('{{'))
+
+  const start = Math.max(0, badIdx - 20)
+  const end = Math.min(tpl.length, badIdx + 40)
+  const snippet = ((start > 0 ? '…' : '') + tpl.slice(start, end) + (end < tpl.length ? '…' : ''))
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (isNested) {
+    return `模板含嵌套或未闭合的占位符（不支持在 {{...}} 内部嵌套 {{...}}），出错片段：「${snippet}」`
+  }
+  return `模板含未闭合的占位符（{{ 之后没有 }}），出错片段：「${snippet}」`
+}
+
+/**
  * 渲染一段片段正文。
  *  - 支持 `{{key}}`、`{{key#br=10,18}}` 与带兜底值的 `{{key|兜底值}}`（按首个 `|` 切分，兜底值须为非空字符串）；
  *  - 未知键 / 空键 / 未闭合的 `{{` 一律抛 SnippetError，错误里带键名（fail-closed）；
@@ -233,7 +286,7 @@ export function renderVars(
   const re = preserveAiSlots ? PLACEHOLDER_WITH_AI_RE : PLACEHOLDER_RE
   const matched = tpl.match(re) ?? []
   const opens = (tpl.match(/\{\{/g) ?? []).length
-  if (opens > matched.length) throw new SnippetError(['模板含未闭合的占位符（{{ 之后没有 }}）'])
+  if (opens > matched.length) throw new SnippetError([describeUnclosedPlaceholder(tpl, re)])
 
   const missing: string[] = []
   const used: string[] = []
@@ -505,7 +558,7 @@ export function previewVars(tpl: string, vars: VarTable): PreviewVarsResult {
   const matched = tpl.match(PLACEHOLDER_WITH_AI_RE) ?? []
   const opens = (tpl.match(/\{\{/g) ?? []).length
   if (opens > matched.length) {
-    return { ok: false, text: tpl, used: [], missing: [], error: '模板含未闭合的占位符（{{ 之后没有 }}）' }
+    return { ok: false, text: tpl, used: [], missing: [], error: describeUnclosedPlaceholder(tpl, PLACEHOLDER_WITH_AI_RE) }
   }
   const missing: string[] = []
   const used: string[] = []

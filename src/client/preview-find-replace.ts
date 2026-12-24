@@ -483,7 +483,7 @@ export function replaceHitInMarkdown(
   }
 
   let picked = opts.occInNode
-  if (opts.fromDraft !== true && opts.blockText != null && opts.blockText !== '' && opts.occInBlock != null) {
+  if (opts.blockText != null && opts.blockText !== '' && opts.occInBlock != null) {
     const cleanBlock = stripInlineMarksOnly(opts.blockText)
     const blockOffsets = findLiteralMatchOffsets(cleanBlock, query, opts.caseSensitive)
     const blkRange = blockOffsets[opts.occInBlock]

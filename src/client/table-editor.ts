@@ -11,7 +11,7 @@ import { createPortal } from 'react-dom'
 import type { DocFormatRecord } from '../formatlib.js'
 import { colIndexToLetters, formatCellCoord, recalculateTableGrid } from '../formula.js'
 import { colWidthsCmToPcts, computeAutoTableColWidthsCm, tableCellPaddingCss, wordAutoLineHeightCss } from '../doc-metrics.js'
-import { TableExcelActions, TableFormulaBar, TableSelectionStatsBar, formulaErrorTooltip, renderFormulaRefRing, renderTableFillHandle, swapRowFormulas, useTableFormulaController } from './table-formula-bar.js'
+import { TableExcelActions, TableFormulaBar, TableSelectionStatsBar, commitCellFormulaOrValue, formulaErrorTooltip, renderFormulaRefRing, renderTableFillHandle, swapRowFormulas, useTableFormulaController } from './table-formula-bar.js'
 import { applyVerticalSameMerge, contrastTextColorForBg, extractCellAlign, extractCellBorders, extractCellFont, extractCellFontSize, extractCellShading, extractCellVAlign, parseTableMerges, setCellAlign, setCellBorders, setCellFont, setCellFontSize, setCellShading, setCellVAlign, type CellBorderSide, type CellBorderValue, type TableCellAlign, type TableCellBorders, type TableCellVAlign, type TableColAlign } from '../tablemerge.js'
 import { domToInlineMd } from './blockparse.js'
 import { cellBorderStylesOf, cssFontFamily, tableBorderStylesOf } from './doc-render.js'
@@ -101,6 +101,8 @@ export function insertTokenIntoTableCell(
 
 export interface UnifiedTableGridHandle {
   insertTextAtActiveCell: (text: string) => void
+  /** 同步刷出当前聚焦单元格 DOM 或公式栏中尚未失焦的草稿，返回最新 MdTable 快照 */
+  flushPendingEdits: () => MdTable
 }
 
 export interface UnifiedTableGridProps {
@@ -532,8 +534,99 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     props.onChange(insertTokenIntoTableCell(table, anchor.r, anchor.c, text, null))
   }
 
+  const applyPendingCellDraftToTable = (base: MdTable, r: number, c: number, nextInlineMd: string): MdTable => {
+    const coord = formatCellCoord(r, c)
+    const trimmed = nextInlineMd.trim()
+    const hadFormula = base.formulas?.[coord] != null
+    if (!hadFormula && !(trimmed.startsWith('=') && trimmed.length > 1)) {
+      const prevRaw = getRawCell(base, r, c)
+      const cellMd = nextInlineMd.replace(/\r?\n/g, '<br>')
+      const nextRaw = rebuildRawWithMeta(prevRaw, cellMd, r === 0)
+      if (nextRaw === prevRaw) return base
+      const g: MdTable = {
+        headers: [...base.headers],
+        aligns: [...base.aligns],
+        rows: base.rows.map((row) => [...row]),
+        ...(base.tableStyle != null ? { tableStyle: base.tableStyle } : {}),
+        ...(base.fontSize != null ? { fontSize: base.fontSize } : {}),
+        ...(base.colWidths != null ? { colWidths: [...base.colWidths] } : {}),
+        ...(base.rowHeights != null ? { rowHeights: [...base.rowHeights] } : {}),
+        ...(base.formulas != null ? { formulas: { ...base.formulas } } : {}),
+      }
+      setRawCell(g, r, c, nextRaw)
+      if (g.formulas != null && Object.keys(g.formulas).length > 0) {
+        const recalc = recalculateTableGrid([g.headers, ...g.rows], g.formulas)
+        g.headers = recalc.rows[0] ?? g.headers
+        g.rows = recalc.rows.slice(1)
+      }
+      return g
+    }
+    if (hadFormula && trimmed === base.formulas?.[coord]?.f) return base
+    return commitCellFormulaOrValue(base, r, c, nextInlineMd, rebuildRawWithMeta)
+  }
+
+  const flushPendingEdits = (): MdTable => {
+    let nextTable = table
+    let changed = false
+    const barSnap = fx.barHandleRef.current?.getEditSnapshot()
+    if (barSnap != null && barSnap.focused) {
+      const updated = applyPendingCellDraftToTable(nextTable, anchor.r, anchor.c, barSnap.draft)
+      if (updated !== nextTable) {
+        nextTable = updated
+        changed = true
+      }
+      fx.clearFormulaDraft()
+    } else {
+      let targetKey: string | null = fx.focusedCellKey
+      if (targetKey == null && typeof document !== 'undefined' && document.activeElement != null) {
+        for (const [k, el] of cellRefs.current.entries()) {
+          if (el === document.activeElement || el.contains(document.activeElement)) {
+            targetKey = k
+            break
+          }
+        }
+      }
+      if (targetKey != null) {
+        const parts = targetKey.split(':')
+        const r = Number(parts[0])
+        const c = Number(parts[1])
+        if (Number.isInteger(r) && Number.isInteger(c) && r >= 0 && r < totalRows && c >= 0 && c < totalCols) {
+          const el = cellRefs.current.get(targetKey)
+          if (el != null) {
+            const curMd = domToInlineMd(el)
+            const updated = applyPendingCellDraftToTable(nextTable, r, c, curMd)
+            if (updated !== nextTable) {
+              nextTable = updated
+              changed = true
+            }
+            fx.clearFormulaDraft()
+          }
+        }
+      } else {
+        const pendingFormula = fx.getPendingFormulaDraft()
+        if (pendingFormula != null) {
+          const parts = pendingFormula.key.split(':')
+          const r = Number(parts[0])
+          const c = Number(parts[1])
+          if (Number.isInteger(r) && Number.isInteger(c) && r >= 0 && r < totalRows && c >= 0 && c < totalCols) {
+            const updated = applyPendingCellDraftToTable(nextTable, r, c, pendingFormula.text)
+            if (updated !== nextTable) {
+              nextTable = updated
+              changed = true
+            }
+          }
+          fx.clearFormulaDraft()
+        }
+      }
+    }
+    if (changed) {
+      props.onChange(nextTable)
+    }
+    return nextTable
+  }
+
   if (props.cmdRef != null) {
-    props.cmdRef.current = { insertTextAtActiveCell }
+    props.cmdRef.current = { insertTextAtActiveCell, flushPendingEdits }
   }
   useEffect(() => {
     if (props.cmdRef == null) return

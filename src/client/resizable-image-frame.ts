@@ -313,12 +313,13 @@ export function ResizableImageFrame(props: ResizableImageFrameProps): unknown {
     && (props.currentWidthCm == null || props.currentWidthCm <= 0)
     && props.defaultWidthPct != null
     && props.defaultWidthPct > 0
+    && props.defaultWidthPct < 100
 
   return h('span', {
     ref: frameRef,
     className: 'sw-img-resize-frame' + (isDragging ? ' is-dragging' : ''),
     'data-img-resize-frame': '1',
-    style: usePctFrame ? { width: String(Math.min(100, props.defaultWidthPct!)) + '%' } : undefined,
+    style: usePctFrame ? { maxWidth: String(Math.min(100, props.defaultWidthPct!)) + '%' } : undefined,
   },
     props.renderImage(liveWidthCm),
     ...handles.map((handle) => h('span', {

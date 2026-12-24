@@ -39,7 +39,7 @@ import { buildCrossDeviceContinuationPrompt, mergeImHistoryMessages, mirrorHomeT
 import { persistImSessionSeed, readImSessionSeed, resolveImSeedsDir } from '../imseeds.js'
 import { HOME_ASSISTANT_THREAD_ID, HOME_ASSISTANT_THREAD_TITLE, HOME_IM_SCOPE, isGlobalImThreadId, isIdeaTitleAutoCandidate, readIdeaThreads, updateIdeaThread } from '../imstore.js'
 import { HOME_BILLING_PROJECT, HOME_BILLING_PROJECT_NAME, appendBillingRecord, normalizeTokenUsage } from '../billing.js'
-import { activeChildMeta, activeDirectAgents, agentOfHandle, anchors, buildDshUserMessage, bumpLiveStamp, clearImSessionError, clearSessionAlert, clearUnitTransientAlert, type DriverDeps, emitImEvent, evictIdleImHandles, extractTextFromUnknown, getImPendingMessages, imAbortedSessions, imActiveSessions, imAgentHandles, type ImAgentOptionsSnapshot, isImageUnsupportedError, isRealDshAgent, isStrictlyWithinRoot, liveProgressByChild, probeModelSupportsImage, pruneImPendingMessages, pruneStaleIdleImPendingMessages, pushImPendingMessage, recordHostSessionEvent, registerLiveChild, resolveAgentOptionsOf, resolveStagedImImageAbs, setImSessionError, touchImAgentHandle, unregisterLiveChild } from './runtime-state.js'
+import { activeChildMeta, activeDirectAgents, agentOfHandle, anchors, buildDshUserMessage, bumpLiveStamp, clearImSessionError, clearSessionAlert, clearUnitTransientAlert, type DriverDeps, emitImEvent, evictIdleImHandles, extractTextFromUnknown, getImPendingMessages, getLiveSessionEvents, imAbortedSessions, imActiveSessions, imAgentHandles, type ImAgentOptionsSnapshot, isImageUnsupportedError, isRealDshAgent, isStrictlyWithinRoot, liveProgressByChild, probeModelSupportsImage, pruneImPendingMessages, pruneStaleIdleImPendingMessages, pushImPendingMessage, recordHostSessionEvent, registerLiveChild, resolveAgentOptionsOf, resolveStagedImImageAbs, setImSessionError, touchImAgentHandle, unregisterLiveChild } from './runtime-state.js'
 import { resolveEffectiveAiModel } from './ai-model-config.js'
 import { extractSubagentText } from './wave-runner.js'
 
@@ -1158,6 +1158,30 @@ export async function sendImSessionMessage(
         if (cachedEntry?.llmTargetRef != null) cachedEntry.llmTargetRef.current = agentOptions
       } else if ((live != null || cachedEntry != null) && hasHandleConfigChanged(cachedEntry?.agentOptions, existingIdea, agentOptions)) {
         if (typeof agents.resume === 'function') {
+          // Prompt 548：销毁旧句柄重开前先将内存事件流轻量补写快照，消除 oldDispose() → resume 期间的空窗丢消息
+          if (historyDir !== '') {
+            try {
+              const liveEventsBeforeReopen = getLiveSessionEvents(sid, deps)
+              if (liveEventsBeforeReopen != null && liveEventsBeforeReopen.length > 0) {
+                const exBeforeReopen = extractChatMessagesFromEvents(liveEventsBeforeReopen, {
+                  projectDir: isHome ? undefined : opts.project,
+                })
+                const cleanBeforeReopen = exBeforeReopen.messages.map((m) => (
+                  m.role === 'user' ? { ...m, text: stripContinuationPromptPrefix(m.text) } : m
+                ))
+                if (cleanBeforeReopen.length > 0) {
+                  writeImHistorySnapshot(historyDir, {
+                    threadId: opts.threadId,
+                    sessionId: sid,
+                    messages: cleanBeforeReopen,
+                    metrics: (exBeforeReopen.metrics.steps > 0 || exBeforeReopen.metrics.totalTokens > 0)
+                      ? exBeforeReopen.metrics
+                      : null,
+                  })
+                }
+              }
+            } catch { /* 切模型前补写快照失败不阻断重开句柄 */ }
+          }
           const oldDispose = (live as { dispose?: () => Promise<void> } | null)?.dispose ?? cachedEntry?.dispose
           imAgentHandles.delete(sid)
           if (typeof oldDispose === 'function') {
@@ -1709,6 +1733,65 @@ export async function sendImSessionMessage(
   let turnAssistantMsg: ChatMessageItem | null = null
   let savedTurnSnapshot: ImHistorySnapshot | null = null
 
+  /**
+   * Prompt 256 / Prompt 548：统一的本轮快照落盘助手（供正常结束、报错、空回复、异常捕获与用户中止全路径复用），
+   * 确保无论本轮以何种状态结束，刚发出的 `userMsg` 与已完成的工具步骤均可靠写入 `im-history` 快照与种子。
+   */
+  const persistCurrentTurnSnapshot = (
+    extraMsgs?: readonly ChatMessageItem[],
+    persistedOverride?: { messages: ChatMessageItem[]; metrics: SessionMetrics | null },
+  ): void => {
+    try {
+      const persistedChat = persistedOverride ?? collectPersistedChat()
+      const persistedAfterTurn = persistedChat.messages
+      const splitAt = Math.min(prevPersistedCount, persistedAfterTurn.length)
+      const turnTailPersisted = persistedAfterTurn.slice(splitAt)
+      const turnExtras: ChatMessageItem[] = extraMsgs != null && extraMsgs.length > 0
+        ? [userMsg, ...extraMsgs]
+        : [userMsg]
+      const turnMerged = mergeImHistoryMessages(turnTailPersisted, turnExtras)
+      const snapshotMessages = splitAt > 0
+        ? [...persistedAfterTurn.slice(0, splitAt), ...turnMerged]
+        : turnMerged
+      const prevSid = initialSid || String(continuationSnapshot?.sessionId ?? '').trim()
+      const continuedFrom = opts.kind === 'unit' && needsContinuationContext && prevSid !== '' && prevSid !== sid
+        ? [prevSid]
+        : undefined
+      if (historyDir !== '' && snapshotMessages.length > 0) {
+        savedTurnSnapshot = writeImHistorySnapshot(historyDir, {
+          threadId: opts.threadId,
+          sessionId: sid,
+          messages: snapshotMessages,
+          metrics: persistedChat.metrics,
+          ...(continuedFrom != null ? { continuedFrom } : {}),
+        })
+        if (savedTurnSnapshot != null) {
+          pruneImPendingMessages(sid, [...persistedAfterTurn, ...savedTurnSnapshot.messages])
+        }
+      }
+      if (seedsDir !== '' && sid !== '') {
+        try {
+          persistImSessionSeed(seedsDir, {
+            threadId: opts.threadId,
+            sessionId: sid,
+            memoryEvents: readAgentEvents(),
+            log: deps.log,
+          })
+        } catch { /* 种子落盘失败不阻断对话 */ }
+      }
+      if (isHome && effStateDir !== '' && effDataRoot !== '') {
+        mirrorHomeThreadsToShared(effStateDir, effDataRoot)
+      }
+      if (typeof opts.onAfterPersist === 'function') {
+        opts.onAfterPersist({ isHome, project: opts.project, threadId: opts.threadId, sessionId: sid })
+      } else if (isHome) {
+        deps.cloudDaemon?.notifyLocalAssetsWrite?.()
+      } else {
+        deps.cloudDaemon?.notifyLocalProjectWrite?.(opts.project)
+      }
+    } catch { /* 快照落盘或云同步通知失败不阻断对话 */ }
+  }
+
   imAbortedSessions.delete(sid)
   imActiveSessions.add(sid)
   registerPluginSession(sid, sessionRole)
@@ -1911,7 +1994,10 @@ export async function sendImSessionMessage(
         if (typeof agent.whenIdle === 'function') {
           await (agent.whenIdle as () => Promise<unknown>).call(agent)
         }
-        if (imAbortedSessions.has(sid)) return
+        if (imAbortedSessions.has(sid)) {
+          persistCurrentTurnSnapshot()
+          return
+        }
 
         // Prompt 525 / Prompt 531：双源独立基线游标切取本轮增量事件，首轮未见正文且无报错时执行有界短窗复检
         replyRawText = replyRaw !== undefined
@@ -1956,7 +2042,10 @@ export async function sendImSessionMessage(
           disposeRequestErrorListener = null
         }
       }
-      if (imAbortedSessions.has(sid)) return
+      if (imAbortedSessions.has(sid)) {
+        persistCurrentTurnSnapshot()
+        return
+      }
 
       const combinedErrReason = agentErrorMsg || fresh.turnEnd.errorMessage || lastRequestErrorMsg
       const hasTurnError = hasTurnErrorOf(fresh)
@@ -1976,7 +2065,8 @@ export async function sendImSessionMessage(
           : (fresh.turnEnd.errorMessage !== ''
             ? (fresh.turnEnd.kind ?? 'error')
             : (lastRequestErrorMsg !== '' ? 'agent/request-error' : (fresh.turnEnd.kind ?? 'error')))
-        const errMetrics = collectPersistedChat().metrics
+        const errPersisted = collectPersistedChat()
+        const errMetrics = errPersisted.metrics
         const errContextTokens = errMetrics?.contextTokens ?? ((errMetrics?.inputTokens ?? 0) + (errMetrics?.cachedTokens ?? 0))
         const errMsg = formatImModelErrorMessage(rawErr, {
           model: agentOptions.model,
@@ -1984,6 +2074,7 @@ export async function sendImSessionMessage(
           source: errSource,
         })
         setImSessionError(sid, errMsg, { atMs: Date.now(), source: errSource })
+        persistCurrentTurnSnapshot(undefined, errPersisted)
         deps.log('im session turn ended with error', {
           threadId: opts.threadId,
           sessionId: sid,
@@ -2011,7 +2102,8 @@ export async function sendImSessionMessage(
       }
 
       if (replyText === '' && !fresh.hasNewToolActivity && !imAbortedSessions.has(sid)) {
-        const errMetrics = collectPersistedChat().metrics
+        const errPersisted = collectPersistedChat()
+        const errMetrics = errPersisted.metrics
         const errContextTokens = errMetrics?.contextTokens ?? ((errMetrics?.inputTokens ?? 0) + (errMetrics?.cachedTokens ?? 0))
         const errMsg = formatImModelErrorMessage('', {
           model: agentOptions.model,
@@ -2020,6 +2112,7 @@ export async function sendImSessionMessage(
         })
         const curMemEvents = readAgentEvents()
         setImSessionError(sid, errMsg, { atMs: Date.now(), source: 'empty_reply' })
+        persistCurrentTurnSnapshot(undefined, errPersisted)
         deps.log('im session turn ended with empty reply', {
           threadId: opts.threadId,
           sessionId: sid,
@@ -2136,58 +2229,18 @@ export async function sendImSessionMessage(
         })
       }
 
-      // Prompt 256：将本轮完整对话落盘至跨设备同步快照，并触发防抖云同步
-      try {
-        const turnExtras: ChatMessageItem[] = assistantMsg != null ? [userMsg, assistantMsg] : [userMsg]
-        const turnMerged = mergeImHistoryMessages(turnTailPersisted, turnExtras)
-        const snapshotMessages = splitAt > 0
-          ? [...persistedAfterTurn.slice(0, splitAt), ...turnMerged]
-          : turnMerged
-        const prevSid = initialSid || String(continuationSnapshot?.sessionId ?? '').trim()
-        const continuedFrom = opts.kind === 'unit' && needsContinuationContext && prevSid !== '' && prevSid !== sid
-          ? [prevSid]
-          : undefined
-        if (historyDir !== '' && snapshotMessages.length > 0) {
-          savedTurnSnapshot = writeImHistorySnapshot(historyDir, {
-            threadId: opts.threadId,
-            sessionId: sid,
-            messages: snapshotMessages,
-            metrics: persistedChatAfterTurn.metrics,
-            ...(continuedFrom != null ? { continuedFrom } : {}),
-          })
-          if (savedTurnSnapshot != null) {
-            pruneImPendingMessages(sid, [...persistedAfterTurn, ...savedTurnSnapshot.messages])
-          }
-        }
-        if (seedsDir !== '' && sid !== '') {
-          try {
-            persistImSessionSeed(seedsDir, {
-              threadId: opts.threadId,
-              sessionId: sid,
-              memoryEvents: readAgentEvents(),
-              log: deps.log,
-            })
-          } catch { /* 种子落盘失败不阻断对话 */ }
-        }
-        if (isHome && effStateDir !== '' && effDataRoot !== '') {
-          mirrorHomeThreadsToShared(effStateDir, effDataRoot)
-        }
-        if (typeof opts.onAfterPersist === 'function') {
-          opts.onAfterPersist({ isHome, project: opts.project, threadId: opts.threadId, sessionId: sid })
-        } else if (isHome) {
-          deps.cloudDaemon?.notifyLocalAssetsWrite?.()
-        } else {
-          deps.cloudDaemon?.notifyLocalProjectWrite?.(opts.project)
-        }
-      } catch { /* 快照落盘或云同步通知失败不阻断对话 */ }
+      // Prompt 256 / Prompt 548：将本轮完整对话落盘至跨设备同步快照，并触发防抖云同步
+      persistCurrentTurnSnapshot(assistantMsg != null ? [assistantMsg] : undefined, persistedChatAfterTurn)
     })
     .catch((e) => {
       if (imAbortedSessions.has(sid)) {
+        persistCurrentTurnSnapshot()
         deps.log('im session followup aborted by user', { threadId: opts.threadId, sessionId: sid })
         return
       }
       const rawErr = (e instanceof Error ? e.message : String(e)).trim() || lastRequestErrorMsg
-      const errMetrics = collectPersistedChat().metrics
+      const errPersisted = collectPersistedChat()
+      const errMetrics = errPersisted.metrics
       const errContextTokens = errMetrics?.contextTokens ?? ((errMetrics?.inputTokens ?? 0) + (errMetrics?.cachedTokens ?? 0))
       const errMsg = formatImModelErrorMessage(rawErr, {
         model: agentOptions.model,
@@ -2195,6 +2248,7 @@ export async function sendImSessionMessage(
         source: 'request_failed',
       })
       setImSessionError(sid, errMsg, { atMs: Date.now(), source: 'request_failed' })
+      persistCurrentTurnSnapshot(undefined, errPersisted)
       deps.log('im session followup failed', { threadId: opts.threadId, sessionId: sid, error: errMsg })
       emitImEvent(storeProject, {
         type: 'error',

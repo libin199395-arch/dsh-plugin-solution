@@ -8,14 +8,14 @@ import { API, apiGet, apiPost } from './http.js'
 import { formatOriginalBytes, originalKindBadgeMeta } from './originals-logic.js'
 import { DSHM_SHARE_SUCCESS_TOAST, hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview, invokeDshmFileShare, isMobileOrTabletShareEnv } from './dshm-file.js'
 import { stampName } from './unit-content.js'
-import { formatBatchConfirmToast } from './im-transcript.js'
+import { formatBatchConfirmToast, reconcileIncomingImDetail } from './im-transcript.js'
 import { resolveLocalProjectDir } from './ui-shared.js'
-import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, SerialConfirmItemOutcome } from './im-center.js'
+import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, PendingConfirmReceiptEntry, SerialConfirmItemOutcome } from './im-center.js'
 
 const IM_DETAIL_CACHE_MAX = 20
 
-export function buildImCenterActionsBlock1(ctx: { activeId: string; activeIdRef: any; imDetailCacheRef: { current: Map<string, ImMessagesResp> }; imLastThreadByDir: any; imThreadCacheKey: (dir: string, tid: string) => string; modelPickSeqRef: { current: number }; pickDefaultActiveThreadId: any; props: ImCenterModalProps; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setCounts: any; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setLoadingMsgs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setThreads: (value: (ImThreadView[]) | ((prev: ImThreadView[]) => ImThreadView[])) => void; tabRef: { current: ImTab }; userPickedModelThreadRef: { current: { key: string; provider: string; model: string; effort: string; seq: number } | null } }) {
-  const { activeId, activeIdRef, imDetailCacheRef, imLastThreadByDir, imThreadCacheKey, modelPickSeqRef, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef, userPickedModelThreadRef } = ctx
+export function buildImCenterActionsBlock1(ctx: { activeId: string; activeIdRef: any; imDetailCacheRef: { current: Map<string, ImMessagesResp> }; imLastThreadByDir: any; imThreadCacheKey: (dir: string, tid: string) => string; loadMsgsSeqRef: { current: Map<string, number> }; modelPickSeqRef: { current: number }; pickDefaultActiveThreadId: any; props: ImCenterModalProps; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setCounts: any; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setLoadingMsgs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setThreads: (value: (ImThreadView[]) | ((prev: ImThreadView[]) => ImThreadView[])) => void; tabRef: { current: ImTab }; userPickedModelThreadRef: { current: { key: string; provider: string; model: string; effort: string; seq: number } | null } }) {
+  const { activeId, activeIdRef, imDetailCacheRef, imLastThreadByDir, imThreadCacheKey, loadMsgsSeqRef, modelPickSeqRef, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef, userPickedModelThreadRef } = ctx
 activeIdRef.current = activeId
 
   const getCachedDetail = (dir: string, tid: string): ImMessagesResp | undefined => {
@@ -84,6 +84,9 @@ activeIdRef.current = activeId
       setLoadingMsgs(false)
       return
     }
+    const cacheKey = imThreadCacheKey(reqDir, tid)
+    const nextSeq = (loadMsgsSeqRef.current.get(cacheKey) ?? 0) + 1
+    loadMsgsSeqRef.current.set(cacheKey, nextSeq)
     let effectiveQuiet = quiet
     if (!quiet) {
       const cached = getCachedDetail(reqDir, tid)
@@ -101,12 +104,15 @@ activeIdRef.current = activeId
       let j = await apiGet<ImMessagesResp>(
         API + '/im/messages?project=' + encodeURIComponent(reqDir) + '&threadId=' + encodeURIComponent(tid),
       )
+      if ((loadMsgsSeqRef.current.get(cacheKey) ?? 0) !== nextSeq) {
+        return
+      }
       const picked = userPickedModelThreadRef.current
       if (
         j.ok === true
         && j.threadId === tid
         && picked != null
-        && picked.key === imThreadCacheKey(reqDir, tid)
+        && picked.key === cacheKey
         && picked.seq > reqModelSeq
       ) {
         j = {
@@ -117,14 +123,21 @@ activeIdRef.current = activeId
         }
       }
       if (j.ok === true && j.threadId === tid) {
-        putCachedDetail(reqDir, tid, j)
-      }
-      if (scopeDirRef.current === reqDir && activeIdRef.current === tid && j.ok === true) {
-        setDetail(j)
-        if (typeof j.lastError === 'string' && j.lastError !== '') {
-          setStreamError(j.lastError)
-        } else if (j.status !== 'doing') {
-          setStreamError('')
+        const cachedBefore = getCachedDetail(reqDir, tid) ?? null
+        const reconciledForCache = reconcileIncomingImDetail(cachedBefore, j)
+        putCachedDetail(reqDir, tid, reconciledForCache)
+        if (scopeDirRef.current === reqDir && activeIdRef.current === tid) {
+          setDetail((prev) => {
+            const base = prev != null && prev.threadId === tid ? prev : cachedBefore
+            const nextDetail = reconcileIncomingImDetail(base, reconciledForCache)
+            putCachedDetail(reqDir, tid, nextDetail)
+            return nextDetail
+          })
+          if (typeof reconciledForCache.lastError === 'string' && reconciledForCache.lastError !== '') {
+            setStreamError(reconciledForCache.lastError)
+          } else if (reconciledForCache.status !== 'doing') {
+            setStreamError('')
+          }
         }
       }
     } catch { /* 静默降级 */ } finally {
@@ -545,7 +558,7 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
 
 export function buildImCenterActionsBlock3(ctx: { aborting: boolean; activeId: string; activeIdRef: any; batchConfirmState: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
-  }; buildConfirmReceiptMessage: (results: ReadonlyArray<{ title?: string; message?: string }>) => string; confirmBusyMap: { [token: string]: boolean }; confirmReceiptBusyRef: { current: boolean }; diagDismissKeyOf: (threadId: string, diag: { code?: string; at?: string } | null | undefined) => string; draft: string; imDraftByThread: any; imFreshUploadsByThread: any; imStagedByThread: any; imThreadCacheKey: any; isThinkingRef: { current: boolean }; loadMessages: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; props: ImCenterModalProps; runSerialConfirmBatch: any; savingNote: boolean; scopeDirRef: any; selEffort: string; selModel: string; selProvider: string; sending: boolean; sendingRef: { current: boolean }; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setActiveId: (value: (string) | ((prev: string) => string)) => void; setBatchConfirmState: (value: ({
+  }; buildConfirmReceiptMessage: (results: ReadonlyArray<{ title?: string; message?: string }>) => string; confirmBusyMap: { [token: string]: boolean }; confirmReceiptBusyRef: { current: boolean }; diagDismissKeyOf: (threadId: string, diag: { code?: string; at?: string } | null | undefined) => string; draft: string; enqueuePendingConfirmReceipt: (current: PendingConfirmReceiptEntry | null, next: PendingConfirmReceiptEntry) => PendingConfirmReceiptEntry; imDraftByThread: any; imFreshUploadsByThread: any; imStagedByThread: any; imThreadCacheKey: any; isThinkingRef: { current: boolean }; loadMessages: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; pendingConfirmReceiptRef: { current: PendingConfirmReceiptEntry | null }; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; props: ImCenterModalProps; runSerialConfirmBatch: any; savingNote: boolean; scopeDirRef: any; selEffort: string; selModel: string; selProvider: string; sending: boolean; sendingRef: { current: boolean }; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setActiveId: (value: (string) | ((prev: string) => string)) => void; setBatchConfirmState: (value: ({
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
   }) | ((prev: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
@@ -558,12 +571,15 @@ export function buildImCenterActionsBlock3(ctx: { aborting: boolean; activeId: s
   }) => {
     [token: string]: ConfirmLocalEntry | undefined
   })) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDismissedDiagMap: (value: (Record<string, 1>) | ((prev: Record<string, 1>) => Record<string, 1>)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setLibPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSavingNote: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSending: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; stagedFiles: string[]; taRef: { current: HTMLTextAreaElement | null }; writeDismissedDiagMap: (map: Record<string, 1>) => void }) {
-  const { aborting, activeId, activeIdRef, batchConfirmState, buildConfirmReceiptMessage, confirmBusyMap, confirmReceiptBusyRef, diagDismissKeyOf, draft, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, isThinkingRef, loadMessages, loadThreads, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, sendingRef, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDiagExpanded, setDismissedDiagMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef, writeDismissedDiagMap } = ctx
-const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boolean }): Promise<void> => {
+  const { aborting, activeId, activeIdRef, batchConfirmState, buildConfirmReceiptMessage, confirmBusyMap, confirmReceiptBusyRef, diagDismissKeyOf, draft, enqueuePendingConfirmReceipt, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, isThinkingRef, loadMessages, loadThreads, pendingConfirmReceiptRef, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, sendingRef, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDiagExpanded, setDismissedDiagMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef, writeDismissedDiagMap } = ctx
+const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boolean; fromAutoReceipt?: boolean }): Promise<void> => {
     if (sending || sendingRef.current) return
     const text = (typeof overrideText === 'string' ? overrideText : draft).trim()
     const filesToSend = sendOpts?.ignoreStaged === true ? [] : [...stagedFiles]
     if (text === '' && filesToSend.length === 0) return
+    if (sendOpts?.fromAutoReceipt !== true) {
+      pendingConfirmReceiptRef.current = null
+    }
     const reqDir = scopeDirRef.current
     let tid = activeIdRef.current
     sendingRef.current = true
@@ -660,6 +676,7 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
     const reqDir = scopeDirRef.current
     const tid = activeIdRef.current
     if (tid === '') return
+    pendingConfirmReceiptRef.current = null
     setAborting(true)
     try {
       const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/im/abort', {
@@ -731,6 +748,7 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
         ok?: boolean
         status?: 'confirmed' | 'cancelled' | 'superseded' | 'expired' | 'error'
         message?: string
+        error?: string
         uiAction?: ChatUiActionView
       }
       if (resp.status === 'confirmed' || resp.status === 'cancelled' || resp.status === 'superseded' || resp.status === 'expired') {
@@ -767,30 +785,42 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
           && finalStatus === 'confirmed'
           && opts?.autoReceipt?.enabled === true
           && opts.autoReceipt.remainingPendingCount === 0
-          && !sendingRef.current
-          && !isThinkingRef.current
-          && !confirmReceiptBusyRef.current
           && scopeDirRef.current === reqDir
           && activeIdRef.current === reqTid
           && reqTid !== ''
         ) {
-          confirmReceiptBusyRef.current = true
-          try {
-            const receiptItems = [
-              ...(opts.autoReceipt.priorConfirmedItems ?? []),
-              { title: opts.autoReceipt.title, message: confirmedMsg },
-            ]
-            const receiptMsg = buildConfirmReceiptMessage(receiptItems)
-            await handleSend(receiptMsg, { ignoreStaged: true })
-          } finally {
-            confirmReceiptBusyRef.current = false
+          const receiptItems = [
+            ...(opts.autoReceipt.priorConfirmedItems ?? []),
+            { title: opts.autoReceipt.title, message: confirmedMsg },
+          ]
+          if (!sendingRef.current && !isThinkingRef.current && !confirmReceiptBusyRef.current) {
+            const merged = enqueuePendingConfirmReceipt(pendingConfirmReceiptRef.current, {
+              dir: reqDir,
+              threadId: reqTid,
+              items: receiptItems,
+            })
+            pendingConfirmReceiptRef.current = null
+            confirmReceiptBusyRef.current = true
+            try {
+              const receiptMsg = buildConfirmReceiptMessage(merged.items)
+              await handleSend(receiptMsg, { ignoreStaged: true, fromAutoReceipt: true })
+            } finally {
+              confirmReceiptBusyRef.current = false
+            }
+          } else {
+            pendingConfirmReceiptRef.current = enqueuePendingConfirmReceipt(pendingConfirmReceiptRef.current, {
+              dir: reqDir,
+              threadId: reqTid,
+              items: receiptItems,
+            })
           }
         }
         return finalStatus
       }
-      const errMsg = typeof resp.message === 'string' && resp.message.trim() !== ''
+      const rawRespErr = typeof resp.message === 'string' && resp.message.trim() !== ''
         ? resp.message.trim()
-        : '执行失败，请重试'
+        : (typeof resp.error === 'string' && resp.error.trim() !== '' ? resp.error.trim() : '')
+      const errMsg = rawRespErr !== '' ? rawRespErr : '执行失败，请重试'
       setConfirmLocalMap((prev) => ({
         ...prev,
         [cleanToken]: {
@@ -863,23 +893,34 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
           && summary.failed === 0
           && summary.expired === 0
           && summary.superseded === 0
-          && !sendingRef.current
-          && !isThinkingRef.current
-          && !confirmReceiptBusyRef.current
           && scopeDirRef.current === reqDir
           && activeIdRef.current === reqTid
           && reqTid !== ''
         ) {
-          confirmReceiptBusyRef.current = true
-          try {
-            const receiptItems = [
-              ...(opts.priorConfirmedItems ?? []),
-              ...confirmedItems,
-            ]
-            const receiptMsg = buildConfirmReceiptMessage(receiptItems)
-            await handleSend(receiptMsg, { ignoreStaged: true })
-          } finally {
-            confirmReceiptBusyRef.current = false
+          const receiptItems = [
+            ...(opts.priorConfirmedItems ?? []),
+            ...confirmedItems,
+          ]
+          if (!sendingRef.current && !isThinkingRef.current && !confirmReceiptBusyRef.current) {
+            const merged = enqueuePendingConfirmReceipt(pendingConfirmReceiptRef.current, {
+              dir: reqDir,
+              threadId: reqTid,
+              items: receiptItems,
+            })
+            pendingConfirmReceiptRef.current = null
+            confirmReceiptBusyRef.current = true
+            try {
+              const receiptMsg = buildConfirmReceiptMessage(merged.items)
+              await handleSend(receiptMsg, { ignoreStaged: true, fromAutoReceipt: true })
+            } finally {
+              confirmReceiptBusyRef.current = false
+            }
+          } else {
+            pendingConfirmReceiptRef.current = enqueuePendingConfirmReceipt(pendingConfirmReceiptRef.current, {
+              dir: reqDir,
+              threadId: reqTid,
+              items: receiptItems,
+            })
           }
         }
       } else {

@@ -21,6 +21,7 @@ import { createEmptyMdTable, serializeMdTable, type MdTable } from './mdtable.js
 import { RenderedBlockEditor, insertBlockAfter, replaceBlockSlice, type BlockImageUploadTarget, type EditableBlock } from './blockeditor.js'
 import { headingStyleOf } from './blockeditor-inline.js'
 import { parseEditableBlocks, splitEditableBlocksIntoSheets, type SheetSeg } from './blockparse.js'
+import { applyTableEditToNodeMd } from './preview-block-lookup.js'
 import { HScrollBar, InfoHelpButton, MdTableModal, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
 import { findAllMatchOffsets, replaceAllLiteral } from './search-modal.js'
 import { SvgEditorModal } from './svg-editor.js'
@@ -246,6 +247,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const [tableModal, setTableModal] = useState<{
     initial: MdTable
     range: { start: number; end: number } | null
+    blockIdx?: number
     insertAfterBlock?: EditableBlock | null
   } | null>(null)
   const [, setHistTick] = useState(0)
@@ -662,21 +664,24 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     const cur = tableModal
     setTableModal(null)
     if (cur == null) return
-    if (cur.range != null) {
-      const next = draft.slice(0, cur.range.start) + md + draft.slice(cur.range.end)
+    const latestMd = draftRef.current
+    if (cur.range != null || cur.blockIdx != null) {
+      const next = applyTableEditToNodeMd(latestMd, md, { blockIdx: cur.blockIdx, range: cur.range })
       applyDraftEdit(next)
       return
     }
     if (cur.insertAfterBlock !== undefined) {
-      const next = insertBlockAfter(draft, cur.insertAfterBlock, md)
+      const next = insertBlockAfter(latestMd, cur.insertAfterBlock, md)
       applyDraftEdit(next)
     }
   }
 
-  const uploadImageToServer = async (file: File): Promise<{ relPath: string; alt: string } | null> => {
+  const uploadImageToServer = async (file: File): Promise<{ relPath: string; alt: string; markdown?: string; extractedCount?: number } | null> => {
     if (imgBusy) return null
-    if (file.size > 10 * 1024 * 1024) {
-      props.toast('图片超过 10MB 上限，请压缩后再插入')
+    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name)
+    const maxBytes = isPdf ? 30 * 1024 * 1024 : 10 * 1024 * 1024
+    if (file.size > maxBytes) {
+      props.toast(isPdf ? 'PDF 超过 30MB 上限，请压缩后再插入' : '图片超过 10MB 上限，请压缩后再插入')
       return null
     }
     setImgBusy(true)
@@ -684,9 +689,28 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader()
         reader.onload = () => resolve(String(reader.result ?? ''))
-        reader.onerror = () => reject(new Error('读取图片文件失败'))
+        reader.onerror = () => reject(new Error(isPdf ? '读取 PDF 文件失败' : '读取图片文件失败'))
         reader.readAsDataURL(file)
       })
+      if (isPdf) {
+        const j = await apiPost<{ ok?: boolean; relPaths?: string[]; markdown?: string; error?: string }>(API + '/unit/editor-pdf-images', {
+          dialog: props.dir,
+          data: dataUrl,
+          name: file.name,
+        })
+        if (j.ok !== true || typeof j.markdown !== 'string' || j.markdown.trim() === '') {
+          props.toast('提取 PDF 图片失败：' + String(j.error ?? '未知错误'))
+          return null
+        }
+        setLocalMediaRev((x) => x + 1)
+        props.onMediaRevChange?.()
+        return {
+          relPath: j.relPaths?.[0] ?? '',
+          alt: '',
+          markdown: j.markdown,
+          extractedCount: Array.isArray(j.relPaths) ? j.relPaths.length : 1,
+        }
+      }
       const j = await apiPost<{ ok?: boolean; relPath?: string; error?: string }>(API + '/unit/editor-image', {
         dialog: props.dir,
         id: props.nodeId,
@@ -713,6 +737,14 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const uploadBlockImage = async (file: File, target: BlockImageUploadTarget): Promise<void> => {
     const res = await uploadImageToServer(file)
     if (res == null) return
+    if (typeof res.markdown === 'string' && res.markdown.trim() !== '') {
+      const nextMd = target.mode === 'replace'
+        ? replaceBlockSlice(draft, target.block, res.markdown)
+        : insertBlockAfter(draft, target.block, res.markdown)
+      applyDraftEdit(nextMd)
+      props.toast(`已从 PDF 提取并插入 ${res.extractedCount ?? 1} 张页面图片`)
+      return
+    }
     if (target.mode === 'replace') {
       const nextAlt = target.block.alt !== '' ? target.block.alt : res.alt
       const md = '![' + nextAlt + '](' + res.relPath + ')'
@@ -1495,8 +1527,25 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
                   toast: props.toast,
                   onSave: () => { void saveContent() },
                   onPreview: props.onPreviewImage,
-                  onEditTable: (tbl: MdTable, range: { start: number; end: number }) => {
-                    setTableModal({ initial: tbl, range })
+                  onEditTable: (tbl: MdTable, range: { start: number; end: number }, blockIdx?: number) => {
+                    const latestMd = draftRef.current
+                    const latestBlk = blockIdx != null ? parseEditableBlocks(latestMd)[blockIdx] : undefined
+                    const resolvedTbl: MdTable = latestBlk?.kind === 'table'
+                      ? {
+                        headers: latestBlk.headers,
+                        aligns: latestBlk.aligns,
+                        rows: latestBlk.rows,
+                        ...(latestBlk.tableStyle != null ? { tableStyle: latestBlk.tableStyle } : {}),
+                        ...(latestBlk.fontSize != null ? { fontSize: latestBlk.fontSize } : {}),
+                        ...(latestBlk.colWidths != null ? { colWidths: latestBlk.colWidths } : {}),
+                        ...(latestBlk.rowHeights != null ? { rowHeights: latestBlk.rowHeights } : {}),
+                        ...(latestBlk.formulas != null ? { formulas: latestBlk.formulas } : {}),
+                      }
+                      : tbl
+                    const resolvedRange = latestBlk?.kind === 'table'
+                      ? { start: latestBlk.start, end: latestBlk.end }
+                      : range
+                    setTableModal({ initial: resolvedTbl, range: resolvedRange, blockIdx })
                   },
                   onInsertTableAfter: (block: EditableBlock | null) => {
                     setTableModal({ initial: createEmptyMdTable(3, 4), range: null, insertAfterBlock: block })
@@ -1608,6 +1657,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       ? h(MdTableModal, {
         initial: tableModal.initial,
         isEdit: tableModal.range != null,
+        format: docFormat,
         onApply: applyTableModal,
         onClose: () => setTableModal(null),
       })

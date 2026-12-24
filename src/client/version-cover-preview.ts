@@ -10,6 +10,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { CoverPreview, type CoverPreviewLine } from './cover-render.js'
 import { API, apiGet } from './http.js'
+import { AlertBanner } from './ui-shared.js'
 import {
   COVER_VERSION_UNIT_ID,
   formatCoverVersionOutcome,
@@ -260,6 +261,7 @@ export interface VersionCoverComparePanelProps {
   fullscreen?: boolean
   onToggleFullscreen?: () => void
   compact?: boolean
+  compareNotice?: string
 }
 
 /** 封面双版本 A4 仿真白纸并排对比画布（复用主版本管理统一宽弹窗 sw-sheet-cmp） */
@@ -394,6 +396,9 @@ export function VersionCoverComparePanel(props: VersionCoverComparePanelProps): 
         ),
       ),
     ),
+    props.compareNotice != null && props.compareNotice !== ''
+      ? h(AlertBanner, { tone: 'warning', className: 'sw-rl-cmp-notice' }, props.compareNotice)
+      : null,
     loadErr !== ''
       ? h('div', { className: 'sw-warn', style: { margin: '10px 14px 0' } }, loadErr)
       : loading

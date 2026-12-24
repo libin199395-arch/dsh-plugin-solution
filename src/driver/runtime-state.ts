@@ -2223,9 +2223,14 @@ export function pruneImPendingMessages(key: string, persistedMessages: readonly 
   else imPendingMessages.set(key, next)
 }
 
+const IDLE_PENDING_USER_ORPHAN_TTL_MS = 30 * 60 * 1000
+
 /**
- * Prompt 510：在会话空闲、开启新回合之前清空仍残留的旧回合 `im-a-*` 兜底消息
- * 以及早于当前时刻超过 5 秒的陈旧残留项，防止旧幽灵项带入新一轮。
+ * Prompt 510 / Prompt 548：在会话空闲、开启新回合之前清理陈旧 pending 残留：
+ *  - 旧回合 `im-a-*` 兜底助手幽灵消息照旧清理，防止带入新一轮；
+ *  - `role === 'user'` 的未落盘用户消息绝不在 5 秒后误删，仅在 `pruneImPendingMessages` 匹配确认落盘后移除，
+ *    或超过极长孤儿上限（30 分钟）才兜底清理；
+ *  - 其他非用户残留项仍按 5 秒阈值清理。
  */
 export function pruneStaleIdleImPendingMessages(key: string, nowMs = Date.now()): void {
   if (key === '') return
@@ -2234,6 +2239,10 @@ export function pruneStaleIdleImPendingMessages(key: string, nowMs = Date.now())
   const next = list.filter((m) => {
     if (m.role === 'assistant' && m.id.startsWith('im-a-')) return false
     const ms = m.at !== '' ? Date.parse(m.at) : NaN
+    if (m.role === 'user') {
+      if (Number.isFinite(ms) && nowMs - ms >= IDLE_PENDING_USER_ORPHAN_TTL_MS) return false
+      return true
+    }
     if (Number.isFinite(ms) && nowMs - ms > 5000) return false
     return true
   })

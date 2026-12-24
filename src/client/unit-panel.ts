@@ -188,7 +188,7 @@ export type UnitPanelProps = {
   /** 人工节点「确认完成」（POST /unit/complete，带 ids） */
   onComplete: (id: string) => void
   /** 保存编辑：只带改过的字段；解析成 true 才收起编辑区 */
-  onEdit: (id: string, fields: UnitPatch) => Promise<boolean>
+  onEdit: (id: string, fields: UnitPatch, opts?: { syncMergedParent?: boolean }) => Promise<boolean>
   /** 移除一个补充内容（文件）：传素材库相对键（`<file>` 或 `<unitId>/<file>`） */
   onRemoveInput: (libKey: string) => Promise<boolean>
   /** 打开「补充内容（文件）」弹层（v0.16.1：一个列表 + 关联/删除/全选）；pasteHint=true 时顶部给"粘贴没反应"的降级提示 */
@@ -1558,7 +1558,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     if (Object.keys(fields).length === 0) return true
     setSaving(true)
     try {
-      const ok = await props.onEdit(n.id, fields)
+      const ok = await props.onEdit(n.id, fields, fields.title !== undefined ? { syncMergedParent: true } : undefined)
       // P2：成功后把快照前移 —— 再点保存不会重复提交，改回原值也能判成"没改"
       if (ok) setEdit((e) => (e == null ? e : { orig: e.cur, cur: e.cur }))
       return ok

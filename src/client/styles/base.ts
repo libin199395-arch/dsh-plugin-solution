@@ -559,6 +559,9 @@ export const BASE_CSS = `
 .sw-node.on{background:#eff6ff;box-shadow:inset 2px 0 0 var(--sw-accent)}
 .sw-node.drop-before{box-shadow:inset 0 2px 0 var(--sw-accent)}
 .sw-node.drop-after{box-shadow:inset 0 -2px 0 var(--sw-accent)}
+.sw-node-merged-top{margin-bottom:6px}
+.sw-node-merged-top .sw-nt{font-size:14.5px;font-weight:600;color:#0f172a}
+.sw-node-merged-top .sw-nt>.sw-hnum{font-weight:inherit;color:inherit;font-size:1em}
 /* v0.17.6：连接线方向修正 —— 从父级竖线（.sw-mod-sub>.sw-kids 的左边框）向右指向本行。
    旧写法是 left:-11px / width:9px，画在竖线左侧，看起来是 ⊣（方向反了）；
    顶层章的直接节点本来就没有竖线，所以不画连接线（只靠缩进表达层级）。 */
@@ -607,7 +610,7 @@ export const BASE_CSS = `
 /* 右侧大纲树窄宽度自适应：.sw-main <= 560px 时彻底隐藏依赖列、收紧层级缩进与箭头槽位、胶囊组取消 185px 最小宽 */
 @container sw-main (max-width:560px){
   .sw-tree{--sw-tree-indent:10px;--sw-tree-line-w:8px}
-  .sw-mod{margin-bottom:4px}
+  .sw-mod,.sw-node-merged-top{margin-bottom:4px}
   .sw-caret{width:12px}
   .sw-mod-h{gap:4px;padding:3px 4px;min-height:0}
   .sw-node{flex-wrap:nowrap;gap:4px;padding:3px 4px;min-height:0}
@@ -623,7 +626,7 @@ export const BASE_CSS = `
   .sw-nd{display:none}
 }
 @media (hover:hover) and (max-width:1024px){
-  .sw-mod{margin-bottom:4px}
+  .sw-mod,.sw-node-merged-top{margin-bottom:4px}
   .sw-mod-h,.sw-node{min-height:0}
 }
 /* 2026-11-26：场景编辑 → 同步到项目弹窗（配置卡 / 列表头 / 项目卡 / 语义色徽章 / 内联同步结果） */

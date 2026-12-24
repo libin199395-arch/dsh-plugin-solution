@@ -23,7 +23,8 @@ import { driverWithRunOptions, emitImEvent, runScopedSubagent } from '../driver.
 import { runQuickLlmText } from '../quickllm.js'
 import { addUnit, applyUnitEdit } from '../edit.js'
 import { writeFileAtomic } from '../fsretry.js'
-import { INSTRUCTION_MAX_BYTES, isSafeInstructionId, writeInstructionText } from '../instruction.js'
+import { isPreludeHeadingItem } from '../headingnum.js'
+import { INSTRUCTION_MAX_BYTES, isSafeInstructionId, removeInstructionText, writeInstructionText } from '../instruction.js'
 import { headingNumbersOf, type HeadingNumbers } from '../outline.js'
 import { recordSubagentBillingAsync } from '../routes/shared.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
@@ -34,6 +35,7 @@ import {
   buildScriptVars,
   extractTemplateVars,
   isSafeTemplateId,
+  removeProjectTemplateText,
   TEMPLATE_MAX_BYTES,
   writeProjectTemplateText,
 } from '../snippet.js'
@@ -306,6 +308,57 @@ function cleanAddUnitTags(raw: unknown): string[] {
   return [...new Set(raw.map((t) => String(t ?? '').trim()).filter((t) => t !== ''))].slice(0, 20)
 }
 
+function normHeadingTitle(s: string): string {
+  return String(s ?? '').replace(/\s+/g, '').trim()
+}
+
+function isBodySubModule(board: Board, u: Unit): boolean {
+  return u.type === 'module'
+    && u.status !== 'canceled'
+    && u.doc !== false
+    && !isPreludeHeadingItem(u)
+    && !isDeliverableNode(board.nodes, u)
+}
+
+/**
+ * 判定在目标父章下新增 `task` 节点时，是否应按同级「标题与节点分离」规范自动包裹为
+ * 「同名标题子章 `module` + 同名 `lead: true` 内容节点 `task`」：
+ *  - 父章必须为有效正文模块（非前置章、非配套材料）；
+ *  - 新建标题归一化后不等于父章标题（同名视为给父章补充导语正文节，直挂父章并标 `lead: true`，绝不套娃）；
+ *  - 目标父章下已存在至少 1 个有效正文子模块，或参考锚点 `anchorNode` 本身就是正文子模块。
+ */
+export function shouldWrapTaskInSiblingModule(
+  board: Board,
+  parentMod: Unit | null | undefined,
+  title: string,
+  anchorNode?: Unit | null,
+): boolean {
+  if (parentMod == null || parentMod.type !== 'module') return false
+  if (parentMod.doc === false || isPreludeHeadingItem(parentMod) || isDeliverableNode(board.nodes, parentMod)) {
+    return false
+  }
+  const normNew = normHeadingTitle(title)
+  const normParent = normHeadingTitle(parentMod.title)
+  if (normNew === '' || normNew === normParent) return false
+  if (anchorNode != null && isBodySubModule(board, anchorNode)) return true
+  return board.nodes.some((n) => n.parent === parentMod.id && isBodySubModule(board, n))
+}
+
+function shouldMarkDirectTaskLead(board: Board, parentMod: Unit | null | undefined, title: string): boolean {
+  if (parentMod == null || parentMod.type !== 'module') return false
+  if (parentMod.doc === false || isPreludeHeadingItem(parentMod) || isDeliverableNode(board.nodes, parentMod)) {
+    return false
+  }
+  const normParent = normHeadingTitle(parentMod.title)
+  if (normParent === '' || normHeadingTitle(title) !== normParent) return false
+  return !board.nodes.some((n) => (
+    n.parent === parentMod.id
+    && n.type === 'task'
+    && n.status !== 'canceled'
+    && (n.lead === true || normHeadingTitle(n.title) === normParent)
+  ))
+}
+
 function resolveAddUnitAnchor(
   board: Board,
   queryRaw: string,
@@ -327,7 +380,17 @@ function resolveAddUnitAnchor(
           && (pMod.parent ?? null) === explicitParentId
           && (anchor.parent ?? null) !== explicitParentId
         const implicitModAnchor = !hasExplicitParent && nodeType === 'module'
-        if (parentMatchesMod || implicitModAnchor) {
+        const grandMod = pMod.parent != null
+          ? board.nodes.find((n) => n.id === pMod.parent && n.type === 'module')
+          : undefined
+        const implicitSiblingTaskAnchor = !hasExplicitParent
+          && nodeType === 'task'
+          && grandMod != null
+          && grandMod.doc !== false
+          && !isPreludeHeadingItem(grandMod)
+          && !isDeliverableNode(board.nodes, grandMod)
+          && board.nodes.some((n) => n.parent === grandMod.id && isBodySubModule(board, n))
+        if (parentMatchesMod || implicitModAnchor || implicitSiblingTaskAnchor) {
           anchor = pMod
         }
       }
@@ -1121,15 +1184,54 @@ export async function handleProjectExtraAction(
       }
     }
 
+    const wrapInSiblingModule = nodeType === 'task'
+      && singleTaskSpec != null
+      && shouldWrapTaskInSiblingModule(board, parentMod, singleTaskSpec.title, anchorNode)
+    const directTaskLead = nodeType === 'task'
+      && singleTaskSpec != null
+      && !wrapInSiblingModule
+      && shouldMarkDirectTaskLead(board, parentMod, singleTaskSpec.title)
+
     // 在板子副本上完整演练章 + 全部初始子节的结构、排序与防成环校验
     const probeBoard = structuredClone(board)
-    if (nodeType === 'task' && singleTaskSpec != null) {
+    if (nodeType === 'task' && singleTaskSpec != null && wrapInSiblingModule) {
+      const probeModId = allocNewUnitId(probeBoard, 'm')
+      const probeModRes = addUnit(probeBoard, {
+        id: probeModId,
+        type: 'module',
+        parent: parentId,
+        title: singleTaskSpec.title,
+        ...(beforeNode != null ? { insertBefore: beforeNode.id } : {}),
+        ...(afterNode != null ? { insertAfter: afterNode.id } : {}),
+        ...(effectiveInsertPosition !== '' ? { insertPosition: effectiveInsertPosition } : {}),
+      })
+      if (probeModRes.changed.length === 0) {
+        return { ok: false, action, project: projectDir, name: projectName, error: probeModRes.skipped[0]?.reason ?? '新增同名标题子章预检未通过' }
+      }
+      const probeTaskId = allocNewUnitId(probeBoard, 'n')
+      const probeTaskRes = addUnit(probeBoard, {
+        id: probeTaskId,
+        type: 'task',
+        parent: probeModId,
+        title: singleTaskSpec.title,
+        lead: true,
+        deps: singleTaskSpec.depIds,
+        mode: singleTaskSpec.mode,
+        ...(singleTaskSpec.mode === 'fixed' ? { cmd: 'snippet:' + probeTaskId } : {}),
+        ...(singleTaskSpec.tags.length > 0 ? { tags: singleTaskSpec.tags } : {}),
+        insertPosition: 'start',
+      })
+      if (probeTaskRes.changed.length === 0) {
+        return { ok: false, action, project: projectDir, name: projectName, error: probeTaskRes.skipped[0]?.reason ?? '新增同名内容节点预检未通过' }
+      }
+    } else if (nodeType === 'task' && singleTaskSpec != null) {
       const probeId = allocNewUnitId(probeBoard, 'n')
       const probeRes = addUnit(probeBoard, {
         id: probeId,
         type: 'task',
         parent: parentId,
         title: singleTaskSpec.title,
+        ...(directTaskLead ? { lead: true } : {}),
         deps: singleTaskSpec.depIds,
         mode: singleTaskSpec.mode,
         ...(singleTaskSpec.mode === 'fixed' ? { cmd: 'snippet:' + probeId } : {}),
@@ -1161,12 +1263,14 @@ export async function handleProjectExtraAction(
       let prevProbeChildId = ''
       for (let i = 0; i < preparedChildren.length; i += 1) {
         const c = preparedChildren[i]
+        const childLead = i === 0 && !isDocFalse && normHeadingTitle(c.title) !== '' && normHeadingTitle(c.title) === normHeadingTitle(title)
         const probeChildId = allocNewUnitId(probeBoard, 'n')
         const probeChildRes = addUnit(probeBoard, {
           id: probeChildId,
           type: 'task',
           parent: probeModId,
           title: c.title,
+          ...(childLead ? { lead: true } : {}),
           deps: c.depIds,
           mode: c.mode,
           ...(c.mode === 'fixed' ? { cmd: 'snippet:' + probeChildId } : {}),
@@ -1192,6 +1296,7 @@ export async function handleProjectExtraAction(
       {
         projectDir,
         nodeType,
+        wrapInSiblingModule,
         parentId: parentId ?? null,
         beforeId: beforeNode?.id ?? '',
         afterId: afterNode?.id ?? '',
@@ -1234,13 +1339,18 @@ export async function handleProjectExtraAction(
     if (!guard.ok) {
       const kindLabel = nodeType === 'module'
         ? (parentId == null ? (isDocFalse ? '顶层前置章' : '顶层一级章') : '子章')
-        : (singleTaskSpec!.mode === 'fixed' ? '固定模板节点（fixed）' : '生成类节点（generated）')
+        : wrapInSiblingModule
+          ? `同名标题子章（module）+ 同名内容节点（${singleTaskSpec!.mode === 'fixed' ? '固定模板' : '生成类'}）`
+          : (singleTaskSpec!.mode === 'fixed' ? '固定模板节点（fixed）' : '生成类节点（generated）')
       const details: string[] = [
         `项目：${projectName}`,
         `新建类型：${kindLabel}`,
+        ...(wrapInSiblingModule
+          ? ['结构对齐：目标父章已存在同级子章，将按「标题与节点分离」规范同步创建同名标题子章与内容节点（lead）']
+          : []),
         `目标父章：${parentDesc}`,
         `插入位置：${positionLabel}`,
-        `${nodeType === 'module' ? '章节标题' : '新节标题'}：${title}`,
+        `${nodeType === 'module' ? '章节标题' : (wrapInSiblingModule ? '子章与节点标题' : '新节标题')}：${title}`,
       ]
       if (singleTaskSpec != null) {
         if (singleTaskSpec.mode === 'generated' && singleTaskSpec.normalizedPrompt !== '') {
@@ -1284,10 +1394,14 @@ export async function handleProjectExtraAction(
       }
       const preview = nodeType === 'module'
         ? `将在项目《${projectName}》${parentMod != null ? `章节「${parentMod.title}」下` : '顶层'}新建${kindLabel}「${title}」（${positionLabel}${preparedChildren.length > 0 ? `，含 ${preparedChildren.length} 个初始子节` : ''}）${confirmBlockSuffix(guard)}`
-        : `将在项目《${projectName}》章节「${parentMod!.title}」下新增${kindLabel}「${title}」（${positionLabel}${singleTaskSpec!.mode === 'generated' && singleTaskSpec!.rawContent.trim() !== '' ? `，写入初始正文 ${singleTaskSpec!.rawContent.trim().length} 字` : ''}）${confirmBlockSuffix(guard)}`
+        : wrapInSiblingModule
+          ? `将在项目《${projectName}》章节「${parentMod!.title}」下按同级「标题与节点分离」规范同步创建同名标题子章与内容节点「${title}」（${positionLabel}${singleTaskSpec!.mode === 'generated' && singleTaskSpec!.rawContent.trim() !== '' ? `，写入初始正文 ${singleTaskSpec!.rawContent.trim().length} 字` : ''}）${confirmBlockSuffix(guard)}`
+          : `将在项目《${projectName}》章节「${parentMod!.title}」下新增${kindLabel}「${title}」（${positionLabel}${singleTaskSpec!.mode === 'generated' && singleTaskSpec!.rawContent.trim() !== '' ? `，写入初始正文 ${singleTaskSpec!.rawContent.trim().length} 字` : ''}）${confirmBlockSuffix(guard)}`
       const confirmSummary = nodeType === 'module'
         ? `新建${kindLabel}「${title}」${preparedChildren.length > 0 ? `（含 ${preparedChildren.length} 个初始子节）` : ''}`.slice(0, 80)
-        : `在「${parentMod!.title}」下新增节点「${title}」`.slice(0, 80)
+        : wrapInSiblingModule
+          ? `在「${parentMod!.title}」下新建子章与节点「${title}」`.slice(0, 80)
+          : `在「${parentMod!.title}」下新增节点「${title}」`.slice(0, 80)
       return {
         ok: true,
         action,
@@ -1298,7 +1412,7 @@ export async function handleProjectExtraAction(
         preview,
         uiAction: {
           kind: 'confirm_action',
-          label: nodeType === 'module' ? '确认新增章节' : '确认新增节点',
+          label: nodeType === 'module' ? '确认新增章节' : (wrapInSiblingModule ? '确认新增子章与节点' : '确认新增节点'),
           confirmToken: guard.confirmToken,
           confirmSummary,
           confirmDetails: details,
@@ -1341,6 +1455,8 @@ export async function handleProjectExtraAction(
       }
 
       const writtenOutputFiles: string[] = []
+      const writtenTemplateIds: string[] = []
+      const writtenInstructionIds: string[] = []
       const pendingEvents: Array<{ kind: string; [k: string]: unknown }> = []
       const at = new Date().toISOString()
 
@@ -1348,15 +1464,23 @@ export async function handleProjectExtraAction(
         for (const f of writtenOutputFiles) {
           try { if (existsSync(f)) rmSync(f, { force: true }) } catch { /* ignore */ }
         }
+        for (const tid of writtenTemplateIds) {
+          try { removeProjectTemplateText(projectDir, tid) } catch { /* ignore */ }
+        }
+        for (const iid of writtenInstructionIds) {
+          try { removeInstructionText(projectDir, iid) } catch { /* ignore */ }
+        }
       }
 
       const applyTaskSideEffects = (taskNode: Unit, spec: PreparedAddUnitTaskSpec): { ok: true } | { ok: false; error: string } => {
         if (spec.mode === 'fixed' && spec.rawContent.trim() !== '' && isSafeTemplateId(taskNode.id)) {
           const bytes = writeProjectTemplateText(projectDir, taskNode.id, spec.rawContent)
+          writtenTemplateIds.push(taskNode.id)
           pendingEvents.push({ kind: 'unit_template', id: taskNode.id, bytes, mode: 'save' })
         }
         if (spec.mode === 'generated' && spec.normalizedPrompt.trim() !== '' && isSafeInstructionId(taskNode.id)) {
           const bytes = writeInstructionText(projectDir, taskNode.id, spec.normalizedPrompt)
+          writtenInstructionIds.push(taskNode.id)
           pendingEvents.push({ kind: 'unit_instruction', id: taskNode.id, bytes, mode: 'save' })
         }
         if (spec.mode === 'generated' && spec.rawContent.trim() !== '') {
@@ -1401,15 +1525,63 @@ export async function handleProjectExtraAction(
       let firstCreatedTask: Unit | null = null
 
       try {
-        if (nodeType === 'task' && singleTaskSpec != null) {
+        if (nodeType === 'task' && singleTaskSpec != null && wrapInSiblingModule) {
+          const modId = allocNewUnitId(b, 'm')
+          const modRes = addUnit(b, {
+            id: modId,
+            type: 'module',
+            parent: parentId,
+            title: singleTaskSpec.title,
+            ...(beforeNode != null ? { insertBefore: beforeNode.id } : {}),
+            ...(afterNode != null ? { insertAfter: afterNode.id } : {}),
+            ...(effectiveInsertPosition !== '' ? { insertPosition: effectiveInsertPosition } : {}),
+          }, at)
+          if (modRes.changed.length === 0) {
+            return { ok: false as const, error: modRes.skipped[0]?.reason ?? '新增同名标题子章失败' }
+          }
+          const modNode = b.nodes.find((n) => n.id === modId)!
+          createdNodes.push(modNode)
+
           const newId = allocNewUnitId(b, 'n')
           const output = allocOutput(newId, singleTaskSpec.title)
           const cmd = singleTaskSpec.mode === 'fixed' ? 'snippet:' + newId.replace(/[^A-Za-z0-9._-]/g, '_') : undefined
           const r = addUnit(b, {
             id: newId,
             type: 'task',
+            parent: modId,
+            title: singleTaskSpec.title,
+            lead: true,
+            deps: singleTaskSpec.depIds,
+            output,
+            mode: singleTaskSpec.mode,
+            ...(cmd != null ? { cmd } : {}),
+            ...(singleTaskSpec.tags.length > 0 ? { tags: singleTaskSpec.tags } : {}),
+            insertPosition: 'start',
+          }, at)
+          if (r.changed.length === 0) {
+            rollbackWritten()
+            return { ok: false as const, error: r.skipped[0]?.reason ?? '新增同名内容节点失败' }
+          }
+          const node = b.nodes.find((n) => n.id === newId)!
+          const side = applyTaskSideEffects(node, singleTaskSpec)
+          if (!side.ok) {
+            rollbackWritten()
+            return { ok: false as const, error: side.error }
+          }
+          createdNodes.push(node)
+          firstCreatedTask = node
+        } else if (nodeType === 'task' && singleTaskSpec != null) {
+          const newId = allocNewUnitId(b, 'n')
+          const output = allocOutput(newId, singleTaskSpec.title)
+          const cmd = singleTaskSpec.mode === 'fixed' ? 'snippet:' + newId.replace(/[^A-Za-z0-9._-]/g, '_') : undefined
+          const freshParentMod = parentId != null ? b.nodes.find((n) => n.id === parentId && n.type === 'module') : null
+          const markLead = shouldMarkDirectTaskLead(b, freshParentMod, singleTaskSpec.title)
+          const r = addUnit(b, {
+            id: newId,
+            type: 'task',
             parent: parentId,
             title: singleTaskSpec.title,
+            ...(markLead ? { lead: true } : {}),
             deps: singleTaskSpec.depIds,
             output,
             mode: singleTaskSpec.mode,
@@ -1453,6 +1625,7 @@ export async function handleProjectExtraAction(
           let prevChildId = ''
           for (let i = 0; i < preparedChildren.length; i += 1) {
             const c = preparedChildren[i]
+            const childLead = i === 0 && !isDocFalse && normHeadingTitle(c.title) !== '' && normHeadingTitle(c.title) === normHeadingTitle(title)
             const childId = allocNewUnitId(b, 'n')
             const output = allocOutput(childId, c.title)
             const cmd = c.mode === 'fixed' ? 'snippet:' + childId.replace(/[^A-Za-z0-9._-]/g, '_') : undefined
@@ -1461,6 +1634,7 @@ export async function handleProjectExtraAction(
               type: 'task',
               parent: modId,
               title: c.title,
+              ...(childLead ? { lead: true } : {}),
               deps: c.depIds,
               output,
               mode: c.mode,
@@ -1515,7 +1689,9 @@ export async function handleProjectExtraAction(
     const mainLabel = `${mainNum !== '' ? mainNum + ' ' : ''}${title}（${created.mainNode.id}）`
     const donePreview = nodeType === 'module'
       ? `已在${parentMod != null ? `章节「${parentMod.title}」下` : '顶层'}新增${parentId == null ? (isDocFalse ? '前置章' : '一级章') : '子章'}「${mainLabel}」${preparedChildren.length > 0 ? `并同步创建 ${preparedChildren.length} 个初始子节` : ''}`
-      : `已在章节「${parentMod!.title}」下新增${singleTaskSpec!.mode === 'fixed' ? '固定模板' : '生成类'}节点「${mainLabel}」${singleTaskSpec!.mode === 'generated' && singleTaskSpec!.rawContent.trim() !== '' ? '并落盘初始正文（v1，待确认）' : ''}`
+      : wrapInSiblingModule
+        ? `已在章节「${parentMod!.title}」下按「标题与节点分离」规范同步创建子章「${mainLabel}」及同名${singleTaskSpec!.mode === 'fixed' ? '固定模板' : '生成类'}内容节点（${created.firstCreatedTask!.id}）${singleTaskSpec!.mode === 'generated' && singleTaskSpec!.rawContent.trim() !== '' ? '并落盘初始正文（v1，待确认）' : ''}`
+        : `已在章节「${parentMod!.title}」下新增${singleTaskSpec!.mode === 'fixed' ? '固定模板' : '生成类'}节点「${mainLabel}」${singleTaskSpec!.mode === 'generated' && singleTaskSpec!.rawContent.trim() !== '' ? '并落盘初始正文（v1，待确认）' : ''}`
 
     const uiAction: ChatUiAction = created.firstCreatedTask != null
       ? {

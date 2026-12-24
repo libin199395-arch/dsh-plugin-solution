@@ -78,6 +78,8 @@ export interface RedlineViewProps {
   /** 可选：右侧当前最新版本的磁盘基线 SHA-1（供编辑弹窗做乐观锁防覆盖） */
   rightSha1?: string
   toast?: (s: string) => void
+  /** 点击顶栏「编辑」打开正文编辑弹窗时的回调 */
+  onStartEdit?: () => void
   /** 右侧直接编辑保存成功后的回调 */
   onRightSaved?: (res: { text: string; n?: number; unchanged?: boolean }) => void
   /** 右侧内嵌 SVG 编辑保存成功后的回调（用于刷新节点版本号与版本列表） */
@@ -101,6 +103,8 @@ export interface RedlineViewProps {
   onPreviewImage?: (src: string) => void
   /** 可选：点击左右配对图片任一侧时弹出全屏双图同步对比灯箱 */
   onCompareImagePair?: (pair: ImageComparePair) => void
+  /** 可选：对比顶部轻提示（如已自动切换为 AI 修订版 → 最新生效版） */
+  compareNotice?: string
   /** 可选：历史旧版缺少插图快照时的温和诚实提示 */
   mediaNotice?: string
 }
@@ -758,7 +762,10 @@ export function RedlineView(props: RedlineViewProps): unknown {
       type: 'button',
       className: 'sw-mini pri',
       title: '打开全站统一正文编辑弹窗编辑当前最新版本，保存后自动归档新版本并刷新对比',
-      onClick: () => setEditModalOpen(true),
+      onClick: () => {
+        props.onStartEdit?.()
+        setEditModalOpen(true)
+      },
     }, h(UiIcon, { name: 'edit' }), '编辑')
     : null
 
@@ -810,6 +817,9 @@ export function RedlineView(props: RedlineViewProps): unknown {
             showSame ? '只看变化段落' : '显示完整原文')
           : null,
       ),
+    props.compareNotice != null && props.compareNotice !== ''
+      ? h(AlertBanner, { tone: 'warning', className: 'sw-rl-cmp-notice' }, props.compareNotice)
+      : null,
     props.mediaNotice != null && props.mediaNotice !== ''
       ? h(AlertBanner, { tone: 'info' }, props.mediaNotice)
       : null,

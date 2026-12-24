@@ -6,8 +6,9 @@
  *    暗黑模式下与正文/封面表格保持 100% 一致的白纸黑字所见即所得视觉。
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
+import type { DocFormatRecord } from '../formatlib.js'
 import type { MdTable } from './mdtable.js'
-import { UnifiedTableGrid } from './table-editor.js'
+import { UnifiedTableGrid, type UnifiedTableGridHandle } from './table-editor.js'
 import type { FormVarMenuField } from './unified-toolbar.js'
 import { Sheet, useMobileNarrow } from './ui-shared-base.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
@@ -47,6 +48,7 @@ export function MdTableModal(props: {
   onBorderlessChange?: (v: boolean) => void
   tableStyle?: 'doubleOuter' | 'grid' | 'threeLine' | 'borderless'
   onTableStyleChange?: (v: 'doubleOuter' | 'grid' | 'threeLine' | 'borderless') => void
+  format?: DocFormatRecord | null
   formFields?: FormVarMenuField[]
   applyLabel?: string
 }): unknown {
@@ -61,6 +63,7 @@ export function MdTableModal(props: {
   const isMobile = useMobileNarrow(768)
   const isFullscreen = !isMobile && fullscreen
   const canvasRef = useRef<HTMLDivElement | null>(null)
+  const gridCmdRef = useRef<UnifiedTableGridHandle | null>(null)
   const tableRef = useRef<MdTable>(table)
   const undoRef = useRef<MdTable[]>(undoStack)
   const redoRef = useRef<MdTable[]>(redoStack)
@@ -123,7 +126,11 @@ export function MdTableModal(props: {
   }
 
   const handleApply = (): void => {
-    onApplyRef.current(tableRef.current)
+    const latest = gridCmdRef.current != null
+      ? gridCmdRef.current.flushPendingEdits()
+      : tableRef.current
+    tableRef.current = latest
+    onApplyRef.current(latest)
   }
 
   const handleEscape = (): void => {
@@ -239,6 +246,8 @@ export function MdTableModal(props: {
             tableId: 'modal',
             table,
             mode: 'modal',
+            format: props.format,
+            cmdRef: gridCmdRef,
             formFields: props.formFields,
             tableStyleOverride: table.tableStyle ?? props.tableStyle ?? (props.borderless ? 'borderless' : undefined),
             toolbarPortalTarget: ribbon.portalTarget,

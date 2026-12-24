@@ -2,7 +2,7 @@
  * 工作台助手原生工具共享底座：依赖契约、项目/节点/场景/白名单附件解析、多模态图片元数据与表格公式核验辅助。
  */
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs'
-import { basename, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve as resolvePath } from 'node:path'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { extractAiSlotsWithContext } from '../aislot.js'
 import { outputAbs, projectKey, withinDialog } from '../artifact.js'
@@ -1365,6 +1365,103 @@ export function scenarioLibraryPaths(sc: Scenario): { nodesDir: string; manifest
   const nodesDir = resolveFrom(sc.dir, nodesRel)
   const manifestFile = join(sc.dir, 'nodes.manifest.json')
   return { nodesDir, manifestFile }
+}
+
+export type ResolvedSharedNodeLibraryTarget =
+  | {
+    ok: true
+    scenario: Scenario | null
+    nodesDir: string
+    manifestFile: string
+    sharedFallback: boolean
+  }
+  | {
+    ok: false
+    error: string
+    candidates: Array<{ name: string; description: string; defaultNodes: number }>
+  }
+
+/**
+ * 解析节点库读写目标：
+ *  - 传入非空 scenario 时沿用精确/模糊场景解析；
+ *  - 省略 scenario 时：
+ *    1) 若全部可用场景指向同一物理共享 nodesDir（uniqueDirs.size === 1），自动命中该共享节点库；
+ *    2) 若当前尚无场景但配置了 dataRoot 或 scenarioRoots[0]，自动落到默认共享目录 <dataRoot>/library/nodes；
+ *    3) 仅存在 2 个及以上不同物理 nodesDir 时报错要求指定 scenario。
+ */
+export function resolveSharedNodeLibraryTarget(
+  deps: HostToolsDeps,
+  queryRaw: string | undefined,
+): ResolvedSharedNodeLibraryTarget {
+  const q = String(queryRaw ?? '').trim()
+  if (q !== '') {
+    const res = resolveScenarioByQuery(deps, q, false)
+    if (!res.ok) return res
+    const { nodesDir, manifestFile } = scenarioLibraryPaths(res.scenario)
+    return { ok: true, scenario: res.scenario, nodesDir, manifestFile, sharedFallback: false }
+  }
+
+  const all = listScenarioCandidates(deps)
+  const toCand = (list: typeof all) => list.slice(0, 15).map(({ name, description, defaultNodes }) => ({ name, description, defaultNodes }))
+
+  if (all.length === 0) {
+    const dataRootRaw = typeof deps.dataRoot === 'string' ? deps.dataRoot.trim() : ''
+    const firstScRoot = Array.isArray(deps.scenarioRoots) ? String(deps.scenarioRoots[0] ?? '').trim() : ''
+    const baseRoot = dataRootRaw !== ''
+      ? resolvePath(dataRootRaw)
+      : (firstScRoot !== '' ? dirname(resolvePath(firstScRoot)) : '')
+    if (baseRoot !== '') {
+      return {
+        ok: true,
+        scenario: null,
+        nodesDir: join(baseRoot, 'library', 'nodes'),
+        manifestFile: join(baseRoot, 'library', 'nodes.manifest.json'),
+        sharedFallback: true,
+      }
+    }
+    return {
+      ok: false,
+      error: '当前尚未配置任何可用场景',
+      candidates: [],
+    }
+  }
+
+  const uniqueDirs = new Map<string, { scenario: Scenario; nodesDir: string; manifestFile: string }>()
+  for (const item of all) {
+    try {
+      const sc = parseScenario(item.dir)
+      const { nodesDir, manifestFile } = scenarioLibraryPaths(sc)
+      const key = projectKey(nodesDir)
+      if (!uniqueDirs.has(key)) {
+        uniqueDirs.set(key, { scenario: sc, nodesDir, manifestFile })
+      }
+    } catch { /* 跳过损坏场景 */ }
+  }
+
+  if (uniqueDirs.size === 1) {
+    const only = [...uniqueDirs.values()][0]
+    return {
+      ok: true,
+      scenario: only.scenario,
+      nodesDir: only.nodesDir,
+      manifestFile: only.manifestFile,
+      sharedFallback: true,
+    }
+  }
+
+  if (uniqueDirs.size > 1) {
+    return {
+      ok: false,
+      error: `当前存在 ${uniqueDirs.size} 个不同节点库目录的场景，请提供 scenario 参数指定目标节点库`,
+      candidates: toCand(all),
+    }
+  }
+
+  return {
+    ok: false,
+    error: '解析可用场景失败，请提供 scenario 参数指定有效场景名称',
+    candidates: toCand(all),
+  }
 }
 
 const HOST_DELIVERABLE_MODULE_ID = 'm_deliverables'

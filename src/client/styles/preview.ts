@@ -292,7 +292,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-edpane-edit{flex:1 1 0;min-width:0;min-height:0;display:flex;flex-direction:column}
 .sw-sheet.sw-sheet-artedit .sw-art-ta-modal,.sw-ap-editbox .sw-art-ta-modal{flex:1;height:auto;min-height:0;resize:none;line-height:1.65;font-size:13.5px}
 .sw-edpane-prev{flex:1 1 0;min-width:0;min-height:0;overflow:auto;border:1px solid var(--sw-line);border-radius:8px;background:#fff;padding:14px 18px;box-sizing:border-box}
-.sw-edpane-prev.is-paper-canvas{background:#e8edf3;padding:20px 24px 36px;overflow:auto}
+.sw-edpane-prev.is-paper-canvas{background:#e8edf3;padding:20px 24px 36px;overflow:auto;scrollbar-gutter:stable}
 .sw-edpane-prev-empty{color:var(--sw-mut);font-size:13px;padding:24px 0;text-align:center}
 .sw-artedit-moberr{margin:6px 12px 0;padding:6px 10px;border-radius:6px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:12px;line-height:1.4;flex:none}
 /* 可视化 Markdown 表格编辑器弹窗 */
@@ -575,7 +575,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-be-sheets.from-landscape .sw-be-sheet.a3{width:100%;max-width:min(1123px,calc(100vw - 80px))}
 .sw-be-sheets.from-landscape .sw-be-sheet.a3.landscape{width:calc(100% * 1.35);max-width:min(1400px,calc(100vw - 80px))}
 .sw-be-sheets.standalone{align-items:stretch}
-.sw-be-sheets.standalone .sw-be-sheet{width:min(794px,100%);max-width:min(794px,calc(100vw - 32px));min-height:420px;margin:0 auto}
+.sw-be-sheets.standalone .sw-be-sheet{width:min(794px,100%);max-width:min(794px,calc(100vw - 32px));min-height:420px;margin:0 auto;transition:none}
 .sw-md.sw-md-paper{gap:0;color:#111}
 .sw-md.sw-md-paper .sw-md-tblwrap,.sw-be-sheet .sw-md-tblwrap{width:100%}
 .sw-md.sw-md-paper .sw-md-table,.sw-be-sheet .sw-md-table{width:100%}
@@ -756,6 +756,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
   .sw-ap-ribbon{padding:0 8px;gap:6px}
   .sw-sheet.sw-sheet-artedit .sw-edbar,.sw-ap-editbox .sw-edbar{border-left:none;border-right:none;border-top:none;border-radius:0;padding:5px 10px;flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none}
   .sw-sheet.sw-sheet-artedit .sw-edbar::-webkit-scrollbar,.sw-ap-editbox .sw-edbar::-webkit-scrollbar{display:none}
+  .sw-edpane-prev.is-paper-canvas{scrollbar-gutter:auto}
   .sw-sheet.sw-sheet-artedit .sw-edpane-prev,.sw-sheet.sw-sheet-artedit .sw-edpane-prev.is-paper-canvas,.sw-ap-editbox .sw-edpane-prev,.sw-ap-editbox .sw-edpane-prev.is-paper-canvas{background:#fff;border:none;border-radius:0;padding:12px 16px calc(24px + env(safe-area-inset-bottom, 0px))}
   .sw-sheet.sw-sheet-artedit .sw-art-ta-modal,.sw-ap-editbox .sw-art-ta-modal{border:none;border-radius:0;padding:12px 14px calc(24px + env(safe-area-inset-bottom, 0px))}
 }
@@ -786,7 +787,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-ap-toci-sys{font-weight:600}
 .sw-ap-toc-sep{height:1px;background:var(--sw-line);margin:5px 8px}
 .sw-ap-canvas-wrap{position:relative;flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
-.sw-ap-canvas{flex:1;min-width:0;min-height:0;overflow:auto;padding:22px 24px 48px;box-sizing:border-box;background:#e8ecf1}
+.sw-ap-canvas{flex:1;min-width:0;min-height:0;overflow:auto;overflow-anchor:none;padding:22px 24px 48px;box-sizing:border-box;background:#e8ecf1}
 .sw-ap-canvas.inline-loading{cursor:progress}
 .sw-ap-inline-loading-pill{position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:35;pointer-events:none;padding:4px 12px;border-radius:999px;background:rgba(15,23,42,.78);color:#fff;font-size:12px;box-shadow:0 4px 14px rgba(15,23,42,.18);font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
 .sw-ap-iconbtn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;font-size:15px}
@@ -820,12 +821,13 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-ap-inline-node.sw-ap-inline-blk{margin:0;padding:0}
 .sw-ap-state{margin:60px auto;max-width:460px;padding:18px 20px;border-radius:10px;background:#fff;border:1px solid var(--sw-line);text-align:center;color:var(--sw-mut);font-size:13.5px}
 .sw-ap-state.err{color:#b91c1c;border-color:#fecaca;background:#fef2f2}
+.sw-ap-pages{overflow-anchor:none}
 .sw-ap-pages.mode-single{display:flex;flex-direction:column;align-items:center;gap:20px}
 .sw-ap-pages.mode-double{display:grid;grid-template-columns:repeat(2,auto);justify-content:center;gap:20px}
 .sw-ap-pages.mode-multi{display:flex;flex-wrap:wrap;justify-content:center;align-items:flex-start;gap:18px}
 .sw-ap-page-slot{position:relative;flex:none}
 .sw-ap-page-slot.editing{max-width:100%}
-.sw-ap-vspacer{flex:none;pointer-events:none}
+.sw-ap-vspacer{flex:none;pointer-events:none;overflow-anchor:none}
 .sw-ap-vspacer.is-multi{flex-basis:100%;grid-column:1/-1}
 .sw-ap-pagegap{position:relative;z-index:6;display:flex;align-items:center;justify-content:center;height:20px;margin:-20px 0;max-width:100%;user-select:none;font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
 .sw-ap-pagegap::before{content:"";position:absolute;left:12px;right:12px;top:50%;border-top:1px dashed transparent;pointer-events:none;transition:border-color .15s}
@@ -864,6 +866,9 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-ap-page.editing .sw-ap-page-in{height:auto;min-height:inherit}
 .sw-ap-page.editing .sw-ap-body{overflow:visible}
 .sw-ap-page.editing .sw-ap-ftr{position:static;margin-top:24px}
+.sw-ap-page.editing.is-standalone-fixed{background-image:none}
+.sw-ap-page.editing.is-standalone-fixed .sw-ap-page-in{height:100%}
+.sw-ap-page.editing.is-standalone-fixed .sw-ap-ftr{position:absolute;margin-top:0}
 .sw-ap-inline-cover-slot{flex:none;max-width:100%;display:flex;flex-direction:column;align-items:center;gap:10px}
 .sw-ap-inline-cover-inner{width:100%;max-width:100%;display:flex;flex-direction:column;gap:10px}
 .sw-ap-inline-cover-inner .sw-covdesk{background:transparent;border:none;border-radius:0;padding:0;width:100%}

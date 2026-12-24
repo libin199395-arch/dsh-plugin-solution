@@ -162,12 +162,12 @@ export interface ScenarioNodeBatchCreateInput {
 }
 
 export interface ScenarioNodeBatchCreateResult {
-  created: Array<{ key: string; id: string; title: string; output: string; nodeKind: CreateNodeKind; snippetId?: string; form?: UnitForm }>
+  created: Array<{ key: string; id: string; title: string; output: string; nodeKind: CreateNodeKind; snippetId?: string; scriptId?: string; form?: UnitForm }>
   library: { sha1Before: string; sha1After: string }
 }
 
 /**
- * 原子批量新建多个生成类 / 固定模板 / 表单类节点：
+ * 原子批量新建多个生成类 / 固定模板 / 脚本直出 / 表单类节点：
  *  - 整批仅加载与校验一次节点库、一次性写入所有节点文件 + `_index.json` + `nodes.manifest.json`；
  *  - 任一校验或写盘失败时自动完整回滚全部新旧文件，绝不留半截库。
  */
@@ -226,6 +226,7 @@ export async function batchCreateScenarioNodes(
   const created: ScenarioNodeBatchCreateResult['created'] = []
   const createdDefs = new Map<string, NodeDef>()
   const createdJsonShas = new Map<string, string>()
+  const usedScriptIds = new Set<string>()
   let addedMdCount = 0
 
   // 固定模板类节点共用同一份片段索引的增量更新（若批次含 fixed 节点）
@@ -261,8 +262,8 @@ export async function batchCreateScenarioNodes(
   for (let i = 0; i < input.items.length; i += 1) {
     const item = input.items[i]
     const rawKind = item.nodeKind ?? (item.form !== undefined ? 'form' : 'generated')
-    if (rawKind !== 'generated' && rawKind !== 'fixed' && rawKind !== 'form') {
-      throw new LibraryEditError(400, `第 ${i + 1} 项 nodeKind 只支持 generated / fixed / form`)
+    if (rawKind !== 'generated' && rawKind !== 'fixed' && rawKind !== 'script' && rawKind !== 'form') {
+      throw new LibraryEditError(400, `第 ${i + 1} 项 nodeKind 只支持 generated / fixed / script / form`)
     }
     const nodeKind: CreateNodeKind = rawKind
     const title = parseTitle(item.title)
@@ -330,10 +331,11 @@ export async function batchCreateScenarioNodes(
         const rawSafe = id.replace(/[^A-Za-z0-9._-]/g, '_') || 'unit'
         let targetId = 'script-' + rawSafe
         let n = 2
-        while (existsSync(libraryScriptPath(sDir, targetId))) {
+        while (usedScriptIds.has(targetId) || existsSync(libraryScriptPath(sDir, targetId))) {
           targetId = 'script-' + rawSafe + '-' + String(n)
           n += 1
         }
+        usedScriptIds.add(targetId)
         const fileAbs = libraryScriptPath(sDir, targetId)
         const scriptRaw = typeof item.scriptText === 'string' ? item.scriptText : ''
         if (scriptRaw.trim() !== '') {

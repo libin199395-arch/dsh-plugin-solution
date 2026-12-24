@@ -836,6 +836,7 @@ export const MANAGERS_CSS = `
 /* 统一横幅提示组件 AlertBanner（warning / error / info） */
 .sw-alert-banner{margin:0 12px 8px;padding:8px 10px;border-radius:8px;min-width:0;max-width:100%;box-sizing:border-box;overflow-wrap:anywhere;word-break:break-word}
 .sw-alert-warning{border:1px solid #fde68a;background:#fffbeb;color:#92400e}
+.sw-alert-banner.sw-rl-cmp-notice{display:flex;align-items:center;justify-content:center;text-align:center;flex:none;width:100%;margin:0;padding:6px 14px;border-radius:0;border-left:none;border-right:none;border-top:none;border-bottom:1px solid #fde68a;background:#fffbeb;color:#92400e;font-size:12.5px;font-weight:500;line-height:1.45}
 .sw-alert-error{border:1px solid #fecaca;background:#fef2f2;color:#991b1b}
 .sw-alert-info{border:1px solid #bfdbfe;background:#eff6ff;color:#1e40af}
 .sw-alert-h{font-size:13.5px;font-weight:600;margin-bottom:4px}

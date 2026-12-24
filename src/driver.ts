@@ -79,6 +79,7 @@ export {
   probeModelSupportsImage,
   promptOf,
   pruneImPendingMessages,
+  pruneStaleIdleImPendingMessages,
   pushEvidence,
   pushImPendingMessage,
   recordHostSessionEvent,

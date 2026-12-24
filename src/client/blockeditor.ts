@@ -32,9 +32,10 @@ import {
   type TextInlineStyleSample,
 } from './editor-format-painter.js'
 import { deleteSelectionRangeFromMarkdown, resolveBlockEditorSelection, type BlockEditorSelBarState, type BlockSelectionSpec } from './block-selection-delete.js'
-import { buildDirectiveInsertionForBlock, deleteBlockSlice, domToInlineMd, findAdjacentNavigableBlockIndex, formatBlockWithStyle, formatStandaloneImageRuleLabel, formatStandalonePageRuleLabel, hasAutoPageRuleBlocks, hasAutoPageRuleImageBlocks, insertBlockAfter, mergeParagraphWithPrev, parseBlockStyleDirective, parseEditableBlocks, removeDirectiveBlockSmart, replaceBlockSlice, resolveCaptionLinkedBlockRange, resolveImageBlockCaption, resolveTableBlockCaption, serializeBodyAiBlock, splitEditableBlocksIntoSheets, splitParagraphWithDirectives, toggleZhuBold, wrapBlockRangeWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta, type BlockTextAlign, type EditableAiBlock, type EditableBlock, type EditableCaptionBlock, type EditableCodeBlock, type EditableHeadingBlock, type EditableImageBlock, type EditableOrientationBlock, type EditablePageBreakBlock, type EditableParagraphBlock, type EditablePendingTipBlock, type EditableTableBlock, type ImagePageRuleMatcher, type TablePageRuleMatcher, type InlineDomNode, type SheetSeg, type SplitOriginRecord } from './blockparse.js'
+import { buildDirectiveInsertionForBlock, deleteBlockSlice, domToInlineMd, findAdjacentNavigableBlockIndex, formatBlockWithStyle, formatStandaloneImageRuleLabel, formatStandalonePageRuleLabel, hasAutoPageRuleBlocks, hasAutoPageRuleImageBlocks, insertBlockAfter, mergeParagraphWithPrev, parseBlockStyleDirective, parseEditableBlocks, removeDirectiveBlockSmart, replaceBlockSlice, resolveCaptionLinkedBlockRange, resolveImageBlockCaption, resolveTableBlockCaption, serializeBodyAiBlock, serializeParagraphBlock, splitEditableBlocksIntoSheets, splitParagraphAtCaret, splitParagraphWithDirectives, splitPastedParagraphs, toggleZhuBold, wrapBlockRangeWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta, type BlockTextAlign, type EditableAiBlock, type EditableBlock, type EditableCaptionBlock, type EditableCodeBlock, type EditableHeadingBlock, type EditableImageBlock, type EditableOrientationBlock, type EditablePageBreakBlock, type EditableParagraphBlock, type EditablePendingTipBlock, type EditableTableBlock, type ImagePageRuleMatcher, type TablePageRuleMatcher, type InlineDomNode, type SheetSeg, type SplitOriginRecord } from './blockparse.js'
 import { autoResizeTextarea, type BlockImageUploadTarget, findNormalizedMatchRange, placeCaretAtEnd, placeCaretAtTextOffset, type RenderedBlockEditorProps, selectQueryInElement } from './blockeditor-inline.js'
 import { renderNonEmptyBlockEditorView } from './blockeditor-render.js'
+import type { UnifiedTableGridHandle } from './table-editor.js'
 
 export {
   buildDirectiveInsertionForBlock,
@@ -53,7 +54,10 @@ export {
   replaceBlockSlice,
   resolveImageBlockCaption,
   resolveTableBlockCaption,
+  serializeParagraphBlock,
   splitEditableBlocksIntoSheets,
+  splitParagraphAtCaret,
+  splitPastedParagraphs,
   toggleZhuBold,
   type BlockTextAlign,
   type EditableBlock,
@@ -75,6 +79,7 @@ export {
 export type {
   BlockImageUploadTarget,
   FocusTableHint,
+  ImagePreviewContext,
   RenderedBlockEditorProps,
 } from './blockeditor-inline.js'
 
@@ -238,6 +243,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const activeTaRef = useRef<HTMLTextAreaElement | null>(null)
   const activeInputRef = useRef<HTMLInputElement | null>(null)
   const activeRichRef = useRef<HTMLDivElement | null>(null)
+  const activeTableCmdRef = useRef<UnifiedTableGridHandle | null>(null)
   /** 缓存当前富文本块最近一次有效光标前后内容，防止点工具栏瞬间失焦导致段首光标丢失 */
   const lastRichCaretRef = useRef<{ blockId: string; beforeMd: string; afterMd: string } | null>(null)
   const savedColorRangeRef = useRef<Range | null>(null)
@@ -250,6 +256,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const pendingSelectRef = useRef<{ blockIdx: number; start: number; end: number; query?: string } | null>(null)
   const lastFocusKeyRef = useRef<string>('')
   const lastAppliedCaretKeyRef = useRef<string>('')
+  const lastAutoFocusSigRef = useRef<{ sig: string; focusSeq: number } | null>(null)
   const appliedInitRef = useRef(false)
   const [fmtState, setFmtState] = useState<{ bold: boolean; italic: boolean; underline: boolean; strike: boolean; color: string }>({
     bold: false,
@@ -326,9 +333,17 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const safeActiveIdxRef = useRef<number | null>(safeActiveIdx)
   safeActiveIdxRef.current = safeActiveIdx
 
-  const selectActiveIdx = (next: number | null): void => {
+  const selectActiveIdx = (next: number | null, caretOffset?: number | null): void => {
+    if (next != null && caretOffset != null) {
+      pendingCaretOffsetRef.current = { blockIdx: next, offset: caretOffset }
+    }
     setActiveIdx(next)
-    if (isSingleBlockMode) props.onActiveBlockIndexChange?.(next)
+    if (isSingleBlockMode) {
+      const effCaret = caretOffset !== undefined
+        ? caretOffset
+        : (next != null && pendingCaretOffsetRef.current?.blockIdx === next ? pendingCaretOffsetRef.current.offset : null)
+      props.onActiveBlockIndexChange?.(next, effCaret)
+    }
   }
 
   // 单块模式下若目标块下标因外部撤销/删除越界或落入被隐藏的 pendingTip，安全通知外层退出聚焦而不崩溃
@@ -583,10 +598,14 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     return () => { document.removeEventListener('keydown', onKeyDown) }
   }, [])
 
+  const useRibbonPortal = props.toolbarPortalTarget != null
+  const useFixedBar = useRibbonPortal || props.dockedToolbar === true
+
   // 悬浮工具栏自动防遮挡：激活块距滚动容器顶部不足、或紧贴上一行短标题时自动翻转至下方
+  // 固定顶栏模式（含全局预览固定顶栏 Portal）无悬浮条，跳过 scroll 监听并保持 barFlipBelow = false
   useEffect(() => {
     clearSelectionTracking()
-    if (safeActiveIdx == null) { setBarFlipBelow(false); return }
+    if (useFixedBar || safeActiveIdx == null) { setBarFlipBelow(false); return }
     const b = blocks[safeActiveIdx]
     if (b == null) return
     const checkPos = (): void => {
@@ -610,7 +629,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     const scrollHost = el?.closest('.sw-ap-canvas, .sw-edpane-prev, .sw-vrender, .sw-rl-edit-scroll')
     scrollHost?.addEventListener('scroll', checkPos, { passive: true })
     return () => { scrollHost?.removeEventListener('scroll', checkPos) }
-  }, [safeActiveIdx])
+  }, [safeActiveIdx, useFixedBar])
 
   // 初始聚焦处理（包括表格在内均直接在原位进入编辑）
   useEffect(() => {
@@ -785,9 +804,32 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   // 切换激活块或切换块类型（如 正文 → 图注/表注/标题）时自动聚焦（统一 preventScroll: true；仅外部检索跳转允许 scrollIntoView，直接点击严禁滚动画布）
   const activeBlockKind = safeActiveIdx != null ? (blocks[safeActiveIdx]?.kind ?? '') : ''
   useEffect(() => {
-    if (safeActiveIdx == null) return
+    if (safeActiveIdx == null) {
+      lastAutoFocusSigRef.current = null
+      return
+    }
+    const curFocusSeq = props.focusSeq ?? 0
+    const focusSig = String(safeActiveIdx) + '\u0000' + activeBlockKind + '\u0000' + String(curFocusSeq)
+    const prevFocus = lastAutoFocusSigRef.current
+    const focusSeqUnchanged = prevFocus != null && prevFocus.focusSeq === curFocusSeq
+    if (isSingleBlockMode && prevFocus != null && prevFocus.sig === focusSig) {
+      return
+    }
     const activeBlock = blocks[safeActiveIdx]
     const apply = (): void => {
+      if (isSingleBlockMode && focusSeqUnchanged) {
+        const targetEl = activeRichRef.current ?? activeTaRef.current ?? activeInputRef.current
+          ?? (activeBlock != null ? blockElsRef.current.get(activeBlock.id) ?? null : null)
+        if (targetEl != null) {
+          const scrollHost = targetEl.closest<HTMLElement>('.sw-ap-canvas, .sw-edpane-prev, .sw-vrender, .sw-rl-edit-scroll')
+          if (scrollHost != null) {
+            const hRect = scrollHost.getBoundingClientRect()
+            const tRect = targetEl.getBoundingClientRect()
+            if (tRect.bottom <= hRect.top || tRect.top >= hRect.bottom) return
+          }
+        }
+      }
+      lastAutoFocusSigRef.current = { sig: focusSig, focusSeq: curFocusSeq }
       const pending = pendingSelectRef.current != null && pendingSelectRef.current.blockIdx === safeActiveIdx
         ? pendingSelectRef.current
         : null
@@ -852,8 +894,13 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
         }
       }
     }
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(apply)
-    else apply()
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(apply)
+      return () => {
+        if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id)
+      }
+    }
+    apply()
   }, [safeActiveIdx, activeBlockKind, props.focusSeq])
 
   // 全局 Ctrl+S 兜底（即使焦点不在某个 textarea 内也能保存；仅在传入 props.onSave 时消费）
@@ -870,8 +917,6 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     return () => { document.removeEventListener('keydown', onKey) }
   }, [props.onSave])
 
-  const useRibbonPortal = props.toolbarPortalTarget != null
-  const useFixedBar = useRibbonPortal || props.dockedToolbar === true
   const renderInBodyPortal = (node: unknown): unknown => (
     typeof document !== 'undefined' && document.body != null ? createPortal(node, document.body) : node
   )
@@ -901,6 +946,24 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const updateBlock = (block: EditableBlock, nextMarkdown: string): void => {
     clearSelectionTracking()
     props.onChange(replaceBlockSlice(props.value, block, nextMarkdown))
+  }
+
+  const splitParagraphBlock = (idx: number, beforeMd: string, afterMd: string): void => {
+    clearSelectionTracking()
+    setInsertMenuIdx(null)
+    const res = splitParagraphAtCaret(props.value, blocks, idx, beforeMd, afterMd)
+    if (res == null) return
+    props.onChange(res.next)
+    selectActiveIdx(res.nextBlockIdx, res.nextCaretOffset)
+  }
+
+  const pasteParagraphMultiline = (idx: number, beforeMd: string, pastedText: string, afterMd: string): void => {
+    clearSelectionTracking()
+    setInsertMenuIdx(null)
+    const res = splitPastedParagraphs(props.value, blocks, idx, beforeMd, pastedText, afterMd)
+    if (res == null) return
+    props.onChange(res.next)
+    selectActiveIdx(res.nextBlockIdx, res.nextCaretOffset)
   }
 
   const removeBlock = (block: EditableBlock): void => {
@@ -971,7 +1034,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       const raw = domToInlineMd(activeRichRef.current)
       let next: string | null = null
       if (curB.kind === 'paragraph') {
-        next = formatBlockWithStyle(raw, { font: curB.font, size: curB.size, align: curB.align, firstLineIndent: curB.firstLineIndent, lineSpacing: curB.lineSpacing, color: curB.color })
+        next = serializeParagraphBlock(raw.replace(/\n(?:[ \t]*\n)+/g, '\n'), { font: curB.font, size: curB.size, align: curB.align, firstLineIndent: curB.firstLineIndent, lineSpacing: curB.lineSpacing, color: curB.color })
       } else if (curB.kind === 'heading') {
         next = '#'.repeat(curB.level) + ' ' + formatBlockWithStyle(raw.replace(/\r?\n/g, ' '), { font: curB.font, size: curB.size, align: curB.align, lineSpacing: curB.lineSpacing, color: curB.color })
       } else if (curB.kind === 'caption') {
@@ -1136,7 +1199,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
           const styledSel = applyInlineStyleToMd(selectedMd, st.sample.inline ?? {})
           const nextBody = beforeMd + styledSel + afterMd
           if (b.kind === 'paragraph') {
-            updateBlock(b, formatBlockWithStyle(nextBody, {
+            updateBlock(b, serializeParagraphBlock(nextBody, {
               font: b.font,
               size: b.size,
               align: b.align,
@@ -1503,6 +1566,9 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const handleCommonKeyDown = (e: {
     key: string
     code?: string
+    keyCode?: number
+    isComposing?: boolean
+    nativeEvent?: { isComposing?: boolean; keyCode?: number }
     ctrlKey: boolean
     metaKey: boolean
     altKey: boolean
@@ -1510,6 +1576,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     preventDefault(): void
     stopPropagation(): void
   }): void => {
+    if (isImeComposing(e)) return
     const k = shortcutKeyOf(e)
     if (k === 'escape') {
       e.preventDefault()
@@ -1568,8 +1635,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
                 if (nextIdx != null) {
                   e.preventDefault()
                   e.stopPropagation()
-                  pendingCaretOffsetRef.current = { blockIdx: nextIdx, offset: 0 }
-                  selectActiveIdx(nextIdx)
+                  selectActiveIdx(nextIdx, 0)
                   return
                 }
               }
@@ -1585,7 +1651,6 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       && !e.altKey
       && !e.shiftKey
       && safeActiveIdx != null
-      && safeActiveIdx > 0
     ) {
       const curr = blocks[safeActiveIdx]
       const richEl = activeRichRef.current
@@ -1603,6 +1668,22 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
             pre.setStart(richEl, 0)
             pre.setEnd(range.startContainer, range.startOffset)
             if (pre.toString().length === 0) {
+              if (safeActiveIdx === 0) {
+                // 首块显式空段再按 Backspace：干净删除该空段（有后续块时聚焦到新首块，否则清空退出）
+                if (curr.text === '') {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  const nextMd = deleteBlockSlice(props.value, curr)
+                  props.onChange(nextMd)
+                  const nextBlocks = parseEditableBlocks(nextMd)
+                  if (nextBlocks.length > 0 && (nextBlocks[0].kind === 'paragraph' || nextBlocks[0].kind === 'heading' || nextBlocks[0].kind === 'caption')) {
+                    selectActiveIdx(0, 0)
+                  } else {
+                    selectActiveIdx(null)
+                  }
+                }
+                return
+              }
               const prev = blocks[safeActiveIdx - 1]
               if (prev?.kind === 'pagebreak' || prev?.kind === 'orientation') {
                 e.preventDefault()
@@ -1611,13 +1692,9 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
                 if (res.consumedOriginIdx >= 0) splitOriginRef.current.splice(res.consumedOriginIdx, 1)
                 props.onChange(res.next)
                 if (res.merged) {
-                  const targetIdx = safeActiveIdx - 2
-                  pendingCaretOffsetRef.current = { blockIdx: targetIdx, offset: res.joinTextOffset }
-                  selectActiveIdx(targetIdx)
+                  selectActiveIdx(safeActiveIdx - 2, res.joinTextOffset)
                 } else {
-                  const targetIdx = safeActiveIdx - 1
-                  pendingCaretOffsetRef.current = { blockIdx: targetIdx, offset: 0 }
-                  selectActiveIdx(targetIdx)
+                  selectActiveIdx(safeActiveIdx - 1, 0)
                 }
                 return
               }
@@ -1627,8 +1704,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
                 const res = mergeParagraphWithPrev(props.value, blocks, safeActiveIdx)
                 if (res != null) {
                   props.onChange(res.next)
-                  pendingCaretOffsetRef.current = { blockIdx: res.prevIdx, offset: res.joinTextOffset }
-                  selectActiveIdx(res.prevIdx)
+                  selectActiveIdx(res.prevIdx, res.joinTextOffset)
                 }
                 return
               }
@@ -1642,7 +1718,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const hiddenFileInput = h('input', {
     ref: fileInputRef,
     type: 'file',
-    accept: 'image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,.svg,.emf,.wmf',
+    accept: 'image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,application/pdf,.svg,.emf,.wmf,.pdf',
     style: { display: 'none' },
     onChange: (e: { target: { files: ArrayLike<File> | null; value: string } }) => {
       const f = e.target.files?.[0]
@@ -1671,7 +1747,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       if (activeRichRef.current != null && (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption' || (b.kind === 'ai' && b.text.trim() !== ''))) {
         const raw = domToInlineMd(activeRichRef.current)
         if (b.kind === 'paragraph') {
-          const next = formatBlockWithStyle(raw, { font: b.font, size: b.size, align: b.align, firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color })
+          const next = serializeParagraphBlock(raw.replace(/\n(?:[ \t]*\n)+/g, '\n'), { font: b.font, size: b.size, align: b.align, firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color })
           if (next !== b.raw) updateBlock(b, next)
         } else if (b.kind === 'heading') {
           const next = '#'.repeat(b.level) + ' ' + formatBlockWithStyle(raw.replace(/\r?\n/g, ' '), { font: b.font, size: b.size, align: b.align, lineSpacing: b.lineSpacing, color: b.color })
@@ -1691,6 +1767,8 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
           const next = openLine + eol + val + eol + b.fence
           if (next !== b.raw) updateBlock(b, next)
         }
+      } else if (b.kind === 'table') {
+        activeTableCmdRef.current?.flushPendingEdits()
       }
     }
     return () => { if (props.flushRef != null) props.flushRef.current = null }
@@ -1751,5 +1829,5 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   if (blocks.length === 0) return renderEmptyBodyView()
   if (isEffectivelyEmpty) return renderEmptyBodyView()
 
-  return renderNonEmptyBlockEditorView({ activateBlock, activeAiAnchorRef, activeInputRef, activeIsTable, activeRichRef, activeTaRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal })
+  return renderNonEmptyBlockEditorView({ activateBlock, activeAiAnchorRef, activeInputRef, activeIsTable, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pasteParagraphMultiline, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal })
 }

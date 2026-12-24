@@ -7,10 +7,10 @@ import type { DocFormatRecord } from '../formatlib.js'
 import type { HighlightSpec } from './mdview.js'
 import { colWidthsCmToPcts, computeAutoTableColWidthsCm, tableCellPaddingCss, wordAutoLineHeightCss } from '../doc-metrics.js'
 import { cellBorderStylesOf, cssFontFamily, parseInlineRichRuns, renderInlineRich, renderInlineRichHighlighted, tableBorderStylesOf } from './doc-render.js'
-import { isModKey, isNativeHistoryInputType, isUndoRedoShortcut, shortcutKeyOf } from './editor-shortcuts.js'
+import { isImeComposing, isModKey, isNativeHistoryInputType, isUndoRedoShortcut, shortcutKeyOf } from './editor-shortcuts.js'
 import { computeTableWidthPct, type MdTable } from './mdtable.js'
 import { contrastTextColorForBg, parseTableMerges, type TableCellSpec } from '../tablemerge.js'
-import { domToInlineMd, type BlockTextAlign, type EditableBlock, type EditableImageBlock, type EditableTableBlock } from './blockparse.js'
+import { domToInlineMd, type BlockTextAlign, type EditableBlock, type EditableImageBlock, type EditableTableBlock, type InlineDomNode } from './blockparse.js'
 
 export type BlockImageUploadTarget =
   | { mode: 'replace'; block: EditableImageBlock }
@@ -21,6 +21,17 @@ export interface FocusTableHint {
   rowTexts: string[]
   colIdx: number
   headerTexts: string[]
+}
+
+export interface ImagePreviewContext {
+  paperSize: 'A4' | 'A3'
+  orientation: 'portrait' | 'landscape'
+  standaloneImage?: boolean
+  maxHeightPx?: number
+  widthPct?: number
+  align?: 'left' | 'center' | 'right'
+  maxWidthCm?: number
+  embedInFigure?: boolean
 }
 
 export interface RenderedBlockEditorProps {
@@ -42,8 +53,8 @@ export interface RenderedBlockEditorProps {
   focusCaretOffset?: number | null
   /** 可选：单块模式下进入表格块编辑时的初始单元格坐标 */
   initialTableCell?: { r: number; c: number } | null
-  /** 可选：单块模式下结构变更（插段、复制、删块、分节、退格合并、Esc 退出、上下跨块）通知外层同步聚焦块下标（null 表示退出聚焦） */
-  onActiveBlockIndexChange?: (nextIdx: number | null) => void
+  /** 可选：单块模式下结构变更（插段、复制、删块、分节、回车拆段、退格合并、Esc 退出、上下跨块）通知外层同步聚焦块下标与精确光标偏移（null 表示退出聚焦） */
+  onActiveBlockIndexChange?: (nextIdx: number | null, caretOffset?: number | null) => void
   /** 可选：点击画布空白区域退出聚焦时的回调 */
   onBlurOutside?: () => void
   /** 可选：页内查找高亮（与 ArtPreview 同一 HighlightSpec 口径，直接高亮渲染态文字） */
@@ -59,7 +70,7 @@ export interface RenderedBlockEditorProps {
   /** 点击查看大图 */
   onPreview?: (src: string) => void
   /** 打开可视化表格编辑器修改现有表格块 */
-  onEditTable: (table: MdTable, range: { start: number; end: number }) => void
+  onEditTable: (table: MdTable, range: { start: number; end: number }, blockIdx?: number) => void
   /** 在指定块后（或空正文时 `null`）插入新表格 */
   onInsertTableAfter: (block: EditableBlock | null) => void
   /** 本地选图上传（替换现有图片块，或在某块下方插图） */
@@ -73,6 +84,8 @@ export interface RenderedBlockEditorProps {
   format?: DocFormatRecord | null
   /** 可选：当前所在页面是否为横向纸页（用于图片限高与 A4/A3 横向版心一致） */
   landscape?: boolean
+  /** 可选：来自合稿预览当前页的真实图片布局上下文（保证选中态与未选中态尺寸/限高/对齐 0px 跳变） */
+  imagePreviewContext?: ImagePreviewContext
   /** 可选：顶部停靠工具栏模式（用于版本对比等窄双栏场景，固定吸顶在编辑区顶部，不浮在正文上遮挡小标题） */
   dockedToolbar?: boolean
   /** 可选：外部单行固定顶部功能区挂载槽（传入非空 HTMLElement 时，工具条通过 createPortal 挂至顶栏并启用安静纸面） */
@@ -176,6 +189,7 @@ function inlineMdToHtml(md: string): string {
     if (r.color != null && r.color !== '') chunk = '<span style="color:' + r.color + '">' + chunk + '</span>'
     html += chunk
   }
+  if (normalized.endsWith('\n')) html += '<br data-sw-sentinel="1">'
   return html
 }
 
@@ -267,14 +281,20 @@ export function RichInlineEditable(props: {
   blockKey: string
   initialMd: string
   singleLine?: boolean
+  disallowDoubleNewline?: boolean
   className?: string
   style?: Record<string, string | number>
   placeholder?: string
   editorRef: (el: HTMLDivElement | null) => void
   onChangeMd: (nextMd: string) => void
+  onSplitAtCaret?: (beforeMd: string, afterMd: string) => void
+  onPasteMultiline?: (beforeMd: string, pastedText: string, afterMd: string) => void
   onKeyDown: (e: {
     key: string
     code?: string
+    keyCode?: number
+    isComposing?: boolean
+    nativeEvent?: { isComposing?: boolean; keyCode?: number }
     ctrlKey: boolean
     metaKey: boolean
     altKey: boolean
@@ -290,12 +310,49 @@ export function RichInlineEditable(props: {
   const elRef = useRef<HTMLDivElement | null>(null)
   const lastMdRef = useRef<string>('\u0000__init__')
   const lastKeyRef = useRef<string>('')
+  const isComposingRef = useRef<boolean>(false)
 
   const readMd = (el: HTMLDivElement): string => {
     const raw = domToInlineMd(el)
-    return props.singleLine === true ? raw.replace(/\r?\n/g, ' ') : raw
+    if (props.singleLine === true) return raw.replace(/\r?\n/g, ' ')
+    // 防御性守卫：普通段落块未拆块时绝不允许写出未受控的 `\n\n` 导致隐式分裂重影
+    if (props.disallowDoubleNewline === true) return raw.replace(/\n(?:[ \t]*\n)+/g, '\n')
+    return raw
   }
 
+  const extractCaretSplit = (el: HTMLDivElement): { beforeMd: string; afterMd: string } => {
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+      const sel = window.getSelection?.()
+      if (sel != null && sel.rangeCount > 0) {
+        const selRange = sel.getRangeAt(0)
+        if (el.contains(selRange.startContainer) && el.contains(selRange.endContainer)) {
+          const beforeRange = document.createRange()
+          beforeRange.setStart(el, 0)
+          beforeRange.setEnd(selRange.startContainer, selRange.startOffset)
+          const beforeBox = document.createElement('div')
+          beforeBox.appendChild(beforeRange.cloneContents())
+
+          const afterRange = document.createRange()
+          afterRange.setStart(selRange.endContainer, selRange.endOffset)
+          afterRange.setEnd(el, el.childNodes.length)
+          const afterBox = document.createElement('div')
+          afterBox.appendChild(afterRange.cloneContents())
+
+          const beforeRaw = domToInlineMd(beforeBox as unknown as InlineDomNode)
+          const afterRaw = domToInlineMd(afterBox as unknown as InlineDomNode)
+          return {
+            beforeMd: props.disallowDoubleNewline === true ? beforeRaw.replace(/\n(?:[ \t]*\n)+/g, '\n') : beforeRaw,
+            afterMd: props.disallowDoubleNewline === true ? afterRaw.replace(/\n(?:[ \t]*\n)+/g, '\n') : afterRaw,
+          }
+        }
+      }
+    }
+    return { beforeMd: readMd(el), afterMd: '' }
+  }
+
+  // 每轮 render 后检查 DOM 与数据源同步状态：
+  // 即使外部撤销/规范化/拆块后 props.initialMd 碰巧与上一轮 render 相同，
+  // 只要 lastMdRef.current !== props.initialMd 也立即重刷 DOM，根治编辑框残留与重复克隆。
   useEffect(() => {
     const el = elRef.current
     if (el == null) return
@@ -304,7 +361,7 @@ export function RichInlineEditable(props: {
       lastKeyRef.current = props.blockKey
       lastMdRef.current = props.initialMd
     }
-  }, [props.blockKey, props.initialMd])
+  })
 
   // 底层拦截浏览器原生 historyUndo / historyRedo（含右键菜单「撤销/重做」），杜绝受控 DOM 与原生 UndoManager 失步重复
   useEffect(() => {
@@ -329,6 +386,41 @@ export function RichInlineEditable(props: {
     }
   }
 
+  const insertSoftLineBreakAtCaret = (el: HTMLDivElement): void => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
+    if (props.disallowDoubleNewline === true) {
+      const { beforeMd, afterMd } = extractCaretSplit(el)
+      if (beforeMd.endsWith('\n') || afterMd.startsWith('\n')) return
+    }
+    const sel = window.getSelection?.()
+    if (sel == null || sel.rangeCount === 0) return
+    const range = sel.getRangeAt(0)
+    if (!el.contains(range.startContainer) || !el.contains(range.endContainer)) return
+    range.deleteContents()
+    const br = document.createElement('br')
+    range.insertNode(br)
+    // 若软换行后没有后续可见文本，补 1 个带标记的哨兵 <br> 以便光标立即落到新行且 domToInlineMd 不重复计行
+    const afterCheck = document.createRange()
+    afterCheck.setStartAfter(br)
+    afterCheck.setEnd(el, el.childNodes.length)
+    const afterBox = document.createElement('div')
+    afterBox.appendChild(afterCheck.cloneContents())
+    const hasFollowingContent = domToInlineMd(afterBox as unknown as InlineDomNode) !== ''
+    const existingSentinel = el.querySelector('br[data-sw-sentinel="1"]')
+    if (!hasFollowingContent && existingSentinel == null) {
+      const sentinel = document.createElement('br')
+      sentinel.setAttribute('data-sw-sentinel', '1')
+      br.parentNode?.insertBefore(sentinel, br.nextSibling)
+    }
+    const nextRange = document.createRange()
+    nextRange.setStartAfter(br)
+    nextRange.collapse(true)
+    sel.removeAllRanges()
+    sel.addRange(nextRange)
+    emit()
+    props.onSelectionSync?.()
+  }
+
   return h('div', {
     ref: (el: HTMLDivElement | null) => {
       elRef.current = el
@@ -339,11 +431,20 @@ export function RichInlineEditable(props: {
     contentEditable: true,
     suppressContentEditableWarning: true,
     'data-placeholder': props.placeholder ?? '',
+    onCompositionStart: () => {
+      isComposingRef.current = true
+    },
+    onCompositionEnd: () => {
+      isComposingRef.current = false
+      emit()
+      props.onSelectionSync?.()
+    },
     onInput: () => {
       emit()
       props.onSelectionSync?.()
     },
     onBlur: () => {
+      isComposingRef.current = false
       emit()
     },
     onKeyUp: () => {
@@ -357,6 +458,20 @@ export function RichInlineEditable(props: {
       const raw = e.clipboardData?.getData('text/plain') ?? ''
       const clean = props.singleLine === true ? raw.replace(/\r?\n/g, ' ') : raw
       if (clean === '') return
+      const el = elRef.current
+      if (props.singleLine !== true && props.onPasteMultiline != null && el != null && /\r?\n/.test(clean)) {
+        const { beforeMd, afterMd } = extractCaretSplit(el)
+        const hasBlankOrSpaceLine = /\r?\n[ \t]*\r?\n/.test(clean)
+          || /(?:^|\r?\n)[ \t]+(?:\r?\n|$)/.test(clean)
+          || /^\r?\n/.test(clean)
+          || /\r?\n$/.test(clean)
+          || beforeMd.endsWith('\n')
+          || afterMd.startsWith('\n')
+        if (hasBlankOrSpaceLine) {
+          props.onPasteMultiline(beforeMd, clean, afterMd)
+          return
+        }
+      }
       let ok = false
       try {
         if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
@@ -381,6 +496,9 @@ export function RichInlineEditable(props: {
     onKeyDown: (e: {
       key: string
       code?: string
+      keyCode?: number
+      isComposing?: boolean
+      nativeEvent?: { isComposing?: boolean; keyCode?: number }
       ctrlKey: boolean
       metaKey: boolean
       altKey: boolean
@@ -388,14 +506,34 @@ export function RichInlineEditable(props: {
       preventDefault(): void
       stopPropagation(): void
     }) => {
+      if (isImeComposing(e, isComposingRef.current)) return
       const k = shortcutKeyOf(e)
       if (isUndoRedoShortcut(e) != null) {
         e.preventDefault()
         return
       }
-      if (props.singleLine === true && k === 'enter') {
-        e.preventDefault()
-        return
+      if (k === 'enter') {
+        if (props.singleLine === true) {
+          e.preventDefault()
+          return
+        }
+        if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && props.onSplitAtCaret != null) {
+          e.preventDefault()
+          e.stopPropagation()
+          const el = elRef.current
+          if (el != null) {
+            const { beforeMd, afterMd } = extractCaretSplit(el)
+            props.onSplitAtCaret(beforeMd, afterMd)
+          }
+          return
+        }
+        if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault()
+          e.stopPropagation()
+          const el = elRef.current
+          if (el != null) insertSoftLineBreakAtCaret(el)
+          return
+        }
       }
       if (isModKey(e)) {
         if (!e.shiftKey && (k === 'b' || k === 'i' || k === 'u')) {

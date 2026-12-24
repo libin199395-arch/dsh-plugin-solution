@@ -365,6 +365,60 @@ export function readScenarioFrameworkStructure(
   }
 }
 
+function validateFrameworkAgainstLibrary(
+  next: Framework,
+  lib: FrameworkLibrary,
+): { ok: true; fw: Framework; moduleCount: number; taskCount: number; depEdgeCount: number } | ScenarioOpError {
+  const issues = [
+    ...lib.issues,
+    ...assertFrameworkCoverage(next, lib),
+    ...expandFramework(next, lib).issues,
+    ...validateFrameworkDepsGraph(next, lib),
+  ]
+  if (issues.length > 0) {
+    return { ok: false, error: '框架校验未通过：\n- ' + issues.join('\n- ') }
+  }
+  let moduleCount = 0
+  let taskCount = 0
+  let depEdgeCount = 0
+  for (const s of next.slots) {
+    if (s.type === 'module') moduleCount += 1
+    else taskCount += 1
+    depEdgeCount += (s.deps ?? []).length
+  }
+  return {
+    ok: true,
+    fw: next,
+    moduleCount,
+    taskCount,
+    depEdgeCount,
+  }
+}
+
+/** 校验待新建场景的候选框架（不写盘，用于 create_scenario 预览阶段提前拦截缺节点、重复 ID 与成环依赖）。 */
+export function validateNewScenarioFrameworkCandidate(
+  nodesDir: string,
+  slots: FrameworkSlot[],
+  frameworkName?: string,
+): { ok: true; fw: Framework; moduleCount: number; taskCount: number; depEdgeCount: number } | ScenarioOpError {
+  const fwName = String(frameworkName ?? '').trim() || '默认框架'
+  let next: Framework
+  try {
+    next = parseFramework({
+      schema: FRAMEWORK_SCHEMA,
+      name: fwName,
+      version: '1.0.0',
+      slots,
+    }, '新建场景框架 ' + fwName)
+  } catch (e) {
+    return { ok: false, error: '框架校验失败：' + errMsg(e) }
+  }
+  const lib: FrameworkLibrary = existsSync(nodesDir)
+    ? loadFrameworkLibrary(nodesDir)
+    : { dir: nodesDir, defs: new Map(), bindings: {}, index: null, issues: [] }
+  return validateFrameworkAgainstLibrary(next, lib)
+}
+
 /** 校验待保存的场景框架（不写盘，用于预览阶段提前拦截非法槽位与成环依赖）。 */
 export function validateScenarioFrameworkCandidate(
   sc: Scenario,
@@ -397,31 +451,16 @@ export function validateScenarioFrameworkCandidate(
   } catch (e) {
     return { ok: false, error: '框架校验失败：' + errMsg(e) }
   }
-  const issues = [
-    ...lib.issues,
-    ...assertFrameworkCoverage(next, lib),
-    ...expandFramework(next, lib).issues,
-    ...validateFrameworkDepsGraph(next, lib),
-  ]
-  if (issues.length > 0) {
-    return { ok: false, error: '框架校验未通过：\n- ' + issues.join('\n- ') }
-  }
-  let moduleCount = 0
-  let taskCount = 0
-  let depEdgeCount = 0
-  for (const s of next.slots) {
-    if (s.type === 'module') moduleCount += 1
-    else taskCount += 1
-    depEdgeCount += (s.deps ?? []).length
-  }
+  const checked = validateFrameworkAgainstLibrary(next, lib)
+  if (!checked.ok) return checked
   return {
     ok: true,
-    fw: next,
+    fw: checked.fw,
     file: target.file,
     refName: target.ref.name,
-    moduleCount,
-    taskCount,
-    depEdgeCount,
+    moduleCount: checked.moduleCount,
+    taskCount: checked.taskCount,
+    depEdgeCount: checked.depEdgeCount,
   }
 }
 

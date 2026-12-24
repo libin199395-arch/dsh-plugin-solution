@@ -14,6 +14,7 @@ import { projectKey, readArtifact, withinDialog } from '../artifact.js'
 import { deliverableKindOf, listDeliverables, readDeliverableState } from '../deliverable.js'
 import { planDocGen, type DocProfile } from '../docgen.js'
 import { emitImEvent } from '../driver.js'
+import { getSameTitleMergedLeaf } from '../headingnum.js'
 import { INSTRUCTION_MAX_BYTES } from '../instruction.js'
 import { filterBoardForAssemble, headingNumbersOf } from '../outline.js'
 import { outputAbs } from '../packet.js'
@@ -232,6 +233,24 @@ function makeAssembleRunnerDeps(deps: HostToolsDeps): AssembleRunnerDeps {
     platform: deps.platform,
     log: deps.log != null ? (msg: string) => deps.log?.(msg) : undefined,
   }
+}
+
+function findMergedParentModInBoard(board: Board, task: Unit): Unit | null {
+  if (task.type !== 'task' || task.parent == null || task.parent === '') return null
+  const parentMod = board.nodes.find((n) => n.id === task.parent && n.type === 'module')
+  if (parentMod == null) return null
+  const activeKids = board.nodes.filter((n) => n.parent === parentMod.id && n.status !== 'canceled')
+  if (activeKids.length !== 1 || activeKids[0].id !== task.id) return null
+  const hit = getSameTitleMergedLeaf({ ...parentMod, nodes: [task], children: [] })
+  return hit != null ? parentMod : null
+}
+
+function findMergedChildTaskInBoard(board: Board, mod: Unit): Unit | null {
+  if (mod.type !== 'module') return null
+  const activeKids = board.nodes.filter((n) => n.parent === mod.id && n.status !== 'canceled')
+  if (activeKids.length !== 1 || activeKids[0].type !== 'task') return null
+  const hit = getSameTitleMergedLeaf({ ...mod, nodes: [activeKids[0]], children: [] })
+  return hit != null ? activeKids[0] : null
 }
 
 function expandTargetUnits(
@@ -1187,7 +1206,7 @@ export async function handleProjectOpsAction(
     }
   }
 
-  // 5) rename_unit（修改章/节标题并安全跟随重命名产物）
+  // 5) rename_unit（修改章/节标题并双向同步同名独子与安全跟随重命名产物）
   if (action === 'rename_unit') {
     const unitQuery = String(args.unit ?? '').trim()
     const nextTitle = String(args.title ?? '').trim()
@@ -1199,6 +1218,8 @@ export async function handleProjectOpsAction(
     if (target.title.trim() === nextTitle) {
       return { ok: false, action, error: `节点「${target.title}（${target.id}）」的标题已经是「${nextTitle}」，无需修改` }
     }
+    const pairedParentMod = target.type === 'task' ? findMergedParentModInBoard(board, target) : null
+    const pairedChildTask = target.type === 'module' ? findMergedChildTaskInBoard(board, target) : null
 
     const guard = checkLibraryConfirmGuard(
       exec,
@@ -1209,6 +1230,9 @@ export async function handleProjectOpsAction(
       buildConfirmTargetKey('rename_unit', projectDir, target.id),
     )
     if (!guard.ok) {
+      const pairHint = pairedParentMod != null
+        ? `，并同步更新同名父章「${pairedParentMod.title}（${pairedParentMod.id}）」标题`
+        : (pairedChildTask != null ? `，并同步更新同名正文节「${pairedChildTask.title}（${pairedChildTask.id}）」标题` : '')
       return {
         ok: true,
         action,
@@ -1219,14 +1243,22 @@ export async function handleProjectOpsAction(
         unitId: target.id,
         affectedCount: 1,
         affectedUnits: [mkCand(target)],
-        preview: `将${target.type === 'module' ? '章' : '节'}「${target.title}（${target.id}）」重命名为「${nextTitle}」（若任务节产物名由旧标题派生将同步安全重命名）${confirmBlockSuffix(guard)}`,
+        preview: `将${target.type === 'module' ? '章' : '节'}「${target.title}（${target.id}）」重命名为「${nextTitle}」${pairHint}（若任务节产物名由旧标题派生将同步安全重命名）${confirmBlockSuffix(guard)}`,
       }
     }
 
-    const r = await editProjectUnit(projectDir, target.id, { title: nextTitle }, { actor: 'chat:tool-rename-unit' })
+    const r = await editProjectUnit(
+      projectDir,
+      target.id,
+      { title: nextTitle },
+      { syncMergedParent: true, actor: 'chat:tool-rename-unit' },
+    )
     if (!r.ok) return { ok: false, action, error: r.error }
     notifyProjectMutated(deps, projectDir)
     const updatedNode = r.node ?? { ...target, title: nextTitle }
+    const syncHint = r.syncedParentId != null
+      ? `，已同步更新同名父章（${r.syncedParentId}）标题`
+      : (r.syncedChildId != null ? `，已同步更新同名正文节（${r.syncedChildId}）标题` : '')
     const outHint = r.diskRenamed && r.newOutput ? `，产物文件已同步重命名为 ${r.newOutput}` : ''
     return {
       ok: true,
@@ -1238,7 +1270,7 @@ export async function handleProjectOpsAction(
       affectedCount: 1,
       affectedUnits: [mkCand(updatedNode)],
       ...(r.newOutput ? { outputFile: r.newOutput } : {}),
-      preview: `已将「${target.title}」重命名为「${nextTitle}」（${target.id}）${outHint}`,
+      preview: `已将「${target.title}」重命名为「${nextTitle}」（${target.id}）${syncHint}${outHint}`,
       uiAction: {
         kind: 'open_project',
         label: `查看项目「${projectName}」`,
@@ -1345,25 +1377,30 @@ export async function handleProjectOpsAction(
     }
   }
 
-  // 6) move_unit（调整章/节排序与父章）
+  // 6) move_unit（调整章/节排序与父章；非显式 task.id 命中同名独子合并章时自动还原为外层 module 整体移动）
   if (action === 'move_unit') {
     const unitQuery = String(args.unit ?? '').trim()
     if (unitQuery === '') return { ok: false, action, error: 'move_unit 必须提供 unit 参数' }
+    const liftMergedTaskToMod = (queryRaw: string, node: Unit): Unit => {
+      if (node.type !== 'task') return node
+      if (queryRaw.trim().toLowerCase() === node.id.toLowerCase()) return node
+      return findMergedParentModInBoard(board, node) ?? node
+    }
     const resolved = resolveNodeOrModuleInBoard(board, unitQuery, nums)
     if (!resolved.ok) return { ok: false, action, error: resolved.error, unitCandidates: resolved.candidates }
-    const target = resolved.node
+    const target = liftMergedTaskToMod(unitQuery, resolved.node)
 
     let beforeNode: Unit | null = null
     if (typeof args.beforeUnit === 'string' && args.beforeUnit.trim() !== '') {
       const br = resolveNodeOrModuleInBoard(board, args.beforeUnit, nums)
       if (!br.ok) return { ok: false, action, error: 'beforeUnit 解析失败：' + br.error, unitCandidates: br.candidates }
-      beforeNode = br.node
+      beforeNode = liftMergedTaskToMod(args.beforeUnit, br.node)
     }
     let afterNode: Unit | null = null
     if (typeof args.afterUnit === 'string' && args.afterUnit.trim() !== '') {
       const ar = resolveNodeOrModuleInBoard(board, args.afterUnit, nums)
       if (!ar.ok) return { ok: false, action, error: 'afterUnit 解析失败：' + ar.error, unitCandidates: ar.candidates }
-      afterNode = ar.node
+      afterNode = liftMergedTaskToMod(args.afterUnit, ar.node)
     }
     if (beforeNode != null && afterNode != null) {
       return { ok: false, action, error: 'beforeUnit 与 afterUnit 不能同时传入，请二选一' }
@@ -1378,11 +1415,13 @@ export async function handleProjectOpsAction(
         parentId = null
         parentLabel = '顶层'
       } else {
-        const pr = resolveNodeOrModuleInBoard(board, String(args.parent), nums)
+        const rawParent = String(args.parent)
+        const pr = resolveNodeOrModuleInBoard(board, rawParent, nums)
         if (!pr.ok) return { ok: false, action, error: 'parent 解析失败：' + pr.error, unitCandidates: pr.candidates }
-        if (pr.node.type !== 'module') return { ok: false, action, error: `parent 必须是章（module）节点，但「${pr.node.title}」是任务节` }
-        parentId = pr.node.id
-        parentLabel = `章「${pr.node.title}」`
+        const parentNode = liftMergedTaskToMod(rawParent, pr.node)
+        if (parentNode.type !== 'module') return { ok: false, action, error: `parent 必须是章（module）节点，但「${parentNode.title}」是任务节` }
+        parentId = parentNode.id
+        parentLabel = `章「${parentNode.title}」`
       }
     }
     const indexVal = typeof args.index === 'number' && Number.isInteger(args.index) ? args.index : undefined

@@ -65,3 +65,29 @@ export function buildMultiPageTrackStyle(track: { cols: number; trackW: number }
   }
   return undefined
 }
+
+/**
+ * 基于 `getBoundingClientRect()` 实时视觉坐标计算将目标命中元素垂直居中于 `.sw-ap-canvas` 视口时的目标 `scrollTop`：
+ *  - 天然适配任意 `transform: scale(zoom)` 缩放倍率，无需手算 scale；
+ *  - 自动夹紧到 `[0, Math.max(0, canvasScrollHeight - canvasClientHeight)]`；
+ *  - 避免 `scrollIntoView` 误带偏外层祖先滚动容器或与虚拟滚动冲突。
+ */
+export function computeCanvasCenterScrollTop(
+  canvasRectTop: number,
+  canvasClientHeight: number,
+  canvasScrollTop: number,
+  canvasScrollHeight: number,
+  targetRectTop: number,
+  targetRectHeight: number,
+): number {
+  const safeCanvasTop = Number.isFinite(canvasRectTop) ? canvasRectTop : 0
+  const safeClientH = Number.isFinite(canvasClientHeight) && canvasClientHeight > 0 ? canvasClientHeight : 0
+  const safeScrollTop = Number.isFinite(canvasScrollTop) ? canvasScrollTop : 0
+  const safeScrollH = Number.isFinite(canvasScrollHeight) && canvasScrollHeight > 0 ? canvasScrollHeight : safeClientH
+  const safeTargetTop = Number.isFinite(targetRectTop) ? targetRectTop : safeCanvasTop
+  const safeTargetH = Number.isFinite(targetRectHeight) && targetRectHeight > 0 ? targetRectHeight : 0
+  const maxScrollTop = Math.max(0, safeScrollH - safeClientH)
+  const targetCenterY = safeScrollTop + (safeTargetTop - safeCanvasTop) + safeTargetH / 2
+  const raw = targetCenterY - safeClientH / 2
+  return Math.round(Math.max(0, Math.min(maxScrollTop, raw)))
+}

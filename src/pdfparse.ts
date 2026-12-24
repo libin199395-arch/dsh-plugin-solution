@@ -36,7 +36,7 @@ export interface ParsedPdfFailure {
 
 export type ParsePdfResult = ParsedPdfResult | ParsedPdfFailure
 
-interface PdfIndirectObj {
+export interface PdfIndirectObj {
   id: number
   gen: number
   body: string
@@ -70,7 +70,7 @@ function inflatePdfStream(raw: Buffer): Buffer | null {
   }
 }
 
-function decodeStreamIfNeeded(obj: PdfIndirectObj): Buffer | null {
+export function decodePdfStreamIfNeeded(obj: PdfIndirectObj): Buffer | null {
   if (obj.streamRaw == null) return null
   if (/\/Filter\b[\s\S]{0,120}\/(?:FlateDecode|Fl)\b/.test(obj.body)) {
     return inflatePdfStream(obj.streamRaw)
@@ -82,9 +82,10 @@ function decodeStreamIfNeeded(obj: PdfIndirectObj): Buffer | null {
   return obj.streamRaw
 }
 
-function parseIndirectObjects(buf: Buffer): Map<number, PdfIndirectObj> {
+export function parsePdfIndirectObjects(buf: Buffer): Map<number, PdfIndirectObj> {
   const latin = buf.toString('latin1')
   const objs = new Map<number, PdfIndirectObj>()
+  const indirectLenStreams: Array<{ id: number; lenObjId: number; dataStart: number }> = []
   const objRe = /(?:^|[\r\n\s])(\d+)\s+(\d+)\s+obj\b/g
   let m: RegExpExecArray | null
 
@@ -97,7 +98,7 @@ function parseIndirectObjects(buf: Buffer): Map<number, PdfIndirectObj> {
 
     // 检查是否包含 stream...endstream（可能比第一个 endobj 更长，按 /Length 或 endstream 界定）
     const sliceBeforeEnd = latin.slice(bodyStart, Math.min(latin.length, bodyStart + 4096))
-    const streamRel = /\bstream\r?\n/.exec(sliceBeforeEnd)
+    const streamRel = /\bstream(?:\r\n|\n|\r)/.exec(sliceBeforeEnd)
     const firstStreamAbs = streamRel != null ? bodyStart + streamRel.index : -1
     if (firstStreamAbs >= 0 && firstStreamAbs < endObjPos) {
       const dictPart = latin.slice(bodyStart, firstStreamAbs)
@@ -111,6 +112,11 @@ function parseIndirectObjects(buf: Buffer): Map<number, PdfIndirectObj> {
           if (/^\s*endstream\b/.test(probe)) {
             streamEnd = dataStart + declaredLen
           }
+        }
+      } else {
+        const indirectLenMatch = /\/Length\s+(\d+)\s+\d+\s+R\b/.exec(dictPart)
+        if (indirectLenMatch != null) {
+          indirectLenStreams.push({ id, lenObjId: Number(indirectLenMatch[1]), dataStart })
         }
       }
       if (streamEnd < 0) {
@@ -138,7 +144,7 @@ function parseIndirectObjects(buf: Buffer): Map<number, PdfIndirectObj> {
   // 解析 PDF 1.5+ 压缩对象流（/Type /ObjStm）
   for (const obj of [...objs.values()]) {
     if (!/\/Type\s*\/ObjStm\b/.test(obj.body) || obj.streamRaw == null) continue
-    const decoded = decodeStreamIfNeeded(obj)
+    const decoded = decodePdfStreamIfNeeded(obj)
     if (decoded == null) continue
     const nMatch = /\/N\s+(\d+)/.exec(obj.body)
     const firstMatch = /\/First\s+(\d+)/.exec(obj.body)
@@ -158,6 +164,21 @@ function parseIndirectObjects(buf: Buffer): Map<number, PdfIndirectObj> {
       if (start >= first && end > start) {
         objs.set(subId, { id: subId, gen: 0, body: decoded.subarray(start, end).toString('latin1') })
       }
+    }
+  }
+
+  // 二次校正采用间接长度引用 `/Length N 0 R` 的流切片（防止流末尾空白偏差或流内偶发 endstream 字节）
+  for (const item of indirectLenStreams) {
+    const target = objs.get(item.id)
+    const lenObj = objs.get(item.lenObjId)
+    if (target == null || lenObj == null) continue
+    const numMatch = /^\s*(\d+)\s*$/.exec(lenObj.body)
+    if (numMatch == null) continue
+    const declaredLen = Number(numMatch[1])
+    if (!Number.isFinite(declaredLen) || declaredLen < 0 || item.dataStart + declaredLen > buf.length) continue
+    const probe = latin.slice(item.dataStart + declaredLen, Math.min(latin.length, item.dataStart + declaredLen + 32))
+    if (/^\s*endstream\b/.test(probe)) {
+      target.streamRaw = buf.subarray(item.dataStart, item.dataStart + declaredLen)
     }
   }
 
@@ -546,7 +567,7 @@ function extractTextFromContentStream(
       if (nameTok?.kind === 'name') {
         const xObj = xObjects.get(nameTok.value)
         if (xObj != null && /\/Subtype\s*\/Form\b/.test(xObj.body)) {
-          const decoded = decodeStreamIfNeeded(xObj)
+          const decoded = decodePdfStreamIfNeeded(xObj)
           if (decoded != null) {
             const sub = extractTextFromContentStream(
               decoded.toString('latin1'),
@@ -579,7 +600,7 @@ function extractTextFromContentStream(
 
 /* ---------------- 资源与页面树解析 ---------------- */
 
-function extractDictBlock(body: string, key: string): string {
+export function extractPdfDictBlock(body: string, key: string): string {
   const re = new RegExp(`/${key}\\s*<<`, 'g')
   const m = re.exec(body)
   if (m == null) return ''
@@ -609,7 +630,7 @@ function collectResources(
   if (resDict === '') return { fonts, xObjects }
 
   // 1) /Font 字典（内联或间接引用）
-  let fontDict = extractDictBlock(resDict, 'Font')
+  let fontDict = extractPdfDictBlock(resDict, 'Font')
   if (fontDict === '') {
     const fRef = /\/Font\s+(\d+)\s+\d+\s+R/.exec(resDict)
     if (fRef != null) fontDict = objs.get(Number(fRef[1]))?.body ?? ''
@@ -627,7 +648,7 @@ function collectResources(
         let cm = cmapCache.get(tuId)
         if (cm == null) {
           const tuObj = objs.get(tuId)
-          const tuBuf = tuObj != null ? decodeStreamIfNeeded(tuObj) : null
+          const tuBuf = tuObj != null ? decodePdfStreamIfNeeded(tuObj) : null
           cm = tuBuf != null ? parseToUnicodeCMap(tuBuf.toString('latin1')) : { oneByte: new Map(), twoByte: new Map() }
           cmapCache.set(tuId, cm)
         }
@@ -637,7 +658,7 @@ function collectResources(
   }
 
   // 2) /XObject 字典
-  let xDict = extractDictBlock(resDict, 'XObject')
+  let xDict = extractPdfDictBlock(resDict, 'XObject')
   if (xDict === '') {
     const xRef = /\/XObject\s+(\d+)\s+\d+\s+R/.exec(resDict)
     if (xRef != null) xDict = objs.get(Number(xRef[1]))?.body ?? ''
@@ -654,7 +675,7 @@ function collectResources(
   return { fonts, xObjects }
 }
 
-function collectOrderedPageIds(objs: ReadonlyMap<number, PdfIndirectObj>): number[] {
+export function collectOrderedPdfPageIds(objs: ReadonlyMap<number, PdfIndirectObj>): number[] {
   const catalog = [...objs.values()].find((o) => /\/Type\s*\/Catalog\b/.test(o.body))
   const pagesRootRef = catalog != null ? /\/Pages\s+(\d+)\s+\d+\s+R/.exec(catalog.body) : null
   const out: number[] = []
@@ -690,12 +711,12 @@ function collectOrderedPageIds(objs: ReadonlyMap<number, PdfIndirectObj>): numbe
   return out
 }
 
-function getPageResourcesDict(pageObj: PdfIndirectObj, objs: ReadonlyMap<number, PdfIndirectObj>): string {
+export function getPdfPageResourcesDict(pageObj: PdfIndirectObj, objs: ReadonlyMap<number, PdfIndirectObj>): string {
   let cur: PdfIndirectObj | undefined = pageObj
   const visited = new Set<number>()
   while (cur != null && !visited.has(cur.id)) {
     visited.add(cur.id)
-    const inline = extractDictBlock(cur.body, 'Resources')
+    const inline = extractPdfDictBlock(cur.body, 'Resources')
     if (inline !== '') return inline
     const ref = /\/Resources\s+(\d+)\s+\d+\s+R/.exec(cur.body)
     if (ref != null) return objs.get(Number(ref[1]))?.body ?? ''
@@ -724,7 +745,7 @@ export function parsePdfBuffer(buf: Buffer, opts?: { maxBytes?: number }): Parse
     return { ok: false, error: '该 PDF 文件已设置加密保护，无法直接提取文字；请先解除密码保护后重试' }
   }
 
-  const objs = parseIndirectObjects(buf)
+  const objs = parsePdfIndirectObjects(buf)
   if (objs.size === 0) {
     return { ok: false, error: '未能从该 PDF 解析出有效对象，文件可能已损坏' }
   }
@@ -735,7 +756,7 @@ export function parsePdfBuffer(buf: Buffer, opts?: { maxBytes?: number }): Parse
   for (const obj of objs.values()) {
     if (/\/Subtype\s*\/Image\b/.test(obj.body)) hasImages = true
     if (obj.streamRaw != null) {
-      const dec = decodeStreamIfNeeded(obj)
+      const dec = decodePdfStreamIfNeeded(obj)
       if (dec != null) {
         const s = dec.toString('latin1')
         if (s.includes('beginbfchar') || s.includes('beginbfrange')) {
@@ -748,12 +769,12 @@ export function parsePdfBuffer(buf: Buffer, opts?: { maxBytes?: number }): Parse
   }
   const globalFallbackCMap = mergeCMaps(allCMaps)
 
-  const pageIds = collectOrderedPageIds(objs)
+  const pageIds = collectOrderedPdfPageIds(objs)
   const pages: ParsedPdfPage[] = []
   for (let idx = 0; idx < pageIds.length; idx += 1) {
     const pageObj = objs.get(pageIds[idx])
     if (pageObj == null) continue
-    const resDict = getPageResourcesDict(pageObj, objs)
+    const resDict = getPdfPageResourcesDict(pageObj, objs)
     const { fonts, xObjects } = collectResources(resDict, objs, cmapCache)
 
     // 收集该页全部 /Contents 流
@@ -774,7 +795,7 @@ export function parsePdfBuffer(buf: Buffer, opts?: { maxBytes?: number }): Parse
     for (const cid of contentIds) {
       const cObj = objs.get(cid)
       if (cObj == null) continue
-      const dec = decodeStreamIfNeeded(cObj)
+      const dec = decodePdfStreamIfNeeded(cObj)
       if (dec != null) streamTexts.push(dec.toString('latin1'))
     }
     const pageText = streamTexts.length > 0

@@ -20,7 +20,7 @@ import type { SearchResult, SearchResultItem } from '../search.js'
 import type { UnitPatch } from '../api.js'
 import type { SwThemeMode, SwThemePref, WorkImBridge } from './index-theme-host.js'
 
-export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; changedUpstreamMap: Record<string, Record<string, string>>; closeSel: () => void; collapsed: Record<string, boolean>; complete: (id: string) => void; costSummaryText: string; costTitle: string; coverRevSeq?: number; docFormat: DocFormatRecord | null; editUnit: (id: string, fields: UnitPatch) => Promise<boolean>; gen: (id: string) => void; hasDeps: any; inlineDirtyRef: { current: boolean }; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mobilePane: 'tree' | 'detail'; mode: 'module' | 'dep'; mods: Mod[]; narrow: boolean; nodes: any; onBackToTree: any; openIm: any; openOne: (id: string) => void; openOutlineDrawer: () => void; openPick: (id: string, pasteHint?: boolean) => void; openVersionsModal: any; outlineOpen: boolean; path: any; pickSel: (id: string | null) => void; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
+export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; changedUpstreamMap: Record<string, Record<string, string>>; closeSel: () => void; collapsed: Record<string, boolean>; complete: (id: string) => void; costSummaryText: string; costTitle: string; coverRevSeq?: number; docFormat: DocFormatRecord | null; editUnit: (id: string, fields: UnitPatch, opts?: { syncMergedParent?: boolean }) => Promise<boolean>; gen: (id: string) => void; hasDeps: any; inlineDirtyRef: { current: boolean }; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mobilePane: 'tree' | 'detail'; mode: 'module' | 'dep'; mods: Mod[]; narrow: boolean; nodes: any; onBackToTree: any; openIm: any; openOne: (id: string) => void; openOutlineDrawer: () => void; openPick: (id: string, pasteHint?: boolean) => void; openVersionsModal: any; outlineOpen: boolean; path: any; pickSel: (id: string | null) => void; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
   dir: string
   name: string
   toast: (s: string) => void
@@ -62,6 +62,7 @@ h('div', { className: 'sw-scroll' },
                     : mode === 'module'
                       ? h(Tree, {
                         mods: shownMods,
+                        fullMods: mods,
                         sel,
                         onPick: pickSel,
                         collapsed,
@@ -69,7 +70,7 @@ h('div', { className: 'sw-scroll' },
                         titleOf: (id: string) => titleById.get(id) ?? id,
                         showDeps: hasDeps,
                         changedUpstreamMap,
-                        onRename: (id: string, title: string) => editUnit(id, { title }),
+                        onRename: (id: string, title: string, opts?: { syncMergedParent?: boolean }) => editUnit(id, { title }, opts),
                         renameReq,
                         onModContextMenu: (m: Mod, x: number, y: number) => {
                           const full = findModById(mods, m.id) ?? m
@@ -85,23 +86,28 @@ h('div', { className: 'sw-scroll' },
                             doing: hasDoingInMod(full),
                           })
                         },
-                        onNodeContextMenu: (n: Node, parentId: string | null, x: number, y: number) => {
+                        onNodeContextMenu: (n: Node, parentId: string | null, x: number, y: number, mergedModId?: string | null) => {
                           pickSel(n.id)
-                          const parent = parentId ?? (state?.nodes ?? []).find((u) => u.id === n.id)?.parent ?? null
+                          const mergedId = typeof mergedModId === 'string' && mergedModId !== '' ? mergedModId : undefined
+                          const parent = mergedId != null
+                            ? (parentId ?? (state?.nodes ?? []).find((u) => u.id === mergedId)?.parent ?? null)
+                            : (parentId ?? (state?.nodes ?? []).find((u) => u.id === n.id)?.parent ?? null)
+                          const fullMod = mergedId != null ? findModById(mods, mergedId) : null
                           setCtxMenu({
                             kind: 'unit',
                             id: n.id,
                             title: n.title,
                             parent,
+                            ...(mergedId != null ? { mergedModId: mergedId } : {}),
                             x,
                             y,
                             human: n.human === true,
-                            doing: n.status === 'doing',
+                            doing: n.status === 'doing' || (fullMod != null && hasDoingInMod(fullMod)),
                             replaceable: n.form == null && n.deliverable !== true,
                           })
                         },
                         toggle: (id: string) => setCollapsed((c) => ({ ...c, [id]: !(c[id] === true) })),
-                        onMove: (id: string, parent: string) => { void post('/unit/move', { id, parent }) },
+                        onMove: (id: string, parent: string | null) => { void post('/unit/move', { id, parent }) },
                         onReorder: (id: string, before: string) => { void post('/unit/move', { id, before }) },
                         totalCostText: costSummaryText,
                         totalCostTitle: costTitle,
@@ -649,7 +655,7 @@ matchLibOpen
                   setAddInit({ kind: 'unit', parent: modId })
                   setAdding(true)
                 },
-              }, '在此章下添加节点'),
+              }, '添加下一级节'),
               h('button', {
                 key: 'add-mod',
                 type: 'button',
@@ -661,7 +667,8 @@ matchLibOpen
                   setAddInit({ kind: 'module', parent: modId })
                   setAdding(true)
                 },
-              }, '在此章下添加子章'),
+              }, '添加下一级子章'),
+              h('div', { key: 'sep-content', className: 'sw-ctxsep', role: 'separator' }),
               h('button', {
                 key: 'chapter-kb',
                 type: 'button',
@@ -720,63 +727,161 @@ matchLibOpen
                 },
               }, ctxMenu.doing === true ? '删除此章（有节点生成中）' : '删除此章'),
             ]
-            : [
-              h('button', {
-                key: 'rename',
-                type: 'button',
-                role: 'menuitem',
-                className: 'sw-ctxitem',
-                onClick: () => {
-                  const unitId = ctxMenu.id
-                  closeCtx()
-                  setRenameReq((r) => ({ kind: 'unit', id: unitId, tick: (r?.tick ?? 0) + 1 }))
-                },
-              }, '重命名'),
-              ctxMenu.replaceable !== false
-                ? h('button', {
-                  key: 'unit-kb-replace',
+            : ctxMenu.mergedModId != null
+              ? [
+                h('button', {
+                  key: 'rename',
                   type: 'button',
                   role: 'menuitem',
                   className: 'sw-ctxitem',
+                  onClick: () => {
+                    const unitId = ctxMenu.id
+                    closeCtx()
+                    setRenameReq((r) => ({ kind: 'unit', id: unitId, tick: (r?.tick ?? 0) + 1 }))
+                  },
+                }, '重命名'),
+                ctxMenu.replaceable !== false
+                  ? h('button', {
+                    key: 'unit-kb-replace',
+                    type: 'button',
+                    role: 'menuitem',
+                    className: 'sw-ctxitem',
+                    disabled: ctxMenu.doing === true,
+                    onClick: () => {
+                      const target = ctxMenu
+                      closeCtx()
+                      if (target.doing === true) return
+                      onReplaceUnitFromKnowledge?.(target.id)
+                    },
+                  }, ctxMenu.doing === true ? '从知识库替换（生成中不可替）' : '从知识库替换本节内容…')
+                  : null,
+                h('div', { key: 'sep-struct', className: 'sw-ctxsep', role: 'separator' }),
+                ctxMenu.parent != null && ctxMenu.parent !== ''
+                  ? h('button', {
+                    key: 'add-sibling',
+                    type: 'button',
+                    role: 'menuitem',
+                    className: 'sw-ctxitem',
+                    onClick: () => {
+                      const p = ctxMenu.parent!
+                      closeCtx()
+                      setAddInit({ kind: 'unit', parent: p })
+                      setAdding(true)
+                    },
+                  }, '添加同级节')
+                  : null,
+                h('button', {
+                  key: 'add-child-unit',
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'sw-ctxitem',
+                  onClick: () => {
+                    const modId = ctxMenu.mergedModId!
+                    closeCtx()
+                    setAddInit({ kind: 'unit', parent: modId })
+                    setAdding(true)
+                  },
+                }, '添加下一级节'),
+                h('button', {
+                  key: 'add-child-mod',
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'sw-ctxitem',
+                  onClick: () => {
+                    const modId = ctxMenu.mergedModId!
+                    closeCtx()
+                    setAddInit({ kind: 'module', parent: modId })
+                    setAdding(true)
+                  },
+                }, '添加下一级子章'),
+                h('button', {
+                  key: 'merged-kb',
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'sw-ctxitem',
+                  onClick: () => {
+                    const modId = ctxMenu.mergedModId!
+                    const title = ctxMenu.title
+                    closeCtx()
+                    onManageChapterKnowledge?.(modId, title)
+                  },
+                }, '配置本节知识库…'),
+                h('div', { key: 'sep', className: 'sw-ctxsep', role: 'separator' }),
+                h('button', {
+                  key: 'rm',
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'sw-ctxitem danger',
                   disabled: ctxMenu.doing === true,
                   onClick: () => {
                     const target = ctxMenu
                     closeCtx()
                     if (target.doing === true) return
-                    onReplaceUnitFromKnowledge?.(target.id)
+                    setRemoveInit({ kind: 'module', modId: target.mergedModId })
+                    setRemoving(true)
                   },
-                }, ctxMenu.doing === true ? '从知识库替换（生成中不可替）' : '从知识库替换本节内容…')
-                : null,
-              ctxMenu.parent != null && ctxMenu.parent !== ''
-                ? h('button', {
-                  key: 'add-sibling',
+                }, ctxMenu.doing === true ? '删除此节（生成中不可删）' : '删除此节'),
+              ]
+              : [
+                h('button', {
+                  key: 'rename',
                   type: 'button',
                   role: 'menuitem',
                   className: 'sw-ctxitem',
                   onClick: () => {
-                    const p = ctxMenu.parent!
+                    const unitId = ctxMenu.id
                     closeCtx()
-                    setAddInit({ kind: 'unit', parent: p })
-                    setAdding(true)
+                    setRenameReq((r) => ({ kind: 'unit', id: unitId, tick: (r?.tick ?? 0) + 1 }))
                   },
-                }, '在同章下添加节点')
-                : null,
-              h('div', { key: 'sep', className: 'sw-ctxsep', role: 'separator' }),
-              h('button', {
-                key: 'rm',
-                type: 'button',
-                role: 'menuitem',
-                className: 'sw-ctxitem danger',
-                disabled: ctxMenu.doing === true,
-                onClick: () => {
-                  const target = ctxMenu
-                  closeCtx()
-                  if (target.doing === true) return
-                  setRemoveInit({ kind: 'unit', unitId: target.id })
-                  setRemoving(true)
-                },
-              }, ctxMenu.doing === true ? '删除此节点（生成中不可删）' : '删除此节点'),
-            ],
+                }, '重命名'),
+                ctxMenu.replaceable !== false
+                  ? h('button', {
+                    key: 'unit-kb-replace',
+                    type: 'button',
+                    role: 'menuitem',
+                    className: 'sw-ctxitem',
+                    disabled: ctxMenu.doing === true,
+                    onClick: () => {
+                      const target = ctxMenu
+                      closeCtx()
+                      if (target.doing === true) return
+                      onReplaceUnitFromKnowledge?.(target.id)
+                    },
+                  }, ctxMenu.doing === true ? '从知识库替换（生成中不可替）' : '从知识库替换本节内容…')
+                  : null,
+                ...(ctxMenu.parent != null && ctxMenu.parent !== ''
+                  ? [
+                    h('div', { key: 'sep-struct', className: 'sw-ctxsep', role: 'separator' }),
+                    h('button', {
+                      key: 'add-sibling',
+                      type: 'button',
+                      role: 'menuitem',
+                      className: 'sw-ctxitem',
+                      onClick: () => {
+                        const p = ctxMenu.parent!
+                        closeCtx()
+                        setAddInit({ kind: 'unit', parent: p })
+                        setAdding(true)
+                      },
+                    }, '添加同级节'),
+                  ]
+                  : []),
+                h('div', { key: 'sep', className: 'sw-ctxsep', role: 'separator' }),
+                h('button', {
+                  key: 'rm',
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'sw-ctxitem danger',
+                  disabled: ctxMenu.doing === true,
+                  onClick: () => {
+                    const target = ctxMenu
+                    closeCtx()
+                    if (target.doing === true) return
+                    setRemoveInit({ kind: 'unit', unitId: target.id })
+                    setRemoving(true)
+                  },
+                }, ctxMenu.doing === true ? '删除此节点（生成中不可删）' : '删除此节点'),
+              ],
         )
       })(),
     adding

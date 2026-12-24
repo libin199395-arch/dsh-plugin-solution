@@ -154,16 +154,62 @@ function upperBoundTop(items: readonly { top: number }[], target: number): numbe
   return lo - 1
 }
 
-/** O(log N) 二分查找焦点槽位下标（0-based） */
-function findFocusIndex(items: readonly { top: number; bottom: number }[], focusY: number): number {
+/** O(log N) 二分查找焦点槽位下标（0-based，自动跳过被剥离的 0 高度空槽） */
+function findFocusIndex(items: readonly { top: number; bottom: number; height?: number }[], focusY: number): number {
   const n = items.length
   if (n === 0) return 0
+  const isVis = (i: number): boolean => (items[i].height ?? (items[i].bottom - items[i].top)) > 0
   const idx = lowerBoundBottom(items, focusY)
-  if (idx >= n) return n - 1
-  if (idx <= 0 || focusY >= items[idx].top) return idx
-  const distPrev = focusY - items[idx - 1].bottom
-  const distCur = items[idx].top - focusY
-  return distPrev <= distCur ? idx - 1 : idx
+  if (idx >= n) {
+    for (let i = n - 1; i >= 0; i -= 1) {
+      if (isVis(i)) return i
+    }
+    return n - 1
+  }
+  if (focusY >= items[idx].top && isVis(idx)) return idx
+  let prevVis = idx - 1
+  while (prevVis >= 0 && !isVis(prevVis)) prevVis -= 1
+  let nextVis = idx
+  while (nextVis < n && !isVis(nextVis)) nextVis += 1
+  if (prevVis < 0 && nextVis >= n) return idx
+  if (prevVis < 0) return nextVis
+  if (nextVis >= n) return prevVis
+  const distPrev = Math.abs(focusY - items[prevVis].bottom)
+  const distCur = Math.abs(items[nextVis].top - focusY)
+  return distPrev <= distCur ? prevVis : nextVis
+}
+
+/** 裁掉每个区间首尾 0 高度剥离槽，并合并仅被 0 高度槽隔开的相邻可见区间，保证虚拟分段与 DOM 子节点 100% 对齐 */
+function normalizeVisibleRanges(
+  rawRanges: readonly [number, number][],
+  items: readonly { height: number }[],
+): Array<[number, number]> {
+  const trimmed: Array<[number, number]> = []
+  for (let r = 0; r < rawRanges.length; r += 1) {
+    let [s, e] = rawRanges[r]
+    while (s <= e && items[s].height <= 0) s += 1
+    while (e >= s && items[e].height <= 0) e -= 1
+    if (s <= e) trimmed.push([s, e])
+  }
+  if (trimmed.length <= 1) return trimmed
+  const merged: Array<[number, number]> = [trimmed[0]]
+  for (let r = 1; r < trimmed.length; r += 1) {
+    const last = merged[merged.length - 1]
+    const cur = trimmed[r]
+    let hasVisibleBetween = false
+    for (let i = last[1] + 1; i < cur[0]; i += 1) {
+      if (items[i].height > 0) {
+        hasVisibleBetween = true
+        break
+      }
+    }
+    if (!hasVisibleBetween) {
+      last[1] = cur[1]
+    } else {
+      merged.push(cur)
+    }
+  }
+  return merged
 }
 
 /** 将基础区间与若干离散固定下标合并为有序且非相邻的闭区间列表 */
@@ -201,6 +247,7 @@ function mergeRangesWithPinned(
 
 /**
  * O(N) 预计算单页竖排全部页槽位的垂直几何坐标（top / height / bottom）与总高度。
+ * 被剥离隐藏的 0 高度页不累加 gapPx，确保相邻可见页间距严格等于 1 倍 gapPx，与真实 DOM 高度逐像素一致。
  */
 export function computeSinglePageVirtualLayout(
   heights: readonly number[],
@@ -215,18 +262,24 @@ export function computeSinglePageVirtualLayout(
   }
   const slots = new Array<SinglePageVirtualSlot>(n)
   let cursor = safePadTop
+  let hasVisible = false
   for (let i = 0; i < n; i += 1) {
     const h = sanitizeNonNeg(heights[i])
-    const top = i === 0 ? cursor : cursor + safeGap
+    if (h === 0) {
+      slots[i] = { index: i, top: cursor, height: 0, bottom: cursor }
+      continue
+    }
+    const top = hasVisible ? cursor + safeGap : cursor
     const bottom = top + h
     slots[i] = { index: i, top, height: h, bottom }
     cursor = bottom
+    hasVisible = true
   }
   return {
     slots,
     gapPx: safeGap,
     padTopPx: safePadTop,
-    totalHeight: slots[n - 1].bottom,
+    totalHeight: cursor,
   }
 }
 
@@ -271,7 +324,29 @@ export function findSinglePageVirtualWindow(
   const renderStart = Math.max(0, visStart - safeOverscan)
   const renderEnd = Math.min(n - 1, visEnd + safeOverscan)
 
-  const ranges = mergeRangesWithPinned(renderStart, renderEnd, n - 1, pinnedIndices)
+  const rawRanges = mergeRangesWithPinned(renderStart, renderEnd, n - 1, pinnedIndices)
+  const ranges = normalizeVisibleRanges(rawRanges, slots)
+  if (ranges.length === 0) {
+    return {
+      visStart,
+      visEnd,
+      renderStart: 0,
+      renderEnd: -1,
+      curPage,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+      renderedIndices: [],
+      segments: [],
+    }
+  }
+  let effRenderStart = renderStart
+  let effRenderEnd = renderEnd
+  while (effRenderStart <= effRenderEnd && slots[effRenderStart].height <= 0) effRenderStart += 1
+  while (effRenderEnd >= effRenderStart && slots[effRenderEnd].height <= 0) effRenderEnd -= 1
+  if (effRenderStart > effRenderEnd) {
+    effRenderStart = ranges[0][0]
+    effRenderEnd = ranges[0][1]
+  }
   const segments: SinglePageVirtualSegment[] = []
   const renderedIndices: number[] = []
 
@@ -293,7 +368,9 @@ export function findSinglePageVirtualWindow(
   for (let r = 0; r < ranges.length; r += 1) {
     const [segStart, segEnd] = ranges[r]
     segments.push({ kind: 'pages', startIndex: segStart, endIndex: segEnd })
-    for (let idx = segStart; idx <= segEnd; idx += 1) renderedIndices.push(idx)
+    for (let idx = segStart; idx <= segEnd; idx += 1) {
+      if (slots[idx].height > 0) renderedIndices.push(idx)
+    }
     if (r + 1 < ranges.length) {
       const nextStart = ranges[r + 1][0]
       const midHeight = Math.max(0, slots[nextStart].top - slots[segEnd].bottom)
@@ -322,8 +399,8 @@ export function findSinglePageVirtualWindow(
   return {
     visStart,
     visEnd,
-    renderStart,
-    renderEnd,
+    renderStart: effRenderStart,
+    renderEnd: effRenderEnd,
     curPage,
     topSpacerPx,
     bottomSpacerPx,
@@ -358,6 +435,7 @@ export function computeMultiPageRowLayout(
   const rowCount = Math.ceil(n / safeCols)
   const rows = new Array<MultiPageVirtualRow>(rowCount)
   let cursor = safePadTop
+  let hasVisibleRow = false
   for (let r = 0; r < rowCount; r += 1) {
     const startIndex = r * safeCols
     const endIndex = Math.min(n - 1, startIndex + safeCols - 1)
@@ -366,10 +444,15 @@ export function computeMultiPageRowLayout(
       const h = sanitizeNonNeg(heights[i])
       if (h > maxH) maxH = h
     }
-    const top = r === 0 ? cursor : cursor + safeGap
+    if (maxH === 0) {
+      rows[r] = { rowIndex: r, startIndex, endIndex, top: cursor, height: 0, bottom: cursor }
+      continue
+    }
+    const top = hasVisibleRow ? cursor + safeGap : cursor
     const bottom = top + maxH
     rows[r] = { rowIndex: r, startIndex, endIndex, top, height: maxH, bottom }
     cursor = bottom
+    hasVisibleRow = true
   }
   return {
     rows,
@@ -377,7 +460,7 @@ export function computeMultiPageRowLayout(
     rowGapPx: safeGap,
     padTopPx: safePadTop,
     pageCount: n,
-    totalHeight: rows[rowCount - 1].bottom,
+    totalHeight: cursor,
   }
 }
 
@@ -435,7 +518,31 @@ export function findMultiPageRowWindow(
     }
   }
 
-  const rowRanges = mergeRangesWithPinned(renderStartRow, renderEndRow, rowCount - 1, pinnedRows)
+  const rawRowRanges = mergeRangesWithPinned(renderStartRow, renderEndRow, rowCount - 1, pinnedRows)
+  const rowRanges = normalizeVisibleRanges(rawRowRanges, rows)
+  if (rowRanges.length === 0) {
+    return {
+      visStartRow,
+      visEndRow,
+      renderStartRow: 0,
+      renderEndRow: -1,
+      renderStart: 0,
+      renderEnd: -1,
+      curPage,
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+      renderedIndices: [],
+      segments: [],
+    }
+  }
+  let effStartRow = renderStartRow
+  let effEndRow = renderEndRow
+  while (effStartRow <= effEndRow && rows[effStartRow].height <= 0) effStartRow += 1
+  while (effEndRow >= effStartRow && rows[effEndRow].height <= 0) effEndRow -= 1
+  if (effStartRow > effEndRow) {
+    effStartRow = rowRanges[0][0]
+    effEndRow = rowRanges[0][1]
+  }
   const segments: MultiPageRowSegment[] = []
   const renderedIndices: number[] = []
 
@@ -465,7 +572,10 @@ export function findMultiPageRowWindow(
       startIndex: segStartIdx,
       endIndex: segEndIdx,
     })
-    for (let idx = segStartIdx; idx <= segEndIdx; idx += 1) renderedIndices.push(idx)
+    for (let rr = segStartRow; rr <= segEndRow; rr += 1) {
+      if (rows[rr].height <= 0) continue
+      for (let idx = rows[rr].startIndex; idx <= rows[rr].endIndex; idx += 1) renderedIndices.push(idx)
+    }
     if (r + 1 < rowRanges.length) {
       const nextStartRow = rowRanges[r + 1][0]
       const midHeight = Math.max(0, rows[nextStartRow].top - rows[segEndRow].bottom)
@@ -494,10 +604,10 @@ export function findMultiPageRowWindow(
   return {
     visStartRow,
     visEndRow,
-    renderStartRow,
-    renderEndRow,
-    renderStart: rows[renderStartRow].startIndex,
-    renderEnd: rows[renderEndRow].endIndex,
+    renderStartRow: effStartRow,
+    renderEndRow: effEndRow,
+    renderStart: rows[effStartRow].startIndex,
+    renderEnd: rows[effEndRow].endIndex,
     curPage,
     topSpacerPx,
     bottomSpacerPx,

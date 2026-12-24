@@ -342,7 +342,7 @@ export const WORK_CSS = `
 .sw-md-table{border-collapse:collapse;width:100%;font-size:12.5px}
 .sw-md-table th,.sw-md-table td{border:1px solid var(--sw-line);padding:4px 8px;text-align:left;vertical-align:top;white-space:pre-wrap}
 .sw-md-table th{background:#f5f6f8;font-weight:700}
-.sw-md-fig{margin:4px 0;display:flex;flex-direction:column;gap:3px}
+.sw-md-fig{margin:4px 0;display:flex;flex-direction:column;align-items:center;gap:3px}
 .sw-md-img{max-width:100%;max-height:360px;object-fit:contain;border:1px solid var(--sw-line);border-radius:6px;background:#fff}
 .sw-md-cap{font-size:12px;color:var(--sw-mut);text-align:center}
 .sw-md-openerr{font-size:12px;color:#b91c1c}

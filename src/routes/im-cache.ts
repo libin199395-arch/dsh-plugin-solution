@@ -44,6 +44,7 @@ import { assetRootOf, dirKey, type RouteDeps } from './shared.js'
 
 const MAX_EXTRACTED_MSG_CACHE = 32
 const MAX_PROJECT_THREADS_BASE_CACHE = 48
+const FAST_PATH_MTIME_MARGIN_MS = 1500
 
 export interface ParsedUnitNote {
   at: string
@@ -256,6 +257,8 @@ export interface ResolveCachedMessagesInput {
   kind: 'idea' | 'unit' | 'review'
   sessionId: string
   busy: boolean
+  hasActiveError?: boolean
+  hasPending?: boolean
   extractOpts: {
     projectDir?: string
     expectedProvider?: string
@@ -298,13 +301,17 @@ export function resolveImSessionMessagesCached(
   const dshHome = resolveDshHomeForIm(deps)
   const logStat = (!hasLive && !hasInjected && sid !== '') ? statSessionLog(dshHome, sid) : null
 
-  // 快路径 1：空闲会话且磁盘 im-history 快照已存在、匹配 sessionId 且不落后于 sessionLog → 跳过解压与事件扫描
+  // 快路径 1：空闲、无活跃报错且无 pending 时，磁盘 im-history 快照已存在、匹配 sessionId 且留足安全时间裕度不落后于 sessionLog → 跳过解压与事件扫描
   let snapshot: ImHistorySnapshot | null = null
   let snapshotRead = false
   let snapshotMtimeMs = 0
-  if (!busy && !hasLive && !hasInjected) {
+  const allowFastPath1 = !busy && input.hasActiveError !== true && input.hasPending !== true
+  if (allowFastPath1 && !hasLive && !hasInjected) {
     snapshotMtimeMs = statThreadHistoryMtimeMs(deps, scopeProject, isHome, threadId)
-    if (snapshotMtimeMs > 0 && (logStat == null || snapshotMtimeMs >= logStat.mtimeMs)) {
+    const snapshotNotBehindLog = logStat == null
+      || logStat.size <= 0
+      || snapshotMtimeMs >= logStat.mtimeMs + FAST_PATH_MTIME_MARGIN_MS
+    if (snapshotMtimeMs > 0 && snapshotNotBehindLog) {
       snapshot = readSnapshot()
       snapshotRead = true
       if (
@@ -375,18 +382,27 @@ export function resolveImSessionMessagesCached(
     }
   }
 
+  const snapshotMatchesFallback = snapshot != null
+    && Array.isArray(snapshot.messages)
+    && snapshot.messages.length > 0
+    && (kind === 'idea' || sid === '' || snapshot.sessionId === '' || snapshot.sessionId === sid)
+
   const useSnapshot = kind === 'idea'
     ? true
-    : shouldMergeHistorySnapshotForSession({
-      kind,
-      sessionId: sid,
-      extractedCount: extracted.messages.length,
-      snapshot,
-    })
+    : (extracted.messages.length === 0 && snapshotMatchesFallback)
+      || shouldMergeHistorySnapshotForSession({
+        kind,
+        sessionId: sid,
+        extractedCount: extracted.messages.length,
+        snapshot,
+      })
 
-  const mergedBase = useSnapshot
+  let mergedBase = useSnapshot
     ? mergeImHistoryMessages(snapshot?.messages ?? [], extracted.messages)
     : extracted.messages
+  if (mergedBase.length === 0 && snapshotMatchesFallback && snapshot != null) {
+    mergedBase = snapshot.messages
+  }
 
   // 若空闲线程来自磁盘 sessionLog 且尚未生成或快照落后于日志，顺带轻量刷新一次 im-history 快照
   if (
@@ -396,7 +412,12 @@ export function resolveImSessionMessagesCached(
     && fromDiskLog
     && logStat != null
     && mergedBase.length > 0
-    && (snapshot == null || snapshot.sessionId !== sid || snapshotMtimeMs < logStat.mtimeMs)
+    && (
+      snapshot == null
+      || snapshot.sessionId !== sid
+      || snapshotMtimeMs < logStat.mtimeMs
+      || mergedBase.length > snapshot.messages.length
+    )
   ) {
     try {
       const historyDir = resolveImHistoryDir({

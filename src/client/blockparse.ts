@@ -271,6 +271,16 @@ const PENDING_TIP_LINE_RE = /^\s*(?:(?:[-*+>]|\d+[.)])\s*|[（(]?\s*[>*_]*\s*)[�
  * 将 Markdown 原文解析为带精确字符起止偏移 `[start, end]` 的可编辑块列表。
  * 与 `mdview.ts`（parseArtMarkdown）及 `mdtable.ts` 保持一致口径。
  */
+/** 显式空段 / 纯空格段标记（仅用于用户刻意留出的空行或纯空格段，不改变普通 `\n\n` 段间分隔语义） */
+export const BLANK_PARA_MARKER = '<!-- blank -->'
+const BLANK_PARA_RE = /^<!--\s*blank\s*-->([ \t]*)$/i
+
+/** 解析显式空段 / 纯空格段标记；命中返回对应空串或纯空格文本，未命中返回 null */
+export function parseBlankParagraphMarker(text: string): string | null {
+  const m = BLANK_PARA_RE.exec(text)
+  return m != null ? m[1] : null
+}
+
 /** 解析段首/标题首/图片首的 `<!-- fmt: ... -->` 或 `<!-- style: ... -->` 块级样式指令 */
 export function parseBlockStyleDirective(raw: string): {
   text: string
@@ -283,8 +293,9 @@ export function parseBlockStyleDirective(raw: string): {
   rotate?: BlockImageRotate
   width?: number
 } {
-  const m = /^<!--\s*(?:fmt|style):\s*([^>]+?)\s*-->\s*/i.exec(raw)
+  const m = /^<!--\s*(fmt|style):\s*([^>]+?)\s*-->/i.exec(raw)
   if (m == null) return { text: raw }
+  const dirKind = m[1].toLowerCase()
   let font: string | undefined
   let size: number | undefined
   let align: BlockTextAlign | undefined
@@ -293,7 +304,7 @@ export function parseBlockStyleDirective(raw: string): {
   let color: string | undefined
   let rotate: BlockImageRotate | undefined
   let width: number | undefined
-  for (const part of m[1].split(';')) {
+  for (const part of m[2].split(';')) {
     const kv = part.trim()
     const eq = kv.indexOf('=')
     if (eq <= 0) continue
@@ -324,8 +335,11 @@ export function parseBlockStyleDirective(raw: string): {
       if (Number.isFinite(n) && n >= 0.5 && n <= 35) width = Math.round(n * 10) / 10
     }
   }
+  let rest = raw.slice(m[0].length)
+  // `<!-- fmt: ... -->` 后绝不吞掉同行行首空格；兼容历史格式刷 `<!-- style: ... --> ` 写法至多消费 1 个分隔空格
+  if (dirKind === 'style' && rest.startsWith(' ')) rest = rest.slice(1)
   return {
-    text: raw.slice(m[0].length),
+    text: rest,
     ...(font != null ? { font } : {}),
     ...(size != null ? { size } : {}),
     ...(align != null ? { align } : {}),
@@ -378,6 +392,22 @@ export function formatBlockWithStyle(
 ): string {
   const prefix = serializeBlockStyleDirective(style)
   return prefix === '' ? text : prefix + text
+}
+
+/**
+ * 序列化正文段落块：
+ * - 普通非空文本（`text.trim() !== ''`）：照旧输出 `[<!-- fmt: ... -->]text`（完整保留行首/行尾/连续空格，零冗余标记）；
+ * - 显式空段（`text === ''`）：输出 `[<!-- fmt: ... -->]<!-- blank -->`；
+ * - 纯空格段（`text !== '' && text.trim() === ''`）：输出 `[<!-- fmt: ... -->]<!-- blank -->` + 纯空格，防止被普通空行分隔符吞掉。
+ */
+export function serializeParagraphBlock(
+  text: string,
+  style?: BlockStyleMeta,
+): string {
+  const clean = text.replace(/\r/g, '')
+  if (clean.trim() !== '') return formatBlockWithStyle(clean, style)
+  const singleLineSpaces = clean.replace(/\n/g, '')
+  return formatBlockWithStyle(BLANK_PARA_MARKER + singleLineSpaces, style)
 }
 
 export interface ImageBlockFormatOpts {
@@ -998,6 +1028,35 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
       continue
     }
 
+    // 3.6 显式空段 / 纯空格段（`<!-- blank -->` 及其后可选同行纯空格，支持同行 `<!-- fmt: ... -->` 或承接独立 `pendingFmt`）
+    const blankSpaces = parseBlankParagraphMarker(imgFmtParsed.text)
+    if (blankSpaces != null) {
+      flushParagraph()
+      const effStart = pendingFmt != null ? pendingFmt.start : span.start
+      const effFont = imgFmtParsed.font ?? pendingFmt?.font
+      const effSize = imgFmtParsed.size ?? pendingFmt?.size
+      const effAlign = imgFmtParsed.align ?? pendingFmt?.align
+      const effIndent = imgFmtParsed.firstLineIndent ?? pendingFmt?.firstLineIndent
+      const effLine = imgFmtParsed.lineSpacing ?? pendingFmt?.lineSpacing
+      const effColor = imgFmtParsed.color ?? pendingFmt?.color
+      pendingFmt = null
+      out.push({
+        kind: 'paragraph',
+        id: nextId('p'),
+        start: effStart,
+        end: span.end,
+        raw: rawText.slice(effStart, span.end),
+        text: blankSpaces,
+        ...(effFont != null ? { font: effFont } : {}),
+        ...(effSize != null ? { size: effSize } : {}),
+        ...(effAlign != null ? { align: effAlign } : {}),
+        ...(effIndent != null ? { firstLineIndent: effIndent } : {}),
+        ...(effLine != null ? { lineSpacing: effLine } : {}),
+        ...(effColor != null ? { color: effColor } : {}),
+      })
+      continue
+    }
+
     // 4. 题注标记独占一行（〖表〗…〖/表〗 / 〖图〗…〖/图〗 及方括号别名）
     const cap = /^[【〖](表|图)[】〗]([\s\S]*?)[【〖][\/／]\1[】〗]$/.exec(line.trim())
     if (cap != null) {
@@ -1486,11 +1545,114 @@ export function mergeParagraphWithPrev(
   const prev = blocks[idx - 1]
   const curr = blocks[idx]
   if (prev?.kind !== 'paragraph' || curr?.kind !== 'paragraph') return null
-  const mergedMd = formatBlockWithStyle(prev.text + curr.text, paragraphStyleOf(prev))
+  const mergedMd = serializeParagraphBlock(prev.text + curr.text, paragraphStyleOf(prev))
   return {
     next: raw.slice(0, prev.start) + mergedMd + raw.slice(curr.end),
     joinTextOffset: visibleInlineTextLength(prev.text),
     prevIdx: idx - 1,
+  }
+}
+
+/**
+ * 正文段落 Enter 光标拆段（与 `mergeParagraphWithPrev` 对称）：
+ * - 继承原段落的全部块级样式（font / size / align / firstLineIndent / lineSpacing / color）；
+ * - 段中回车：拆成两段（`\n\n` 分隔），双边保留空格与样式；
+ * - 段尾回车：在当前段后追加一个显式空段（`<!-- blank -->`）；
+ * - 段首回车：在当前段前插入一个显式空段，原段顺移至 `idx + 1`；
+ * - 空段回车：在当前空段后再追加一个显式空段。
+ */
+export function splitParagraphAtCaret(
+  raw: string,
+  blocks: ReadonlyArray<EditableBlock>,
+  idx: number,
+  beforeMd: string,
+  afterMd: string,
+): { next: string; nextBlockIdx: number; nextCaretOffset: number } | null {
+  if (idx < 0 || idx >= blocks.length) return null
+  const curr = blocks[idx]
+  if (curr?.kind !== 'paragraph') return null
+  const eol = detectEol(raw)
+  const sep = eol + eol
+  const style = paragraphStyleOf(curr)
+  const firstMd = serializeParagraphBlock(beforeMd, style)
+  const secondMd = serializeParagraphBlock(afterMd, style)
+  return {
+    next: replaceBlockSlice(raw, curr, firstMd + sep + secondMd),
+    nextBlockIdx: idx + 1,
+    nextCaretOffset: 0,
+  }
+}
+
+/**
+ * 正文段落多行纯文本粘贴切分：
+ * - 按空行拆分段落，并保留连续多空行为显式空段（连续 k 个空行中第 1 个作段落分隔，其余 k - 1 个产出显式空段）；
+ * - 纯空格行独立保留为纯空格段（带 `<!-- blank -->` 前缀），防止被后续空行分隔符吞掉；
+ * - 首段前拼接 `beforeMd`、末段后拼接 `afterMd`，全部继承原块级样式。
+ */
+export function splitPastedParagraphs(
+  raw: string,
+  blocks: ReadonlyArray<EditableBlock>,
+  idx: number,
+  beforeMd: string,
+  pastedText: string,
+  afterMd: string,
+): { next: string; nextBlockIdx: number; nextCaretOffset: number } | null {
+  if (idx < 0 || idx >= blocks.length) return null
+  const curr = blocks[idx]
+  if (curr?.kind !== 'paragraph') return null
+  const normalized = pastedText.replace(/\r\n?/g, '\n')
+  const rawLines = normalized.split('\n')
+  const paragraphs: string[] = []
+  let curLines: string[] = []
+  let i = 0
+  while (i < rawLines.length) {
+    const ln = rawLines[i]
+    if (ln === '') {
+      let emptyCount = 0
+      while (i < rawLines.length && rawLines[i] === '') {
+        emptyCount += 1
+        i += 1
+      }
+      paragraphs.push(curLines.join('\n'))
+      curLines = []
+      // 连续 emptyCount 个空行：第 1 个仅作段落分隔，其余 emptyCount - 1 个各自保留为显式空段
+      for (let k = 1; k < emptyCount; k += 1) {
+        paragraphs.push('')
+      }
+      continue
+    }
+    if (ln.trim() === '') {
+      // 纯空格行独立成段，避免与相邻文本混入或被视作普通空行吞掉
+      if (curLines.length > 0) {
+        paragraphs.push(curLines.join('\n'))
+        curLines = []
+      }
+      paragraphs.push(ln)
+      i += 1
+      continue
+    }
+    curLines.push(ln)
+    i += 1
+  }
+  paragraphs.push(curLines.join('\n'))
+
+  // 合并首尾上下文，同时避免在单段内部残留未受控的连续空行
+  if (paragraphs.length === 0) paragraphs.push('')
+  const firstBefore = beforeMd.replace(/\r\n?/g, '\n')
+  const lastAfter = afterMd.replace(/\r\n?/g, '\n')
+  paragraphs[0] = firstBefore + paragraphs[0]
+  const lastRawBeforeAfter = paragraphs[paragraphs.length - 1]
+  const caretOffset = visibleInlineTextLength(lastRawBeforeAfter)
+  paragraphs[paragraphs.length - 1] = lastRawBeforeAfter + lastAfter
+
+  const eol = detectEol(raw)
+  const sep = eol + eol
+  const style = paragraphStyleOf(curr)
+  const serialized = paragraphs.map((p) => serializeParagraphBlock(p, style)).join(sep)
+  return {
+    next: replaceBlockSlice(raw, curr, serialized),
+    nextBlockIdx: idx + paragraphs.length - 1,
+    nextCaretOffset: caretOffset,
   }
 }
 
@@ -1611,7 +1773,8 @@ function serializeChildren(node: InlineDomNode, ctx: InlineFmtCtx): string {
     if (ch.nodeType !== 1) continue
     const tag = (ch.nodeName ?? '').toUpperCase()
     if (tag === 'BR') {
-      // 跳过容器末尾浏览器自动补的哨兵 <br>
+      // 跳过显式哨兵 <br data-sw-sentinel="1"> 或容器末尾浏览器自动补的哨兵 <br>
+      if (typeof ch.getAttribute === 'function' && ch.getAttribute('data-sw-sentinel') === '1') continue
       if (i === kids.length - 1 && out !== '' && !out.endsWith('\n')) continue
       out += '\n'
       continue

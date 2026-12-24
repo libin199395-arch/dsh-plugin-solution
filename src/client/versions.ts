@@ -17,8 +17,13 @@ import {
   isMobileOrTabletShareEnv,
   joinClientPath,
 } from './dshm-file.js'
-import { resolveCompareVersionChange } from './workbench-history.js'
-export { resolveCompareVersionChange } from './workbench-history.js'
+import { resolveCompareVersionChange, resolveInitialComparePair } from './workbench-history.js'
+export {
+  resolveCompareVersionChange,
+  resolveInitialComparePair,
+  type InitialComparePairInput,
+  type InitialComparePairResult,
+} from './workbench-history.js'
 import { RedlineView } from './redline-render.js'
 export { RedlineView, type RedlineVersionOption, type RedlineViewProps } from './redline-render.js'
 import {
@@ -178,6 +183,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const [only, setOnly] = useState<'all' | 'multi'>('all')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [sel, setSel] = useState(() => initialTargetNodeId)
+  const selRef = useRef(sel)
+  selRef.current = sel
   const appliedCompareSeqRef = useRef(0)
   const [detailReloadSeq, setDetailReloadSeq] = useState(0)
   const [pendingAutoCompare, setPendingAutoCompare] = useState<{
@@ -209,14 +216,19 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   /** 遮罩点击防护：从弹层里拖选到遮罩上松手不能关（同 Sheet 的 R11 口径） */
   const maskDown = useRef(false)
   const cmpGuardRef = useRef<{ requestClose: () => void; requestSwitch: (run: () => void) => void; isDirty: () => boolean } | null>(null)
+  const closeCmp = (): void => {
+    setCmpOpen(false)
+    setCmpUpgradeNotice(null)
+  }
   const requestCloseCmp = (): void => {
     if (cmpGuardRef.current != null) {
       cmpGuardRef.current.requestClose()
       return
     }
-    setCmpOpen(false)
+    closeCmp()
   }
   const [cmpOpen, setCmpOpen] = useState(false)
+  const [cmpUpgradeNotice, setCmpUpgradeNotice] = useState<{ aiVer: number; latestVer: number } | null>(null)
   const [cmpFullscreen, setCmpFullscreen] = useState<boolean>(() => {
     try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-diff-fullscreen') === '1' } catch { return false }
   })
@@ -315,10 +327,10 @@ export function VersionsPage(props: VersionsPageProps): unknown {
 
   /** 选中节点 → 拉版本链并自动在右侧内嵌加载最新版本 */
   useEffect(() => {
-    if (sel === '') { setDetail(null); setSelectedVerN(0); setReading(null); return }
+    if (sel === '') { setDetail(null); setSelectedVerN(0); setReading(null); setCmpUpgradeNotice(null); return }
     let stop = false
     setDetail(null); setDetailErr(''); setSelectedVerN(0); setReading(null); setReadLoading(false)
-    setCmpOpen(false); setCmpText(null); setConfirmN(0); setRestoreNote(''); setNoteEditN(null); setNoteEditVal(''); setOpeningVer(null)
+    setCmpOpen(false); setCmpUpgradeNotice(null); setCmpText(null); setConfirmN(0); setRestoreNote(''); setNoteEditN(null); setNoteEditVal(''); setOpeningVer(null)
     textCache.current = new Map()
     void (async () => {
       try {
@@ -327,13 +339,15 @@ export function VersionsPage(props: VersionsPageProps): unknown {
         if (j.ok !== true) { setDetailErr(String(j.error ?? '读不到版本历史')); return }
         setDetail(j)
         const vs = [...(j.versions ?? [])].sort((a, b) => a.n - b.n)
-        if (vs.length >= 2) {
-          const validSet = new Set(vs.map((v) => v.n))
-          const bRec = batchFilterMapRef.current.get(sel)
-          const defA = bRec?.fromVersion != null && validSet.has(bRec.fromVersion) ? bRec.fromVersion : vs[vs.length - 2].n
-          let defB = bRec?.toVersion != null && validSet.has(bRec.toVersion) ? bRec.toVersion : vs[vs.length - 1].n
-          if (defA === defB) defB = vs[vs.length - 1].n !== defA ? vs[vs.length - 1].n : vs[vs.length - 2].n
-          setCmpA(defA); setCmpB(defB)
+        const bRec = batchFilterMapRef.current.get(sel)
+        const initPair = resolveInitialComparePair({
+          versionNumbers: vs.map((v) => v.n),
+          currentVersion: j.current,
+          fromVersion: bRec?.fromVersion,
+          toVersion: bRec?.toVersion,
+        })
+        if (initPair != null) {
+          setCmpA(initPair.left); setCmpB(initPair.right)
         } else if (vs.length === 1) {
           setCmpA(vs[0].n); setCmpB(vs[0].n)
         }
@@ -558,19 +572,24 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const isPreviewImageFile = detail?.isFile === true && isPreviewableImageOutput(detail.output)
   const isNonPreviewFile = detail?.isFile === true && !isPreviewImageFile
 
-  const runCompare = async (pair?: { a: number; b: number }): Promise<void> => {
+  const runCompare = async (
+    pair?: { a: number; b: number },
+    upgradeNotice?: { aiVer: number; latestVer: number } | null,
+  ): Promise<void> => {
     const aN = pair?.a ?? cmpA
     const bN = pair?.b ?? cmpB
     if (isCoverNode) {
       const resolved = resolveCoverComparePair(detail?.versions ?? [], aN, bN)
       if (resolved == null) return
       setCmpA(resolved.left); setCmpB(resolved.right)
+      setCmpUpgradeNotice(upgradeNotice ?? null)
       setCmpErr(''); setCmpText(null); setCmpOpen(true)
       return
     }
     if (aN < 1 || bN < 1) return
     if (pair != null) { setCmpA(aN); setCmpB(bN) }
     if (isPreviewImageFile) {
+      setCmpUpgradeNotice(upgradeNotice ?? null)
       setCmpErr(''); setCmpText(null); setCmpOpen(true)
       return
     }
@@ -578,6 +597,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     try {
       const [a, b] = await Promise.all([getText(aN), getText(bN)])
       setCmpText({ a, b })
+      setCmpUpgradeNotice(upgradeNotice ?? null)
       setCmpOpen(true)
     } catch (e) {
       setCmpErr(e instanceof Error ? e.message : String(e))
@@ -592,22 +612,18 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     const req = pendingAutoCompare
     setPendingAutoCompare(null)
     if (isNonPreviewFile) return
-    const vs = [...(detail.versions ?? [])].sort((a, b) => a.n - b.n)
-    if (vs.length < 2) return
-    const validSet = new Set(vs.map((v) => v.n))
-    const fallbackA = vs[vs.length - 2].n
-    const fallbackB = vs[vs.length - 1].n
     const batchRec = batchFilterMap.get(sel)
-    const candA = req.fromVersion ?? batchRec?.fromVersion
-    const candB = req.toVersion ?? batchRec?.toVersion
-    const a = candA != null && validSet.has(candA) ? candA : fallbackA
-    let b = candB != null && validSet.has(candB) ? candB : fallbackB
-    if (a === b) {
-      b = fallbackB !== a ? fallbackB : fallbackA
-    }
-    if (a >= 1 && b >= 1 && a !== b) {
-      void runCompare({ a, b })
-    }
+    const resolved = resolveInitialComparePair({
+      versionNumbers: (detail.versions ?? []).map((v) => v.n),
+      currentVersion: detail.current,
+      fromVersion: req.fromVersion ?? batchRec?.fromVersion,
+      toVersion: req.toVersion ?? batchRec?.toVersion,
+    })
+    if (resolved == null) return
+    const upgradeNotice = resolved.upgradedFromAiVersion != null
+      ? { aiVer: resolved.upgradedFromAiVersion, latestVer: resolved.right }
+      : null
+    void runCompare({ a: resolved.left, b: resolved.right }, upgradeNotice)
   }, [detail, sel, pendingAutoCompare, isNonPreviewFile, batchFilterMap])
 
   const doRestore = async (n: number): Promise<void> => {
@@ -623,7 +639,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       })
       if (j.ok !== true) { setErr(String(j.error ?? '回滚失败')); return }
       props.toast(j.unchanged === true ? '内容已经是 v' + String(n) + '，无需回滚' : '已回滚到 v' + String(n) + '（并生成一个新版本）')
-      setConfirmN(0); setRestoreNote(''); setCmpOpen(false); setCmpText(null)
+      setConfirmN(0); setRestoreNote(''); closeCmp(); setCmpText(null)
       textCache.current = new Map()
       props.onContentChanged?.()
       await loadOv()
@@ -1252,6 +1268,36 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     setCollapsed((prev) => stepCollapseModTree(foldTreeNodes, prev))
   }
 
+  const handleBatchNodeSelect = (targetId: string): void => {
+    if (onlyBatchChanged) {
+      const bRec = batchFilterMap.get(targetId)
+      if (bRec != null) {
+        if (targetId !== sel) {
+          setPendingAutoCompare({
+            nodeId: targetId,
+            fromVersion: bRec.fromVersion,
+            toVersion: bRec.toVersion,
+          })
+        } else if (detail != null && (detail.id == null || detail.id === targetId) && !isNonPreviewFile) {
+          const resolved = resolveInitialComparePair({
+            versionNumbers: (detail.versions ?? []).map((v) => v.n),
+            currentVersion: detail.current,
+            fromVersion: bRec.fromVersion,
+            toVersion: bRec.toVersion,
+          })
+          if (resolved != null) {
+            const upgradeNotice = resolved.upgradedFromAiVersion != null
+              ? { aiVer: resolved.upgradedFromAiVersion, latestVer: resolved.right }
+              : null
+            void runCompare({ a: resolved.left, b: resolved.right }, upgradeNotice)
+          }
+        }
+      }
+    }
+    setSel(targetId)
+    if (isCompactMobile) setMobilePane('detail')
+  }
+
   const renderLeafRow = (n: NodeStat, level: number, mergedModId?: string): unknown => {
     const rawNum = mergedModId != null
       ? (treeNums?.[mergedModId] ?? treeNums?.[n.id] ?? detailNums?.[n.id])
@@ -1267,20 +1313,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       key: n.id,
       className: 'sw-vc-leaf' + (n.id === sel ? ' on' : '') + (isRootLeaf ? ' is-root' : ''),
       style: { paddingLeft: padLeft },
-      onClick: () => {
-        if (onlyBatchChanged && n.id !== sel) {
-          const bRec = batchFilterMap.get(n.id)
-          if (bRec != null) {
-            setPendingAutoCompare({
-              nodeId: n.id,
-              fromVersion: bRec.fromVersion,
-              toVersion: bRec.toVersion,
-            })
-          }
-        }
-        setSel(n.id)
-        if (isCompactMobile) setMobilePane('detail')
-      },
+      onClick: () => handleBatchNodeSelect(n.id),
       title: (num !== '' ? num + ' ' : '') + n.title
         + (n.count > 0 ? ' · 共 ' + String(n.count) + ' 版 · ' + fmtAt(n.lastAt) : ' · 暂无版本'),
     },
@@ -1409,20 +1442,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                       ? h('div', {
                         key: COVER_VERSION_UNIT_ID,
                         className: 'sw-vc-leaf sw-vc-leaf-cover' + (sel === COVER_VERSION_UNIT_ID ? ' on' : ''),
-                        onClick: () => {
-                          if (onlyBatchChanged && sel !== COVER_VERSION_UNIT_ID) {
-                            const bRec = batchFilterMap.get(COVER_VERSION_UNIT_ID)
-                            if (bRec != null) {
-                              setPendingAutoCompare({
-                                nodeId: COVER_VERSION_UNIT_ID,
-                                fromVersion: bRec.fromVersion,
-                                toVersion: bRec.toVersion,
-                              })
-                            }
-                          }
-                          setSel(COVER_VERSION_UNIT_ID)
-                          if (isCompactMobile) setMobilePane('detail')
-                        },
+                        onClick: () => handleBatchNodeSelect(COVER_VERSION_UNIT_ID),
                         title: '文档封面' + (coverShown.count > 0 ? ' · 共 ' + String(coverShown.count) + ' 版 · ' + fmtAt(coverShown.lastAt) : ' · 暂无版本'),
                       },
                         h('span', { className: 'sw-vc-caret sw-caret-empty', 'aria-hidden': 'true' }),
@@ -1477,12 +1497,12 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                       ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' },
                         h('select', {
                           className: 'sw-input sw-vc-sel', 'aria-label': '基准版本', value: String(cmpA),
-                          onChange: (e: { target: { value: string } }) => setCmpA(Number(e.target.value)),
+                          onChange: (e: { target: { value: string } }) => { setCmpA(Number(e.target.value)); setCmpUpgradeNotice(null) },
                         }, versions.map((v) => h('option', { key: v.n, value: String(v.n) }, 'v' + String(v.n)))),
                         h('span', { className: 'sw-hint' }, '⇄'),
                         h('select', {
                           className: 'sw-input sw-vc-sel', 'aria-label': '对比版本', value: String(cmpB),
-                          onChange: (e: { target: { value: string } }) => setCmpB(Number(e.target.value)),
+                          onChange: (e: { target: { value: string } }) => { setCmpB(Number(e.target.value)); setCmpUpgradeNotice(null) },
                         }, versions.map((v) => h('option', { key: v.n, value: String(v.n) }, 'v' + String(v.n)))),
                         h('button', { className: 'sw-mini pri', disabled: cmpBusy, onClick: () => { void runCompare() } }, cmpBusy ? '对比中…' : '对比'),
                         noteToolbarBtn,
@@ -1689,16 +1709,25 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     cmpOpen && (isCoverNode || isPreviewImageFile || cmpText != null)
       ? (() => {
         const cmpVersionOptions = buildCompareVersionOptions(detail?.versions ?? [], detail?.current, detail?.confirmed)
+        const cmpUpgradeNoticeText = cmpUpgradeNotice != null
+          ? '助手当时修订为 v' + String(cmpUpgradeNotice.aiVer)
+            + '，之后已更新至 v' + String(cmpUpgradeNotice.latestVer)
+            + '，当前对比 v' + String(cmpUpgradeNotice.aiVer)
+            + ' → v' + String(cmpUpgradeNotice.latestVer) + '（最新）'
+          : undefined
         const handleCmpLeft = (nextA: number): void => {
           const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'left', n: nextA })
+          setCmpUpgradeNotice(null)
           void runCompare({ a: next.left, b: next.right })
         }
         const handleCmpRight = (nextB: number): void => {
           const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'right', n: nextB })
+          setCmpUpgradeNotice(null)
           void runCompare({ a: next.left, b: next.right })
         }
         const handleCmpSwap = (): void => {
           const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'swap' })
+          setCmpUpgradeNotice(null)
           void runCompare({ a: next.left, b: next.right })
         }
         return h('div', {
@@ -1731,7 +1760,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     onChangeLeft: handleCmpLeft,
                     onChangeRight: handleCmpRight,
                     onSwap: handleCmpSwap,
-                    onClose: () => setCmpOpen(false),
+                    onClose: closeCmp,
+                    compareNotice: cmpUpgradeNoticeText,
                     fullscreen: !isCompactMobile && cmpFullscreen,
                     onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
                     compact: isCompactMobile,
@@ -1751,7 +1781,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     onSwap: handleCmpSwap,
                     onZoom: setArtZoom,
                     onComparePair: setCmpImgPair,
-                    onClose: () => setCmpOpen(false),
+                    onClose: closeCmp,
+                    compareNotice: cmpUpgradeNoticeText,
                     fullscreen: !isCompactMobile && cmpFullscreen,
                     onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
                     compact: isCompactMobile,
@@ -1772,6 +1803,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                       right: isFormNode ? localizeInfoList(cmpText.b, formLabels) : cmpText.b,
                       leftLabel: 'v' + String(cmpA),
                       rightLabel: 'v' + String(cmpB),
+                      compareNotice: cmpUpgradeNoticeText,
                       mediaNotice: cmpMediaNotice,
                     guardRef: cmpGuardRef,
                     versionOptions: cmpVersionOptions,
@@ -1784,7 +1816,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     modalHeader: {
                       title: 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 差异'
                         + (selDisplayTitle !== '' ? ' · ' + selDisplayTitle : ''),
-                      onClose: () => setCmpOpen(false),
+                      onClose: closeCmp,
                       fullscreen: !isCompactMobile && cmpFullscreen,
                       onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
                     },
@@ -1805,7 +1837,10 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     canEditRight: detail?.isFile !== true && !isFormNode && cmpB === (detail?.current ?? -1) && sel !== '',
                     rightSha1: detail?.versions?.find((v) => v.n === cmpB)?.sha1,
                     toast: props.toast,
+                    onStartEdit: () => setCmpUpgradeNotice(null),
                     onRightSaved: (res) => {
+                      const savedSel = sel
+                      setCmpUpgradeNotice(null)
                       textCache.current = new Map()
                       const nextN = res.n ?? cmpB
                       if (res.unchanged !== true && nextN > 0) {
@@ -1814,19 +1849,22 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                         setCmpText((prev) => (prev == null ? prev : { a: prev.a, b: res.text }))
                         setSelectedVerN(nextN)
                         setReading({ n: nextN, text: res.text })
+                        setDetail((prev) => (prev == null ? prev : { ...prev, current: nextN }))
                       }
                       props.onContentChanged?.()
                       void loadOv()
-                      void apiGet<VersionList>(API + '/unit/versions?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(sel))
-                        .then((r) => { if (r.ok === true) setDetail(r) })
+                      void apiGet<VersionList>(API + '/unit/versions?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(savedSel))
+                        .then((r) => { if (r.ok === true && selRef.current === savedSel) setDetail(r) })
                     },
                     onMediaSaved: () => {
+                      const savedSel = sel
+                      setCmpUpgradeNotice(null)
                       props.onContentChanged?.()
                       void loadOv()
-                      if (sel !== '') {
-                        void apiGet<VersionList>(API + '/unit/versions?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(sel))
+                      if (savedSel !== '') {
+                        void apiGet<VersionList>(API + '/unit/versions?dialog=' + encodeURIComponent(props.dir) + '&id=' + encodeURIComponent(savedSel))
                           .then((r) => {
-                            if (r.ok === true) {
+                            if (r.ok === true && selRef.current === savedSel) {
                               setDetail(r)
                               if (r.current != null && r.current > 0) {
                                 setCmpB(r.current)

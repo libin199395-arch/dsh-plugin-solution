@@ -1482,7 +1482,12 @@ export function measureParaHeightDom(input: ParaDomMeasureInput): number {
       effAlign,
       input.splitBottom === true,
     )
-    const atoms = parseParaAtoms(input.text)
+    const measureText = input.text === ''
+      ? ''
+      : (input.text.trim() === ''
+        ? input.text.replace(/ /g, '\u00a0')
+        : (input.text.endsWith('\n') ? input.text + '\u00a0' : input.text))
+    const atoms = parseParaAtoms(measureText)
     if (atoms.length === 0) el.textContent = '\u00a0'
     else appendAtomsToDom(el, atoms)
     host.appendChild(el)
@@ -1599,7 +1604,12 @@ export function preMeasureParaAndHeadingHeightsDom(
           effAlign,
           item.task.splitBottom === true,
         )
-        const atoms = parseParaAtoms(item.task.text)
+        const measureText = item.task.text === ''
+          ? ''
+          : (item.task.text.trim() === ''
+            ? item.task.text.replace(/ /g, '\u00a0')
+            : (item.task.text.endsWith('\n') ? item.task.text + '\u00a0' : item.task.text))
+        const atoms = parseParaAtoms(measureText)
         if (atoms.length === 0) el.textContent = '\u00a0'
         else appendAtomsToDom(el, atoms)
         frag.appendChild(el)

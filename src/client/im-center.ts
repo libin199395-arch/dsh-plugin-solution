@@ -299,6 +299,163 @@ export function buildConfirmReceiptMessage(
   return `${header}\n${items.map((line) => `- ${line}`).join('\n')}`
 }
 
+export interface ConfirmFailureFeedbackInput {
+  confirmed?: ReadonlyArray<{ title?: string; message?: string }>
+  failed: ReadonlyArray<{ title?: string; error?: string }>
+}
+
+/**
+ * 纯函数：构造审批执行失败（或部分成功、部分失败）后一键发给助手修复的反馈消息。
+ *  - 保留单条 error 最多 220 字（title 最多 60 字、confirmed 摘要最多 120 字），去重并各最多展示前 8 条；
+ *  - 若同时含已确认落盘项与失败项，分段列出已落盘项（避免重复提交）与失败项完整报错；
+ *  - 若清洗后无有效失败项，返回客观兜底提示。
+ */
+export function buildConfirmFailureFeedbackMessage(
+  input: ConfirmFailureFeedbackInput,
+): string {
+  const genericConfirmed = new Set(['已确认并执行完成', '已确认并完成落盘'])
+  const confirmedItems: string[] = []
+  const seenConfirmed = new Set<string>()
+  let confirmedTotal = 0
+  for (const r of input?.confirmed ?? []) {
+    const rawMsg = typeof r?.message === 'string' ? r.message.replace(/\s+/g, ' ').trim() : ''
+    const rawTitle = typeof r?.title === 'string' ? r.title.replace(/\s+/g, ' ').trim() : ''
+    const preferred = rawMsg !== '' && !genericConfirmed.has(rawMsg)
+      ? rawMsg
+      : (rawTitle !== '' ? rawTitle : rawMsg)
+    if (preferred === '') continue
+    const clipped = preferred.length > 120 ? preferred.slice(0, 119) + '…' : preferred
+    if (seenConfirmed.has(clipped)) continue
+    seenConfirmed.add(clipped)
+    confirmedTotal += 1
+    if (confirmedItems.length < 8) confirmedItems.push(clipped)
+  }
+
+  const failedItems: Array<{ title: string; error: string }> = []
+  const seenFailed = new Set<string>()
+  let failedTotal = 0
+  for (const f of input?.failed ?? []) {
+    const rawTitle = typeof f?.title === 'string' ? f.title.replace(/\s+/g, ' ').trim() : ''
+    const rawErr = typeof f?.error === 'string' ? f.error.replace(/\s+/g, ' ').trim() : ''
+    if (rawTitle === '' && rawErr === '') continue
+    const title = rawTitle.length > 60 ? rawTitle.slice(0, 59) + '…' : rawTitle
+    const errText = rawErr !== '' ? rawErr : '执行失败'
+    const error = errText.length > 220 ? errText.slice(0, 219) + '…' : errText
+    const dedupeKey = `${title}\0${error}`
+    if (seenFailed.has(dedupeKey)) continue
+    seenFailed.add(dedupeKey)
+    failedTotal += 1
+    if (failedItems.length < 8) failedItems.push({ title, error })
+  }
+
+  if (failedTotal === 0) {
+    return '确认执行失败，请检查报错并重新提交。'
+  }
+
+  const formatFailedBullet = (f: { title: string; error: string }): string => (
+    f.title !== '' ? `- ${f.title}：${f.error}` : `- ${f.error}`
+  )
+
+  if (confirmedTotal === 0) {
+    if (failedTotal === 1) {
+      const only = failedItems[0]
+      const errWithStop = /[。！？.!?]$/.test(only.error) ? only.error : `${only.error}。`
+      return only.title !== ''
+        ? `确认执行失败（${only.title}）：${errWithStop}请根据报错修正后重新提交。`
+        : `确认执行失败：${errWithStop}请根据报错修正后重新提交。`
+    }
+    const header = failedTotal > failedItems.length
+      ? `以下 ${failedTotal} 项确认执行失败（展示前 ${failedItems.length} 项），请根据报错修正后重新提交：`
+      : `以下 ${failedTotal} 项确认执行失败，请根据报错修正后重新提交：`
+    return `${header}\n${failedItems.map(formatFailedBullet).join('\n')}`
+  }
+
+  const confirmedHeader = confirmedTotal > confirmedItems.length
+    ? `已确认落盘 ${confirmedTotal} 项（展示前 ${confirmedItems.length} 项，请勿重复提交）：`
+    : `已确认落盘 ${confirmedTotal} 项（请勿重复提交）：`
+  const confirmedSection = `${confirmedHeader}\n${confirmedItems.map((line) => `- ${line}`).join('\n')}`
+  const failedHeader = failedTotal > failedItems.length
+    ? `以下 ${failedTotal} 项执行失败（展示前 ${failedItems.length} 项），请仅针对失败项修正后重新提交：`
+    : `以下 ${failedTotal} 项执行失败，请仅针对失败项修正后重新提交：`
+  const failedSection = `${failedHeader}\n${failedItems.map(formatFailedBullet).join('\n')}`
+  return `${confirmedSection}\n\n${failedSection}`
+}
+
+export interface PendingConfirmReceiptEntry {
+  dir: string
+  threadId: string
+  items: Array<{ title?: string; message?: string }>
+}
+
+/**
+ * 纯函数：将确认回执项合入延迟发送队列；
+ *  - 同 `(dir, threadId)` 内按 `(title, message)` 合并追加并去重；
+ *  - 切换会话或项目时直接以最新条目覆盖，绝不跨会话串发。
+ */
+export function enqueuePendingConfirmReceipt(
+  current: PendingConfirmReceiptEntry | null,
+  next: PendingConfirmReceiptEntry,
+): PendingConfirmReceiptEntry {
+  const normalize = (it: { title?: string; message?: string }): { title?: string; message?: string } => {
+    const title = typeof it?.title === 'string' ? it.title.replace(/\s+/g, ' ').trim() : ''
+    const message = typeof it?.message === 'string' ? it.message.replace(/\s+/g, ' ').trim() : ''
+    return {
+      ...(title !== '' ? { title } : {}),
+      ...(message !== '' ? { message } : {}),
+    }
+  }
+  const dedupe = (
+    list: ReadonlyArray<{ title?: string; message?: string }>,
+  ): Array<{ title?: string; message?: string }> => {
+    const out: Array<{ title?: string; message?: string }> = []
+    const seen = new Set<string>()
+    for (const raw of list) {
+      const it = normalize(raw)
+      const key = `${it.title ?? ''}\0${it.message ?? ''}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(it)
+    }
+    return out
+  }
+  const sameScope = current != null
+    && current.dir === next.dir
+    && current.threadId === next.threadId
+  const items = sameScope
+    ? dedupe([...current.items, ...next.items])
+    : dedupe(next.items)
+  return {
+    dir: next.dir,
+    threadId: next.threadId,
+    items,
+  }
+}
+
+/**
+ * 纯函数：尝试从延迟回执队列中出队发送；
+ *  - 队列为空或已切换项目/会话时清空过期队列并返回 `itemsToSend: null`；
+ *  - 当前仍处于思考/发送/回执占用态时保持原队列等待不丢失；
+ *  - 一旦恢复空闲且匹配当前会话，一次性取出全部合并项并置空队列。
+ */
+export function takePendingConfirmReceipt(
+  current: PendingConfirmReceiptEntry | null,
+  scope: { dir: string; threadId: string; isThinking: boolean; sending: boolean; receiptBusy: boolean },
+): { next: PendingConfirmReceiptEntry | null; itemsToSend: Array<{ title?: string; message?: string }> | null } {
+  if (current == null) {
+    return { next: null, itemsToSend: null }
+  }
+  if (current.dir !== scope.dir || current.threadId !== scope.threadId || scope.threadId === '') {
+    return { next: null, itemsToSend: null }
+  }
+  if (scope.isThinking || scope.sending || scope.receiptBusy) {
+    return { next: current, itemsToSend: null }
+  }
+  return {
+    next: null,
+    itemsToSend: current.items.map((it) => ({ ...it })),
+  }
+}
+
 export interface SerialConfirmBatchResult {
   total: number
   confirmed: number
@@ -1119,6 +1276,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   const [loadingMsgs, setLoadingMsgs] = useState(false)
   const [visibleBlockLimit, setVisibleBlockLimit] = useState<number>(IM_DEFAULT_VISIBLE_BLOCKS)
   const imDetailCacheRef = useRef<Map<string, ImMessagesResp>>(new Map())
+  const loadMsgsSeqRef = useRef<Map<string, number>>(new Map())
   const [streamError, setStreamError] = useState('')
   const [diagExpanded, setDiagExpanded] = useState(false)
   const [expandedProcKeys, setExpandedProcKeys] = useState<Record<string, boolean>>({})
@@ -1135,6 +1293,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   sendingRef.current = sending
   const isThinkingRef = useRef(false)
   const confirmReceiptBusyRef = useRef(false)
+  const pendingConfirmReceiptRef = useRef<PendingConfirmReceiptEntry | null>(null)
   const [aborting, setAborting] = useState(false)
   const [confirmBusyMap, setConfirmBusyMap] = useState(() => ({} as { [token: string]: boolean }))
   const [confirmLocalMap, setConfirmLocalMap] = useState(() => ({} as {
@@ -1306,7 +1465,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   const origPopRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const activeIdRef = useRef(activeId)
-  const { loadMessages, loadThreads } = buildImCenterActionsBlock1({ activeId, activeIdRef, imDetailCacheRef, imLastThreadByDir, imThreadCacheKey, modelPickSeqRef, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef, userPickedModelThreadRef })
+  const { loadMessages, loadThreads } = buildImCenterActionsBlock1({ activeId, activeIdRef, imDetailCacheRef, imLastThreadByDir, imThreadCacheKey, loadMsgsSeqRef, modelPickSeqRef, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef, userPickedModelThreadRef })
 
   // Prompt 283 / Prompt 467：消费预填草稿请求；createNewThread=true 时自动新建 0 上下文日常会话并切入写入草稿
   useEffect(() => {
@@ -2099,7 +2258,26 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     return () => clearInterval(timer)
   }, [isThinking, activeId])
 
-  const { clearAlertAndRerun, dismissDiagAlert, handleAbort, handleBatchConfirmUiActions, handleConfirmUiAction, handleSend, saveReplyToUnitNote, togglePlusMenu } = buildImCenterActionsBlock3({ aborting, activeId, activeIdRef, batchConfirmState, buildConfirmReceiptMessage, confirmBusyMap, confirmReceiptBusyRef, diagDismissKeyOf, draft, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, isThinkingRef, loadMessages, loadThreads, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider: effectiveSelProvider, sending, sendingRef, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDiagExpanded, setDismissedDiagMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef, writeDismissedDiagMap })
+  const { clearAlertAndRerun, dismissDiagAlert, handleAbort, handleBatchConfirmUiActions, handleConfirmUiAction, handleSend, saveReplyToUnitNote, togglePlusMenu } = buildImCenterActionsBlock3({ aborting, activeId, activeIdRef, batchConfirmState, buildConfirmReceiptMessage, confirmBusyMap, confirmReceiptBusyRef, diagDismissKeyOf, draft, enqueuePendingConfirmReceipt, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, isThinkingRef, loadMessages, loadThreads, pendingConfirmReceiptRef, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider: effectiveSelProvider, sending, sendingRef, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDiagExpanded, setDismissedDiagMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef, writeDismissedDiagMap })
+
+  // 流式思考或发送态下入队的确认回执：待恢复空闲且仍停留在原会话时自动补发，杜绝吞失
+  useEffect(() => {
+    const taken = takePendingConfirmReceipt(pendingConfirmReceiptRef.current, {
+      dir: scopeDirRef.current,
+      threadId: activeIdRef.current || activeId,
+      isThinking,
+      sending,
+      receiptBusy: confirmReceiptBusyRef.current,
+    })
+    pendingConfirmReceiptRef.current = taken.next
+    if (taken.itemsToSend == null) return
+    const receiptMsg = buildConfirmReceiptMessage(taken.itemsToSend)
+    confirmReceiptBusyRef.current = true
+    void handleSend(receiptMsg, { ignoreStaged: true, fromAutoReceipt: true })
+      .finally(() => {
+        confirmReceiptBusyRef.current = false
+      })
+  }, [isThinking, sending, activeId, props.dir, scopeDir])
 
   const jumpToDiagAlert = (): void => {
     setDiagExpanded(true)
@@ -2355,7 +2533,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   }, [isDesktop, maximized, dockedRight, clampedCustom, clampedOffset])
   useMobileBackHandler(!isDesktop && mobileView === 'chat', () => setMobileView('list'), '返回会话列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
 
-  const modalNode = renderImCenterModalNode({ HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail: effectiveDisplayDetail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, jumpToDiagAlert, libPortal, loadingMsgs: displayLoadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider: effectiveSelProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit })
+  const modalNode = renderImCenterModalNode({ HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, buildConfirmFailureFeedbackMessage, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail: effectiveDisplayDetail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, isThinking, jumpToDiagAlert, libPortal, loadingMsgs: displayLoadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider: effectiveSelProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit })
 
   return typeof document !== 'undefined' && document.body != null
     ? createPortal(modalNode, document.body)

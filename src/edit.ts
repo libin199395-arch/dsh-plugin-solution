@@ -91,6 +91,8 @@ export interface NewUnit {
   /** v0.42.1：按库添加时把表单/图标记一起带过来 */
   form?: UnitForm | null
   figure?: boolean
+  /** 仅对 type === 'task' 生效：true 表示父模块直属同名正文/导语节点（合稿与编号归属父标题，不额外占子号） */
+  lead?: boolean
   /** V1.0：派工角色 / 动作 / 技能白名单（来自节点库，建板时带入） */
   role?: UnitRole
   action?: UnitAction
@@ -614,6 +616,7 @@ export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
   }
   if (unit.mode !== undefined) node.mode = unit.mode
   if (unit.figure === true) node.figure = true
+  if (type === 'task' && unit.lead === true) node.lead = true
   if (unit.figures !== undefined) {
     if (!Array.isArray(unit.figures) || !unit.figures.every((x) => typeof x === 'string')) {
       return fail(id, 'figures 必须是字符串数组')

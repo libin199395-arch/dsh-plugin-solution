@@ -61,3 +61,63 @@ export function resolveCompareVersionChange(
     ? { left: nextN, right: curRight }
     : { left: curLeft, right: nextN }
 }
+
+export interface InitialComparePairInput {
+  versionNumbers: readonly number[]
+  currentVersion?: number | null
+  fromVersion?: number | null
+  toVersion?: number | null
+}
+
+export interface InitialComparePairResult {
+  left: number
+  right: number
+  upgradedFromAiVersion?: number
+}
+
+/**
+ * 解析版本对比的初始左右版本号配对：
+ * - 若节点自助手修订版 `toVersion` 之后已产生更新生效版本（`latestN > toVersion`），
+ *   自动以「左 = AI 当时修订版 `toVersion`，右 = 当前最新生效版 `latestN`」打开，并标记 `upgradedFromAiVersion`；
+ * - 否则按常规口径对比 `fromVersion → toVersion`（缺失或越界时安全回退至倒数两版且保证 `left !== right`）。
+ */
+export function resolveInitialComparePair(
+  input: InitialComparePairInput,
+): InitialComparePairResult | null {
+  const validSet = new Set<number>()
+  for (const raw of input.versionNumbers) {
+    if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1) {
+      validSet.add(raw)
+    }
+  }
+  const sorted = [...validSet].sort((a, b) => a - b)
+  if (sorted.length < 2) return null
+
+  const latestN = input.currentVersion != null && validSet.has(input.currentVersion)
+    ? input.currentVersion
+    : sorted[sorted.length - 1]
+
+  const toVer = input.toVersion != null && validSet.has(input.toVersion)
+    ? input.toVersion
+    : null
+  if (toVer != null && latestN > toVer) {
+    return {
+      left: toVer,
+      right: latestN,
+      upgradedFromAiVersion: toVer,
+    }
+  }
+
+  const right = toVer ?? latestN
+  const fromVer = input.fromVersion != null && validSet.has(input.fromVersion) && input.fromVersion !== right
+    ? input.fromVersion
+    : null
+  let left: number
+  if (fromVer != null) {
+    left = fromVer
+  } else {
+    const rightIdx = sorted.indexOf(right)
+    left = rightIdx > 0 ? sorted[rightIdx - 1] : sorted.find((n) => n !== right)!
+  }
+  return { left, right }
+}

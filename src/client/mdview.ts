@@ -27,7 +27,7 @@ import {
   type TableCellSpec,
   type TableColAlign,
 } from '../tablemerge.js'
-import { BODY_AI_BLOCK_END_RE, parseBlockStyleDirective, parseBodyAiBlockHeader, parseBodyAiToken, parseTableMetaLine, type BlockImageRotate, type BlockTextAlign, type TableMetaLine } from './blockparse.js'
+import { BODY_AI_BLOCK_END_RE, parseBlankParagraphMarker, parseBlockStyleDirective, parseBodyAiBlockHeader, parseBodyAiToken, parseTableMetaLine, type BlockImageRotate, type BlockTextAlign, type TableMetaLine } from './blockparse.js'
 import { computeBlockCaptionPrefixes, type CaptionNumberingMode } from './editor-format-painter-core.js'
 import { RotatedImage } from './ui-shared.js'
 
@@ -390,20 +390,56 @@ function parseArtMarkdown(text: string): ArtMdBlock[] {
   const lines = text.split(/\r?\n/)
   let buf: string[] = []
   let inFence = false
+  type PendingArtFmt = {
+    font?: string
+    size?: number
+    align?: BlockTextAlign
+    firstLineIndent?: number
+    lineSpacing?: number
+    color?: string
+  }
+  let pendingFmt: PendingArtFmt | null = null
+  const STANDALONE_FMT_RE = /^<!--\s*(?:fmt|style):\s*[^>]+?\s*-->$/i
+  const hasArtFmtFields = (p: ReturnType<typeof parseBlockStyleDirective>): boolean =>
+    p.font != null
+    || p.size != null
+    || p.align != null
+    || p.firstLineIndent != null
+    || p.lineSpacing != null
+    || p.color != null
+  const mergePendingArtFmt = (
+    base: PendingArtFmt | null,
+    next: ReturnType<typeof parseBlockStyleDirective>,
+  ): PendingArtFmt => ({
+    ...(base ?? {}),
+    ...(next.font != null ? { font: next.font } : {}),
+    ...(next.size != null ? { size: next.size } : {}),
+    ...(next.align != null ? { align: next.align } : {}),
+    ...(next.firstLineIndent != null ? { firstLineIndent: next.firstLineIndent } : {}),
+    ...(next.lineSpacing != null ? { lineSpacing: next.lineSpacing } : {}),
+    ...(next.color != null ? { color: next.color } : {}),
+  })
   const flush = (): void => {
-    const t = buf.join('\n').trim()
+    const rawJoined = buf.join('\n').replace(/\r/g, '')
     buf = []
-    if (t !== '') {
-      const parsed = parseBlockStyleDirective(t)
+    if (rawJoined.trim() !== '') {
+      const parsed = parseBlockStyleDirective(rawJoined)
+      if (parsed.text.trim() === '' && STANDALONE_FMT_RE.test(rawJoined.trim())) {
+        if (hasArtFmtFields(parsed)) pendingFmt = mergePendingArtFmt(pendingFmt, parsed)
+        return
+      }
+      const blankSpaces = parseBlankParagraphMarker(parsed.text)
+      const effFmt = mergePendingArtFmt(pendingFmt, parsed)
+      pendingFmt = null
       out.push({
         kind: 'p',
-        text: parsed.text,
-        ...(parsed.font != null ? { font: parsed.font } : {}),
-        ...(parsed.size != null ? { size: parsed.size } : {}),
-        ...(parsed.align != null ? { align: parsed.align } : {}),
-        ...(parsed.firstLineIndent != null ? { firstLineIndent: parsed.firstLineIndent } : {}),
-        ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
-        ...(parsed.color != null ? { color: parsed.color } : {}),
+        text: blankSpaces != null ? blankSpaces : parsed.text,
+        ...(effFmt.font != null ? { font: effFmt.font } : {}),
+        ...(effFmt.size != null ? { size: effFmt.size } : {}),
+        ...(effFmt.align != null ? { align: effFmt.align } : {}),
+        ...(effFmt.firstLineIndent != null ? { firstLineIndent: effFmt.firstLineIndent } : {}),
+        ...(effFmt.lineSpacing != null ? { lineSpacing: effFmt.lineSpacing } : {}),
+        ...(effFmt.color != null ? { color: effFmt.color } : {}),
       })
     }
   }
@@ -485,6 +521,7 @@ function parseArtMarkdown(text: string): ArtMdBlock[] {
     const im = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)\s*$/.exec(imgFmt.text)
     if (im != null) {
       flush()
+      pendingFmt = null
       const rot = imgFmt.rotate ?? pendingImageRotate
       const width = imgFmt.width ?? pendingImageWidth
       const align = imgFmtAlign ?? pendingImageAlign
@@ -498,6 +535,28 @@ function parseArtMarkdown(text: string): ArtMdBlock[] {
         ...(rot != null && rot !== 0 ? { rotate: rot } : {}),
         ...(width != null ? { width } : {}),
         ...(align != null ? { align } : {}),
+      })
+      continue
+    }
+    if (imgFmt.text.trim() === '' && STANDALONE_FMT_RE.test(line.trim())) {
+      flush()
+      if (hasArtFmtFields(imgFmt)) pendingFmt = mergePendingArtFmt(pendingFmt, imgFmt)
+      continue
+    }
+    const blankSpaces = parseBlankParagraphMarker(imgFmt.text)
+    if (blankSpaces != null) {
+      flush()
+      const effFmt = mergePendingArtFmt(pendingFmt, imgFmt)
+      pendingFmt = null
+      out.push({
+        kind: 'p',
+        text: blankSpaces,
+        ...(effFmt.font != null ? { font: effFmt.font } : {}),
+        ...(effFmt.size != null ? { size: effFmt.size } : {}),
+        ...(effFmt.align != null ? { align: effFmt.align } : {}),
+        ...(effFmt.firstLineIndent != null ? { firstLineIndent: effFmt.firstLineIndent } : {}),
+        ...(effFmt.lineSpacing != null ? { lineSpacing: effFmt.lineSpacing } : {}),
+        ...(effFmt.color != null ? { color: effFmt.color } : {}),
       })
       continue
     }
@@ -856,12 +915,17 @@ function ArtPreviewImpl(props: {
         ...(b.color != null ? { color: b.color } : {}),
       }
       : undefined
+    const displayParaText = b.text === ''
+      ? '\u00a0'
+      : (b.text.trim() === ''
+        ? b.text.replace(/ /g, '\u00a0')
+        : (b.text.endsWith('\n') ? b.text + '\u00a0' : b.text))
     return h('div', {
       className: 'sw-md-p',
       key: 'p' + String(i),
       'data-block-idx': String(i),
       ...(pStyle != null ? { style: pStyle } : {}),
-    }, artInline(b.text, hl, counter, 'p' + String(i)))
+    }, b.text === '' ? '\u00a0' : artInline(displayParaText, hl, counter, 'p' + String(i)))
   }))
 }
 

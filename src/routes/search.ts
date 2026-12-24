@@ -15,6 +15,8 @@ import { computeUnitChapterCaptionMeta } from '../docgen.js'
 import { resolveBoardScenario } from '../scenario.js'
 import { recalculateMarkdownTables } from '../formula.js'
 import { parseImageInfo } from '../imgmeta.js'
+import { extractPdfImagesToProject } from '../pdfimages.js'
+import { MAX_PDF_BYTES } from '../pdfparse.js'
 import {
   SEARCH_MAX_BYTES, extractReferencedSvgRels, replaceSvgTextNodes, replaceTextOccurrences,
   searchProjectCurrentContent,
@@ -145,6 +147,82 @@ export function saveEditorImageToProject(
     return { ok: false, code: 500, error: '写入图片失败：' + errText(e) }
   }
   return { ok: true, relPath, ext: decoded.ext, bytes: decoded.buf.length }
+}
+
+export type SaveEditorPdfImagesResult =
+  | {
+    ok: true
+    pageCount: number
+    relPaths: string[]
+    images: Array<{
+      page: number
+      relPath: string
+      ext: 'png' | 'jpg'
+      widthPx: number
+      heightPx: number
+      rotate: number
+      bytes: number
+    }>
+    markdown: string
+    warnings: string[]
+  }
+  | { ok: false; code: number; error: string }
+
+/**
+ * 编辑器导入扫描件 PDF 页面图片：复用 `extractPdfImagesToProject` 提取 PDF 内嵌页面图像，
+ * 确定性落盘到项目 `_源/媒体/` 并返回可直接插入正文的 Markdown 片段与相对路径清单。
+ */
+export function saveEditorPdfImagesToProject(
+  project: string,
+  rawData: string,
+  opts?: { name?: string; pages?: readonly number[]; pageBreakBetweenPages?: boolean },
+): SaveEditorPdfImagesResult {
+  if (project === '' || !existsSync(project)) {
+    return { ok: false, code: 400, error: '需要有效的 dialog（对话目录绝对路径）' }
+  }
+  if (!existsSync(boardFile(project))) {
+    return { ok: false, code: 404, error: '这个目录里没有项目板' }
+  }
+  const trimmed = String(rawData ?? '').trim()
+  if (trimmed === '') return { ok: false, code: 400, error: '需要 data（base64 PDF 内容）' }
+  const stripped = trimmed.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '')
+  if (stripped === '') return { ok: false, code: 400, error: 'PDF 内容为空' }
+  let buf: Buffer
+  try {
+    buf = Buffer.from(stripped, 'base64')
+  } catch {
+    return { ok: false, code: 400, error: 'PDF base64 解码失败' }
+  }
+  if (buf.length === 0) return { ok: false, code: 400, error: 'PDF 内容为空' }
+  if (buf.length > MAX_PDF_BYTES) {
+    return { ok: false, code: 413, error: `PDF 超过 ${Math.round(MAX_PDF_BYTES / 1024 / 1024)}MB 上限` }
+  }
+
+  const res = extractPdfImagesToProject({
+    projectDir: project,
+    pdfBuffer: buf,
+    sourceName: opts?.name ?? 'pdf_scan.pdf',
+    pages: opts?.pages,
+    pageBreakBetweenPages: opts?.pageBreakBetweenPages,
+  })
+  if (!res.ok) return { ok: false, code: 400, error: res.error }
+
+  return {
+    ok: true,
+    pageCount: res.pageCount,
+    relPaths: res.saved.map((x) => x.relPath),
+    images: res.saved.map((x) => ({
+      page: x.page,
+      relPath: x.relPath,
+      ext: x.ext,
+      widthPx: x.widthPx,
+      heightPx: x.heightPx,
+      rotate: x.rotate,
+      bytes: x.bytes,
+    })),
+    markdown: res.markdown,
+    warnings: res.warnings,
+  }
 }
 
 export interface SearchCtx {
@@ -805,6 +883,37 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
         const saved = saveEditorImageToProject(project, id, rawData)
         if (!saved.ok) return sendErr(res, saved.code, saved.error)
         return sendJson(res, 200, { ok: true, relPath: saved.relPath, bytes: saved.bytes })
+      },
+    },
+
+    /**
+     * 编辑器内导入扫描件 PDF 页面图片：复用 `extractPdfImagesToProject` 将 PDF 各页提取为标准 PNG/JPG
+     * 落盘至 `_源/媒体/`，返回相对路径清单与即用 Markdown 片段（与助手 `extract_pdf_images` 完全同源）。
+     */
+    {
+      match: (method, sub) => method === 'POST' && sub === '/unit/editor-pdf-images',
+      run: async (req, res) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const body = await readBody(req)
+        if (body == null) return sendErr(res, 400, 'JSON 体非法')
+        const project = targetOf(body)
+        const rawData = typeof body.data === 'string'
+          ? body.data
+          : (typeof body.base64 === 'string' ? body.base64 : '')
+        const name = typeof body.name === 'string' ? body.name.trim() : ''
+        const pages = Array.isArray(body.pages)
+          ? body.pages.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n >= 1)
+          : undefined
+        const pageBreakBetweenPages = typeof body.pageBreak === 'boolean'
+          ? body.pageBreak
+          : (typeof body.pageBreakBetweenPages === 'boolean' ? body.pageBreakBetweenPages : true)
+        const saved = saveEditorPdfImagesToProject(project, rawData, {
+          name,
+          ...(pages != null && pages.length > 0 ? { pages } : {}),
+          pageBreakBetweenPages,
+        })
+        if (!saved.ok) return sendErr(res, saved.code, saved.error)
+        return sendJson(res, 200, saved)
       },
     },
   ]

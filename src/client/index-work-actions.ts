@@ -603,7 +603,8 @@ const selNode = all.find((n) => n.id === sel) ?? null
   /** R8：场景属于全局配置（首页的场景区：列表 / ＋新建 / 刷新），项目里不再放场景管理入口 */
 
   /** 保存编辑：fields 已经是「只含改过字段」的差集；返回值决定编辑区收不收 */
-  const editUnit = (id: string, fields: UnitPatch): Promise<boolean> => post('/unit/edit', { id, fields })
+  const editUnit = (id: string, fields: UnitPatch, opts?: { syncMergedParent?: boolean }): Promise<boolean> =>
+    post('/unit/edit', opts?.syncMergedParent === true ? { id, fields, syncMergedParent: true } : { id, fields })
 
   /** 移除补充内容（文件）：V1.0 材料在「素材库」，由调用处从 m.rel 提取真实相对键直接传，兼容根目录 / <unitId>/<file> / 跨节点共享 */
   const removeInput = (libKey: string): Promise<boolean> => post('/unit/material/delete', { name: libKey })

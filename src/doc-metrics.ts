@@ -481,6 +481,24 @@ export function resolvePaperImageCssCapPx(
   return ori === 'landscape' ? 520 : 760
 }
 
+/**
+ * 独立图页（A3/A4 纵/横）内图片允许的确定性 CSS 像素最大高度（前后端同源，零 DOM 依赖）：
+ * `Math.max(120, pgH - mTop - mBot - (hasCaption ? 64 : 24))`
+ * 替代 `calc(100% - 34px)`，彻底避免编辑态或容器未定高时百分比上限失效导致图片撑爆纸面。
+ */
+export function computeStandaloneImageMaxHeightPx(
+  paperSize?: string | null,
+  orientation?: string | null,
+  marginTopPx = 96,
+  marginBottomPx = 96,
+  hasCaption = false,
+): number {
+  const { heightPx: pgH } = resolvePaperSizePx(paperSize, orientation)
+  const mTop = Number.isFinite(marginTopPx) && marginTopPx > 0 ? marginTopPx : 0
+  const mBot = Number.isFinite(marginBottomPx) && marginBottomPx > 0 ? marginBottomPx : 0
+  return Math.max(120, Math.round(pgH - mTop - mBot - (hasCaption ? 64 : 24)))
+}
+
 export interface ParsedSectionDirective {
   orientation: DocPageOrientation
   paperSize?: DocPaperSize

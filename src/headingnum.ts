@@ -144,6 +144,45 @@ export function shouldSkipHeadingNumber(item: HeadingNodeMetaLike): boolean {
   return item.deliverable === true || isPreludeHeadingItem(item)
 }
 
+function normHeadingTitle(s: string | undefined): string {
+  return (s ?? '').replace(/\s+/g, '').trim()
+}
+
+/**
+ * 同名独子章合并判定唯一真源（前后端共用）：
+ * 仅当模块未跳过编号/未取消、无任何子模块、直属节点严格为 1 个非图/非表单/未跳过/未取消正文节点、
+ * 且二者标题归一化后非空且严格相等时，返回该唯一叶子节点；其余情况一律返回 `null`。
+ */
+export function getSameTitleMergedLeaf<L extends HeadingTreeLeafLike>(
+  mod: HeadingTreeModuleLike & { nodes?: readonly L[] },
+): L | null {
+  if (
+    mod.id === '__other'
+    || mod.id === '__vc_other'
+    || mod.status === 'canceled'
+    || shouldSkipHeadingNumber(mod)
+  ) {
+    return null
+  }
+  if (Array.isArray(mod.children) && mod.children.length > 0) return null
+  const leaves = mod.nodes
+  if (!Array.isArray(leaves) || leaves.length !== 1) return null
+  const leaf = leaves[0]
+  if (
+    leaf == null
+    || leaf.figure === true
+    || leaf.form != null
+    || leaf.status === 'canceled'
+    || shouldSkipHeadingNumber(leaf)
+  ) {
+    return null
+  }
+  const modTitle = normHeadingTitle(mod.title)
+  const leafTitle = normHeadingTitle(leaf.title)
+  if (modTitle === '' || leafTitle !== modTitle) return null
+  return leaf
+}
+
 /**
  * 目录树统一展示编号格式化（工作台/导入比对/内容版本/场景树共用）：
  *  - 一级章（纯数字 `1`..`11`..`N`）统一输出 `第N章`（>=11 章绝不降级为纯数字）；
@@ -171,11 +210,15 @@ export function computeTreeHeadingNumbers(
 ): { tree: Record<string, string>; detail: Record<string, string> } {
   const tree: Record<string, string> = {}
   const detail: Record<string, string> = {}
-  const normTitle = (s: string): string => s.replace(/\s+/g, '').trim()
 
   const walkMod = (m: HeadingTreeModuleLike, modNum: string): void => {
     tree[m.id] = modNum
     detail[m.id] = modNum
+    const mergedLeaf = getSameTitleMergedLeaf(m)
+    if (mergedLeaf != null) {
+      detail[mergedLeaf.id] = modNum
+      return
+    }
     const activeLeaves = (m.nodes ?? []).filter((n) => (
       n.figure !== true
       && n.form == null
@@ -188,17 +231,13 @@ export function computeTreeHeadingNumbers(
       && c.status !== 'canceled'
       && !shouldSkipHeadingNumber(c)
     ))
-    if (activeChildren.length === 0 && activeLeaves.length === 1 && normTitle(activeLeaves[0].title) === normTitle(m.title)) {
-      detail[activeLeaves[0].id] = modNum
-      return
-    }
     let childIdx = 0
     const ordered = orderedModChildren(activeLeaves, activeChildren)
     for (let i = 0; i < ordered.length; i += 1) {
       const entry = ordered[i]
       if (entry.kind === 'node') {
         const leaf = entry.item
-        const isLead = leaf.lead === true || (i === 0 && normTitle(leaf.title) === normTitle(m.title))
+        const isLead = leaf.lead === true || (i === 0 && normHeadingTitle(leaf.title) === normHeadingTitle(m.title))
         if (isLead) {
           detail[leaf.id] = modNum
           continue

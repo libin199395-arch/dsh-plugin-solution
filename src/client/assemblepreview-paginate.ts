@@ -393,6 +393,10 @@ export type TableSliceBlock = {
   /** 显式列宽（cm）与最小行高（pt） */
   colWidths?: number[]
   rowHeights?: Array<number | null>
+  /** 表级显式字号（pt） */
+  fontSize?: number
+  /** 表级显式框线样式 */
+  style?: TableStylePreset
   /** 估算列宽百分比（与 <colgroup> 1:1 同步，消除估算与渲染列宽偏差） */
   colWidthPcts?: string[]
   header?: boolean
@@ -405,6 +409,59 @@ export type TableSliceBlock = {
   captionSourceBlockIdx?: number
   /** 跨页续表切片的数据行起始下标（0 表示首片或未拆页；>=1 表示该续片第 1 条数据行对应原表第 sliceRowOffset 行） */
   sliceRowOffset?: number
+}
+
+export interface EffectiveTableStyleDefaults {
+  tblSizePt: number
+  tblPreset: TableStylePreset
+  tblLineMult: number
+  tblFont?: string
+  tblLinePt?: number
+  tblLineRule?: 'auto' | 'exact' | 'atLeast'
+}
+
+export interface EffectiveTableStyleSpec {
+  fontSizePt: number
+  fontPx: number
+  preset: TableStylePreset
+  isCompact: boolean
+  linePx: number
+  cantSplitMaxH: number
+  minSplitRowH: number
+}
+
+/** 按单表覆写优先（tbl.fontSize / tbl.style）与文档默认表样式计算该表的生效字号、框线与跨页拆行阈值 */
+export function resolveEffectiveTableStyleSpec(
+  tbl: { fontSize?: number; style?: TableStylePreset } | null | undefined,
+  defaults: EffectiveTableStyleDefaults,
+): EffectiveTableStyleSpec {
+  const rawSize = tbl?.fontSize
+  const fontSizePt = rawSize != null && Number.isFinite(rawSize) && rawSize > 0
+    ? rawSize
+    : defaults.tblSizePt
+  const fontPx = fontSizePt * PT_PX
+  const preset: TableStylePreset = tbl?.style ?? defaults.tblPreset
+  const isCompact = preset === 'borderless'
+  const mar = isCompact ? COMPACT_TABLE_CELL_MAR_PT : STANDARD_TABLE_CELL_MAR_PT
+  const vertPadPx = (mar.top + mar.bottom) * PT_PX + (isCompact ? 0 : 1)
+  const isFixedLine = defaults.tblLinePt != null
+    && Number.isFinite(defaults.tblLinePt)
+    && defaults.tblLinePt > 0
+    && (defaults.tblLineRule === 'exact' || defaults.tblLineRule === 'atLeast' || defaults.tblLineRule == null)
+  const linePx = isFixedLine
+    ? defaults.tblLinePt! * PT_PX
+    : fontPx * wordAutoLineHeightValue(defaults.tblLineMult, defaults.tblFont)
+  const cantSplitMaxH = Math.ceil(TABLE_ROW_CANT_SPLIT_MAX_LINES * linePx + vertPadPx)
+  const minSplitRowH = Math.ceil(TABLE_ROW_SPLIT_MIN_LINES * linePx + vertPadPx)
+  return {
+    fontSizePt,
+    fontPx,
+    preset,
+    isCompact,
+    linePx,
+    cantSplitMaxH,
+    minSplitRowH,
+  }
 }
 
 export type BodyRenderItem =
@@ -769,31 +826,26 @@ export function paginateDocPreview(
   const bodyFontCss = cssFontFamily(effectiveBodyStyle.font, effectiveBodyStyle.westFont)
   const effTblFmt = spec.isTemplateShell === true ? null : (format?.table ?? null)
   const tblSizePt = effTblFmt?.size ?? spec.styles.tableText?.size ?? 10.5
-  const tblFontPx = tblSizePt * PT_PX
   const tblLineMult = effTblFmt?.lineSpacing ?? spec.styles.tableText?.line ?? 1.15
   const tblWestFont = effTblFmt?.westFont ?? spec.styles.tableText?.westFont ?? effectiveBodyStyle.westFont
-  const tblFontCss = cssFontFamily(effTblFmt?.font ?? spec.styles.tableText?.font, tblWestFont)
-  const tblLineHeightCss = wordAutoLineHeightCss(tblLineMult, {
-    font: effTblFmt?.font ?? spec.styles.tableText?.font,
-    linePt: effTblFmt?.linePt ?? spec.styles.tableText?.linePt,
-    lineRule: effTblFmt?.lineRule ?? spec.styles.tableText?.lineRule,
-  })
-  const tblPreset: TableStylePreset = effTblFmt?.style ?? (spec.table?.threeLine === true && spec.isTemplateShell !== true ? 'threeLine' : 'doubleOuter')
-  const tblIsCompact = tblPreset === 'borderless'
-  const tblMar = tblIsCompact ? COMPACT_TABLE_CELL_MAR_PT : STANDARD_TABLE_CELL_MAR_PT
-  const tblVertPadPx = (tblMar.top + tblMar.bottom) * PT_PX + (tblIsCompact ? 0 : 1)
+  const tblFontName = effTblFmt?.font ?? spec.styles.tableText?.font
+  const tblFontCss = cssFontFamily(tblFontName, tblWestFont)
   const tblLinePt = effTblFmt?.linePt ?? spec.styles.tableText?.linePt
   const tblLineRule = effTblFmt?.lineRule ?? spec.styles.tableText?.lineRule
-  const tblLinePx = (
-    tblLinePt != null
-    && Number.isFinite(tblLinePt)
-    && tblLinePt > 0
-    && (tblLineRule === 'exact' || tblLineRule === 'atLeast' || tblLineRule == null)
-  )
-    ? tblLinePt * PT_PX
-    : tblFontPx * wordAutoLineHeightValue(tblLineMult, effTblFmt?.font ?? spec.styles.tableText?.font)
-  const tblCantSplitMaxH = Math.ceil(TABLE_ROW_CANT_SPLIT_MAX_LINES * tblLinePx + tblVertPadPx)
-  const tblMinSplitRowH = Math.ceil(TABLE_ROW_SPLIT_MIN_LINES * tblLinePx + tblVertPadPx)
+  const tblLineHeightCss = wordAutoLineHeightCss(tblLineMult, {
+    font: tblFontName,
+    linePt: tblLinePt,
+    lineRule: tblLineRule,
+  })
+  const tblPreset: TableStylePreset = effTblFmt?.style ?? (spec.table?.threeLine === true && spec.isTemplateShell !== true ? 'threeLine' : 'doubleOuter')
+  const tblDefaults: EffectiveTableStyleDefaults = {
+    tblSizePt,
+    tblPreset,
+    tblLineMult,
+    tblFont: tblFontName,
+    tblLinePt,
+    tblLineRule,
+  }
   const tblHeaderBold = effTblFmt?.headerBold ?? spec.table?.headerBold ?? true
   const capMetrics = resolvePreviewCaptionMetrics(spec, format)
   const figCap = capMetrics.figureCaption
@@ -910,6 +962,8 @@ export function paginateDocPreview(
         colAligns: b.colAligns,
         ...(b.colWidths != null ? { colWidths: b.colWidths } : {}),
         ...(b.rowHeights != null ? { rowHeights: b.rowHeights } : {}),
+        ...(b.fontSize != null ? { fontSize: b.fontSize } : {}),
+        ...(b.style != null ? { style: b.style } : {}),
         header: b.header,
         caption: b.caption,
         captionLabel,
@@ -1013,7 +1067,6 @@ export function paginateDocPreview(
         continue
       }
       if (it.kind === 'para') {
-        if (it.text.trim() === '') continue
         const fontSizePt = it.size ?? bodyMetrics.fontSizePt
         const lineHeightCss = it.lineSpacing != null
           ? wordAutoLineHeightCss(it.lineSpacing, it.font ?? effectiveBodyStyle.font)
@@ -1070,7 +1123,7 @@ export function paginateDocPreview(
     ordinal?: number
   } | null = null
   const hasVisibleBodyContent = (items: BodyRenderItem[]): boolean => items.some((it) => {
-    if (it.kind === 'para') return it.text.trim() !== ''
+    if (it.kind === 'para') return true
     if (it.kind === 'heading') return it.text.trim() !== '' || (it.headingNum != null && it.headingNum !== '')
     if (it.kind === 'table') return it.rows.length > 0
     if (it.kind === 'aiPlaceholder') return true
@@ -1134,14 +1187,17 @@ export function paginateDocPreview(
       colAligns?: TableColAlign[]
       colWidths?: number[]
       rowHeights?: Array<number | null>
+      fontSize?: number
+      style?: TableStylePreset
     },
     targetContentW: number,
     refWidthCm: number,
   ) => {
-    const colW = estimateTableColWidths(tbl.rows, targetContentW, tblFontPx, {
+    const effStyle = resolveEffectiveTableStyleSpec(tbl, tblDefaults)
+    const colW = estimateTableColWidths(tbl.rows, targetContentW, effStyle.fontPx, {
       cells: tbl.cells,
       explicitColWidthsCm: tbl.colWidths,
-      compact: tblIsCompact,
+      compact: effStyle.isCompact,
     })
     const colWidthPcts = toColWidthPcts(colW)
     const tableWidthPct = computeTableWidthPct(tbl.colWidths, refWidthCm)
@@ -1151,13 +1207,13 @@ export function paginateDocPreview(
       colWidthsPx: colW,
       explicitColWidthsCm: tbl.colWidths,
       tableWidthPct,
-      preset: tblPreset,
+      preset: effStyle.preset,
       fontFamily: tblFontCss,
-      fontSizePt: tblSizePt,
+      fontSizePt: effStyle.fontSizePt,
       lineHeightCss: tblLineHeightCss,
       lineMult: tblLineMult,
       headerBold: tblHeaderBold,
-      borderless: tblIsCompact,
+      borderless: effStyle.isCompact,
       colAligns: tbl.colAligns,
       westFont: tblWestFont,
       resolveFontFamily: cssFontFamily,
@@ -1168,24 +1224,25 @@ export function paginateDocPreview(
       cells: tbl.cells,
       rowHeights: tbl.rowHeights,
     })
-    return { colWidthPcts, rowHeights: measured.rowHeights, tableChromeH: measured.tableChromeH, measureBase }
+    return { colWidthPcts, rowHeights: measured.rowHeights, tableChromeH: measured.tableChromeH, measureBase, effStyle }
   }
 
   /** 首条数据行起排最小高度：常规短行（<= 8 行）保持整行不拆；超长行（> 8 行）仅需容纳至少 2 行即可同页起排 */
   const minFirstDataRowStartH = (
     firstDataRowH: number,
     explicitRowHeightPt: number | null | undefined,
+    effStyle: Pick<EffectiveTableStyleSpec, 'cantSplitMaxH' | 'minSplitRowH'>,
   ): number => {
-    if (firstDataRowH <= tblCantSplitMaxH) return firstDataRowH
+    if (firstDataRowH <= effStyle.cantSplitMaxH) return firstDataRowH
     if (
       explicitRowHeightPt != null
       && Number.isFinite(explicitRowHeightPt)
       && explicitRowHeightPt > 0
-      && explicitRowHeightPt * PT_PX > tblMinSplitRowH
+      && explicitRowHeightPt * PT_PX > effStyle.minSplitRowH
     ) {
       return Math.min(firstDataRowH, Math.ceil(explicitRowHeightPt * PT_PX))
     }
-    return tblMinSplitRowH
+    return effStyle.minSplitRowH
   }
 
   type TableRowQueueEntry = {
@@ -1262,6 +1319,8 @@ export function paginateDocPreview(
       colAligns: item.colAligns,
       ...(item.colWidths != null ? { colWidths: item.colWidths } : {}),
       ...(slicedRowHeights != null ? { rowHeights: slicedRowHeights } : {}),
+      ...(item.fontSize != null ? { fontSize: item.fontSize } : {}),
+      ...(item.style != null ? { style: item.style } : {}),
       colWidthPcts,
       header: item.header,
       caption: isFirstChunk ? item.caption : undefined,
@@ -1355,10 +1414,10 @@ export function paginateDocPreview(
       const capH = estimateTblCapH(nxt.captionLabel, contentW)
       const topM = tblTopPxOf(nxt.captionLabel, false)
       const refWidthCm = getRefWidthCm(curOrientation)
-      const { rowHeights, tableChromeH } = measureTableLayout(nxt, contentW, refWidthCm)
+      const { rowHeights, tableChromeH, effStyle } = measureTableLayout(nxt, contentW, refWidthCm)
       const hH = rowHeights[0] ?? 24
       const r1 = nxt.rows.length > 1
-        ? minFirstDataRowStartH(rowHeights[1] ?? 24, nxt.rowHeights?.[1])
+        ? minFirstDataRowStartH(rowHeights[1] ?? 24, nxt.rowHeights?.[1], effStyle)
         : 0
       return topM + capH + tableChromeH + hH + r1
     }
@@ -1443,7 +1502,6 @@ export function paginateDocPreview(
       continue
     }
     if (item.kind === 'para') {
-      if (item.text.trim() === '') continue
       const paraMetrics: BodyLineMetrics = (item.size != null || item.lineSpacing != null || item.firstLineIndent != null)
         ? {
           ...bodyMetrics,
@@ -1464,6 +1522,35 @@ export function paginateDocPreview(
       const paraMeasureOpts: ParaMeasureOpts = {
         fontFamily: paraFontCss,
         fontSizePt: paraMetrics.fontSizePt,
+      }
+      // 显式空段 / 纯空格段：保底占 1 行正文高度（与 doc-layout-measure 和 Word 空 <w:p> 对齐），绝不丢弃
+      if (item.text.trim() === '') {
+        const suppressTopBefore = curItems.length === 0 && pendingBreak?.kind === 'flow'
+        const hBlank = measureParaHeightDom({
+          text: item.text,
+          contentW,
+          fontFamily: paraFontCss,
+          fontSizePt: paraMetrics.fontSizePt,
+          fontSizePx: paraMetrics.fontSizePx,
+          lineHeightCss: paraMetrics.lineHeightCss,
+          lineHeightPx: paraMetrics.lineHeightPx,
+          firstIndentChars: paraMetrics.firstIndentChars,
+          align: paraAlign,
+          beforePx: paraMetrics.beforePx,
+          afterPx: paraMetrics.afterPx,
+          isPageTop: suppressTopBefore,
+          continued: false,
+          splitBottom: false,
+          measureOpts: paraMeasureOpts,
+        })
+        const hBlankFit = Math.max(0, hBlank - paraMetrics.afterPx)
+        if (curItems.length > 0 && curY + hBlankFit > contentH) {
+          flushBodyPage()
+          if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
+        }
+        curItems.push({ ...item, paraCharOffset: 0 })
+        curY += Math.min(hBlank, contentH)
+        continue
       }
       // 若本段紧随 1 条及以上 orientation/pagebreak 控制块后紧接无首行缩进续段（firstLineIndent === 0 且本段未显式设 0，
       // 或本段未以句末终结标点收尾），则视为跨页分节从自然段中间截断的前半段，末片标记 splitBottom: true 以保持末行两端对齐
@@ -1630,7 +1717,7 @@ export function paginateDocPreview(
         const capH = estimateTblCapH(item.captionLabel, tblContentW)
         const standaloneTopM = tblTopPxOf(item.captionLabel, false)
         const ruleRefWidthCm = getRefWidthCm(matchedRule.orientation, matchedRule.size)
-        const { colWidthPcts, rowHeights: allRowHeights, tableChromeH, measureBase } = measureTableLayout(item, tblContentW, ruleRefWidthCm)
+        const { colWidthPcts, rowHeights: allRowHeights, tableChromeH, measureBase, effStyle } = measureTableLayout(item, tblContentW, ruleRefWidthCm)
         const headerH = allRowHeights[0] ?? 24
         const dataHeights = allRowHeights.slice(1)
         const totalH = standaloneTopM + capH + tableChromeH + headerH + dataHeights.reduce((s, x) => s + x, 0)
@@ -1670,7 +1757,7 @@ export function paginateDocPreview(
               }
               const remAvail = avail - used
               const isExtremeOnBlank = pageEntries.length === 0 && entry.height > avail
-              if ((entry.height > tblCantSplitMaxH || isExtremeOnBlank) && remAvail >= tblMinSplitRowH) {
+              if ((entry.height > effStyle.cantSplitMaxH || isExtremeOnBlank) && remAvail >= effStyle.minSplitRowH) {
                 const split = splitOversizedTableRow({
                   rowText: entry.row,
                   rowCells: entry.cells,
@@ -1719,7 +1806,7 @@ export function paginateDocPreview(
       }
       const capH = estimateTblCapH(item.captionLabel, contentW)
       const refWidthCm = getRefWidthCm(curOrientation)
-      const { colWidthPcts, rowHeights: allRowHeights, tableChromeH, measureBase } = measureTableLayout(item, contentW, refWidthCm)
+      const { colWidthPcts, rowHeights: allRowHeights, tableChromeH, measureBase, effStyle } = measureTableLayout(item, contentW, refWidthCm)
       const headerH = allRowHeights[0] ?? 24
       const dataHeights = allRowHeights.slice(1)
       const dataSum = dataHeights.reduce((s, x) => s + x, 0)
@@ -1735,7 +1822,7 @@ export function paginateDocPreview(
       }
       // 真 Word OOXML 口径：只要当前页剩余空间放得下「表注 + 表头 + 首行最小起排高度（短行整行 / >8 行超长行 >=2 行）+ 上边距」，即在本页起排并跨页续排
       const firstRowStartH = item.rows.length > 1
-        ? minFirstDataRowStartH(dataHeights[0] ?? 24, item.rowHeights?.[1])
+        ? minFirstDataRowStartH(dataHeights[0] ?? 24, item.rowHeights?.[1], effStyle)
         : 0
       const minStartNeed = tblTopM + capH + tableChromeH + headerH + firstRowStartH
       if (curItems.length > 0 && curY + minStartNeed > contentH) {
@@ -1769,7 +1856,7 @@ export function paginateDocPreview(
           }
           const remAvail = avail - used
           const isExtremeOnBlank = pageEntries.length === 0 && curItems.length === 0 && entry.height > avail
-          if ((entry.height > tblCantSplitMaxH || isExtremeOnBlank) && remAvail >= tblMinSplitRowH) {
+          if ((entry.height > effStyle.cantSplitMaxH || isExtremeOnBlank) && remAvail >= effStyle.minSplitRowH) {
             const split = splitOversizedTableRow({
               rowText: entry.row,
               rowCells: entry.cells,
@@ -2145,6 +2232,7 @@ export function renderSimTable(
   rowHeights?: Array<number | null>,
   findHl?: { query: string; caseSensitive: boolean; activeCellKey: string | null; activeOcc: number | null } | null,
   tableWidthPct?: number | null,
+  tableOverrides?: { fontSize?: number; style?: TableStylePreset } | null,
 ): unknown {
   const grid: TableCellSpec[][] = cells ?? rows.map((r) => r.map((text) => ({ text })))
   const rowSpanOf = (r: number, c: number): number => {
@@ -2154,10 +2242,19 @@ export function renderSimTable(
     return n
   }
   const hasCols = colWidthPcts != null && colWidthPcts.length > 0
-  const preset = borderless ? 'borderless' : (tblFormat?.style ?? (threeLine ? 'threeLine' : 'doubleOuter'))
+  const preset: TableStylePreset = borderless
+    ? 'borderless'
+    : (tableOverrides?.style ?? tblFormat?.style ?? (threeLine ? 'threeLine' : 'doubleOuter'))
+  const effectiveBorderless = preset === 'borderless'
   const borders = tableBorderStylesOf(preset)
   const fmtFont = tblFormat != null ? cssFontFamily(tblFormat.font, tblFormat.westFont) : undefined
-  const fmtSize = tblFormat?.size != null ? String(tblFormat.size) + 'pt' : undefined
+  const effTableFontSize = (
+    tableOverrides?.fontSize != null
+    && Number.isFinite(tableOverrides.fontSize)
+    && tableOverrides.fontSize > 0
+  )
+    ? String(tableOverrides.fontSize) + 'pt'
+    : (tblFormat?.size != null ? String(tblFormat.size) + 'pt' : undefined)
   const fmtLine = tblFormat != null
     ? wordAutoLineHeightCss(tblFormat.lineSpacing ?? 1.15, {
       font: tblFormat.font,
@@ -2165,7 +2262,7 @@ export function renderSimTable(
       lineRule: tblFormat.lineRule,
     })
     : undefined
-  const cellPad = tableCellPaddingCss(preset === 'borderless')
+  const cellPad = tableCellPaddingCss(effectiveBorderless)
   const headerBold = tblFormat?.headerBold !== false
   const headerAlign = (tblFormat?.headerAlign ?? 'center') as 'left' | 'center' | 'right'
   const bodyAlign = tblFormat?.align === 'both' ? 'justify' : (tblFormat?.align ?? 'left') as 'left' | 'center' | 'right' | 'justify'
@@ -2179,14 +2276,14 @@ export function renderSimTable(
     ...(hasCols ? { tableLayout: 'fixed' } : {}),
     ...(tableStyle ?? {}),
     ...(fmtFont != null ? { fontFamily: fmtFont } : {}),
-    ...(fmtSize != null ? { fontSize: fmtSize } : {}),
+    ...(effTableFontSize != null ? { fontSize: effTableFontSize } : {}),
     ...(fmtLine != null ? { lineHeight: fmtLine } : {}),
     ...borders.table,
     ...(tableWidthPct != null && tableWidthPct < 100
       ? { width: String(tableWidthPct) + '%', marginLeft: 'auto', marginRight: 'auto' }
       : {}),
   }
-  const cls = 'sw-ap-tbl' + (borderless ? ' borderless' : (threeLine ? ' threeline' : ''))
+  const cls = 'sw-ap-tbl' + (effectiveBorderless ? ' borderless' : (preset === 'threeLine' ? ' threeline' : ''))
   return h('table', { className: cls, style: mergedStyle },
     hasCols
       ? h('colgroup', null, colWidthPcts!.map((pct, ci) => h('col', {
@@ -2201,7 +2298,7 @@ export function renderSimTable(
         if (cell.merged === true || cell.vmerge === 'continue') return null
         const span = rowSpanOf(ri, ci)
         const colSpan = Math.max(1, Number(cell.colspan) || 1)
-        const isHeader = ri === 0 && !borderless
+        const isHeader = ri === 0 && !effectiveBorderless
         const tag = isHeader ? 'th' : 'td'
         const attrs: Record<string, unknown> = { key: keyPrefix + '-c' + String(ci) }
         if (span > 1) attrs.rowSpan = span

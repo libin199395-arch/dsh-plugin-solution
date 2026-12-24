@@ -1460,6 +1460,8 @@ function pipeBlockWarning(raw: string): string | null {
  * - 表必须有表头且至少 1 行数据，否则退化成段落并由 warnings 说明；
  * - 紧挨在表前面的一行"表7-1 xxx"当表题剥出来，正文里不再重复。
  */
+const BLANK_PARA_RE = /^<!--\s*blank\s*-->([ \t]*)$/i
+
 function parseInlineFmtDirective(raw: string): {
   text: string
   font?: string
@@ -1472,8 +1474,9 @@ function parseInlineFmtDirective(raw: string): {
   width?: number
   crop?: ImageCropRect
 } {
-  const m = /^<!--\s*(?:fmt|style):\s*([^>]+?)\s*-->\s*/i.exec(raw)
+  const m = /^<!--\s*(fmt|style):\s*([^>]+?)\s*-->/i.exec(raw)
   if (m == null) return { text: raw }
+  const dirKind = m[1].toLowerCase()
   let font: string | undefined
   let size: number | undefined
   let align: 'left' | 'center' | 'right' | 'justify' | undefined
@@ -1483,7 +1486,7 @@ function parseInlineFmtDirective(raw: string): {
   let rotate: 0 | 90 | 180 | 270 | undefined
   let width: number | undefined
   let crop: ImageCropRect | undefined
-  for (const part of m[1].split(';')) {
+  for (const part of m[2].split(';')) {
     const kv = part.trim()
     const eq = kv.indexOf('=')
     if (eq <= 0) continue
@@ -1525,8 +1528,11 @@ function parseInlineFmtDirective(raw: string): {
       }
     }
   }
+  let rest = raw.slice(m[0].length)
+  // `<!-- fmt: ... -->` 后绝不吞掉同行行首空格；兼容历史 `<!-- style: ... --> ` 至多消费 1 个分隔空格
+  if (dirKind === 'style' && rest.startsWith(' ')) rest = rest.slice(1)
   return {
-    text: raw.slice(m[0].length),
+    text: rest,
     ...(font != null ? { font } : {}),
     ...(size != null ? { size } : {}),
     ...(align != null ? { align } : {}),
@@ -1700,16 +1706,17 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
   } | null = null
   const flush = (): void => {
     const rawLines = buf
-    const raw = rawLines.join('\n').trim()
+    const rawJoined = rawLines.join('\n')
+    const rawTrimmed = rawJoined.trim()
     const hadFence = bufFence
     const hadDegraded = bufDegraded
     buf = []
     bufFence = false
     bufDegraded = false
-    if (raw === '') return
+    if (rawTrimmed === '') return
     if (hadFence || hadDegraded) {
       pendingParaFmt = null
-      const parsed = parseInlineFmtDirective(raw)
+      const parsed = parseInlineFmtDirective(rawTrimmed)
       blocks.push({
         kind: 'para',
         text: applyInlineBold(parsed.text),
@@ -1723,19 +1730,22 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
       return
     }
     // 正文换行统一拆为独立段落块，杜绝两端对齐段落因 <w:br/> 软回车被拉散；
-    // 独立一行 `<!-- fmt: ... -->` 挂起到紧随其后的下一段正文或标题，绝不生成空段落
-    for (const seg of raw.split(/\r?\n/)) {
+    // 独立一行 `<!-- fmt: ... -->` 挂起到紧随其后的下一段正文或标题，绝不生成空段落；
+    // 保留非空段原始行首/行尾/连续空格，严禁对正文段落执行 .trim()
+    for (const rawLine of rawLines) {
+      const seg = rawLine.replace(/\r$/, '')
       const trimmed = seg.trim()
       if (trimmed === '') continue
-      const parsed = parseInlineFmtDirective(trimmed)
+      const parsed = parseInlineFmtDirective(seg)
       if (parsed.text.trim() === '' && (hasParaFmtFields(parsed) || STANDALONE_FMT_LINE_RE.test(trimmed))) {
         if (hasParaFmtFields(parsed)) pendingParaFmt = mergePendingParaFmt(pendingParaFmt, parsed)
         continue
       }
+      const blankM = BLANK_PARA_RE.exec(parsed.text)
       const effFmt = consumePendingParaFmt(parsed)
       blocks.push({
         kind: 'para',
-        text: applyInlineBold(parsed.text),
+        text: blankM != null ? blankM[1] : applyInlineBold(parsed.text),
         ...(effFmt.font != null ? { font: effFmt.font } : {}),
         ...(effFmt.size != null ? { size: effFmt.size } : {}),
         ...(effFmt.align != null ? { align: effFmt.align } : {}),
@@ -1744,7 +1754,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         ...(effFmt.color != null ? { color: effFmt.color } : {}),
       })
     }
-    const w = pipeBlockWarning(raw)
+    const w = pipeBlockWarning(rawTrimmed)
     if (w != null) warnings.push(w)
   }
 
@@ -1884,6 +1894,25 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         pendingParaFmt = null
         const aiKey = standaloneAiTok[1].split(/[|｜]/)[0]?.trim() || 'AI段落'
         warnings.push(`存在未生成的 AI段落「${aiKey}」，合稿已自动忽略，请在编辑态点击生成`)
+        continue
+      }
+      // 显式空段 / 纯空格段（`<!-- blank -->` 及其后可选同行纯空格，支持前导 `<!-- fmt: ... -->` 与独立 `pendingParaFmt`）
+      const lineNoCr = line.replace(/\r$/, '')
+      const blankParsed = parseInlineFmtDirective(lineNoCr)
+      const blankM = BLANK_PARA_RE.exec(blankParsed.text)
+      if (blankM != null) {
+        flush()
+        const effFmt = consumePendingParaFmt(blankParsed)
+        blocks.push({
+          kind: 'para',
+          text: blankM[1],
+          ...(effFmt.font != null ? { font: effFmt.font } : {}),
+          ...(effFmt.size != null ? { size: effFmt.size } : {}),
+          ...(effFmt.align != null ? { align: effFmt.align } : {}),
+          ...(effFmt.firstLineIndent != null ? { firstLineIndent: effFmt.firstLineIndent } : {}),
+          ...(effFmt.lineSpacing != null ? { lineSpacing: effFmt.lineSpacing } : {}),
+          ...(effFmt.color != null ? { color: effFmt.color } : {}),
+        })
         continue
       }
     }

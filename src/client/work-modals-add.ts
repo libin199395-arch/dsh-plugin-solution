@@ -179,6 +179,7 @@ export function AddUnitModal(props: {
 
   const [tab, setTab] = useState<'library' | 'create' | 'module'>(initTab)
   const [parent, setParent] = useState(hasInitParent ? props.initialParent! : firstParent)
+  const [wrapModule, setWrapModule] = useState(true)
   const [modParent, setModParent] = useState(hasInitParent ? props.initialParent! : '')
   const [modId, setModId] = useState(() => nextUnitId(props.units, hasInitParent ? props.initialParent! : '', 'module'))
   const [modTitle, setModTitle] = useState('')
@@ -186,7 +187,13 @@ export function AddUnitModal(props: {
   const [modInsertPos, setModInsertPos] = useState('end')
   const isPrereqMod = (m: { id: string; title: string; parent?: string | null; doc?: boolean }): boolean =>
     (m.parent ?? null) === null && (m.doc === false || m.id === 'p0' || m.title === '方案编写前置环节')
+  const normModTitle = (s: string): string => s.replace(/\s+/g, '').trim()
   const modById = new Map(props.modules.map((m) => [m.id, m]))
+  const selectedParentMod = modById.get(parent)
+  const parentHasSiblingSubMods = selectedParentMod != null
+    && !isPrereqMod(selectedParentMod)
+    && selectedParentMod.doc !== false
+    && props.modules.some((m) => (m.parent ?? null) === parent && !isPrereqMod(m) && m.doc !== false)
   const childrenOfMod = (pid: string | null): Array<{ id: string; title: string; parent?: string | null; doc?: boolean }> =>
     props.modules.filter((m) => (m.parent ?? null) === pid && !isPrereqMod(m))
   const modLabelMap = new Map<string, string>()
@@ -589,6 +596,14 @@ export function AddUnitModal(props: {
         project: props.dir,
         node,
       }
+      const shouldSendWrap = parentHasSiblingSubMods
+        && picked.form == null
+        && picked.figure !== true
+        && selectedParentMod != null
+        && normModTitle(kt) !== normModTitle(selectedParentMod.title)
+      if (shouldSendWrap) {
+        addPayload.wrapModule = wrapModule
+      }
       if (
         node.mode === 'fixed'
         && (alloc.reallocated || scenarioDir === '')
@@ -616,7 +631,7 @@ export function AddUnitModal(props: {
         } catch { /* 提示词同步失败不阻断已成功入板的节点 */ }
       }
       await props.onDone()
-      props.toast('已添加节点 ' + alloc.id + ' · ' + kt + (alloc.reallocated ? '（已自动避让冲突 ID）' : ''))
+      props.toast('已添加' + (addPayload.wrapModule === true ? '子章与节点 ' : '节点 ') + alloc.id + ' · ' + kt + (alloc.reallocated ? '（已自动避让冲突 ID）' : ''))
       props.onClose()
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -679,6 +694,15 @@ export function AddUnitModal(props: {
           dialog: props.dir,
           project: props.dir,
           node,
+        }
+        const shouldSendWrap = parentHasSiblingSubMods
+          && newKind !== 'form'
+          && node.form == null
+          && node.figure !== true
+          && selectedParentMod != null
+          && normModTitle(kt) !== normModTitle(selectedParentMod.title)
+        if (shouldSendWrap) {
+          addPayload.wrapModule = wrapModule
         }
         if (node.mode === 'fixed' && alloc.reallocated && templateText.trim() !== '') {
           addPayload.templateText = templateText
@@ -772,6 +796,25 @@ export function AddUnitModal(props: {
   const pickedPromptChars = picked == null
     ? 0
     : (typeof picked.promptChars === 'number' ? picked.promptChars : (typeof picked.config === 'string' ? picked.config.length : 0))
+  const effectiveLibTitle = libTitle.trim() !== '' ? libTitle : (typeof picked?.title === 'string' ? picked.title : '')
+  const canWrapLib = parentHasSiblingSubMods
+    && picked != null
+    && picked.form == null
+    && picked.figure !== true
+    && selectedParentMod != null
+    && normModTitle(effectiveLibTitle) !== normModTitle(selectedParentMod.title)
+  const canWrapCreate = parentHasSiblingSubMods
+    && newKind !== 'form'
+    && selectedParentMod != null
+    && (newTitle.trim() === '' || normModTitle(newTitle) !== normModTitle(selectedParentMod.title))
+  const wrapModuleCheckboxEl = h('label', { className: 'sw-asm-opt-card' + (wrapModule ? ' checked' : '') },
+    h('input', {
+      type: 'checkbox',
+      checked: wrapModule,
+      onChange: (e: { target: { checked: boolean } }) => setWrapModule(e.target.checked),
+    }),
+    h('span', null, '自动创建同名标题子章（与同级章节保持结构一致）'),
+  )
 
   return h(Sheet, {
     title: '添加',
@@ -960,6 +1003,7 @@ export function AddUnitModal(props: {
               })),
             )
             : null,
+          canWrapLib ? wrapModuleCheckboxEl : null,
         )
         : null,
 
@@ -1014,6 +1058,7 @@ export function AddUnitModal(props: {
           h('div', { className: 'sw-form-2' },
             row('挂入本项目的父模块', parentSelectEl),
           ),
+          canWrapCreate ? wrapModuleCheckboxEl : null,
           newKind === 'generated'
             ? h('div', { className: 'sw-form-row' },
               h('span', null, '初始写作提示词（可选）'),

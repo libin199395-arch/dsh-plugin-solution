@@ -11,6 +11,7 @@ import { parseDocFile } from '../docparse.js'
 import { normTitle } from '../importfold.js'
 import { resolveNodesDir } from '../libview.js'
 import { parsePdfFile } from '../pdfparse.js'
+import { inspectPdfImagesFromFile } from '../pdfimages.js'
 import { extractPptxSlidesText } from '../pptximport.js'
 import { suggestProjectName } from '../projectimport.js'
 import { rememberProject } from '../routes/dialogs.js'
@@ -134,7 +135,11 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
       },
       includeToc: {
         type: 'boolean',
-        description: '可选：是否输出完整章节目录/工作表清单；默认仅首次全览或查询未命中时输出完整清单，续读（offset>0）或定向查询命中时自动折叠为 1 行摘要以节省上下文',
+        description: '可选：是否输出完整章节目录（最多渲染 400 节）/工作表清单；默认仅首次全览或查询未命中时输出目录，续读（offset>0）或定向查询命中时自动折叠为 1 行摘要以节省上下文',
+      },
+      tocOnly: {
+        type: 'boolean',
+        description: '可选：设为 true 时仅返回完整章节目录树（.docx / .pptx / .pdf / .md，最多 400 节）或工作表清单（.xlsx），不返回正文内容，适合 100+ 节大模板先看全貌再按 sectionQuery 分章精读',
       },
       rowStart: { type: 'integer', description: '可选（仅 .xlsx）：1 起 Excel 行号，读取大表指定行区间（与首行表头一并返回）' },
       maxRows: { type: 'integer', description: '可选（仅 .xlsx）：单表最大返回行数（范围 10–2000；省略时单表精准读取默认 2000 行，sheets 批量多表默认 30 行，整本浏览默认 200 行）' },
@@ -162,6 +167,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           sectionsCount: { type: 'integer' },
           matchedSections: { type: 'integer' },
           tocOmitted: { type: 'boolean' },
+          tocOnly: { type: 'boolean' },
           sheetsTotal: { type: 'integer' },
           matchedSheetsCount: { type: 'integer' },
           sheetsOmitted: { type: 'boolean' },
@@ -200,7 +206,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           warnings: { type: 'array', items: { type: 'string' } },
         },
       },
-      render: (_args, value) => {
+      render: (args, value) => {
         if (!value.ok) return textBlock(`无法解析附件：${value.error ?? '未知错误'}`)
         const lines: string[] = [
           `# 附件解析：${value.fileName ?? ''}`,
@@ -212,20 +218,29 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             : '未知'
           lines.push(`- 图片信息：格式 ${value.imageInfo.format.toUpperCase()} ｜ 尺寸 ${dimText} ｜ 体积 ${value.imageInfo.bytes} B`)
         }
+        const isTocOnly = value.tocOnly === true || args?.tocOnly === true
+        const fullTocRequested = isTocOnly || args?.includeToc === true
+        const tocRenderLimit = fullTocRequested ? 400 : 120
         if (value.toc != null && value.toc.length > 0) {
-          lines.push('', `## 章节目录（共 ${value.sectionsCount ?? value.toc.length} 节）`)
-          for (const item of value.toc.slice(0, 80)) {
+          const totalSections = value.sectionsCount ?? value.toc.length
+          const shownList = value.toc.slice(0, tocRenderLimit)
+          lines.push('', `## 章节目录（共 ${totalSections} 节）`)
+          for (const item of shownList) {
             const indent = '  '.repeat(Math.max(0, Math.min(4, item.level - 1)))
             lines.push(`${indent}- [${item.index}] ${item.rawTitle}（${item.bodyChars} 字）`)
           }
-          if ((value.sectionsCount ?? value.toc.length) > 80) {
-            lines.push(`- … 其余 ${(value.sectionsCount ?? value.toc.length) - 80} 节已省略，可传 sectionQuery 精准读取`)
+          if (totalSections > shownList.length) {
+            if (fullTocRequested) {
+              lines.push(`- … 其余 ${totalSections - shownList.length} 节已省略，可传 sectionQuery 精准读取`)
+            } else {
+              lines.push(`- … 其余 ${totalSections - shownList.length} 节已省略；传 tocOnly=true 可一次查看完整目录（最多 400 节，不含正文），或传 sectionQuery 按章节精准读取`)
+            }
           }
         } else if (value.tocOmitted === true && (value.sectionsCount ?? 0) > 0) {
           const hitHint = value.matchedSections != null && value.matchedSections > 0 && value.matchedSections < value.sectionsCount!
             ? `本次命中 ${value.matchedSections} 节；`
             : ''
-          lines.push(`- 目录摘要：全书共 ${value.sectionsCount} 节（${hitHint}如需完整目录传 includeToc=true）`)
+          lines.push(`- 目录摘要：全书共 ${value.sectionsCount} 节（${hitHint}如需完整目录传 tocOnly=true 或 includeToc=true）`)
         }
         if (value.sheets != null && value.sheets.length > 0) {
           lines.push('', `## 工作表清单（共 ${value.sheets.length} 张）`)
@@ -234,10 +249,12 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           }
         } else if (value.sheetsOmitted === true && (value.sheetsTotal ?? 0) > 0) {
           const shownCount = value.matchedSheetsCount ?? value.sheetsTotal!
-          lines.push(`- 工作簿共 ${value.sheetsTotal} 张工作表（本次展示 ${shownCount} 张；如需完整工作表清单传 includeToc=true）`)
+          lines.push(`- 工作簿共 ${value.sheetsTotal} 张工作表（本次展示 ${shownCount} 张；如需完整工作表清单传 tocOnly=true 或 includeToc=true）`)
         }
         if ((value.content ?? '') !== '') {
           lines.push('', '## 正文内容', value.content!)
+        } else if (isTocOnly) {
+          lines.push('', `> 纯目录模式（原文共 ${value.totalChars ?? 0} 字符，未返回正文）；请按上方章节或工作表名称传 \`sectionQuery\` 分章精读。`)
         }
         if (value.truncated === true && value.nextOffset != null) {
           lines.push(
@@ -278,9 +295,11 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
       const requestedSheets = Array.isArray(args.sheets)
         ? args.sheets.map((x) => String(x ?? '').trim()).filter((x) => x !== '')
         : []
+      const tocOnly = args.tocOnly === true
       const includeTocArg = typeof args.includeToc === 'boolean' ? args.includeToc : undefined
       const isFirstOverview = offset === 0 && sectionQuery === '' && requestedSheets.length === 0
       const shouldIncludeFullToc = (isMiss: boolean): boolean => {
+        if (tocOnly) return true
         if (includeTocArg === true) return true
         if (includeTocArg === false) return false
         return isMiss || isFirstOverview
@@ -330,7 +349,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             }
           }
           const parsed = pr.parsed
-          const toc = parsed.sections.slice(0, 200).map((s) => ({
+          const toc = parsed.sections.slice(0, 500).map((s) => ({
             index: s.i,
             level: s.level,
             rawTitle: s.rawTitle,
@@ -353,6 +372,28 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             ? { toc }
             : (toc.length > 0 ? { tocOmitted: true as const } : {})
         )
+
+        if (tocOnly) {
+          return {
+            ok: true as const,
+            fileName,
+            ext,
+            source,
+            displayPath,
+            bytes,
+            tocOnly: true,
+            sectionsCount: parsed.sections.length,
+            matchedSections: parsed.sections.length,
+            ...(cacheHit ? { cacheHit: true } : {}),
+            totalChars: allFullText.length,
+            offset: 0,
+            remainingChars: 0,
+            truncated: false,
+            toc,
+            content: '',
+            warnings: combinedWarnings,
+          }
+        }
 
         if (sectionQuery !== '') {
           const targetSections = matchSectionsByQuery(parsed.sections, sectionQuery)
@@ -530,7 +571,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           }
           const pptRes = extractPptxSlidesText(buf)
           if (!pptRes.ok) return { ok: false, error: `解析 .pptx 失败：${pptRes.error}` }
-          const toc = pptRes.slides.slice(0, 200).map((s) => ({
+          const toc = pptRes.slides.slice(0, 500).map((s) => ({
             index: s.index,
             level: 1,
             rawTitle: `第 ${s.index} 页：${s.title}`,
@@ -547,6 +588,28 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             ? { toc }
             : (toc.length > 0 ? { tocOmitted: true as const } : {})
         )
+
+        if (tocOnly) {
+          return {
+            ok: true,
+            fileName,
+            ext,
+            source,
+            displayPath,
+            bytes,
+            tocOnly: true,
+            sectionsCount: pptRes.slides.length,
+            matchedSections: pptRes.slides.length,
+            ...(cacheHit ? { cacheHit: true } : {}),
+            totalChars: allFullText.length,
+            offset: 0,
+            remainingChars: 0,
+            truncated: false,
+            toc,
+            content: '',
+            warnings: pptRes.warnings.slice(0, 10),
+          }
+        }
 
         if (sectionQuery !== '') {
           const pageNo = parsePageNumberQuery(sectionQuery)
@@ -634,28 +697,76 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
         type CachedPdf = {
           pdfRes: Extract<ReturnType<typeof parsePdfFile>, { ok: true }>
           toc: Array<{ index: number; level: number; rawTitle: string; title: string; bodyChars: number }>
+          scanHints: string[]
         }
         let cachedPdf = getCachedAttachmentParse<CachedPdf>(pdfCacheKey)
         const cacheHit = cachedPdf != null
         if (cachedPdf == null) {
           const pdfRes = parsePdfFile(abs)
           if (!pdfRes.ok) return { ok: false, error: `解析 .pdf 失败：${pdfRes.error}` }
-          const toc = pdfRes.pages.slice(0, 200).map((p) => ({
+          const toc = pdfRes.pages.slice(0, 500).map((p) => ({
             index: p.page,
             level: 1,
             rawTitle: `第 ${p.page} 页`,
             title: `第 ${p.page} 页`,
             bodyChars: p.text.length,
           }))
-          cachedPdf = { pdfRes, toc }
+          const scanHints: string[] = []
+          if (pdfRes.isLikelyScanned) {
+            const imgProbe = inspectPdfImagesFromFile(abs)
+            if (imgProbe.ok && imgProbe.extractableCount > 0) {
+              const pageDims = imgProbe.images
+                .filter((i) => i.extractable)
+                .slice(0, 6)
+                .map((i) => `第${i.page}页(${i.width}×${i.height})`)
+                .join('、')
+              const dimTail = imgProbe.extractableCount > 6 ? '等' : ''
+              scanHints.push(
+                `检测到该扫描件 PDF 包含 ${imgProbe.extractableCount} 张可一键提取的页面图像（${pageDims}${dimTail}）；如需把 PDF 页面作为图片嵌入方案节点，请直接调用 solution_project_action(action="extract_pdf_images", file="${displayPath}") 提取为标准 PNG/JPG 落盘至 _源/媒体/（可传 unit 一步写入已有节点，或取返回的 extractedMarkdown 传给同轮 add_unit 一步新建附件小节；若目标父章下已有同级子章，请优先用 add_unit(nodeType="module", title="...", children=[{ title: "同名", content: ... }]) 遵循「标题与内容节点分离」规范，或由 add_unit 自动按同级结构补齐同名标题子章与内容节点）。严禁使用 test_unit_script 或 solution_edit_svg 手动解码 PDF 二进制流。`,
+              )
+            } else {
+              const reason = !imgProbe.ok
+                ? imgProbe.error
+                : (imgProbe.unsupportedFilters.length > 0
+                  ? `含暂不支持的图像编码：${imgProbe.unsupportedFilters.join('、')}`
+                  : '页面未包含可提取位图图像对象')
+              scanHints.push(
+                `该扫描件 PDF 暂无法直接提取页面图片（${reason}）；请直接向用户说明限制并请用户改传页面截图（PNG/JPG），或询问是否仅挂载 PDF 附件。严禁使用 test_unit_script 或 solution_edit_svg 手动解码 PDF 二进制流，也严禁在 _源/媒体/ 中按体积猜测并盲读无关历史图片。`,
+              )
+            }
+          }
+          cachedPdf = { pdfRes, toc, scanHints }
           setCachedAttachmentParse(pdfCacheKey, cachedPdf, pdfRes.text.length * 2 + 2048)
         }
-        const { pdfRes, toc } = cachedPdf
+        const { pdfRes, toc, scanHints } = cachedPdf
+        const pdfWarnings = [...pdfRes.warnings, ...scanHints].slice(0, 10)
         const tocFields = (isMiss: boolean) => (
           shouldIncludeFullToc(isMiss)
             ? { toc }
             : (toc.length > 0 ? { tocOmitted: true as const } : {})
         )
+
+        if (tocOnly) {
+          return {
+            ok: true,
+            fileName,
+            ext,
+            source,
+            displayPath,
+            bytes,
+            tocOnly: true,
+            sectionsCount: pdfRes.pageCount,
+            matchedSections: pdfRes.pageCount,
+            ...(cacheHit ? { cacheHit: true } : {}),
+            totalChars: pdfRes.text.length,
+            offset: 0,
+            remainingChars: 0,
+            truncated: false,
+            toc,
+            content: '',
+            warnings: pdfWarnings,
+          }
+        }
 
         if (sectionQuery !== '') {
           const pageNo = parsePageNumberQuery(sectionQuery)
@@ -676,7 +787,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
                 ...(cacheHit ? { cacheHit: true } : {}),
                 ...page,
                 ...tocFields(false),
-                warnings: pdfRes.warnings.slice(0, 10),
+                warnings: pdfWarnings,
               }
             }
           }
@@ -695,7 +806,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               ...(cacheHit ? { cacheHit: true } : {}),
               ...page,
               ...tocFields(false),
-              warnings: pdfRes.warnings.slice(0, 10),
+              warnings: pdfWarnings,
             }
           }
           return {
@@ -714,7 +825,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
             truncated: false,
             ...tocFields(true),
             content: `未在 PDF 页码或正文中找到与「${sectionQuery}」匹配的内容，请调整关键词或传页号（如 "1"）。`,
-            warnings: pdfRes.warnings.slice(0, 10),
+            warnings: pdfWarnings,
           }
         }
 
@@ -731,7 +842,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
           ...(cacheHit ? { cacheHit: true } : {}),
           ...page,
           ...tocFields(false),
-          warnings: pdfRes.warnings.slice(0, 10),
+          warnings: pdfWarnings,
         }
       }
 
@@ -763,6 +874,36 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
               ? { sheets, sheetsTotal: sheets.length, matchedSheetsCount: matchedCount }
               : { sheetsTotal: sheets.length, matchedSheetsCount: matchedCount, sheetsOmitted: true as const }
           )
+
+          if (tocOnly) {
+            let totalCellChars = 0
+            for (const sh of wb.sheets) {
+              for (const row of sh.rows) {
+                for (const cell of row.cells.values()) {
+                  if (cell.text != null) totalCellChars += cell.text.length
+                }
+              }
+            }
+            return {
+              ok: true,
+              fileName,
+              ext,
+              source,
+              displayPath,
+              bytes,
+              tocOnly: true,
+              ...(cacheHit ? { cacheHit: true } : {}),
+              sheets,
+              sheetsTotal: sheets.length,
+              matchedSheetsCount: sheets.length,
+              matchedSections: sheets.length,
+              totalChars: totalCellChars,
+              offset: 0,
+              remainingChars: 0,
+              truncated: false,
+              content: '',
+            }
+          }
 
           let selectedWb = wb
           let usedMultiSheetsParam = false
@@ -883,7 +1024,7 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
         if (ext === 'md') {
           const mdParsed = parseMarkdownFile(abs)
           if (mdParsed.ok) {
-            const toc = mdParsed.parsed.sections.slice(0, 200).map((s) => ({
+            const toc = mdParsed.parsed.sections.slice(0, 500).map((s) => ({
               index: s.i,
               level: s.level,
               rawTitle: s.rawTitle,
@@ -895,6 +1036,25 @@ export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
                 ? { toc }
                 : (toc.length > 0 ? { tocOmitted: true as const } : {})
             )
+            if (tocOnly) {
+              return {
+                ok: true,
+                fileName,
+                ext,
+                source,
+                displayPath,
+                bytes,
+                tocOnly: true,
+                sectionsCount: mdParsed.parsed.sections.length,
+                matchedSections: mdParsed.parsed.sections.length,
+                totalChars: rawText.length,
+                offset: 0,
+                remainingChars: 0,
+                truncated: false,
+                toc,
+                content: '',
+              }
+            }
             if (sectionQuery !== '') {
               const matched = matchSectionsByQuery(mdParsed.parsed.sections, sectionQuery)
               if (matched.length > 0) {

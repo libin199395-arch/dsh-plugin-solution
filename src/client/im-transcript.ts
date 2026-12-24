@@ -335,9 +335,27 @@ export function isConfirmReceiptUserText(text: string): boolean {
 const NON_DIFF_CONFIRM_DESC_RE = /前置依赖|直出脚本|按节点(?:库|预设)重置|新建章节|新增章节|创建节点|新增节点/
 const EXCEL_CONFIRM_DESC_RE = /\bExcel\b|\.xlsx\b|原位修改表格|新建表格|重建覆盖表格/i
 const SUBNODE_ATTR_LINE_RE = /^(?:关联|目标|绑定|所属|主|来源|参考|前置)节点\s*[：:]/
-const SUBNODE_PAREN_LINE_RE = /^(?:\d+\.\s+|\d+、\s*|-\s+|•\s*)?(.+?)[（(]([a-zA-Z]{2,12}[-_]?\d{1,5})[）)]\s*[：:]\s*(.+)$/
-const SUBNODE_BRACKET_LINE_RE = /^(?:\d+\.\s+|\d+、\s*|-\s+|•\s*)?\[([a-zA-Z]{2,12}[-_]?\d{1,5})\]\s*(.+?)(?:[：:]\s*(.+))?$/
-const SUBNODE_BULLET_ONLY_PAREN_RE = /^(?:\d+\.\s+|\d+、\s*|-\s+|•\s*)(.+?)[（(]([a-zA-Z]{2,12}[-_]?\d{1,5})[）)]\s*$/
+const SUBNODE_PAREN_LINE_RE = /^(?:\d+\.\s+|\d+、\s*|-\s+|•\s*)?(.+?)[（(](__cover__|[a-zA-Z][a-zA-Z0-9_-]{1,39})[）)]\s*[：:]\s*(.+)$/
+const SUBNODE_BRACKET_LINE_RE = /^(?:\d+\.\s+|\d+、\s*|-\s+|•\s*)?\[(__cover__|[a-zA-Z][a-zA-Z0-9_-]{1,39})\]\s*(.+?)(?:[：:]\s*(.+))?$/
+const SUBNODE_BULLET_ONLY_PAREN_RE = /^(?:\d+\.\s+|\d+、\s*|-\s+|•\s*)(.+?)[（(](__cover__|[a-zA-Z][a-zA-Z0-9_-]{1,39})[）)]\s*$/
+const SUBNODE_ID_FORMAT_RE = /^[a-zA-Z][a-zA-Z0-9_-]{1,39}$/
+const SUBNODE_VERSION_ONLY_RE = /^v\d+$/i
+
+/**
+ * 纯函数：判断候选标识是否为合法的批量审批子节点 ID。
+ *  - 命中 `knownIds`（来自 `changedMap` / `catalogMap`）或为 `__cover__` 时直接放行；
+ *  - 否则要求为 2–40 位字母开头的 ASCII 标识、至少含 1 位数字，且排除纯版本号（如 `v2`）与纯英文缩写（如 `PDF`、`AI`、`Word`）。
+ */
+export function isLikelyConfirmSubNodeId(
+  candidate: string,
+  knownIds?: ReadonlySet<string>,
+): boolean {
+  const id = String(candidate ?? '').trim()
+  if (id === '') return false
+  if (knownIds?.has(id)) return true
+  if (id === '__cover__') return true
+  return SUBNODE_ID_FORMAT_RE.test(id) && /\d/.test(id) && !SUBNODE_VERSION_ONLY_RE.test(id)
+}
 
 export interface ConfirmSubNodeLeafView {
   unitId: string
@@ -457,6 +475,10 @@ export function parseConfirmSubNodeLeaves(
     }
   }
 
+  const knownIds = new Set<string>()
+  for (const id of changedMap.keys()) knownIds.add(id)
+  for (const id of catalogMap.keys()) knownIds.add(id)
+
   const actDesc = [act.confirmSummary, act.confirmPreview, act.label].filter(Boolean).join(' ')
   const isNonDiffAct = NON_DIFF_CONFIRM_DESC_RE.test(actDesc)
   const isConfirmed = followAct != null || act.confirmStatus === 'confirmed'
@@ -560,38 +582,32 @@ export function parseConfirmSubNodeLeaves(
       }
     }
 
-    if (unitId === '' || seenUnitIds.has(unitId)) continue
+    if (unitId === '' || seenUnitIds.has(unitId) || !isLikelyConfirmSubNodeId(unitId, knownIds)) continue
     seenUnitIds.add(unitId)
     leaves.push(buildLeaf(unitId, titlePart, descPart, line))
   }
 
-  if (leaves.length >= 2) {
-    return leaves
-  }
-
-  if (Array.isArray(followAct?.changedUnits) && followAct.changedUnits.length >= 2) {
-    const fallbackLeaves: ConfirmSubNodeLeafView[] = []
-    const fallbackSeen = new Set<string>()
+  if (Array.isArray(followAct?.changedUnits)) {
     for (const u of followAct.changedUnits) {
       const uid = typeof u?.unitId === 'string' ? u.unitId.trim() : ''
-      if (uid === '' || fallbackSeen.has(uid)) continue
-      fallbackSeen.add(uid)
+      if (uid === '' || seenUnitIds.has(uid)) continue
+      seenUnitIds.add(uid)
       const cat = catalogMap.get(uid)
       const title = cat != null && cat.title !== ''
         ? `${cat.headingNum ? cat.headingNum + ' ' : ''}${cat.title}`
         : uid
-      const verText = typeof u.fromVersion === 'number' && typeof u.toVersion === 'number'
-        ? `：v${u.fromVersion} → v${u.toVersion}`
+      const changed = changedMap.get(uid)
+      const fv = changed?.fromVersion ?? u.fromVersion
+      const tv = changed?.toVersion ?? u.toVersion
+      const verText = typeof fv === 'number' && typeof tv === 'number'
+        ? `：v${fv} → v${tv}`
         : ''
       const rawText = `${title}（${uid}）${verText}`
-      fallbackLeaves.push(buildLeaf(uid, title, '', rawText))
-    }
-    if (fallbackLeaves.length >= 2) {
-      return fallbackLeaves
+      leaves.push(buildLeaf(uid, title, '', rawText))
     }
   }
 
-  return []
+  return leaves.length >= 2 ? leaves : []
 }
 
 /**
@@ -1580,4 +1596,160 @@ export function formatImTranscriptMarkdown(input: ImTranscriptInput): string {
   }
 
   return sections.join('\n\n').trim()
+}
+
+export interface ImDetailReconcileLike {
+  threadId: string
+  kind?: 'idea' | 'unit' | 'review' | string
+  mode?: 'pending' | 'doing' | 'chat' | string
+  sessionId?: string
+  messages: ImMessageView[]
+}
+
+function isSameImViewMessage(a: ImMessageView, b: ImMessageView): boolean {
+  const aid = String(a.id ?? '').trim()
+  const bid = String(b.id ?? '').trim()
+  if (aid !== '' && aid === bid) return true
+  if (a.role !== b.role) return false
+  const aTurn = typeof a.turn === 'number' && Number.isFinite(a.turn) && a.turn > 0 ? a.turn : 0
+  const bTurn = typeof b.turn === 'number' && Number.isFinite(b.turn) && b.turn > 0 ? b.turn : 0
+  if (aTurn > 0 && bTurn > 0 && aTurn !== bTurn) return false
+  const ta = typeof a.at === 'string' && a.at.trim() !== '' ? Date.parse(a.at) : NaN
+  const tb = typeof b.at === 'string' && b.at.trim() !== '' ? Date.parse(b.at) : NaN
+  const maxDeltaMs = a.role === 'assistant' ? 30 * 60_000 : 120_000
+  if (Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(ta - tb) > maxDeltaMs) return false
+  const textA = String(a.text ?? '').trim()
+  const textB = String(b.text ?? '').trim()
+  if (textA !== textB) return false
+  const attA = (a.attachments ?? [])
+    .map((x) => (displayAttachFileName(x.name) || String(x.name ?? '').trim()).toLowerCase())
+    .filter(Boolean)
+    .sort()
+  const attB = (b.attachments ?? [])
+    .map((x) => (displayAttachFileName(x.name) || String(x.name ?? '').trim()).toLowerCase())
+    .filter(Boolean)
+    .sort()
+  if (attA.length !== attB.length || !attA.every((k, i) => k === attB[i])) return false
+  if (textA !== '' || attA.length > 0) return true
+  const toolsA = a.tools ?? []
+  const toolsB = b.tools ?? []
+  if (toolsA.length === 0 || toolsB.length === 0 || toolsA.length !== toolsB.length) return false
+  const toolSig = (t: ImToolSummaryView): string => {
+    const cid = String(t.callId ?? '').trim()
+    if (cid !== '') return `cid:${cid}`
+    return `t:${String(t.name ?? '').trim()}|${String(t.target ?? '').trim()}|${t.step ?? ''}`
+  }
+  return toolsA.every((t, i) => toolSig(t) === toolSig(toolsB[i]))
+}
+
+/**
+ * Prompt 548：前端 `GET /im/messages` 响应同会话防清屏、防瞬时回退纯函数合并器。
+ *  1. 切换会话（`prev == null` 或 `threadId` 变更）或切换至全新会话实例（双方非空 `sessionId` 不等，如节点重新派工）→ 直接采纳 `next`；
+ *  2. 同一会话同一实例下收到空消息列表而已有非空消息 → 保留既有稳定消息，仅刷新 `status`/`lastError`/`liveProgress`/`diagCard`/`metrics` 等最新运行字段；
+ *  3. 同一会话同一实例下收到条数更少的落后列表（如模型异常瞬时读到旧快照或切模型空窗）→ 以 `next` 为最新底座，按非空 `id` 或角色+内容+时间戳单调对齐补齐缺失消息，绝不制造重复且不破坏既有顺序；
+ *  4. 自动剔除 `prev` 中的临时流式预览占位（`im-streaming-live`），避免结束或报错后残留幽灵流式气泡。
+ */
+export function reconcileIncomingImDetail<T extends ImDetailReconcileLike>(
+  prev: T | null | undefined,
+  next: T,
+): T {
+  if (prev == null || prev.threadId !== next.threadId) return next
+  const prevSid = String(prev.sessionId ?? '').trim()
+  const nextSid = String(next.sessionId ?? '').trim()
+  const sameSessionInstance = prevSid === '' || nextSid === '' || prevSid === nextSid
+  if (!sameSessionInstance) return next
+
+  const prevRaw = Array.isArray(prev.messages) ? prev.messages : []
+  const nextRaw = Array.isArray(next.messages) ? next.messages : []
+  const prevStable = prevRaw.filter((m) => m != null && m.id !== 'im-streaming-live')
+  if (prevStable.length === 0) return next
+
+  if (
+    prev.mode === 'pending'
+    && next.mode === 'pending'
+    && prevSid === ''
+    && nextSid === ''
+    && prevStable.every((m) => m.isNote === true)
+  ) {
+    return next
+  }
+
+  const nextStreaming = nextRaw.filter((m) => m != null && m.id === 'im-streaming-live')
+  const nextStable = nextRaw.filter((m) => m != null && m.id !== 'im-streaming-live')
+
+  if (nextStable.length === 0) {
+    return {
+      ...next,
+      messages: nextStreaming.length > 0 ? [...prevStable, ...nextStreaming] : prevStable,
+    }
+  }
+
+  if (nextStable.length >= prevStable.length) {
+    return next
+  }
+
+  const matchedNext = new Set<number>()
+  const prevToNext = new Map<number, number>()
+  let nextCursor = 0
+
+  for (let pi = 0; pi < prevStable.length; pi += 1) {
+    const pMsg = prevStable[pi]
+    const pid = String(pMsg.id ?? '').trim()
+    let hit = -1
+    if (pid !== '') {
+      for (let ni = 0; ni < nextStable.length; ni += 1) {
+        if (!matchedNext.has(ni) && String(nextStable[ni].id ?? '').trim() === pid) {
+          hit = ni
+          break
+        }
+      }
+    }
+    if (hit < 0) {
+      for (let ni = nextCursor; ni < nextStable.length; ni += 1) {
+        if (!matchedNext.has(ni) && isSameImViewMessage(pMsg, nextStable[ni])) {
+          hit = ni
+          break
+        }
+      }
+    }
+    if (hit >= 0) {
+      matchedNext.add(hit)
+      prevToNext.set(pi, hit)
+      if (hit >= nextCursor) nextCursor = hit + 1
+    }
+  }
+
+  const headMissing: ImMessageView[] = []
+  const afterNextAnchor = new Map<number, ImMessageView[]>()
+  let lastMatchedNextIdx = -1
+
+  for (let pi = 0; pi < prevStable.length; pi += 1) {
+    const ni = prevToNext.get(pi)
+    if (ni !== undefined) {
+      lastMatchedNextIdx = ni
+    } else if (lastMatchedNextIdx < 0) {
+      headMissing.push(prevStable[pi])
+    } else {
+      const bucket = afterNextAnchor.get(lastMatchedNextIdx)
+      if (bucket != null) bucket.push(prevStable[pi])
+      else afterNextAnchor.set(lastMatchedNextIdx, [prevStable[pi]])
+    }
+  }
+
+  const merged: ImMessageView[] = [...headMissing]
+  for (let ni = 0; ni < nextStable.length; ni += 1) {
+    merged.push(nextStable[ni])
+    const anchored = afterNextAnchor.get(ni)
+    if (anchored != null) {
+      for (const item of anchored) merged.push(item)
+    }
+  }
+  if (nextStreaming.length > 0) {
+    for (const s of nextStreaming) merged.push(s)
+  }
+
+  return {
+    ...next,
+    messages: merged,
+  }
 }

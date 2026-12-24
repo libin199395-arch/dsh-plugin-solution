@@ -3,7 +3,7 @@
  */
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, extname, join } from 'node:path'
+import { basename, dirname, extname, join, resolve as resolvePath } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { importCoverDocx } from '../coverimport.js'
 import { createCover, ensureCoverLibrary, listCovers, readCover, updateCover, type CoverEntry } from '../coverlib.js'
@@ -17,10 +17,10 @@ import { dryRunLibraryNodeScript } from '../routes/unit-script.js'
 import { isScriptCmd } from '../scriptrunner.js'
 import { scanScenarioRoots, type Scenario } from '../scenario.js'
 import type { FrameworkSlot } from '../framework.js'
-import { applySlotDepsUpdates, createBlankScenarioPack, normalizeFrameworkSlotsInput, readScenarioFrameworkStructure, saveScenarioFramework, validateScenarioFrameworkCandidate } from '../scenarioedit.js'
+import { applySlotDepsUpdates, createBlankScenarioPack, normalizeFrameworkSlotsInput, readScenarioFrameworkStructure, saveScenarioFramework, validateNewScenarioFrameworkCandidate, validateScenarioFrameworkCandidate } from '../scenarioedit.js'
 import type { ChatUiAction } from '../session-diag.js'
 import { TEMPLATE_MAX_BYTES } from '../snippet.js'
-import { agentCwdOf, assertNotScopedSubagent, hostAssetRootOf, type HostToolsDeps, inspectFixedTemplateSummary, listScenarioCandidates, resolveRegisteredProject, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, scenarioDefaultInfo, scenarioLibraryPaths, textBlock, uiActionSchema } from './shared.js'
+import { agentCwdOf, assertNotScopedSubagent, hostAssetRootOf, type HostToolsDeps, inspectFixedTemplateSummary, listScenarioCandidates, resolveRegisteredProject, resolveScenarioByQuery, resolveSharedNodeLibraryTarget, resolveWhitelistedAttachment, scenarioCandidateSchema, scenarioDefaultInfo, scenarioLibraryPaths, textBlock, uiActionSchema } from './shared.js'
 import { checkLibraryConfirmGuard, formatConfirmPendingFooter } from './confirm-guard.js'
 import { checkLargeShrink, handleLibraryNodeAction, nodeFormOutputSchema, nodeFormParamSchema, serializeNodeFormDetail } from './library-node-actions.js'
 import {
@@ -180,16 +180,41 @@ function listCoverAssetFileNames(coverDir: string): string[] {
   }
 }
 
+/** 预处理外部 slots 入参：为省略 key 的 task 槽位回退 id/title，并提取每项原始 title 供按标题解析。 */
+function prepareFrameworkSlotsInput(rawSlots: unknown): { nextSlots: FrameworkSlot[]; rawTitles: string[] } {
+  const rawTitles: string[] = []
+  const preppedSlots = Array.isArray(rawSlots)
+    ? rawSlots.map((item) => {
+        if (item != null && typeof item === 'object' && !Array.isArray(item)) {
+          const o = item as { [k: string]: unknown }
+          const rawTitle = typeof o.title === 'string' ? o.title.trim() : ''
+          rawTitles.push(rawTitle)
+          if (o.type === 'task' && String(o.key ?? '').trim() === '') {
+            const fallbackKey = String(o.id ?? '').trim() || rawTitle
+            if (fallbackKey !== '') return { ...o, key: fallbackKey }
+          }
+        } else {
+          rawTitles.push('')
+        }
+        return item
+      })
+    : rawSlots
+  return { nextSlots: normalizeFrameworkSlotsInput(preppedSlots), rawTitles }
+}
+
 /**
- * 智能解析框架槽位里的 `slot.key`（key → id → 精确 title，同名时优先带当前场景名标签的唯一节点），
- * 无法无歧义解析时保留原值交给 `validateScenarioFrameworkCandidate` 统一报错。
+ * 面向任意共享 `nodesDir` + 目标场景名的通用槽位与依赖归一化：
+ *  1. 第一遍解析 `task` 槽位（精确 key → 忽略大小写 key → 节点 id → 场景标签优先的唯一标题），
+ *     同步归一化 `slot.id = def.id`、`slot.key = def.key`，并记录非冲突短别名映射 `alias -> def.id`；
+ *  2. 第二遍重映射全部槽位（module 与 task）的 `deps`（真实 id → 短别名 → 本框架 task 的 key / 唯一标题），并保序去重。
+ *  无法无歧义解析时保留原值交给框架校验统一报错。
  */
-async function resolveFrameworkSlotKeys(
-  sc: Scenario,
+async function resolveFrameworkSlotsAndDeps(
+  nodesDir: string,
+  scenarioName: string,
   nextSlots: FrameworkSlot[],
   rawTitles: readonly string[] = [],
 ): Promise<FrameworkSlot[]> {
-  const { nodesDir } = scenarioLibraryPaths(sc)
   if (!existsSync(nodesDir)) return nextSlots
   const lib = await loadNodeLibrary(nodesDir)
   if (lib.defs.length === 0) return nextSlots
@@ -216,7 +241,7 @@ async function resolveFrameworkSlotKeys(
     pushMap(byTitleLower, trimmedTitle.toLowerCase(), def)
   }
 
-  const scNameLower = sc.name.trim().toLowerCase()
+  const scNameLower = scenarioName.trim().toLowerCase()
   const hasScenarioTag = (d: NodeDef): boolean =>
     scNameLower !== ''
     && Array.isArray(d.tags)
@@ -236,25 +261,94 @@ async function resolveFrameworkSlotKeys(
     return pickUnique(byTitleExact.get(t)) ?? pickUnique(byTitleLower.get(t.toLowerCase()))
   }
 
-  return nextSlots.map((slot, idx) => {
+  const moduleIds = new Set<string>()
+  for (const slot of nextSlots) {
+    if (slot.type === 'module') moduleIds.add(slot.id)
+  }
+
+  const realSlotIds = new Set<string>(moduleIds)
+  const aliasToRealId = new Map<string, string>()
+  const conflictedAliases = new Set<string>()
+  const fwKeyToRealId = new Map<string, string>()
+  const fwKeyLowerToRealId = new Map<string, string>()
+  const fwTitleCounts = new Map<string, number>()
+  const fwTitleToRealId = new Map<string, string>()
+  const fwTitleLowerCounts = new Map<string, number>()
+  const fwTitleLowerToRealId = new Map<string, string>()
+
+  // 第一遍：解析 task 槽位并统一归一化 id 与 key，同时建立别名/key/标题 → 真实 id 映射
+  const firstPass = nextSlots.map((slot, idx) => {
     if (slot.type !== 'task') return slot
     const rawKey = slot.key.trim()
-    if (byKey.has(rawKey)) return slot
     const lowerKey = rawKey.toLowerCase()
-    const hit = pickUnique(byKeyLower.get(lowerKey))
+    const hit = byKey.get(rawKey)
+      ?? pickUnique(byKeyLower.get(lowerKey))
       ?? pickUnique(byIdLower.get(lowerKey))
       ?? resolveTitle(rawKey)
       ?? (rawTitles[idx] != null && rawTitles[idx] !== '' && rawTitles[idx] !== rawKey ? resolveTitle(rawTitles[idx]) : null)
     if (hit == null) return slot
-    return { ...slot, key: hit.key }
+
+    const origId = typeof slot.id === 'string' ? slot.id.trim() : ''
+    if (origId !== '' && origId !== hit.id && !moduleIds.has(origId)) {
+      if (aliasToRealId.has(origId) && aliasToRealId.get(origId) !== hit.id) {
+        conflictedAliases.add(origId)
+        aliasToRealId.delete(origId)
+      } else if (!conflictedAliases.has(origId)) {
+        aliasToRealId.set(origId, hit.id)
+      }
+    }
+
+    realSlotIds.add(hit.id)
+    fwKeyToRealId.set(hit.key, hit.id)
+    fwKeyLowerToRealId.set(hit.key.toLowerCase(), hit.id)
+    const trimmedTitle = hit.title.trim()
+    if (trimmedTitle !== '') {
+      fwTitleCounts.set(trimmedTitle, (fwTitleCounts.get(trimmedTitle) ?? 0) + 1)
+      fwTitleToRealId.set(trimmedTitle, hit.id)
+      const lowerTitle = trimmedTitle.toLowerCase()
+      fwTitleLowerCounts.set(lowerTitle, (fwTitleLowerCounts.get(lowerTitle) ?? 0) + 1)
+      fwTitleLowerToRealId.set(lowerTitle, hit.id)
+    }
+
+    return { ...slot, id: hit.id, key: hit.key }
+  })
+
+  // 第二遍：归一化所有槽位（module 与 task）的 deps 并保序去重
+  return firstPass.map((slot) => {
+    if (!Array.isArray(slot.deps) || slot.deps.length === 0) return slot
+    const nextDeps: string[] = []
+    const seen = new Set<string>()
+    for (const rawDep of slot.deps) {
+      const d = String(rawDep ?? '').trim()
+      if (d === '') continue
+      const dLower = d.toLowerCase()
+      let mapped = d
+      if (realSlotIds.has(d)) {
+        mapped = d
+      } else if (!conflictedAliases.has(d) && aliasToRealId.has(d)) {
+        mapped = aliasToRealId.get(d)!
+      } else if (fwKeyToRealId.has(d)) {
+        mapped = fwKeyToRealId.get(d)!
+      } else if (fwKeyLowerToRealId.has(dLower)) {
+        mapped = fwKeyLowerToRealId.get(dLower)!
+      } else if (fwTitleCounts.get(d) === 1 && fwTitleToRealId.has(d)) {
+        mapped = fwTitleToRealId.get(d)!
+      } else if (fwTitleLowerCounts.get(dLower) === 1 && fwTitleLowerToRealId.has(dLower)) {
+        mapped = fwTitleLowerToRealId.get(dLower)!
+      }
+      if (seen.has(mapped)) continue
+      seen.add(mapped)
+      nextDeps.push(mapped)
+    }
+    return { ...slot, deps: nextDeps }
   })
 }
 
-/** Prompt 197 / Prompt 279 / Prompt 354 工具 6：只读统一资产查询（支持列表、单条安全详情读取与三形态节点黄金示范/本库标杆） */
+/** Prompt 197 / Prompt 279 / Prompt 354 工具 6：只读统一资产查询（支持列表、单条安全详情读取与四形态节点黄金示范/本库标杆） */
 export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_library_query',
-    description: '统一只读查询方案工作台全局资产库（6 合 1）：scenarios（场景库）、nodes（指定场景节点库，每项返回完整 id/key/tags 及场景可用模板变量 templateVars）、covers（封面模板库）、formats（合稿格式库，传 id 时展开完整生效配置含 page/margins/body/headings/table/image.pageRules）、deliverables（配套材料模板库）、node_guide（三形态节点配置黄金示范 + 本机节点库高质量标杆动态抽样，首次按参考文档配置新场景或批量建/改节点前建议先调用 1 次对齐标准）。支持 keyword 模糊过滤、tag 精确过滤（如 kind="nodes", tag="场景名", limit=200 可 1 次取齐全部新建节点 key）与 limit/offset 分页；当 kind="nodes"、"covers"、"formats" 或 "deliverables" 且传入 id 时，返回单条完整安全详情。只读。',
+    description: '统一只读查询方案工作台全局资产库（6 合 1）：scenarios（场景库）、nodes（共享节点库或指定场景节点库，多场景共用同一节点库或 0 场景时可省略 scenario，每项返回完整 id/key/tags 及可用模板变量 templateVars）、covers（封面模板库）、formats（合稿格式库，传 id 时展开完整生效配置含 page/margins/body/headings/table/image.pageRules）、deliverables（配套材料模板库）、node_guide（四形态（form / fixed / script / generated）节点配置黄金示范 + 本机节点库高质量标杆动态抽样，首次按参考文档配置新场景或批量建/改节点前建议先调用 1 次对齐标准）。支持 keyword 模糊过滤、tag 精确过滤（如 kind="nodes", tag="场景名", limit=200 可 1 次取齐全部新建节点 key）与 limit/offset 分页；当 kind="nodes"、"covers"、"formats" 或 "deliverables" 且传入 id 时，返回单条完整安全详情。只读。',
     parameters: {
       kind: {
         type: 'string',
@@ -264,7 +358,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
       },
       scenario: {
         type: 'string',
-        description: '可选：kind="nodes" 或 kind="node_guide" 时指定优先场景名称（支持模糊匹配；仅有一个场景时可省略）',
+        description: '可选：kind="nodes" 或 kind="node_guide" 时指定优先场景名称（支持模糊匹配；所有场景共用同一共享节点库或尚无场景时可省略）',
       },
       keyword: {
         type: 'string',
@@ -814,20 +908,21 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
       }
 
       if (kind === 'nodes' || kind === 'node_detail') {
-        const scRes = resolveScenarioByQuery(deps, args.scenario, true)
-        if (!scRes.ok) {
+        const targetRes = resolveSharedNodeLibraryTarget(deps, args.scenario)
+        if (!targetRes.ok) {
           return {
             ok: false,
             kind,
-            error: scRes.error,
-            scenarioCandidates: scRes.candidates,
+            error: targetRes.error,
+            scenarioCandidates: targetRes.candidates,
             total: 0,
             shown: 0,
             items: [],
           }
         }
-        const sc = scRes.scenario
-        const { nodesDir } = scenarioLibraryPaths(sc)
+        const { scenario: sc, nodesDir, sharedFallback } = targetRes
+        const scenarioLabel = sharedFallback ? '全局共享节点库' : (sc?.name ?? '全局共享节点库')
+        const whereLabel = sharedFallback ? '全局共享节点库' : `场景《${sc!.name}》节点库`
         const templateVars = scenarioTemplateVarsOf(nodesDir, sc).slice(0, 60).map((v) => ({
           key: v.key,
           label: v.label,
@@ -838,8 +933,8 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             return {
               ok: false,
               kind,
-              scenario: sc.name,
-              error: `场景《${sc.name}》节点库目录不存在，无法读取节点：${targetId}`,
+              scenario: scenarioLabel,
+              error: `${whereLabel}目录不存在，无法读取节点：${targetId}`,
               total: 0,
               shown: 0,
               items: [],
@@ -848,14 +943,14 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
           return {
             ok: true,
             kind,
-            scenario: sc.name,
+            scenario: scenarioLabel,
             total: 0,
             shown: 0,
             templateVars,
             items: [],
           }
         }
-        const { depsByKey } = scenarioDefaultInfo(sc)
+        const depsByKey = sc != null && !sharedFallback ? scenarioDefaultInfo(sc).depsByKey : new Map<string, string[]>()
         const lib = await loadNodeLibrary(nodesDir)
         if (targetId !== '') {
           const qLower = targetId.toLowerCase()
@@ -866,8 +961,8 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
             return {
               ok: false,
               kind,
-              scenario: sc.name,
-              error: `在场景《${sc.name}》节点库中未找到节点「${targetId}」${sample !== '' ? `；可选节点参考：${sample}` : ''}`,
+              scenario: scenarioLabel,
+              error: `在${whereLabel}中未找到节点「${targetId}」${sample !== '' ? `；可选节点参考：${sample}` : ''}`,
               total: 0,
               shown: 0,
               items: [],
@@ -886,7 +981,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
           return {
             ok: true,
             kind,
-            scenario: sc.name,
+            scenario: scenarioLabel,
             total: 1,
             shown: 1,
             templateVars,
@@ -935,7 +1030,7 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
         return {
           ok: true,
           kind,
-          scenario: sc.name,
+          scenario: scenarioLabel,
           total: defs.length,
           shown: sliced.length,
           offset,
@@ -1104,11 +1199,11 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
   })
 }
 
-/** Prompt 197 / Prompt 279 / Prompt 353 / Prompt 354 工具 9：受控全局资产库统一动作（三形态节点管理与批改 / 封面管理与 Word 导入 / 配套材料模板库 / 打开管理页） */
+/** Prompt 197 / Prompt 279 / Prompt 353 / Prompt 354 工具 9：受控全局资产库统一动作（四形态节点管理与批改 / 封面管理与 Word 导入 / 配套材料模板库 / 打开管理页） */
 export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_library_action',
-    description: '对方案工作台全局资产库执行受控操作：create_node（新建单个节点，支持 nodeKind="form"|"fixed"|"script"|"generated"）、batch_create_nodes（单次原子批量新建 1–200 个混合形态节点）、update_node（修改单个节点，支持编辑表单 form、提示词、固定正文、直出脚本 scriptText、模式切换与验收标准）、test_node_script（只读内存干跑试运行节点库直出脚本，支持可选 sampleDialog 样本项目，返回预览、日志与报错行号；编写或修改直出脚本时须先调 test_node_script 干跑通过 ok=true 再落盘）、batch_update_nodes（单次批量修改 1–200 个已有节点，生成单张审批卡）、create_scenario（新建空白场景包，可附初始目录框架）、update_scenario_framework（编辑场景目录层级树、节点绑定与 DAG 依赖，slot.key 支持直接传 key、节点 id 或精确标题且优先同场景标签自动无歧义解析，自动做完整覆盖与防成环校验）、update_scenario_deps（增量配置/清空场景中指定节的 DAG 依赖）、create_cover / update_cover / import_cover / create_format（新建全局合稿格式，可基于 duplicateFrom 复制并附 formatPatch 定制页面/正文/标题/表格/image.pageRules）/ update_format（按 formatId 修改已有全局格式任意模块，含 image.pageRules 独立成页规则增改清空）/ set_default_format（按 formatId 切换全局默认合稿格式）/ create_deliverable_template / update_deliverable_template / open_manager。\n【配置前先对齐标杆】首次按参考文档配置新场景或批量建/改节点前，先调用 1 次 solution_library_query(kind="node_guide") 查看四形态黄金示范、脚本直出沙箱规范与本库标杆，严格对齐示例的颗粒度与结构；禁止输出空泛万能套话。\n【四形态科学分工（禁止一股脑全配成生成类）】\n- 表单类节点（nodeKind="form"，exposeVars: true）：用于项目基础信息、单位概况、核心经济指标、设备/人员台账等结构化采集，放前置环节（框架槽位 doc=false）共享为 {{key}} 全局变量，供下游封面、固定模板与生成章节复用；支持 text/textarea/number/select/multiselect/month/date/table（动态表格含 columns[]）；\n- 固定模板节点（nodeKind="fixed"）：用于申报表、承诺函、固定结构汇总表、半固定半 AI 分析表等，正文须为标准章节 Markdown（严禁写入封面/配套材料专用的【段落|...】指令），用 {{变量}}、{{变量|【待确认】}}、{{变量#br=10,18}} 与局部 {{ai:槽位名|写作指引|deps=节点ID}} 精准填充（表内自动转义换行与 | 不撑散表格）；编排前请先用 solution_library_query(kind="nodes") 查真实 templateVars；\n- 脚本直出节点（nodeKind="script" / mode="script"，传 scriptText）：用于跨表摘录汇总、台账转正文、确定性 .md/.xlsx 输出，运行时 0 Token 走 node:vm 受控沙箱，写码/改码前须先查上游文件结构并调用 test_node_script 干跑确认 ok=true 再保存；\n- 生成类节点（nodeKind="generated"）：用于深度论证、架构设计、实施方案、风险分析等需要 AI 系统撰写的章节。\n【反空泛高质量编写规范（按章分批精写，每批建议 10–25 节）】\n1. 先精读再配置：配节点前必须按章调用 solution_read_attachment(sectionQuery="第X章") 精读参考文档对应章节的真实内容、子结构、表格列与篇幅（并先调 1 次 node_guide 对齐标杆），严禁仅看目录就对几十个节点批量复制 1 行万能套话；\n2. 节点提示词标准 5 栏格式：二级标题（##）必须严格使用 ## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】，每个 ## 【...】 必须独占一行、正文另起一行，禁止使用已废弃的 ## 【产出内容】（细分小节用 ###）；\n3. ## 【表达逻辑】必须写清本节专属的论证顺序、必须覆盖的核心要素与子主题（来自参考文档结构，不含具体历史项目事实数据）；\n4. ## 【格式要求】系统会自动以工作台 6 条排版协议为基线注入，不要编造「采用规范公文文体、层次分明…」等通用废话，只需在需要特定表格/清单时补充本节专属表名与列名（如「必须包含《指标对比表》，列为：指标|现状|目标」）；\n5. ## 【内容长短】给出基于参考文档的具体字数/段落区间（如「800–1200 字，3–4 段」）；\n6. acceptance（AI 审查）为每个生成类节点配置 2–5 条具体可核查标准（如必含要素、表格列名、口径一致性），严禁留空；\n7. 批量新建建议按章每批 10–25 节以保证质量（单次上限 200）；批量修改多个已有节点时务必合并为单次 batch_update_nodes（严禁拆成几十次 update_node）；若场景配置完成后需挂载框架，用 1 次 update_scenario_framework 同步写齐章树、节绑定与 deps 依赖。\n严禁任何删除操作与 cmd/output/card 等高危脚本/路径字段修改；除只读 open_manager 与 test_node_script 外，所有写操作实行跨轮两阶段硬授权：先预览获取 confirmToken 并结束本轮，待用户下一轮明确同意后携带同一 confirmToken 与 confirmed=true 落盘。',
+    description: '对方案工作台全局资产库执行受控操作：create_node（新建单个节点，支持四形态（form / fixed / script / generated），多场景共享节点库或 0 场景时可省略 scenario）、batch_create_nodes（单次原子批量新建 1–200 个四形态（form / fixed / script / generated）混合节点，无需先建空白场景，直接入共享节点库并打场景标签）、update_node（修改单个节点，支持编辑表单 form、提示词、固定正文、直出脚本 scriptText、模式切换与验收标准）、test_node_script（只读内存干跑试运行节点库直出脚本，支持可选 sampleDialog 样本项目，返回预览、日志与报错行号；编写或修改直出脚本时须先调 test_node_script 干跑通过 ok=true 再落盘）、batch_update_nodes（单次批量修改 1–200 个已有节点，生成单张审批卡）、create_scenario（新建全局场景包；新建完整场景推荐先批量建节点入共享节点库，再调 create_scenario 传完整 slots/deps 一步建成品场景，预览阶段即完成槽位/别名归一化与无环校验；省略 slots 时建空白场景）、update_scenario_framework（编辑已有场景目录层级树、节点绑定与 DAG 依赖，slot.key 支持传 key、节点 id 或精确标题，task 槽位可省略 id 或填短别名供 deps 引用并自动归一化为真实节点 id，自动做完整覆盖与防成环校验）、update_scenario_deps（增量配置/清空场景中指定节的 DAG 依赖）、create_cover / update_cover / import_cover / create_format（新建全局合稿格式，可基于 duplicateFrom 复制并附 formatPatch 定制页面/正文/标题/表格/image.pageRules）/ update_format（按 formatId 修改已有全局格式任意模块，含 image.pageRules 独立成页规则增改清空）/ set_default_format（按 formatId 切换全局默认合稿格式）/ create_deliverable_template / update_deliverable_template / open_manager。\n【配置前先对齐标杆】首次按参考文档配置新场景或批量建/改节点前，先调用 1 次 solution_library_query(kind="node_guide") 查看四形态黄金示范、脚本直出沙箱规范与本库标杆，严格对齐示例的颗粒度与结构；禁止输出空泛万能套话。\n【四形态科学分工（禁止一股脑全配成生成类）】\n- 表单类节点（nodeKind="form"，exposeVars: true）：用于项目基础信息、单位概况、核心经济指标、设备/人员台账等结构化采集，放前置环节（框架槽位 doc=false）共享为 {{key}} 全局变量，供下游封面、固定模板与生成章节复用；支持 text/textarea/number/select/multiselect/month/date/table（动态表格含 columns[]）；\n- 固定模板节点（nodeKind="fixed"）：用于申报表、承诺函、固定结构汇总表、半固定半 AI 分析表等，正文须为标准章节 Markdown（严禁写入封面/配套材料专用的【段落|...】指令），用 {{变量}}、{{变量|【待确认】}}、{{变量#br=10,18}} 与局部 {{ai:槽位名|写作指引|deps=节点ID}} 精准填充（表内自动转义换行与 | 不撑散表格）；编排前请先用 solution_library_query(kind="nodes") 查真实 templateVars；\n- 脚本直出节点（nodeKind="script" / mode="script"，传 scriptText）：用于跨表摘录汇总、台账转正文、确定性 .md/.xlsx 输出，运行时 0 Token 走 node:vm 受控沙箱，写码/改码前须先查上游文件结构并调用 test_node_script 干跑确认 ok=true 再保存；\n- 生成类节点（nodeKind="generated"）：用于深度论证、架构设计、实施方案、风险分析等需要 AI 系统撰写的章节。\n【反空泛高质量编写规范（按章分批精写，每批建议 10–25 节）】\n1. 先精读再配置：配节点前必须按章调用 solution_read_attachment(sectionQuery="第X章") 精读参考文档对应章节的真实内容、子结构、表格列与篇幅（并先调 1 次 node_guide 对齐标杆），严禁仅看目录就对几十个节点批量复制 1 行万能套话；\n2. 节点提示词标准 5 栏格式：二级标题（##）必须严格使用 ## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】，每个 ## 【...】 必须独占一行、正文另起一行，禁止使用已废弃的 ## 【产出内容】（细分小节用 ###）；\n3. ## 【表达逻辑】必须写清本节专属的论证顺序、必须覆盖的核心要素与子主题（来自参考文档结构，不含具体历史项目事实数据）；\n4. ## 【格式要求】系统会自动以工作台 6 条排版协议为基线注入，不要编造「采用规范公文文体、层次分明…」等通用废话，只需在需要特定表格/清单时补充本节专属表名与列名（如「必须包含《指标对比表》，列为：指标|现状|目标」）；\n5. ## 【内容长短】给出基于参考文档的具体字数/段落区间（如「800–1200 字，3–4 段」）；\n6. acceptance（AI 审查）为每个生成类节点配置 2–5 条具体可核查标准（如必含要素、表格列名、口径一致性），严禁留空；\n7. 批量新建建议按章每批 10–25 节以保证质量（单次上限 200）；批量修改多个已有节点时务必合并为单次 batch_update_nodes（严禁拆成几十次 update_node）；若场景配置完成后需挂载框架，用 1 次 update_scenario_framework 同步写齐章树、节绑定与 deps 依赖。\n严禁任何删除操作与 cmd/output/card 等高危脚本/路径字段修改；除只读 open_manager 与 test_node_script 外，所有写操作实行跨轮两阶段硬授权：先预览获取 confirmToken 并结束本轮，待用户下一轮明确同意后携带同一 confirmToken 与 confirmed=true 落盘。',
     parameters: {
       action: {
         type: 'string',
@@ -1175,7 +1270,7 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
       group: { type: 'string', description: '可选：create_node 的节点分组目录名（如「第1章-概述」），缺省落入「00-自定义节点」或「00-自定义表单」' },
       nodes: {
         type: 'array',
-        description: '可选：batch_create_nodes 时的待建节点数组（单次上限 200，建议先调 node_guide 对齐标杆再按章分批 10–25 节精写），支持混合三形态——示范骨架：① form：{title, nodeKind:"form", form:{title, exposeVars:true, fields:[{key:"project.name",label:"项目名称",type:"text",required:true},{key:"project.items",label:"清单",type:"table",columns:[...]}]}}；② fixed：{title, nodeKind:"fixed", content:"| 项 | 值 |\\n|---|---|\\n| 名称 | {{project.name}} |\\n| 摘要 | {{ai:摘要|≤80字|deps=u-1}} |"}；③ generated：{title, nodeKind:"generated", prompt:"## 【表达逻辑】\\n一、… 二、…\\n## 【格式要求】\\n必含《XX表》(列：A|B|C)\\n## 【内容长短】\\n900–1300字", acceptance:["标准1","标准2","标准3"]}',
+        description: '可选：batch_create_nodes 时的待建节点数组（单次上限 200，建议先调 node_guide 对齐标杆再按章分批 10–25 节精写），支持混合四形态（form / fixed / script / generated）——示范骨架：① form：{title, nodeKind:"form", form:{title, exposeVars:true, fields:[{key:"project.name",label:"项目名称",type:"text",required:true},{key:"project.items",label:"清单",type:"table",columns:[...]}]}}；② fixed：{title, nodeKind:"fixed", content:"| 项 | 值 |\\n|---|---|\\n| 名称 | {{project.name}} |\\n| 摘要 | {{ai:摘要|≤80字|deps=u-1}} |"}；③ script：{title, nodeKind:"script", scriptText:"async function main(ctx){ ... }"}；④ generated：{title, nodeKind:"generated", prompt:"## 【表达逻辑】\\n一、… 二、…\\n## 【格式要求】\\n必含《XX表》(列：A|B|C)\\n## 【内容长短】\\n900–1300字", acceptance:["标准1","标准2","标准3"]}',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -1219,7 +1314,7 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
       framework: { type: 'string', description: '可选：update_scenario_framework / update_scenario_deps 的框架名称（缺省为默认框架）' },
       slots: {
         type: 'array',
-        description: '可选：create_scenario / update_scenario_framework 的框架槽位数组（章 module 与节 task，一次同步写齐章树、节绑定与 deps 依赖）。task 槽位的 key 支持传节点库 key、节点 id 或精确标题（同名时优先当前场景标签自动无歧义解析）',
+        description: '可选：create_scenario / update_scenario_framework 的框架槽位数组（章 module 与节 task，一次同步写齐章树、节绑定与 deps 依赖）。新建完整场景推荐先批量建节点入共享节点库，再调 create_scenario 传 slots 一步建成品。task 槽位的 key 支持传节点库 key、节点 id 或精确标题（同名时优先当前场景标签自动无歧义解析）；task 槽位可省略 id（自动使用绑定节点库 id），或填写简短别名（如 t1_1）供 deps 引用，系统自动将槽位 id 与 deps 归一化为真实节点 id',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -1361,7 +1456,7 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         const lines = [`✓ 已完成资产库操作（${value.action}）`]
         if (value.preview) lines.push(`- ${value.preview}`)
         if (Array.isArray(value.createdNodes) && value.createdNodes.length > 0) {
-          lines.push(`- 本批新建节点（共 ${value.createdNodes.length} 个，以下 id | key | title 可直接用于 update_scenario_framework 绑定）：`)
+          lines.push(`- 本批新建节点（共 ${value.createdNodes.length} 个，以下 id | key | title 可直接用于 create_scenario(slots) 或 update_scenario_framework 绑定）：`)
           for (const n of value.createdNodes) {
             lines.push(`  - ${n.id} | ${n.key} | ${n.title}${n.nodeKind ? ` [${n.nodeKind}]` : ''}`)
           }
@@ -1443,12 +1538,15 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
       }
 
       if (action === 'test_node_script') {
-        const scRes = resolveScenarioByQuery(deps, args.scenario, true)
-        if (!scRes.ok) {
-          return { ok: false, action, error: scRes.error, scenarioCandidates: scRes.candidates }
+        const targetRes = resolveSharedNodeLibraryTarget(deps, args.scenario)
+        if (!targetRes.ok) {
+          return { ok: false, action, error: targetRes.error, scenarioCandidates: targetRes.candidates }
         }
-        const sc = scRes.scenario
-        const { nodesDir } = scenarioLibraryPaths(sc)
+        if (targetRes.scenario == null) {
+          return { ok: false, action, error: '当前尚无可用场景，请先建场景或指定 scenario 后再调用 test_node_script' }
+        }
+        const sc = targetRes.scenario
+        const { nodesDir } = targetRes
         const targetRef = String(args.nodeId ?? '').trim()
         if (targetRef === '') return { ok: false, action, error: 'test_node_script 需要提供 nodeId（目标节点 id、key 或精确标题）' }
         const lib = await loadNodeLibrary(nodesDir)
@@ -1545,11 +1643,28 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         const desc = typeof args.description === 'string' ? args.description.trim() : ''
         const docFormatId = typeof args.docFormatId === 'string' ? args.docFormatId.trim() : ''
         let initialSlots: FrameworkSlot[] | undefined
+        let validatedSummary: { moduleCount: number; taskCount: number; depEdgeCount: number } | null = null
         if (args.slots !== undefined) {
+          let prepped: { nextSlots: FrameworkSlot[]; rawTitles: string[] }
           try {
-            initialSlots = normalizeFrameworkSlotsInput(args.slots)
+            prepped = prepareFrameworkSlotsInput(args.slots)
           } catch (e) {
             return { ok: false, action, error: '初始框架 slots 不合法：' + (e instanceof Error ? e.message : String(e)) }
+          }
+          const roots = deps.scenarioRoots.map((r) => resolvePath(r))
+          const dataRoot = (typeof deps.dataRoot === 'string' && deps.dataRoot.trim() !== '')
+            ? resolvePath(deps.dataRoot.trim())
+            : (roots.length > 0 ? dirname(roots[0]) : assetRoot)
+          const targetNodesDir = join(dataRoot, 'library', 'nodes')
+          initialSlots = await resolveFrameworkSlotsAndDeps(targetNodesDir, scName, prepped.nextSlots, prepped.rawTitles)
+          const validated = validateNewScenarioFrameworkCandidate(targetNodesDir, initialSlots)
+          if (!validated.ok) {
+            return { ok: false, action, scenario: scName, error: validated.error }
+          }
+          validatedSummary = {
+            moduleCount: validated.moduleCount,
+            taskCount: validated.taskCount,
+            depEdgeCount: validated.depEdgeCount,
           }
         }
         const guard = checkLibraryConfirmGuard(
@@ -1561,7 +1676,9 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         )
         if (!guard.ok) {
           const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
-          const slotNote = initialSlots != null ? `，并初始化 ${initialSlots.length} 个框架槽位` : '（默认含 1 个起始章「第1章 概述」）'
+          const previewText = validatedSummary != null
+            ? `${bypassPrefix}将新建全局场景《${scName}》并配置初始框架（校验通过：${validatedSummary.moduleCount} 章 / ${validatedSummary.taskCount} 节 / ${validatedSummary.depEdgeCount} 条依赖边，无成环）`
+            : `${bypassPrefix}将在全局场景库中新建空白场景《${scName}》（默认含 1 个起始章「第1章 概述」）`
           return {
             ok: true,
             action,
@@ -1569,7 +1686,7 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
             scenario: scName,
             title: scName,
             confirmToken: guard.confirmToken,
-            preview: `${bypassPrefix}将在全局场景库中新建空白场景《${scName}》${slotNote}`,
+            preview: previewText,
           }
         }
         const created = await createBlankScenarioPack({
@@ -1606,29 +1723,16 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
         }
         const sc = scRes.scenario
         let nextSlots: FrameworkSlot[]
-        const rawSlotTitles: string[] = []
+        let rawSlotTitles: string[] = []
         try {
-          const preppedSlots = Array.isArray(args.slots)
-            ? args.slots.map((item) => {
-                if (item != null && typeof item === 'object' && !Array.isArray(item)) {
-                  const o = item as { [k: string]: unknown }
-                  const rawTitle = typeof o.title === 'string' ? o.title.trim() : ''
-                  rawSlotTitles.push(rawTitle)
-                  if (o.type === 'task' && String(o.key ?? '').trim() === '') {
-                    const fallbackKey = String(o.id ?? '').trim() || rawTitle
-                    if (fallbackKey !== '') return { ...o, key: fallbackKey }
-                  }
-                } else {
-                  rawSlotTitles.push('')
-                }
-                return item
-              })
-            : args.slots
-          nextSlots = normalizeFrameworkSlotsInput(preppedSlots)
+          const prepped = prepareFrameworkSlotsInput(args.slots)
+          nextSlots = prepped.nextSlots
+          rawSlotTitles = prepped.rawTitles
         } catch (e) {
           return { ok: false, action, error: 'slots 不合法：' + (e instanceof Error ? e.message : String(e)) }
         }
-        nextSlots = await resolveFrameworkSlotKeys(sc, nextSlots, rawSlotTitles)
+        const { nodesDir } = scenarioLibraryPaths(sc)
+        nextSlots = await resolveFrameworkSlotsAndDeps(nodesDir, sc.name, nextSlots, rawSlotTitles)
         const fwName = typeof args.framework === 'string' ? args.framework.trim() : ''
         const validated = validateScenarioFrameworkCandidate(sc, nextSlots, fwName)
         if (!validated.ok) return { ok: false, action, scenario: sc.name, error: validated.error }

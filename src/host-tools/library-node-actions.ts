@@ -2,6 +2,7 @@
  * 工作台助手节点库受控写操作（create_node / batch_create_nodes / update_node / batch_update_nodes）
  * 与表单结构 Schema / 校验 / 质量体检预览助手。
  */
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { projectKey } from '../artifact.js'
 import { parseUnitForm, type UnitForm } from '../formschema.js'
@@ -30,7 +31,7 @@ import { BATCH_CREATE_NODES_MAX, checkLibraryConfirmGuard } from './confirm-guar
 import {
   type HostToolsDeps,
   inspectFixedTemplateSummary,
-  resolveScenarioByQuery,
+  resolveSharedNodeLibraryTarget,
   scenarioLibraryPaths,
 } from './shared.js'
 
@@ -320,10 +321,18 @@ function syncSharedNodesManifests(deps: HostToolsDeps, nodesDir: string, sourceM
   } catch { /* 忽略扫描异常 */ }
 }
 
+function formatBatchValidationErrors(errors: readonly string[]): string {
+  const shown = errors.slice(0, 20)
+  const rest = errors.length - shown.length
+  const tail = rest > 0 ? `\n- … 其余 ${rest} 处问题已省略` : ''
+  return `共发现 ${errors.length} 处校验问题（请一并修正后重提）：\n- ${shown.join('\n- ')}${tail}`
+}
+
 function resolveTargetNodeDef(
   defs: readonly NodeDef[],
   targetRef: string,
   scenarioName: string,
+  sharedFallback = false,
 ): { ok: true; def: NodeDef } | { ok: false; error: string } {
   const qLower = targetRef.toLowerCase()
   const byIdOrKey = defs.find((d) => d.id.toLowerCase() === qLower || d.key.toLowerCase() === qLower)
@@ -339,7 +348,8 @@ function resolveTargetNodeDef(
     const candidates = titleHits.slice(0, 6).map((d) => `${d.id}（${d.key}）`).join('、')
     return { ok: false, error: `节点标题「${targetRef}」存在多个同名节点，请改传精确 nodeId 或 key：${candidates}` }
   }
-  return { ok: false, error: `在场景《${scenarioName}》节点库中未找到节点：${targetRef}` }
+  const where = sharedFallback || scenarioName.trim() === '' ? '全局共享节点库' : `场景《${scenarioName}》节点库`
+  return { ok: false, error: `在${where}中未找到节点：${targetRef}` }
 }
 
 function resolveCreateNodeKind(opts: {
@@ -427,7 +437,7 @@ export interface LibraryNodeActionResult {
   uiAction?: ChatUiAction
 }
 
-/** 处理节点库受控写操作（单建/批建/单改/批改，全面支持 form/fixed/generated 三形态） */
+/** 处理节点库受控写操作（单建/批建/单改/批改，全面支持 form/fixed/script/generated 四形态） */
 export async function handleLibraryNodeAction(
   deps: HostToolsDeps,
   args: LibraryNodeActionArgs,
@@ -435,12 +445,19 @@ export async function handleLibraryNodeAction(
 ): Promise<LibraryNodeActionResult> {
   const action = args.action
   const allowLargeShrink = args.allowLargeShrink === true
-  const scRes = resolveScenarioByQuery(deps, args.scenario, true)
-  if (!scRes.ok) {
-    return { ok: false, action, error: scRes.error, scenarioCandidates: scRes.candidates }
+  const targetRes = resolveSharedNodeLibraryTarget(deps, args.scenario)
+  if (!targetRes.ok) {
+    return { ok: false, action, error: targetRes.error, scenarioCandidates: targetRes.candidates }
   }
-  const sc = scRes.scenario
-  const { nodesDir, manifestFile } = scenarioLibraryPaths(sc)
+  const { scenario: sc, nodesDir, manifestFile, sharedFallback } = targetRes
+  const scenarioLabel = sharedFallback ? '全局共享节点库' : (sc?.name ?? '全局共享节点库')
+  const scopeTitle = sharedFallback ? '全局共享节点库' : `全局场景《${sc!.name}》节点库`
+  const inScopeTitle = sharedFallback ? '全局共享节点库' : `场景《${sc!.name}》节点库`
+  const impactNote = sharedFallback
+    ? '影响后续新建项目，不直接改动已有项目正文'
+    : '影响后续基于该场景新建的项目，不直接改动已有项目正文'
+  const summaryScope = sharedFallback ? '全局共享节点库' : `场景：${sc!.name}`
+  const managerScenario = !sharedFallback && sc != null ? sc.name : undefined
   await ensureNodeLibraryBootstrap(nodesDir, manifestFile)
 
   const buildScenarioVarsMap = (): Record<string, string> => {
@@ -499,11 +516,15 @@ export async function handleLibraryNodeAction(
     }
     let cachedScVars: Record<string, string> | null = null
     const validated: ValidatedBatchNode[] = []
+    const errors: string[] = []
     for (let i = 0; i < rawNodes.length; i += 1) {
       const item = rawNodes[i] as { [key: string]: unknown }
       const idxLabel = `第 ${i + 1} 项`
       const itemTitle = String(item?.title ?? '').trim()
-      if (itemTitle === '') return { ok: false, action, error: `batch_create_nodes ${idxLabel}缺少非空 title` }
+      if (itemTitle === '') {
+        errors.push(`${idxLabel}缺少非空 title`)
+        continue
+      }
       const itemGroup = typeof item?.group === 'string' && item.group.trim() !== ''
         ? item.group.trim()
         : (typeof args.group === 'string' && args.group.trim() !== '' ? args.group.trim() : undefined)
@@ -522,17 +543,28 @@ export async function handleLibraryNodeAction(
         hasPrompt: rawItemPrompt.trim() !== '',
       })
       if (!kindRes.ok) {
-        return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${kindRes.error}` }
+        errors.push(`${idxLabel}《${itemTitle}》：${kindRes.error}`)
+        continue
       }
       const itemKind = kindRes.nodeKind
       const itemScriptText = itemKind === 'script' ? (rawItemScript.trim() !== '' ? rawItemScript : itemContent) : ''
 
+      let itemFailed = false
       const itemTags = validateNodeStringArrayArg(item?.tags !== undefined ? item.tags : args.tags, 'tags')
-      if (!itemTags.ok) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${itemTags.error}` }
+      if (!itemTags.ok) {
+        errors.push(`${idxLabel}《${itemTitle}》：${itemTags.error}`)
+        itemFailed = true
+      }
       const itemSkills = validateNodeSkillsArg(item?.skills !== undefined ? item.skills : args.skills)
-      if (!itemSkills.ok) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${itemSkills.error}` }
+      if (!itemSkills.ok) {
+        errors.push(`${idxLabel}《${itemTitle}》：${itemSkills.error}`)
+        itemFailed = true
+      }
       const itemAcc = validateNodeStringArrayArg(item?.acceptance !== undefined ? item.acceptance : args.acceptance, 'acceptance')
-      if (!itemAcc.ok) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${itemAcc.error}` }
+      if (!itemAcc.ok) {
+        errors.push(`${idxLabel}《${itemTitle}》：${itemAcc.error}`)
+        itemFailed = true
+      }
 
       let parsedForm: UnitForm | undefined
       let itemPrompt = ''
@@ -546,19 +578,28 @@ export async function handleLibraryNodeAction(
 
       if (itemKind === 'form') {
         if (item?.form === undefined) {
-          return { ok: false, action, error: `${idxLabel}《${itemTitle}》：表单类节点（nodeKind="form"）必须提供合法的 form 定义（含 title 与至少 1 个 fields 字段）` }
+          errors.push(`${idxLabel}《${itemTitle}》：表单类节点（nodeKind="form"）必须提供合法的 form 定义（含 title 与至少 1 个 fields 字段）`)
+          itemFailed = true
+        } else {
+          const formRes = validateNodeFormArg(item.form, `${idxLabel}《${itemTitle}》的 form`)
+          if (!formRes.ok) {
+            errors.push(formRes.error)
+            itemFailed = true
+          } else {
+            parsedForm = formRes.form
+          }
         }
-        const formRes = validateNodeFormArg(item.form, `${idxLabel}《${itemTitle}》的 form`)
-        if (!formRes.ok) return { ok: false, action, error: formRes.error }
-        parsedForm = formRes.form
       } else if (itemKind === 'script') {
         if (itemScriptText.trim() !== '') {
           if (Buffer.byteLength(itemScriptText, 'utf8') > SCRIPT_MAX_BYTES) {
-            return { ok: false, action, error: `${idxLabel}《${itemTitle}》直出脚本超长（上限 ${SCRIPT_MAX_BYTES} 字节）` }
-          }
-          const syn = validateUnitScriptSyntax(itemScriptText)
-          if (!syn.ok) {
-            return { ok: false, action, error: `${idxLabel}《${itemTitle}》直出脚本语法错误：${syn.error ?? ''}` }
+            errors.push(`${idxLabel}《${itemTitle}》直出脚本超长（上限 ${SCRIPT_MAX_BYTES} 字节）`)
+            itemFailed = true
+          } else {
+            const syn = validateUnitScriptSyntax(itemScriptText)
+            if (!syn.ok) {
+              errors.push(`${idxLabel}《${itemTitle}》直出脚本语法错误：${syn.error ?? ''}`)
+              itemFailed = true
+            }
           }
         }
       } else if (itemKind === 'fixed') {
@@ -566,22 +607,30 @@ export async function handleLibraryNodeAction(
           if (cachedScVars == null) cachedScVars = buildScenarioVarsMap()
           const precheck = inspectFixedTemplateSummary(itemContent, cachedScVars)
           if (!precheck.ok) {
-            return { ok: false, action, error: `${idxLabel}《${itemTitle}》固定模板语法错误：${precheck.error}` }
+            errors.push(`${idxLabel}《${itemTitle}》固定模板语法错误：${precheck.error}`)
+            itemFailed = true
+          } else {
+            tplSummary = precheck.summaryText
+            tplVarCount = precheck.usedVars.length
+            tplAiSlotCount = precheck.aiSlotCount
+            tplMissingVars = precheck.missingVars.length
           }
-          tplSummary = precheck.summaryText
-          tplVarCount = precheck.usedVars.length
-          tplAiSlotCount = precheck.aiSlotCount
-          tplMissingVars = precheck.missingVars.length
         }
       } else {
         itemPrompt = normalizeNodePromptMarkdown(rawItemPrompt, { ensureDefaultFormat: true })
         const headingErr = validateNodePromptHeadings(itemPrompt)
-        if (headingErr != null) return { ok: false, action, error: `${idxLabel}《${itemTitle}》：${headingErr}` }
-        const audit = auditNodePromptQuality(itemPrompt, itemAcc.value)
-        auditWarnings = audit.warnings
-        isGenericBoilerplate = audit.isGenericBoilerplate
-        missingAcceptance = audit.missingAcceptance
+        if (headingErr != null) {
+          errors.push(`${idxLabel}《${itemTitle}》：${headingErr}`)
+          itemFailed = true
+        } else {
+          const audit = auditNodePromptQuality(itemPrompt, itemAcc.ok ? itemAcc.value : undefined)
+          auditWarnings = audit.warnings
+          isGenericBoilerplate = audit.isGenericBoilerplate
+          missingAcceptance = audit.missingAcceptance
+        }
       }
+
+      if (itemFailed) continue
 
       validated.push({
         title: itemTitle,
@@ -595,13 +644,17 @@ export async function handleLibraryNodeAction(
         tplVarCount,
         tplAiSlotCount,
         tplMissingVars,
-        ...(itemTags.value !== undefined ? { tags: itemTags.value } : {}),
-        ...(itemSkills.value !== undefined ? { skills: itemSkills.value } : {}),
-        ...(itemAcc.value !== undefined ? { acceptance: itemAcc.value } : {}),
+        ...(itemTags.ok && itemTags.value !== undefined ? { tags: itemTags.value } : {}),
+        ...(itemSkills.ok && itemSkills.value !== undefined ? { skills: itemSkills.value } : {}),
+        ...(itemAcc.ok && itemAcc.value !== undefined ? { acceptance: itemAcc.value } : {}),
         auditWarnings,
         isGenericBoilerplate,
         missingAcceptance,
       })
+    }
+
+    if (errors.length > 0) {
+      return { ok: false, action, error: formatBatchValidationErrors(errors) }
     }
 
     const genNodes = validated.filter((v) => v.nodeKind === 'generated')
@@ -618,7 +671,7 @@ export async function handleLibraryNodeAction(
     }
 
     const batchPayload = {
-      scenario: sc.name,
+      scenario: scenarioLabel,
       nodes: validated.map((v) => ({
         title: v.title,
         group: v.group ?? '',
@@ -626,6 +679,8 @@ export async function handleLibraryNodeAction(
         form: v.form ?? null,
         promptLen: v.prompt.length,
         contentLen: v.content.length,
+        scriptLen: v.scriptText.length,
+        scriptSha1: v.scriptText !== '' ? createHash('sha1').update(v.scriptText, 'utf8').digest('hex').slice(0, 12) : '',
         tags: v.tags ?? null,
         skills: v.skills ?? null,
         acceptance: v.acceptance ?? null,
@@ -637,24 +692,32 @@ export async function handleLibraryNodeAction(
       const moreText = validated.length > 8 ? ` 等共 ${validated.length} 个节点` : `（共 ${validated.length} 个节点）`
       const formCount = validated.filter((v) => v.nodeKind === 'form').length
       const fixedCount = validated.filter((v) => v.nodeKind === 'fixed').length
+      const scriptCount = validated.filter((v) => v.nodeKind === 'script').length
       const kindNotes: string[] = []
       if (formCount > 0) kindNotes.push(`${formCount} 个表单`)
       if (fixedCount > 0) kindNotes.push(`${fixedCount} 个固定模板`)
-      if (genNodes.length > 0 && (formCount > 0 || fixedCount > 0)) kindNotes.push(`${genNodes.length} 个生成`)
+      if (scriptCount > 0) kindNotes.push(`${scriptCount} 个直出脚本`)
+      if (genNodes.length > 0 && (formCount > 0 || fixedCount > 0 || scriptCount > 0)) kindNotes.push(`${genNodes.length} 个生成`)
       const kindNote = kindNotes.length > 0 ? `，含 ${kindNotes.join(' / ')} 节点` : ''
       const qaParts: string[] = []
       if (missingAccNodes.length > 0) qaParts.push(`${missingAccNodes.length} 节缺AI审查`)
       if (genericNodes.length > 0) qaParts.push(`${genericNodes.length} 节疑似空泛`)
       const qaNote = qaParts.length > 0 ? `；⚠ 质量体检：${qaParts.join('、')}` : ''
       const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
-      const previewText = `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：批量新建 ${sampleTitles}${moreText}${kindNote}${qaNote}`
-      const confirmSummary = `共新建 ${validated.length} 个节点（场景：${sc.name}${kindNote}${qaNote}）`
+      const previewText = `${bypassPrefix}将修改${scopeTitle}（${impactNote}）：批量新建 ${sampleTitles}${moreText}${kindNote}${qaNote}`
+      const confirmSummary = `共新建 ${validated.length} 个节点（${summaryScope}${kindNote}${qaNote}）`
       const confirmDetails = validated.map((v, idx) => {
         const prefix = `${idx + 1}. ${v.group ? `[${v.group}] ` : ''}${v.title}`
         if (v.nodeKind === 'form' && v.form != null) {
           const exposeTag = v.form.exposeVars !== false ? '共享变量' : '不共享变量'
           const fieldsBrief = summarizeFormFieldNames(v.form, 4)
           return `${prefix} [表单·${v.form.fields.length}字段·${exposeTag}：${fieldsBrief}]`
+        }
+        if (v.nodeKind === 'script') {
+          if (v.scriptText.trim() !== '') {
+            return `${prefix} [直出脚本·${Buffer.byteLength(v.scriptText, 'utf8')}B]`
+          }
+          return `${prefix} [直出脚本·默认模板]`
         }
         if (v.nodeKind === 'fixed') {
           if (v.tplSummary != null) {
@@ -674,7 +737,7 @@ export async function handleLibraryNodeAction(
         action,
         needsConfirmation: true,
         confirmToken: guard.confirmToken,
-        scenario: sc.name,
+        scenario: scenarioLabel,
         createdCount: validated.length,
         preview: previewText,
         ...(qualityWarnings.length > 0 ? { qualityWarnings } : {}),
@@ -712,7 +775,7 @@ export async function handleLibraryNodeAction(
       try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
       deps.log?.('host tool library action', {
         action,
-        scenario: sc.name,
+        scenario: scenarioLabel,
         createdCount: createdNodes.length,
         firstNodeId: createdNodes[0]?.id,
       })
@@ -721,17 +784,17 @@ export async function handleLibraryNodeAction(
         ok: true,
         action,
         needsConfirmation: false,
-        scenario: sc.name,
+        scenario: scenarioLabel,
         ...(first != null ? { nodeId: first.id, nodeKey: first.key, title: first.title } : {}),
         createdCount: createdNodes.length,
         createdNodes,
         ...(qualityWarnings.length > 0 ? { qualityWarnings } : {}),
-        preview: `已在场景《${sc.name}》节点库中批量新建 ${createdNodes.length} 个节点`,
+        preview: `已在${inScopeTitle}中批量新建 ${createdNodes.length} 个节点`,
         uiAction: {
           kind: 'open_manager',
           label: first != null ? `在节点库定位「${first.title}」` : '打开节点库查看',
           manager: 'nodes',
-          scenario: sc.name,
+          ...(managerScenario != null ? { scenario: managerScenario } : {}),
           ...(first != null ? { nodeKey: first.key } : {}),
         },
       }
@@ -803,7 +866,7 @@ export async function handleLibraryNodeAction(
       exec,
       action,
       {
-        scenario: sc.name,
+        scenario: scenarioLabel,
         title,
         group: nodeGroup ?? '',
         nodeKind,
@@ -830,6 +893,11 @@ export async function handleLibraryNodeAction(
         extras.push(`字段：${fieldBrief}`)
         confirmDetails.push(`目标节点：${nodeGroup ? `[${nodeGroup}] ` : ''}${title} [表单·${parsedForm.fields.length}字段·${exposeText}]`)
         confirmDetails.push(`表单字段：${parsedForm.fields.map((f) => `${f.label}(${f.key}:${f.type})`).join('、')}`)
+      } else if (nodeKind === 'script') {
+        const badge = scriptText.trim() !== ''
+          ? `[直出脚本·${Buffer.byteLength(scriptText, 'utf8')}B]`
+          : '[直出脚本·默认模板]'
+        confirmDetails.push(`目标节点：${nodeGroup ? `[${nodeGroup}] ` : ''}${title} ${badge}`)
       } else if (nodeKind === 'fixed') {
         const badge = tplSummaryText != null ? `[固定模板·${tplVarCount}变量·${tplAiSlotCount} AI槽位]` : '[固定模板]'
         confirmDetails.push(`目标节点：${nodeGroup ? `[${nodeGroup}] ` : ''}${title} ${badge}`)
@@ -859,7 +927,7 @@ export async function handleLibraryNodeAction(
       }
       const extraText = extras.length > 0 ? `（${extras.join('；')}）` : ''
       const bypassPrefix = createGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
-      const previewText = `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：新建${kindLabel}节点《${title}》${extraText}`
+      const previewText = `${bypassPrefix}将修改${scopeTitle}（${impactNote}）：新建${kindLabel}节点《${title}》${extraText}`
       const confirmSummary = nodeKind === 'form' && parsedForm != null
         ? `新建表单节点「${title}」（${parsedForm.fields.length}字段·${parsedForm.exposeVars !== false ? '共享变量' : '不共享变量'}）`
         : `新建${kindLabel}节点「${title}」`
@@ -868,7 +936,7 @@ export async function handleLibraryNodeAction(
         action,
         needsConfirmation: true,
         confirmToken: createGuard.confirmToken,
-        scenario: sc.name,
+        scenario: scenarioLabel,
         title,
         preview: previewText,
         ...(qualityWarnings.length > 0 ? { qualityWarnings } : {}),
@@ -904,7 +972,7 @@ export async function handleLibraryNodeAction(
       try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
       deps.log?.('host tool library action', {
         action,
-        scenario: sc.name,
+        scenario: scenarioLabel,
         nodeId: res.id,
         nodeKey: res.key,
         nodeKind,
@@ -913,17 +981,17 @@ export async function handleLibraryNodeAction(
         ok: true,
         action,
         needsConfirmation: false,
-        scenario: sc.name,
+        scenario: scenarioLabel,
         nodeId: res.id,
         nodeKey: res.key,
         title: res.title,
         ...(qualityWarnings.length > 0 ? { qualityWarnings } : {}),
-        preview: `已在场景《${sc.name}》节点库中新建${nodeKind === 'form' ? '表单' : (nodeKind === 'script' ? '脚本直出' : (nodeKind === 'fixed' ? '固定模板' : '生成'))}节点《${res.title}》`,
+        preview: `已在${inScopeTitle}中新建${nodeKind === 'form' ? '表单' : (nodeKind === 'script' ? '脚本直出' : (nodeKind === 'fixed' ? '固定模板' : '生成'))}节点《${res.title}》`,
         uiAction: {
           kind: 'open_manager',
           label: `在节点库查看「${res.title}」`,
           manager: 'nodes',
-          scenario: sc.name,
+          ...(managerScenario != null ? { scenario: managerScenario } : {}),
           nodeKey: res.key,
         },
       }
@@ -967,31 +1035,38 @@ export async function handleLibraryNodeAction(
     }
 
     const validated: ValidatedBatchUpdate[] = []
+    const errors: string[] = []
     for (let i = 0; i < rawUpdates.length; i += 1) {
       const item = rawUpdates[i] as { [key: string]: unknown }
       const idxLabel = `第 ${i + 1} 项`
       const targetRef = String(item?.nodeId ?? '').trim()
       if (targetRef === '') {
-        return { ok: false, action, error: `batch_update_nodes ${idxLabel}缺少非空 nodeId` }
+        errors.push(`${idxLabel}缺少非空 nodeId`)
+        continue
       }
-      const hitRes = resolveTargetNodeDef(lib.defs, targetRef, sc.name)
+      const hitRes = resolveTargetNodeDef(lib.defs, targetRef, sc?.name ?? '', sharedFallback)
       if (!hitRes.ok) {
-        return { ok: false, action, error: `${idxLabel}：${hitRes.error}` }
+        errors.push(`${idxLabel}：${hitRes.error}`)
+        continue
       }
       const hit = hitRes.def
       if (seenKeys.has(hit.key)) {
-        return { ok: false, action, error: `${idxLabel}与前面条目指向同一节点「${hit.title}（${hit.key}）」，请合并为单条更新` }
+        errors.push(`${idxLabel}与前面条目指向同一节点「${hit.title}（${hit.key}）」，请合并为单条更新`)
+        continue
       }
       seenKeys.add(hit.key)
 
+      let itemFailed = false
       const itemAllowShrink = item?.allowLargeShrink === true || allowLargeShrink
       const nextTitle = typeof item?.title === 'string' && item.title.trim() !== '' ? item.title.trim() : undefined
       let nextMode: 'generated' | 'fixed' | undefined
       if (item?.mode !== undefined) {
         if (item.mode !== 'generated' && item.mode !== 'fixed') {
-          return { ok: false, action, error: `${idxLabel}「${hit.title}」：mode 仅支持 generated 或 fixed` }
+          errors.push(`${idxLabel}「${hit.title}」：mode 仅支持 generated 或 fixed`)
+          itemFailed = true
+        } else {
+          nextMode = item.mode
         }
-        nextMode = item.mode
       }
       const rawNextPrompt = typeof item?.prompt === 'string' ? item.prompt : undefined
       const nextContent = typeof item?.content === 'string' ? item.content : undefined
@@ -999,44 +1074,62 @@ export async function handleLibraryNodeAction(
       let nextForm: UnitForm | undefined
       if (item?.form !== undefined) {
         const formRes = validateNodeFormArg(item.form, `${idxLabel}「${hit.title}」的 form`)
-        if (!formRes.ok) return { ok: false, action, error: formRes.error }
-        nextForm = formRes.form
+        if (!formRes.ok) {
+          errors.push(formRes.error)
+          itemFailed = true
+        } else {
+          nextForm = formRes.form
+        }
       }
 
       const itemTags = validateNodeStringArrayArg(item?.tags, 'tags')
-      if (!itemTags.ok) return { ok: false, action, error: `${idxLabel}「${hit.title}」：${itemTags.error}` }
+      if (!itemTags.ok) {
+        errors.push(`${idxLabel}「${hit.title}」：${itemTags.error}`)
+        itemFailed = true
+      }
       const itemSkills = validateNodeSkillsArg(item?.skills)
-      if (!itemSkills.ok) return { ok: false, action, error: `${idxLabel}「${hit.title}」：${itemSkills.error}` }
+      if (!itemSkills.ok) {
+        errors.push(`${idxLabel}「${hit.title}」：${itemSkills.error}`)
+        itemFailed = true
+      }
       const itemAcc = validateNodeStringArrayArg(item?.acceptance, 'acceptance')
-      if (!itemAcc.ok) return { ok: false, action, error: `${idxLabel}「${hit.title}」：${itemAcc.error}` }
+      if (!itemAcc.ok) {
+        errors.push(`${idxLabel}「${hit.title}」：${itemAcc.error}`)
+        itemFailed = true
+      }
 
       if (
-        nextTitle === undefined
+        !itemFailed
+        && nextTitle === undefined
         && nextMode === undefined
         && rawNextPrompt === undefined
         && nextContent === undefined
         && nextForm === undefined
-        && itemTags.value === undefined
-        && itemSkills.value === undefined
-        && itemAcc.value === undefined
+        && (itemTags.ok ? itemTags.value === undefined : true)
+        && (itemSkills.ok ? itemSkills.value === undefined : true)
+        && (itemAcc.ok ? itemAcc.value === undefined : true)
       ) {
-        return { ok: false, action, error: `${idxLabel}「${hit.title}」至少需要提供 title、mode、prompt、content、form、tags、skills 或 acceptance 之一` }
+        errors.push(`${idxLabel}「${hit.title}」至少需要提供 title、mode、prompt、content、form、tags、skills 或 acceptance 之一`)
+        continue
       }
 
       const currentDetail = await readScenarioNodeDetail(nodesDir, hit.key)
       const isFormNode = currentDetail.def.form != null
       if (isFormNode && (nextMode !== undefined || nextContent !== undefined)) {
-        return { ok: false, action, error: `${idxLabel}「${hit.title}」是表单节点，不支持切换执行模式或编辑固定模板正文` }
+        errors.push(`${idxLabel}「${hit.title}」是表单节点，不支持切换执行模式或编辑固定模板正文`)
+        itemFailed = true
       }
       if (!isFormNode && nextForm !== undefined) {
-        return { ok: false, action, error: `${idxLabel}「${hit.title}」不是表单节点，不支持修改 form 定义` }
+        errors.push(`${idxLabel}「${hit.title}」不是表单节点，不支持修改 form 定义`)
+        itemFailed = true
       }
       if (isFormNode && nextForm !== undefined) {
         let prevForm: UnitForm | null = null
         try { prevForm = parseUnitForm(currentDetail.def.form, '旧 form') } catch { prevForm = null }
         const reservedIssues = checkReservedFormKeys(currentDetail.def.id, prevForm, nextForm)
         if (reservedIssues.length > 0) {
-          return { ok: false, action, error: `${idxLabel}「${hit.title}」：${reservedIssues.join('；')}` }
+          errors.push(`${idxLabel}「${hit.title}」：${reservedIssues.join('；')}`)
+          itemFailed = true
         }
       }
 
@@ -1048,15 +1141,20 @@ export async function handleLibraryNodeAction(
         nextPrompt = normalizeNodePromptMarkdown(rawNextPrompt, { ensureDefaultFormat: isGeneratedAfter })
         const headingErr = validateNodePromptHeadings(nextPrompt)
         if (headingErr != null) {
-          return { ok: false, action, error: `${idxLabel}「${hit.title}」：${headingErr}` }
+          errors.push(`${idxLabel}「${hit.title}」：${headingErr}`)
+          itemFailed = true
+        } else {
+          const shrinkErr = checkLargeShrink(
+            stripDefaultNodeFormat(currentDetail.prompt),
+            stripDefaultNodeFormat(nextPrompt),
+            itemAllowShrink,
+            `${idxLabel}「${hit.title}」节点提示词`,
+          )
+          if (shrinkErr != null) {
+            errors.push(shrinkErr)
+            itemFailed = true
+          }
         }
-        const shrinkErr = checkLargeShrink(
-          stripDefaultNodeFormat(currentDetail.prompt),
-          stripDefaultNodeFormat(nextPrompt),
-          itemAllowShrink,
-          `${idxLabel}「${hit.title}」节点提示词`,
-        )
-        if (shrinkErr != null) return { ok: false, action, error: shrinkErr }
       }
 
       let tplSummary: string | undefined
@@ -1068,25 +1166,32 @@ export async function handleLibraryNodeAction(
             itemAllowShrink,
             `${idxLabel}「${hit.title}」固定模板正文`,
           )
-          if (shrinkErr != null) return { ok: false, action, error: shrinkErr }
+          if (shrinkErr != null) {
+            errors.push(shrinkErr)
+            itemFailed = true
+          }
         }
         if (effectiveMode === 'fixed' && nextContent.trim() !== '') {
           if (cachedScVars == null) cachedScVars = buildScenarioVarsMap()
           const precheck = inspectFixedTemplateSummary(nextContent, cachedScVars)
           if (!precheck.ok) {
-            return { ok: false, action, error: `${idxLabel}「${hit.title}」固定模板语法错误：${precheck.error}` }
+            errors.push(`${idxLabel}「${hit.title}」固定模板语法错误：${precheck.error}`)
+            itemFailed = true
+          } else {
+            tplSummary = precheck.summaryText
           }
-          tplSummary = precheck.summaryText
         }
       }
+
+      if (itemFailed) continue
 
       let auditWarnings: string[] = []
       let isGenericBoilerplate = false
       let missingAcceptance = false
-      if (isGeneratedAfter && (nextPrompt !== undefined || itemAcc.value !== undefined)) {
+      if (isGeneratedAfter && (nextPrompt !== undefined || (itemAcc.ok && itemAcc.value !== undefined))) {
         const audit = auditNodePromptQuality(
           nextPrompt ?? currentDetail.prompt,
-          itemAcc.value ?? currentDetail.def.acceptance,
+          (itemAcc.ok ? itemAcc.value : undefined) ?? currentDetail.def.acceptance,
         )
         auditWarnings = audit.warnings
         isGenericBoilerplate = audit.isGenericBoilerplate
@@ -1099,9 +1204,9 @@ export async function handleLibraryNodeAction(
         ...(nextPrompt !== undefined ? ['提示词'] : []),
         ...(nextContent !== undefined ? ['固定正文'] : []),
         ...(nextForm !== undefined ? ['表单结构'] : []),
-        ...(itemTags.value !== undefined ? ['标签'] : []),
-        ...(itemSkills.value !== undefined ? ['技能白名单'] : []),
-        ...(itemAcc.value !== undefined ? ['验收标准'] : []),
+        ...(itemTags.ok && itemTags.value !== undefined ? ['标签'] : []),
+        ...(itemSkills.ok && itemSkills.value !== undefined ? ['技能白名单'] : []),
+        ...(itemAcc.ok && itemAcc.value !== undefined ? ['验收标准'] : []),
       ]
 
       validated.push({
@@ -1114,9 +1219,9 @@ export async function handleLibraryNodeAction(
         ...(nextPrompt !== undefined ? { nextPrompt } : {}),
         ...(nextContent !== undefined ? { nextContent } : {}),
         ...(nextForm !== undefined ? { nextForm } : {}),
-        ...(itemTags.value !== undefined ? { nextTags: itemTags.value } : {}),
-        ...(itemSkills.value !== undefined ? { nextSkills: itemSkills.value } : {}),
-        ...(itemAcc.value !== undefined ? { nextAcceptance: itemAcc.value } : {}),
+        ...(itemTags.ok && itemTags.value !== undefined ? { nextTags: itemTags.value } : {}),
+        ...(itemSkills.ok && itemSkills.value !== undefined ? { nextSkills: itemSkills.value } : {}),
+        ...(itemAcc.ok && itemAcc.value !== undefined ? { nextAcceptance: itemAcc.value } : {}),
         ...(tplSummary !== undefined ? { tplSummary } : {}),
         willChange,
         auditWarnings,
@@ -1124,6 +1229,10 @@ export async function handleLibraryNodeAction(
         missingAcceptance,
         isGeneratedAfter,
       })
+    }
+
+    if (errors.length > 0) {
+      return { ok: false, action, error: formatBatchValidationErrors(errors) }
     }
 
     const genAudited = validated.filter((v) => v.isGeneratedAfter && (v.nextPrompt !== undefined || v.nextAcceptance !== undefined))
@@ -1140,7 +1249,7 @@ export async function handleLibraryNodeAction(
     }
 
     const batchUpdPayload = {
-      scenario: sc.name,
+      scenario: scenarioLabel,
       updates: validated.map((v) => ({
         key: v.hit.key,
         nextTitle: v.nextTitle ?? null,
@@ -1162,8 +1271,8 @@ export async function handleLibraryNodeAction(
       if (genericNodes.length > 0) qaParts.push(`${genericNodes.length} 节疑似空泛`)
       const qaNote = qaParts.length > 0 ? `；⚠ 质量体检：${qaParts.join('、')}` : ''
       const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
-      const previewText = `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：批量修改 ${sampleNames}${moreText}${qaNote}`
-      const confirmSummary = `共修改 ${validated.length} 个节点（场景：${sc.name}${qaNote}）`
+      const previewText = `${bypassPrefix}将修改${scopeTitle}（${impactNote}）：批量修改 ${sampleNames}${moreText}${qaNote}`
+      const confirmSummary = `共修改 ${validated.length} 个节点（${summaryScope}${qaNote}）`
       const confirmDetails = validated.map((v, idx) => {
         const parts: string[] = []
         if (v.nextMode !== undefined) parts.push(`模式 ${v.beforeMode}→${v.nextMode}`)
@@ -1183,7 +1292,7 @@ export async function handleLibraryNodeAction(
         action,
         needsConfirmation: true,
         confirmToken: guard.confirmToken,
-        scenario: sc.name,
+        scenario: scenarioLabel,
         updatedCount: validated.length,
         preview: previewText,
         ...(qualityWarnings.length > 0 ? { qualityWarnings } : {}),
@@ -1226,7 +1335,7 @@ export async function handleLibraryNodeAction(
       try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
       deps.log?.('host tool library action', {
         action,
-        scenario: sc.name,
+        scenario: scenarioLabel,
         updatedCount: updatedNodes.length,
         firstNodeId: updatedNodes[0]?.id,
       })
@@ -1235,17 +1344,17 @@ export async function handleLibraryNodeAction(
         ok: true,
         action,
         needsConfirmation: false,
-        scenario: sc.name,
+        scenario: scenarioLabel,
         ...(first != null ? { nodeId: first.id, nodeKey: first.key, title: first.title } : {}),
         updatedCount: updatedNodes.length,
         updatedNodes,
         ...(qualityWarnings.length > 0 ? { qualityWarnings } : {}),
-        preview: `已在场景《${sc.name}》节点库中批量更新 ${updatedNodes.length} 个节点`,
+        preview: `已在${inScopeTitle}中批量更新 ${updatedNodes.length} 个节点`,
         uiAction: {
           kind: 'open_manager',
           label: first != null ? `在节点库查看「${first.title}」` : '打开节点库查看',
           manager: 'nodes',
-          scenario: sc.name,
+          ...(managerScenario != null ? { scenario: managerScenario } : {}),
           ...(first != null ? { nodeKey: first.key } : {}),
         },
       }
@@ -1258,7 +1367,7 @@ export async function handleLibraryNodeAction(
   const targetRef = String(args.nodeId ?? '').trim()
   if (targetRef === '') return { ok: false, action, error: 'update_node 需要提供 nodeId（目标节点 ID 或 key）' }
   const lib = await loadNodeLibrary(nodesDir)
-  const hitRes = resolveTargetNodeDef(lib.defs, targetRef, sc.name)
+  const hitRes = resolveTargetNodeDef(lib.defs, targetRef, sc?.name ?? '', sharedFallback)
   if (!hitRes.ok) {
     return { ok: false, action, error: hitRes.error }
   }
@@ -1373,7 +1482,7 @@ export async function handleLibraryNodeAction(
     exec,
     action,
     {
-      scenario: sc.name,
+      scenario: scenarioLabel,
       nodeKey: hit.key,
       nextTitle: nextTitle ?? null,
       nextMode: nextMode ?? null,
@@ -1440,14 +1549,14 @@ export async function handleLibraryNodeAction(
     }
     const deltaText = deltas.length > 0 ? `（${deltas.join('；')}）` : ''
     const bypassPrefix = updGuard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
-    const previewText = `${bypassPrefix}将修改全局场景《${sc.name}》节点库（影响后续基于该场景新建的项目，不直接改动已有项目正文）：修改节点「${hit.title}（${hit.id}）」的${willChange.join('、')}${deltaText}`
+    const previewText = `${bypassPrefix}将修改${scopeTitle}（${impactNote}）：修改节点「${hit.title}（${hit.id}）」的${willChange.join('、')}${deltaText}`
     const confirmSummary = `修改节点「${hit.title}」· ${willChange.join('、')}`
     return {
       ok: true,
       action,
       needsConfirmation: true,
       confirmToken: updGuard.confirmToken,
-      scenario: sc.name,
+      scenario: scenarioLabel,
       nodeId: hit.id,
       nodeKey: hit.key,
       title: nextTitle ?? hit.title,
@@ -1486,7 +1595,7 @@ export async function handleLibraryNodeAction(
     try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
     deps.log?.('host tool library action', {
       action,
-      scenario: sc.name,
+      scenario: scenarioLabel,
       nodeId: hit.id,
       nodeKey: hit.key,
       changed: res.changed,
@@ -1495,18 +1604,18 @@ export async function handleLibraryNodeAction(
       ok: true,
       action,
       needsConfirmation: false,
-      scenario: sc.name,
+      scenario: scenarioLabel,
       nodeId: hit.id,
       nodeKey: hit.key,
       title: nextTitle ?? hit.title,
       changed: res.changed,
       ...(qualityWarnings.length > 0 ? { qualityWarnings } : {}),
-      preview: `已更新场景《${sc.name}》节点「${nextTitle ?? hit.title}（${hit.id}）」`,
+      preview: `已更新${inScopeTitle}节点「${nextTitle ?? hit.title}（${hit.id}）」`,
       uiAction: {
         kind: 'open_manager',
         label: `查看节点：${nextTitle ?? hit.title}（${hit.id}）`,
         manager: 'nodes',
-        scenario: sc.name,
+        ...(managerScenario != null ? { scenario: managerScenario } : {}),
         nodeKey: hit.key,
       },
     }

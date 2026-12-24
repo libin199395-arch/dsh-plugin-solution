@@ -18,7 +18,7 @@ import {
   type MultiPageRowLayout,
   type PreviewViewportAnchor,
   type SinglePageVirtualLayout,
-} from './preview-virtual-layout.js'
+} from './preview-virtual-layout.ts'
 
 export type ViewportAnchorReason = 'layout' | 'zoom' | 'toc' | 'fullscreen' | 'pagesetup' | 'mode'
 
@@ -76,6 +76,19 @@ export interface PendingInlineScrollAnchor {
   origClientY: number
   query: string
   tableHint?: unknown
+  capturedAtMs?: number
+}
+
+/** 判断直编滚动锚点是否已超过有效期（默认 600ms） */
+export function isInlineScrollAnchorExpired(
+  saved: Pick<PendingInlineScrollAnchor, 'capturedAtMs'> | null | undefined,
+  nowMs = Date.now(),
+  ttlMs = 600,
+): boolean {
+  if (saved == null) return true
+  if (saved.capturedAtMs == null || !Number.isFinite(saved.capturedAtMs)) return false
+  const safeTtl = Number.isFinite(ttlMs) && ttlMs >= 0 ? ttlMs : 600
+  return nowMs - saved.capturedAtMs > safeTtl
 }
 
 function pickInlineAnchorEl(host: HTMLElement, qNorm: string): HTMLElement {
@@ -93,11 +106,14 @@ function pickInlineAnchorEl(host: HTMLElement, qNorm: string): HTMLElement {
   return host
 }
 
-/** 进入原地直编后，在首帧 paint 前与后续 rAF 对齐被点击块位置，避免跳动 */
+/** 进入原地直编后，在首帧 paint 前与后续 rAF 对齐被点击块位置，带取消令牌、超时过期与用户滚动抢占保护 */
 export function restoreInlineEditScrollAnchor(
   canvasRef: { current: HTMLDivElement | null },
   saved: PendingInlineScrollAnchor,
+  isCanceled?: () => boolean,
 ): boolean {
+  if (isCanceled?.() === true) return false
+  if (isInlineScrollAnchorExpired(saved, Date.now())) return false
   const canvas = canvasRef.current
   const safeNid = escapeAttrVal(saved.nodeId)
   const host = canvas?.querySelector<HTMLElement>('[data-inline-node-id="' + safeNid + '"]') ?? null
@@ -109,13 +125,17 @@ export function restoreInlineEditScrollAnchor(
   if (Math.abs(syncDelta) > 1) {
     canvas.scrollTop = Math.max(0, canvas.scrollTop + syncDelta)
   }
+  let lastAppliedScrollTop = canvas.scrollTop
   if (typeof requestAnimationFrame === 'function') {
     const maxTries = 16
     let tries = 0
     const fineTune = (): void => {
       tries += 1
+      if (isCanceled?.() === true) return
+      if (isInlineScrollAnchorExpired(saved, Date.now())) return
       const curCanvas = canvasRef.current
       if (curCanvas == null) return
+      if (Math.abs(curCanvas.scrollTop - lastAppliedScrollTop) > 12) return
       const curHost = curCanvas.querySelector<HTMLElement>('[data-inline-node-id="' + safeNid + '"]')
       if (curHost == null) return
       const tblActive = hasTableHint ? curHost.querySelector<HTMLElement>('[data-tbl-active="1"]') : null
@@ -128,6 +148,7 @@ export function restoreInlineEditScrollAnchor(
         const d2 = curAnchor.getBoundingClientRect().top - saved.origClientY
         if (Math.abs(d2) > 1) {
           curCanvas.scrollTop = Math.max(0, curCanvas.scrollTop + d2)
+          lastAppliedScrollTop = curCanvas.scrollTop
         }
       }
     }

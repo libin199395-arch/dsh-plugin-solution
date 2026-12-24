@@ -456,6 +456,8 @@ export const IM_CSS = `
 .sw-im-confirm-row.is-error{background:#fffafa}
 .sw-im-row-retry{height:24px;padding:0 9px;background:#fef2f2;border-color:#fca5a5;color:#b91c1c;font-size:12px}
 .sw-im-row-retry:hover:not(:disabled){background:#fee2e2;border-color:#f87171;color:#991b1b}
+.sw-im-row-feedback{height:24px;padding:0 9px;background:#eff6ff;border-color:#93c5fd;color:#1d4ed8;font-size:12px}
+.sw-im-row-feedback:hover:not(:disabled){background:#dbeafe;border-color:#60a5fa;color:#1e40af}
 .sw-im-confirm-donewrap{flex-basis:100%;width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;flex-direction:column;border:1px solid #e2e8f0;border-radius:9px;background:#fff;overflow:hidden}
 .sw-im-confirm-donewrap>.sw-im-confirm-donebar{border:none;border-radius:0}
 .sw-im-confirm-donewrap.is-open>.sw-im-confirm-donebar{border-bottom:1px solid #e2e8f0}

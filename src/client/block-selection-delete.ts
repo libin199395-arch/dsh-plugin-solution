@@ -1508,11 +1508,12 @@ function collectPreviewCandidateUnits(
       return
     }
 
-    // 3. 静态预览图片容器（figure.sw-ap-fig：独立图节点无 data-block-idx；正文内嵌图带 data-block-idx + 可选图注）
+    // 3. 静态预览图片容器（figure.sw-ap-fig：独立图节点无 data-block-idx；正文内嵌图带 data-block-idx + 可选图注；A3 独立图页则挂在内部 .sw-ap-fig-imgbox 上）
     if (el.classList.contains('sw-ap-fig')) {
-      const nid = el.getAttribute('data-node-id') ?? ''
+      const imgBox = el.querySelector<HTMLElement>(':scope > .sw-ap-fig-imgbox[data-block-idx]')
+      const nid = el.getAttribute('data-node-id') ?? imgBox?.getAttribute('data-node-id') ?? ''
       if (nid === '' || nid === '__cover__') return
-      const imgIdxAttr = el.getAttribute('data-block-idx')
+      const imgIdxAttr = el.getAttribute('data-block-idx') ?? imgBox?.getAttribute('data-block-idx')
       if (imgIdxAttr == null) {
         // 挂在章节树中的独立图节点（kind === 'figure'）：不因 isTextNode === false 跳过
         if (includeNodeStructure) {

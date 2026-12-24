@@ -12,6 +12,7 @@ export { DEFAULT_NODE_FORMAT_PROMPT }
 import type { NodeHandler } from '../gatelogic.js'
 import { LIGHT_PALETTE_OPTIONS, SW_PALETTE_CHANGE_EVENT, isSwLightPalette, readStoredLightPalette, syncDocumentLightPalette, writeLightPalette, type SwLightPalette } from './light-palette.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
+import { computeRotatedImageLayout, parseCssLengthPx } from './rotated-image-layout.js'
 
 export type LibRow = ScenarioNodeRowView
 
@@ -1777,21 +1778,48 @@ function normalizeRotatedImgDeg(raw: unknown): 0 | 90 | 180 | 270 {
   return mod === 90 || mod === 180 || mod === 270 ? mod : 0
 }
 
-function parseCssLenPx(val: unknown): number | null {
-  if (typeof val === 'number' && Number.isFinite(val) && val > 0) return val
-  if (typeof val !== 'string') return null
-  const s = val.trim()
-  const cm = /^([\d.]+)cm$/i.exec(s)
-  if (cm != null) {
-    const n = Number(cm[1])
-    return Number.isFinite(n) && n > 0 ? (n * 96) / 2.54 : null
+function isShrinkToFitMeasureHost(node: HTMLElement, forHeight: boolean): boolean {
+  if (node.getAttribute('data-img-resize-frame') === '1') {
+    if (forHeight) return true
+    return node.style.width.trim() === ''
   }
-  const px = /^([\d.]+)px$/i.exec(s)
-  if (px != null) {
-    const n = Number(px[1])
-    return Number.isFinite(n) && n > 0 ? n : null
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const disp = window.getComputedStyle(node).display
+    if (disp === 'inline') return true
+    if (disp === 'inline-block' || disp === 'inline-flex') {
+      return forHeight ? node.style.height.trim() === '' : node.style.width.trim() === ''
+    }
   }
-  return null
+  return false
+}
+
+function resolveRotatedImageMeasureHost(el: HTMLElement, forHeight: boolean): HTMLElement | null {
+  let cur = el.parentElement
+  while (cur != null && cur !== document.body && cur !== document.documentElement) {
+    if (!isShrinkToFitMeasureHost(cur, forHeight)) return cur
+    cur = cur.parentElement
+  }
+  return el.parentElement
+}
+
+function readElementContentBoxSize(host: HTMLElement): { width: number; height: number } {
+  let padL = 0
+  let padR = 0
+  let padT = 0
+  let padB = 0
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const cs = window.getComputedStyle(host)
+    padL = Number.parseFloat(cs.paddingLeft) || 0
+    padR = Number.parseFloat(cs.paddingRight) || 0
+    padT = Number.parseFloat(cs.paddingTop) || 0
+    padB = Number.parseFloat(cs.paddingBottom) || 0
+  }
+  const rawW = host.clientWidth > 0 ? host.clientWidth : host.getBoundingClientRect().width
+  const rawH = host.clientHeight > 0 ? host.clientHeight : host.getBoundingClientRect().height
+  return {
+    width: Math.max(0, rawW - padL - padR),
+    height: Math.max(0, rawH - padT - padB),
+  }
 }
 
 export function RotatedImage(props: RotatedImageProps): unknown {
@@ -1800,10 +1828,14 @@ export function RotatedImage(props: RotatedImageProps): unknown {
   const boxRef = useRef<HTMLSpanElement | null>(null)
   const imgRef = useRef<HTMLImageElement | null>(null)
   const [natSize, setNatSize] = useState<{ w: number; h: number } | null>(null)
-  const [boxW, setBoxW] = useState<number>(0)
-  const [parentMaxH, setParentMaxH] = useState<number | null>(null)
+  const [parentW, setParentW] = useState<number>(0)
+  const [parentH, setParentH] = useState<number | null>(null)
   const onLoadRef = useRef(props.onLoad)
   onLoadRef.current = props.onLoad
+
+  const hasExplicitStyleW = parseCssLengthPx(props.style?.width) != null
+  const maxHStr = typeof props.style?.maxHeight === 'string' ? props.style.maxHeight : ''
+  const hasPctMaxH = maxHStr.includes('%')
 
   useLayoutEffect(() => {
     setNatSize(null)
@@ -1813,43 +1845,57 @@ export function RotatedImage(props: RotatedImageProps): unknown {
     if (!isQuarter) return
     const img = imgRef.current
     if (img != null && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
-      setNatSize((prev) => (prev != null && prev.w === img.naturalWidth && prev.h === img.naturalHeight ? prev : { w: img.naturalWidth, h: img.naturalHeight }))
+      const w = img.naturalWidth
+      const h = img.naturalHeight
+      setNatSize((prev) => (prev != null && prev.w === w && prev.h === h ? prev : { w, h }))
     }
     const el = boxRef.current
     if (el == null) return
-    const maxHStr = typeof props.style?.maxHeight === 'string' ? props.style.maxHeight : ''
-    const hasPctMaxH = maxHStr.includes('%')
+    const widthHost = resolveRotatedImageMeasureHost(el, false)
+    const heightHost = hasPctMaxH ? resolveRotatedImageMeasureHost(el, true) : null
+    if (!hasPctMaxH) {
+      setParentH((prev) => (prev === null ? prev : null))
+    }
     const measure = (): void => {
-      const w = el.clientWidth || el.getBoundingClientRect().width
-      if (w > 0) setBoxW((prev) => (Math.abs(prev - w) > 0.5 ? w : prev))
-      if (hasPctMaxH && el.parentElement != null) {
-        const ph = el.parentElement.clientHeight
-        if (ph > 0) {
-          const calcSub = /calc\(\s*100%\s*-\s*([\d.]+)px\s*\)/i.exec(maxHStr)
-          const effH = calcSub != null ? Math.max(40, ph - Number(calcSub[1])) : ph
-          setParentMaxH((prev) => (prev != null && Math.abs(prev - effH) <= 0.5 ? prev : effH))
+      if (widthHost != null) {
+        const { width } = readElementContentBoxSize(widthHost)
+        const nextW = Math.round(width)
+        if (nextW > 0) {
+          setParentW((prev) => (Math.abs(prev - nextW) > 0.5 ? nextW : prev))
+        }
+      }
+      if (hasPctMaxH && heightHost != null) {
+        const { height } = readElementContentBoxSize(heightHost)
+        const nextH = Math.round(height)
+        if (nextH > 0) {
+          setParentH((prev) => (prev != null && Math.abs(prev - nextH) <= 0.5 ? prev : nextH))
         }
       }
     }
     measure()
     if (typeof ResizeObserver === 'function') {
       const ro = new ResizeObserver(measure)
-      ro.observe(el)
-      if (hasPctMaxH && el.parentElement != null) ro.observe(el.parentElement)
+      if (widthHost != null) ro.observe(widthHost)
+      if (hasPctMaxH && heightHost != null && heightHost !== widthHost) {
+        ro.observe(heightHost)
+      }
       return () => ro.disconnect()
     }
     return undefined
-  }, [isQuarter, props.style?.width, props.style?.maxHeight, props.src])
+  }, [isQuarter, hasExplicitStyleW, hasPctMaxH, props.src])
+
+  const natW = natSize?.w ?? null
+  const natH = natSize?.h ?? null
 
   useEffect(() => {
-    if (!isQuarter || natSize == null) return
+    if (!isQuarter || natW == null || natH == null) return
     if (typeof requestAnimationFrame === 'function') {
       const id = requestAnimationFrame(() => onLoadRef.current?.())
       return () => cancelAnimationFrame(id)
     }
     onLoadRef.current?.()
     return undefined
-  }, [isQuarter, natSize, boxW, rot])
+  }, [isQuarter, natW, natH, parentW, parentH, rot])
 
   if (rot === 0) {
     return h('img', {
@@ -1888,29 +1934,24 @@ export function RotatedImage(props: RotatedImageProps): unknown {
     })
   }
 
-  const explicitW = parseCssLenPx(props.style?.width)
-  const fallbackW = explicitW ?? (natSize != null ? Math.min(natSize.h, 480) : 240)
-  const baseW = boxW > 0 ? boxW : fallbackW
-  const natRatio = natSize != null && natSize.h > 0 ? natSize.w / natSize.h : 0.75
-  let targetW = baseW
-  let targetH = targetW * natRatio
-  const maxHPx = parseCssLenPx(props.style?.maxHeight) ?? parentMaxH
-  let clampedByMaxH = false
-  if (maxHPx != null && targetH > maxHPx) {
-    const scale = maxHPx / targetH
-    targetW = targetW * scale
-    targetH = maxHPx
-    clampedByMaxH = true
-  }
-  const wStr = String(Math.round(targetW * 10) / 10) + 'px'
-  const hStr = String(Math.round(targetH * 10) / 10) + 'px'
+  const layout = computeRotatedImageLayout({
+    parentWidthPx: parentW > 0 ? parentW : null,
+    parentHeightPx: hasPctMaxH ? parentH : null,
+    styleWidth: props.style?.width,
+    styleMaxWidth: props.style?.maxWidth,
+    styleMaxHeight: props.style?.maxHeight,
+    naturalWidth: natW,
+    naturalHeight: natH,
+  })
+  const wStr = String(layout.widthPx) + 'px'
+  const hStr = String(layout.heightPx) + 'px'
   const outerStyle: Record<string, unknown> = {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
     verticalAlign: 'middle',
-    width: clampedByMaxH ? wStr : (props.style?.width ?? wStr),
+    width: wStr,
     height: hStr,
     maxWidth: props.style?.maxWidth ?? '100%',
     ...(props.style?.margin != null ? { margin: props.style.margin } : {}),
@@ -1944,7 +1985,9 @@ export function RotatedImage(props: RotatedImageProps): unknown {
       onLoad: (e: { currentTarget: HTMLImageElement }) => {
         const img = e.currentTarget
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-          setNatSize({ w: img.naturalWidth, h: img.naturalHeight })
+          const w = img.naturalWidth
+          const h = img.naturalHeight
+          setNatSize((prev) => (prev != null && prev.w === w && prev.h === h ? prev : { w, h }))
         }
         props.onLoad?.(e)
       },

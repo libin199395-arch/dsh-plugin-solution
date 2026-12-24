@@ -19,7 +19,7 @@ import {
   uiActionTargetKey,
   type ConfirmSubNodeLeafView,
 } from './im-transcript.js'
-import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImProcessGroupView, ImTab, ImThreadView, ImToolSummaryView, ReadableToolArgsResult, SerialConfirmItemOutcome } from './im-center.js'
+import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmFailureFeedbackInput, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImProcessGroupView, ImTab, ImThreadView, ImToolSummaryView, ReadableToolArgsResult, SerialConfirmItemOutcome } from './im-center.js'
 
 function renderImErrorCard(
   rawError: string,
@@ -84,9 +84,9 @@ function renderImErrorCard(
 
 export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_STARTERS: any; IM_RESIZE_DIRS: any; aborting: boolean; activeId: string; activeRenderBlocks: any[]; activeThread: any; batchConfirmState: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
-  }; canDesktopResize: any; canDockRight: boolean; canRenameActive: boolean; canSend: any; classifyMessageUiActions: any; clearAlertAndRerun: (unitId: string) => Promise<void>; commitRenameIdea: () => Promise<void>; confirmBusyMap: { [token: string]: boolean }; confirmDelRef: { current: HTMLDivElement | null }; confirmDeleteId: string; confirmLocalMap: {
+  }; buildConfirmFailureFeedbackMessage: (input: ConfirmFailureFeedbackInput) => string; canDesktopResize: any; canDockRight: boolean; canRenameActive: boolean; canSend: any; classifyMessageUiActions: any; clearAlertAndRerun: (unitId: string) => Promise<void>; commitRenameIdea: () => Promise<void>; confirmBusyMap: { [token: string]: boolean }; confirmDelRef: { current: HTMLDivElement | null }; confirmDeleteId: string; confirmLocalMap: {
     [token: string]: ConfirmLocalEntry | undefined
-  }; copiedTranscript: boolean; imOrigNameByRef: Map<string, string>; imSearch: any; copiedTranscriptTimerRef: any; copyPlainText: any; counts: any; createNewIdea: (successToast?: string) => Promise<void>; deleteIdea: (t: ImThreadView) => Promise<void>; deletingThreadId: string; detail: ImMessagesResp | null; diagExpanded: boolean; dismissDiagAlert: (target: { threadId: string; unitId?: string | null; sessionId?: string | null; code?: string; at?: string }) => Promise<void>; displayAttachFileName: any; dockedRight: boolean; dockedUnitId: string; doneLabelOfImTool: any; draft: string; dragOver: boolean; editingTitle: boolean; enterRightDock: (unitId?: string, preserveScopeSwitch?: boolean) => void; exitDockMode: (opts?: { restoreModal?: boolean }) => void; expandedConfirmDetailMap: Record<string, boolean>; expandedConfirmGroupMap: Record<string, boolean>; expandedExpiredMap: Record<string, boolean>; expandedProcKeys: Record<string, boolean>; expandedShortcutMap: Record<string, boolean>; fileInputRef: { current: HTMLInputElement | null }; filteredResult: any; filteredThreads: any; fmtAttachBytes: any; fmtShortTime: any; focusAndDockUnit: (uid: string) => void; formatConfirmActionTitle: (act: ChatUiActionView) => string; formatImTokenMetricLabel: any; formatImTokenMetricTitle: any; formatImTranscriptMarkdown: any; formatToolArgsReadable: (argsText?: string) => ReadableToolArgsResult; getAttachFileBadge: any; getIdeaStarterPrompts: any; handleAbort: () => Promise<void>; handleAttachmentPrimaryClick: (att: ImAttachmentView) => void; handleBatchConfirmUiActions: (msgKey: string, tokens: readonly string[], decision: 'confirm' | 'cancel', opts?: { autoReceipt?: boolean; titlesByToken?: Record<string, string>; priorConfirmedItems?: ReadonlyArray<{ title?: string; message?: string }> }) => Promise<void>; handleCompDragLeave: (e: { currentTarget?: HTMLElement | null; relatedTarget?: unknown }) => void; handleCompDragOver: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleCompDrop: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleConfirmUiAction: (token: string, decision: 'confirm' | 'cancel', opts?: { silentToast?: boolean; skipReload?: boolean; onConfirmedMessage?: (message: string) => void; autoReceipt?: ConfirmAutoReceiptOption }) => Promise<SerialConfirmItemOutcome>; handleModalClose: () => void; handleModelPickerChange: (next: { provider: string; model: string; effort: string }) => void; handlePaste: (e: { clipboardData?: DataTransfer | null; preventDefault?: () => void }) => void; handleSend: (overrideText?: string, sendOpts?: { ignoreStaged?: boolean }) => Promise<void>; hasAnyMetric: any; hasCriticalAlert: any; imSvg: any; imgLightboxPortal: any; interacting: boolean; isCompactDock: any; isDesktop: boolean; isGlobalActive: any; isHomeDir: any; isNarrowModal: any; isPinnedActive: any; isPreviewableImageExt: any; isReviewView: boolean; jumpToDiagAlert: () => void; libPortal: any; loadingMsgs: boolean; maskDownRef: { current: boolean }; maximized: boolean; metrics: any; mobileView: 'list' | 'chat'; modalInlineStyle: Record<string, string> | undefined; modalRef: { current: HTMLDivElement | null }; modelCatalog: any; modelCatalogLoading: any; onHeaderDoubleClick: (e: { target: unknown }) => void; onHeaderPointerDown: (e: {
+  }; copiedTranscript: boolean; imOrigNameByRef: Map<string, string>; imSearch: any; copiedTranscriptTimerRef: any; copyPlainText: any; counts: any; createNewIdea: (successToast?: string) => Promise<void>; deleteIdea: (t: ImThreadView) => Promise<void>; deletingThreadId: string; detail: ImMessagesResp | null; diagExpanded: boolean; dismissDiagAlert: (target: { threadId: string; unitId?: string | null; sessionId?: string | null; code?: string; at?: string }) => Promise<void>; displayAttachFileName: any; dockedRight: boolean; dockedUnitId: string; doneLabelOfImTool: any; draft: string; dragOver: boolean; editingTitle: boolean; enterRightDock: (unitId?: string, preserveScopeSwitch?: boolean) => void; exitDockMode: (opts?: { restoreModal?: boolean }) => void; expandedConfirmDetailMap: Record<string, boolean>; expandedConfirmGroupMap: Record<string, boolean>; expandedExpiredMap: Record<string, boolean>; expandedProcKeys: Record<string, boolean>; expandedShortcutMap: Record<string, boolean>; fileInputRef: { current: HTMLInputElement | null }; filteredResult: any; filteredThreads: any; fmtAttachBytes: any; fmtShortTime: any; focusAndDockUnit: (uid: string) => void; formatConfirmActionTitle: (act: ChatUiActionView) => string; formatImTokenMetricLabel: any; formatImTokenMetricTitle: any; formatImTranscriptMarkdown: any; formatToolArgsReadable: (argsText?: string) => ReadableToolArgsResult; getAttachFileBadge: any; getIdeaStarterPrompts: any; handleAbort: () => Promise<void>; handleAttachmentPrimaryClick: (att: ImAttachmentView) => void; handleBatchConfirmUiActions: (msgKey: string, tokens: readonly string[], decision: 'confirm' | 'cancel', opts?: { autoReceipt?: boolean; titlesByToken?: Record<string, string>; priorConfirmedItems?: ReadonlyArray<{ title?: string; message?: string }> }) => Promise<void>; handleCompDragLeave: (e: { currentTarget?: HTMLElement | null; relatedTarget?: unknown }) => void; handleCompDragOver: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleCompDrop: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleConfirmUiAction: (token: string, decision: 'confirm' | 'cancel', opts?: { silentToast?: boolean; skipReload?: boolean; onConfirmedMessage?: (message: string) => void; autoReceipt?: ConfirmAutoReceiptOption }) => Promise<SerialConfirmItemOutcome>; handleModalClose: () => void; handleModelPickerChange: (next: { provider: string; model: string; effort: string }) => void; handlePaste: (e: { clipboardData?: DataTransfer | null; preventDefault?: () => void }) => void; handleSend: (overrideText?: string, sendOpts?: { ignoreStaged?: boolean; fromAutoReceipt?: boolean }) => Promise<void>; hasAnyMetric: any; hasCriticalAlert: any; imSvg: any; imgLightboxPortal: any; interacting: boolean; isCompactDock: any; isDesktop: boolean; isGlobalActive: any; isHomeDir: any; isNarrowModal: any; isPinnedActive: any; isPreviewableImageExt: any; isReviewView: boolean; isThinking: boolean; jumpToDiagAlert: () => void; libPortal: any; loadingMsgs: boolean; maskDownRef: { current: boolean }; maximized: boolean; metrics: any; mobileView: 'list' | 'chat'; modalInlineStyle: Record<string, string> | undefined; modalRef: { current: HTMLDivElement | null }; modelCatalog: any; modelCatalogLoading: any; onHeaderDoubleClick: (e: { target: unknown }) => void; onHeaderPointerDown: (e: {
     pointerId: number
     pointerType?: string
     button?: number
@@ -95,7 +95,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
     target: unknown
     currentTarget: HTMLElement
   }) => void; onHeaderPointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onHeaderPointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; onResizePointerDown: any; onResizePointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onResizePointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; openLibraryQuickPicker: () => Promise<void>; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; openToolOutputModal: (tool: ImToolSummaryView) => void; origPortal: any; pinnedWindow: boolean; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; plusPortal: any; props: ImCenterModalProps; removeStagedFile: (fname: string) => void; saveReplyToUnitNote: (targetUnitId: string, text: string) => Promise<void>; saveTargetMsgId: string; saveTargetUnitId: any; savingNote: boolean; scopeDir: any; scopeFilter: string; scopeMenuOpen: boolean; scopeWrapRef: { current: HTMLDivElement | null }; search: string; selEffort: string; selModel: string; selProvider: string; sendActionLabel: any; sending: boolean; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setCopiedTranscript: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setExpandedConfirmDetailMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedConfirmGroupMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedExpiredMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedProcKeys: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedShortcutMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSaveTargetUnitId: any; setScopeFilter: (value: (string) | ((prev: string) => string)) => void; setScopeMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearch: (value: (string) | ((prev: string) => string)) => void; setSelEffort: (value: (string) | ((prev: string) => string)) => void; setSelModel: (value: (string) | ((prev: string) => string)) => void; setSelProvider: (value: (string) | ((prev: string) => string)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; setVisibleBlockLimit: (value: number | ((prev: number) => number)) => void; showHighContextHint: any; showStopBtn: any; showTokens: any; showTurnStep: any; showUnitMat: any; stageUploadFiles: (files: File[]) => Promise<void>; stagedBytesRef: { current: Map<string, number> }; stagedFiles: string[]; startRenameIdea: () => void; statusText: any; streamError: string; streamRef: { current: HTMLDivElement | null }; taRef: { current: HTMLTextAreaElement | null }; tab: ImTab; titleDraft: string; toggleMaximized: () => void; togglePinnedWindow: () => void; togglePlusMenu: () => void; toolOutputPortal: any; triggerUiAction: (act: ChatUiActionView) => void; uiActionLabelOf: any; uploading: boolean; visibleBlockLimit: number }): any {
-  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, jumpToDiagAlert, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit } = ctx
+  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, buildConfirmFailureFeedbackMessage, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, isThinking, jumpToDiagAlert, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit } = ctx
   const isDockedDesktop = dockedRight && isDesktop
   return h('div', {
     className: 'sw-im-mask' + (isPinnedActive ? ' is-pinned' : '') + (isDockedDesktop ? ' is-docked' : ''),
@@ -1170,6 +1170,8 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                     ): unknown => {
                       if (!Array.isArray(acts) || acts.length === 0) return null
                       const cls = classifyMessageUiActions(acts, confirmLocalMap)
+                      const confirmBlockedByThinking = isLatestAssistantMsg && isThinking
+                      const confirmThinkingWaitTitle = '助手正在回复中，请待本轮输出完成后再确认'
                       const batchProg = batchConfirmState[msgKey]
                       const batchRunning = batchProg != null
                       const expiredExpanded = expandedExpiredMap[msgKey] === true
@@ -1388,9 +1390,9 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                 h('button', {
                                   key: 'row-ok-' + item.tok,
                                   type: 'button',
-                                  disabled: busy,
+                                  disabled: busy || confirmBlockedByThinking,
                                   className: 'sw-im-uiact sw-im-row-ok',
-                                  title: item.act.confirmPreview ?? '',
+                                  title: confirmBlockedByThinking ? confirmThinkingWaitTitle : (item.act.confirmPreview ?? ''),
                                   onClick: () => {
                                     const priorConfirmedItems = confirmEntries
                                       .filter((e) => e.tok !== item.tok && e.status === 'confirmed')
@@ -1441,6 +1443,25 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                       })
                                     },
                                   }, confirmBusyMap[item.tok] === true ? '执行中…' : '重试'),
+                                  h('button', {
+                                    key: 'row-feedback-' + item.tok,
+                                    type: 'button',
+                                    disabled: busy || sending || isThinking,
+                                    className: 'sw-im-uiact sw-im-row-feedback',
+                                    title: (isThinking || sending)
+                                      ? '助手正在回复中，请待本轮输出完成后再发送'
+                                      : '将完整报错发给助手修正后重新提交',
+                                    onClick: () => {
+                                      const confirmedList = confirmEntries
+                                        .filter((e) => e.tok !== item.tok && e.status === 'confirmed')
+                                        .map((e) => ({ title: e.titleText, message: e.localState?.message ?? e.act.confirmResult }))
+                                      const feedbackMsg = buildConfirmFailureFeedbackMessage({
+                                        ...(confirmedList.length > 0 ? { confirmed: confirmedList } : {}),
+                                        failed: [{ title: item.titleText, error: fullErrMsg }],
+                                      })
+                                      void handleSend(feedbackMsg, { ignoreStaged: true })
+                                    },
+                                  }, '发给助手修复'),
                                   h('button', {
                                     key: 'row-cancel-' + item.tok,
                                     type: 'button',
@@ -1505,9 +1526,11 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                           const okBtn = h('button', {
                             key: 'confirm-ok-' + item.tok + '-' + String(item.aIdx),
                             type: 'button',
-                            disabled: busy,
+                            disabled: busy || (!isError && confirmBlockedByThinking),
                             className: isError ? 'sw-im-uiact sw-im-row-retry' : 'sw-im-uiact is-pri',
-                            title: isError ? '重新执行该项操作' : (item.act.confirmPreview ?? ''),
+                            title: isError
+                              ? '重新执行该项操作'
+                              : (confirmBlockedByThinking ? confirmThinkingWaitTitle : (item.act.confirmPreview ?? '')),
                             onClick: () => {
                               void handleConfirmUiAction(item.tok, 'confirm', {
                                 autoReceipt: {
@@ -1518,6 +1541,23 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                               })
                             },
                           }, confirmBusyMap[item.tok] === true ? '执行中…' : okLabel)
+                          const feedbackBtn = isError
+                            ? h('button', {
+                              key: 'confirm-feedback-' + item.tok + '-' + String(item.aIdx),
+                              type: 'button',
+                              disabled: busy || sending || isThinking,
+                              className: 'sw-im-uiact sw-im-row-feedback',
+                              title: (isThinking || sending)
+                                ? '助手正在回复中，请待本轮输出完成后再发送'
+                                : '将完整报错发给助手修正后重新提交',
+                              onClick: () => {
+                                const feedbackMsg = buildConfirmFailureFeedbackMessage({
+                                  failed: [{ title: item.titleText, error: fullErrMsg }],
+                                })
+                                void handleSend(feedbackMsg, { ignoreStaged: true })
+                              },
+                            }, '发给助手修复')
+                            : null
                           const cancelBtn = h('button', {
                             key: 'confirm-cancel-' + item.tok + '-' + String(item.aIdx),
                             type: 'button',
@@ -1555,7 +1595,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                     item.details.map((line, di) => h('div', { key: 'd-' + String(di), className: 'sw-im-confirm-card-item' }, line)),
                                   )
                                   : null),
-                              h('div', { className: 'sw-im-confirm-card-btns' }, okBtn, cancelBtn),
+                              h('div', { className: 'sw-im-confirm-card-btns' }, okBtn, feedbackBtn, cancelBtn),
                             ),
                           )
                         } else {
@@ -1758,8 +1798,9 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                   ? h('div', { className: 'sw-im-confirm-group-acts' },
                                     h('button', {
                                       type: 'button',
-                                      disabled: batchRunning,
+                                      disabled: batchRunning || confirmBlockedByThinking,
                                       className: 'sw-im-uiact is-pri',
+                                      title: confirmBlockedByThinking ? confirmThinkingWaitTitle : '',
                                       onClick: () => {
                                         const priorConfirmedItems = confirmEntries
                                           .filter((e) => e.status === 'confirmed')
@@ -1778,23 +1819,51 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                       onClick: () => { void handleBatchConfirmUiActions(msgKey, cls.pendingConfirmTokens, 'cancel') },
                                     }, batchCancelLabel),
                                   )
-                                  : (cls.pendingConfirmTokens.length === 0 && cls.errorConfirmTokens.length >= 2
+                                  : (cls.pendingConfirmTokens.length === 0 && cls.errorConfirmTokens.length >= 1
                                     ? h('div', { className: 'sw-im-confirm-group-acts' },
+                                      cls.errorConfirmTokens.length >= 2
+                                        ? h('button', {
+                                          type: 'button',
+                                          disabled: batchRunning,
+                                          className: 'sw-im-uiact sw-im-row-retry',
+                                          onClick: () => {
+                                            const priorConfirmedItems = confirmEntries
+                                              .filter((e) => e.status === 'confirmed')
+                                              .map((e) => ({ title: e.titleText, message: e.localState?.message ?? e.act.confirmResult }))
+                                            void handleBatchConfirmUiActions(msgKey, cls.errorConfirmTokens, 'confirm', {
+                                              autoReceipt: isLatestAssistantMsg,
+                                              titlesByToken,
+                                              ...(priorConfirmedItems.length > 0 ? { priorConfirmedItems } : {}),
+                                            })
+                                          },
+                                        }, batchRetryLabel)
+                                        : null,
                                       h('button', {
                                         type: 'button',
-                                        disabled: batchRunning,
-                                        className: 'sw-im-uiact sw-im-row-retry',
+                                        disabled: batchRunning || sending || isThinking,
+                                        className: 'sw-im-uiact sw-im-row-feedback',
+                                        title: (isThinking || sending)
+                                          ? '助手正在回复中，请待本轮输出完成后再发送'
+                                          : (confirmedCount > 0
+                                            ? '将本组已确认结果与全部失败报错汇总发给助手修正'
+                                            : '将本组完整报错汇总发给助手修正'),
                                         onClick: () => {
-                                          const priorConfirmedItems = confirmEntries
+                                          const confirmedList = confirmEntries
                                             .filter((e) => e.status === 'confirmed')
                                             .map((e) => ({ title: e.titleText, message: e.localState?.message ?? e.act.confirmResult }))
-                                          void handleBatchConfirmUiActions(msgKey, cls.errorConfirmTokens, 'confirm', {
-                                            autoReceipt: isLatestAssistantMsg,
-                                            titlesByToken,
-                                            ...(priorConfirmedItems.length > 0 ? { priorConfirmedItems } : {}),
+                                          const failedList = confirmEntries
+                                            .filter((e) => e.status === 'error')
+                                            .map((e) => ({
+                                              title: e.titleText,
+                                              error: (e.localState?.message ?? '').trim() || '执行失败，请重试',
+                                            }))
+                                          const feedbackMsg = buildConfirmFailureFeedbackMessage({
+                                            ...(confirmedList.length > 0 ? { confirmed: confirmedList } : {}),
+                                            failed: failedList,
                                           })
+                                          void handleSend(feedbackMsg, { ignoreStaged: true })
                                         },
-                                      }, batchRetryLabel),
+                                      }, confirmedCount > 0 ? '反馈结果给助手修复' : '发报错给助手修复'),
                                     )
                                     : null),
                               ),

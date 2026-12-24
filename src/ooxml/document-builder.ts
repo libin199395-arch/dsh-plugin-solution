@@ -1266,9 +1266,10 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const hasCustomLine = block.linePt != null || block.lineSpacing != null || block.lineRule != null
       const hasCustomSpacing = hasCustomLine || block.spaceBefore != null || block.spaceAfter != null
       const paraRevisions = (block as OoxmlParaBlock).revisions
-      const paraLines = paraRevisions == null && /[\r\n]/.test(block.text)
-        ? block.text.split(/\r?\n/).map((s) => s.trim()).filter((s) => s !== '')
-        : [block.text]
+      const normalizedParaText = block.text.replace(/\r/g, '')
+      const paraLines = paraRevisions == null && normalizedParaText.includes('\n')
+        ? normalizedParaText.split('\n')
+        : [normalizedParaText]
       const pSize = block.size ?? bodyStyle.size
       const pLine = block.lineSpacing ?? bodyStyle.line ?? bodyExt.lineSpacing ?? 1.5
       const charsPerLine = Math.max(12, Math.floor((contentWidthCmOf(currentSec.props) * 28.346) / Math.max(8, pSize)))

@@ -95,8 +95,8 @@ export type NodeDraft = {
     loading: boolean
     err: string
     imgBusy: boolean
-    tblEdit: { table: MdTable; range: { start: number; end: number } } | null
-    insertTableTarget: { block: EditableBlock | null } | null
+    tblEdit: { table: MdTable; range: { start: number; end: number }; blockIdx?: number; source?: 'single-block' | 'section' } | null
+    insertTableTarget: { block: EditableBlock | null; source?: 'single-block' | 'section' } | null
   }
 
 export type CoverDraft = {
@@ -131,6 +131,7 @@ export function buildAssemblePreviewActionsPart1(ctx: { activeDraftKey: string; 
     origClientY: number
     query: string
     tableHint?: FocusTableHint | null
+    capturedAtMs?: number
   } | null }; pendingTitlesRef: { current: Record<string, string> }; props: AssemblePreviewModalProps; redoStackRef: { current: HistoryEntry[] }; savingAll: boolean; selHideTimerRef: any; setActiveDraftKey: (value: (string) | ((prev: string) => string)) => void; setActiveEditBlock: (value: (ActiveEditBlockState | null) | ((prev: ActiveEditBlockState | null) => ActiveEditBlockState | null)) => void; setCloseGuardOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setConflictDraftKeys: (value: (string[]) | ((prev: string[]) => string[])) => void; setDrafts: (value: (Record<string, InlineDraft>) | ((prev: Record<string, InlineDraft>) => Record<string, InlineDraft>)) => void; setEditingTitle: (value: ({ nodeId: string; origTitle: string; draft: string } | null) | ((prev: { nodeId: string; origTitle: string; draft: string } | null) => { nodeId: string; origTitle: string; draft: string } | null)) => void; setHeaderFormFields: (value: (FormVarMenuField[]) | ((prev: FormVarMenuField[]) => FormVarMenuField[])) => void; setHistVer: (value: (number) | ((prev: number) => number)) => void; setLoadingInlineNodeId: (value: (string) | ((prev: string) => string)) => void; setPendingDeleteIds: (value: (Set<string>) | ((prev: Set<string>) => Set<string>)) => void; setPendingFigureLayouts: (value: (Record<string, FigureLayoutState>) | ((prev: Record<string, FigureLayoutState>) => Record<string, FigureLayoutState>)) => void; setPendingTitles: (value: (Record<string, string>) | ((prev: Record<string, string>) => Record<string, string>)) => void; setSaveAllErr: (value: (string) | ((prev: string) => string)) => void; setSaveDeleteGuard: (value: ({ closeAfter: boolean } | null) | ((prev: { closeAfter: boolean } | null) => { closeAfter: boolean } | null)) => void; setSaveNoteModal: (value: ({ sub: string; closeAfter: boolean } | null) | ((prev: { sub: string; closeAfter: boolean } | null) => { sub: string; closeAfter: boolean } | null)) => void; setSavingAll: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSelBar: (value: (PreviewSelBarState | null) | ((prev: PreviewSelBarState | null) => PreviewSelBarState | null)) => void; setSelectedFigureId: (value: (string) | ((prev: string) => string)) => void; setViewMode: (value: ('browse' | 'edit') | ((prev: 'browse' | 'edit') => 'browse' | 'edit')) => void; undoStackRef: { current: HistoryEntry[] }; updateDraftMd: (key: string, nextMd: string, recordHistory?: boolean, deferCommit?: boolean) => void }) {
   const { activeDraftKey, activeEditBlockRef, activeEditorFlushRef, canvasRef, captureExitAnchor, conflictDraftKeysRef, data, dataRef, draftsRef, editingTitleRef, flushEditingTitleSync, flushPendingDraftSync, frozenDraftRef, getOrigCleanNodeTitle, getOrigFigureLayout, headerFormLoadedRef, lastSaveNoteRef, lastSelectionRef, loadPreview, openReqSeqRef, pendingDeleteIdsRef, pendingDraftSyncKeysRef, pendingDraftSyncTimerRef, pendingFigureLayoutsRef, pendingInlineScrollRef, pendingTitlesRef, props, redoStackRef, savingAll, selHideTimerRef, setActiveDraftKey, setActiveEditBlock, setCloseGuardOpen, setConflictDraftKeys, setDrafts, setEditingTitle, setHeaderFormFields, setHistVer, setLoadingInlineNodeId, setPendingDeleteIds, setPendingFigureLayouts, setPendingTitles, setSaveAllErr, setSaveDeleteGuard, setSaveNoteModal, setSavingAll, setSelBar, setSelectedFigureId, setViewMode, undoStackRef, updateDraftMd } = ctx
 const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
@@ -198,6 +199,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
         origClientY,
         query: '',
         tableHint: tableCell != null ? { cellText: '', rowTexts: [], colIdx: tableCell.c, headerTexts: [] } : null,
+        capturedAtMs: Date.now(),
       }
     }
     const latestDraft = draftsRef.current[nodeId]
@@ -290,7 +292,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     if (existing != null && existing.kind === 'node') {
       const snap = captureAnchor()
       if (snap != null) {
-        pendingInlineScrollRef.current = { nodeId, scrollTop: snap.scrollTop, origClientY: snap.origClientY, query, tableHint }
+        pendingInlineScrollRef.current = { nodeId, scrollTop: snap.scrollTop, origClientY: snap.origClientY, query, tableHint, capturedAtMs: Date.now() }
       }
       setLoadingInlineNodeId('')
       setViewMode('edit')
@@ -308,7 +310,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
     if (!st.hasOutput) {
       const snap = captureAnchor()
       if (snap != null) {
-        pendingInlineScrollRef.current = { nodeId, scrollTop: snap.scrollTop, origClientY: snap.origClientY, query, tableHint }
+        pendingInlineScrollRef.current = { nodeId, scrollTop: snap.scrollTop, origClientY: snap.origClientY, query, tableHint, capturedAtMs: Date.now() }
       }
       const readyDraft: NodeDraft = {
         kind: 'node',
@@ -352,7 +354,7 @@ const ensureNodeDraftSync = (nodeId: string): NodeDraft | null => {
       // 返回后再重采样一次原点击元素 clientY，抵消请求期间微滚偏差
       const snap = captureAnchor()
       if (snap != null) {
-        pendingInlineScrollRef.current = { nodeId, scrollTop: snap.scrollTop, origClientY: snap.origClientY, query, tableHint }
+        pendingInlineScrollRef.current = { nodeId, scrollTop: snap.scrollTop, origClientY: snap.origClientY, query, tableHint, capturedAtMs: Date.now() }
       }
       const readyDraft: NodeDraft = {
         kind: 'node',
@@ -1185,6 +1187,7 @@ const openPolishPanel = (x: number, y: number, nodeId: string, selectedText: str
   const handleInlineUploadImage = async (nodeId: string, file: File, target: BlockImageUploadTarget): Promise<void> => {
     const curDraft = draftsRef.current[nodeId]
     if (curDraft == null || curDraft.kind !== 'node') return
+    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name)
     setDrafts((prev) => {
       const c = prev[nodeId]
       return c?.kind === 'node' ? { ...prev, [nodeId]: { ...c, imgBusy: true, err: '' } } : prev
@@ -1193,25 +1196,42 @@ const openPolishPanel = (x: number, y: number, nodeId: string, selectedText: str
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader()
         reader.onload = () => resolve(String(reader.result ?? ''))
-        reader.onerror = () => reject(new Error('读取图片失败'))
+        reader.onerror = () => reject(new Error(isPdf ? '读取 PDF 失败' : '读取图片失败'))
         reader.readAsDataURL(file)
       })
-      const j = await apiPost<{ ok?: boolean; relPath?: string; error?: string }>(API + '/unit/editor-image', {
-        dialog: props.dir,
-        id: nodeId,
-        data: dataUrl,
-        name: file.name,
-      })
-      if (j.ok !== true || !j.relPath) {
-        setDrafts((prev) => {
-          const c = prev[nodeId]
-          return c?.kind === 'node' ? { ...prev, [nodeId]: { ...c, imgBusy: false, err: String(j.error ?? '上传图片失败') } } : prev
+      let imgMd = ''
+      if (isPdf) {
+        const j = await apiPost<{ ok?: boolean; relPaths?: string[]; markdown?: string; error?: string }>(API + '/unit/editor-pdf-images', {
+          dialog: props.dir,
+          data: dataUrl,
+          name: file.name,
         })
-        return
+        if (j.ok !== true || typeof j.markdown !== 'string' || j.markdown.trim() === '') {
+          setDrafts((prev) => {
+            const c = prev[nodeId]
+            return c?.kind === 'node' ? { ...prev, [nodeId]: { ...c, imgBusy: false, err: String(j.error ?? '提取 PDF 图片失败') } } : prev
+          })
+          return
+        }
+        imgMd = j.markdown
+      } else {
+        const j = await apiPost<{ ok?: boolean; relPath?: string; error?: string }>(API + '/unit/editor-image', {
+          dialog: props.dir,
+          id: nodeId,
+          data: dataUrl,
+          name: file.name,
+        })
+        if (j.ok !== true || !j.relPath) {
+          setDrafts((prev) => {
+            const c = prev[nodeId]
+            return c?.kind === 'node' ? { ...prev, [nodeId]: { ...c, imgBusy: false, err: String(j.error ?? '上传图片失败') } } : prev
+          })
+          return
+        }
+        // 插入图片默认不带文件名图注；替换已有图片时保留原图注
+        const alt = target.mode === 'replace' ? target.block.alt : ''
+        imgMd = '![' + alt + '](' + j.relPath + ')'
       }
-      // 插入图片默认不带文件名图注；替换已有图片时保留原图注
-      const alt = target.mode === 'replace' ? target.block.alt : ''
-      const imgMd = '![' + alt + '](' + j.relPath + ')'
       const latest = draftsRef.current[nodeId]
       if (latest?.kind === 'node') {
         const nextMd = target.mode === 'replace'
@@ -1763,6 +1783,7 @@ export function collectPreviewFindHits(
   findCase: boolean,
   docFormat: DocFormatRecord | null,
   drafts: Record<string, InlineDraft>,
+  fullMountedNodeIds?: ReadonlySet<string>,
 ): PreviewFindHit[] {
   if (findQuery === '') return []
   const hits: PreviewFindHit[] = []
@@ -1780,7 +1801,9 @@ export function collectPreviewFindHits(
       const nid = it.sourceNodeId ?? ''
       const draftItem = nid !== '' ? drafts[nid] : undefined
       const isDirtyDraft = draftItem != null && draftItem.kind === 'node' && !draftItem.loading && draftItem.md !== draftItem.origMd
-      if (isDirtyDraft) {
+      // 仅当该节点当前由整节行内编辑器替代渲染（静态页项未挂载）时，才退回整节草稿文本扫描兜底；
+      // 其余所有未保存草稿均已实时投影至 pages，一律走逐页逐块精确扫描以产出真实 pageNum 与 blockIdx。
+      if (isDirtyDraft && fullMountedNodeIds != null && fullMountedNodeIds.has(nid)) {
         if (it.kind === 'heading' && it.isNodeHeading === true) {
           const p = headingPrefixFor(docFormat, it.level, it.headingNum)
           const txt = p !== '' ? stripLeadingHeadingNumber(it.text) : it.text
@@ -1799,6 +1822,7 @@ export function collectPreviewFindHits(
         }
         continue
       }
+      const draftFlag = isDirtyDraft ? { fromDraft: true } : {}
       if (it.kind === 'heading') {
         const p = headingPrefixFor(docFormat, it.level, it.headingNum)
         const txt = p !== '' ? stripLeadingHeadingNumber(it.text) : it.text
@@ -1807,19 +1831,19 @@ export function collectPreviewFindHits(
           if (it.isNodeHeading === true) {
             hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, isNodeHeading: true, blockText: txt })
           } else {
-            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, blockText: txt, occInNode: nextNodeOcc(nid) })
+            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, blockText: txt, occInNode: nextNodeOcc(nid), ...draftFlag })
           }
         }
       } else if (it.kind === 'para') {
         const n = countLiteralOccurrences(it.text, findQuery, findCase)
         for (let o = 0; o < n; o += 1) {
-          hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, blockText: it.text, occInNode: nextNodeOcc(nid) })
+          hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, blockText: it.text, occInNode: nextNodeOcc(nid), ...draftFlag })
         }
       } else if (it.kind === 'image') {
         if (it.captionLabel != null) {
           const n = countLiteralOccurrences(it.captionLabel, findQuery, findCase)
           for (let o = 0; o < n; o += 1) {
-            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, blockText: it.captionLabel, occInNode: nextNodeOcc(nid) })
+            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, blockText: it.captionLabel, occInNode: nextNodeOcc(nid), ...draftFlag })
           }
         }
         if (it.svgText != null && it.svgText !== '') {
@@ -1832,7 +1856,7 @@ export function collectPreviewFindHits(
         if (it.continued !== true && it.captionLabel != null) {
           const n = countLiteralOccurrences(it.captionLabel, findQuery, findCase)
           for (let o = 0; o < n; o += 1) {
-            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, cellKey: 'cap', blockText: it.captionLabel, occInNode: nextNodeOcc(nid) })
+            hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, cellKey: 'cap', blockText: it.captionLabel, occInNode: nextNodeOcc(nid), ...draftFlag })
           }
         }
         const grid: TableCellSpec[][] = it.cells ?? it.rows.map((r) => r.map((text) => ({ text })))
@@ -1846,7 +1870,7 @@ export function collectPreviewFindHits(
             if (n > 0) {
               const ck = String(ri) + ':' + String(ci)
               for (let o = 0; o < n; o += 1) {
-                hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, cellKey: ck, blockText: cell.text, occInNode: nextNodeOcc(nid) })
+                hits.push({ pageNum: pg.pageNum, nodeId: nid, blockIdx: bi, occInBlock: o, cellKey: ck, blockText: cell.text, occInNode: nextNodeOcc(nid), ...draftFlag })
               }
             }
           }

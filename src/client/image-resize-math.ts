@@ -112,3 +112,94 @@ export function computeImageDragWidthCm(input: ComputeImageDragWidthInput): Comp
     pctOfMax,
   }
 }
+
+export interface ActiveImageBoxMetricsInput {
+  /** 显式宽度（cm，来自块属性 b.width 或拖拽实时 liveWidthCm） */
+  explicitWidthCm?: number | null
+  /** 格式/页面默认最大占比（10..100，普通图如 80，独立分页大图为 100） */
+  defaultWidthPct?: number | null
+  /** 与未选中静态态同源的限高（px；独立页为扣减图注后的 standaloneImgMaxHPx，普通页为 effMaxH） */
+  maxHeightPx?: number | null
+  /** 允许的最大宽度（cm，如 A4 纵 16 / 横 24，A3 纵 26 / 横 38） */
+  maxWidthCm?: number | null
+  /** 水平对齐（left / center / right） */
+  align?: ImageResizeAlign | null
+  /** 是否独立分页大图 */
+  standaloneImage?: boolean
+  /** 是否嵌入外层 <figure class="sw-ap-fig">（避免重复叠加外边距） */
+  embedInFigure?: boolean
+}
+
+export interface ActiveImageBoxMetrics {
+  align: ImageResizeAlign
+  /** flex 列容器 .sw-md-fig 的 alignItems（按对齐返回 flex-start / center / flex-end，绝不使用 stretch） */
+  alignItems: 'flex-start' | 'center' | 'flex-end'
+  maxHeightPx: number | null
+  maxWidthCm: number
+  defaultWidthPct: number
+  clampedWidthCm: number | null
+  /** 外层 ResizableImageFrame 是否按占比限制最大宽度（收缩包裹，不强撑满宽） */
+  usePctFrame: boolean
+  frameMaxWidth: string
+  /** 内层 <img> 的 CSS width（未显式设宽时为 'auto'，避免受限高缩小的图片或蓝框被撑宽） */
+  imgWidth: string
+  imgMaxWidth: string
+  imgMaxHeight?: string
+  zeroFigureMargin: boolean
+}
+
+/**
+ * 统一计算图片选中态与未选中态的盒模型尺寸、限高与对齐参数：
+ * - 始终继承静态态 `maxHeightPx`（独立页大图严格使用扣减图注高度后的限高）；
+ * - 未显式设宽时，外框按 `maxWidth: '<defaultWidthPct>%'` 收缩包裹、内层 `<img>` 为 `width: 'auto'`，
+ *   确保受 `maxHeight` 限制的图片与蓝框严格贴合实际画幅，0px 跳变且绝不挤压图注；
+ * - 用户显式指定或拖拽宽度（cm）时，按钳制后的 `'<cm>cm'` 展示，同时保留 `maxWidth: '100%'` 与 `maxHeight`。
+ */
+export function resolveActiveImageBoxMetrics(input: ActiveImageBoxMetricsInput): ActiveImageBoxMetrics {
+  const align: ImageResizeAlign = input.align === 'left' || input.align === 'right' ? input.align : 'center'
+  const alignItems: 'flex-start' | 'center' | 'flex-end' =
+    align === 'left' ? 'flex-start' : (align === 'right' ? 'flex-end' : 'center')
+
+  const rawMaxW = input.maxWidthCm
+  const maxWidthCm = rawMaxW != null && Number.isFinite(rawMaxW) && rawMaxW > 0
+    ? Math.max(DEFAULT_MIN_IMAGE_WIDTH_CM, Math.min(rawMaxW, DEFAULT_MAX_IMAGE_WIDTH_CM))
+    : 16
+
+  const rawPct = input.defaultWidthPct
+  const defaultWidthPct = input.standaloneImage === true
+    ? 100
+    : (rawPct != null && Number.isFinite(rawPct) && rawPct > 0
+      ? Math.max(10, Math.min(100, rawPct))
+      : 100)
+
+  const rawMaxH = input.maxHeightPx
+  const maxHeightPx = rawMaxH != null && Number.isFinite(rawMaxH) && rawMaxH > 0
+    ? Math.round(rawMaxH)
+    : null
+
+  const rawExpW = input.explicitWidthCm
+  const clampedWidthCm = rawExpW != null && Number.isFinite(rawExpW) && rawExpW > 0
+    ? Math.round(Math.min(maxWidthCm, rawExpW) * 100) / 100
+    : null
+
+  const hasExplicitWidth = clampedWidthCm != null
+  const usePctFrame = !hasExplicitWidth && defaultWidthPct < 100
+  const frameMaxWidth = usePctFrame ? String(defaultWidthPct) + '%' : '100%'
+  const imgWidth = hasExplicitWidth ? String(clampedWidthCm) + 'cm' : 'auto'
+  const imgMaxWidth = '100%'
+
+  return {
+    align,
+    alignItems,
+    maxHeightPx,
+    maxWidthCm,
+    defaultWidthPct,
+    clampedWidthCm,
+    usePctFrame,
+    frameMaxWidth,
+    imgWidth,
+    imgMaxWidth,
+    ...(maxHeightPx != null ? { imgMaxHeight: String(maxHeightPx) + 'px' } : {}),
+    zeroFigureMargin: input.embedInFigure === true,
+  }
+}

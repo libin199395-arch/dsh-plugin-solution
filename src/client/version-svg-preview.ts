@@ -7,6 +7,7 @@
  *  3. 融合进统一宽对比弹窗（`sw-sheet-cmp`）的独立图片/SVG 并排视觉对比面板 `VersionSvgComparePanel`。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertBanner } from './ui-shared.js'
 import {
   computeFittedImageSize,
   computeSharedCurtainBoxSize,
@@ -221,6 +222,7 @@ export interface VersionSvgComparePanelProps {
   fullscreen?: boolean
   onToggleFullscreen?: () => void
   compact?: boolean
+  compareNotice?: string
 }
 
 /** 独立 .svg / 图片节点统一宽对比弹窗面板（嵌入 sw-sheet-cmp，与正文 RedlineView 共用同一弹窗与顶栏交互） */
@@ -333,6 +335,9 @@ export function VersionSvgComparePanel(props: VersionSvgComparePanelProps): unkn
         onClick: props.onClose,
       }, '×'),
     ),
+    props.compareNotice != null && props.compareNotice !== ''
+      ? h(AlertBanner, { tone: 'warning', className: 'sw-rl-cmp-notice' }, props.compareNotice)
+      : null,
     h('div', { className: 'sw-rl-grid sw-vc-svg-cmp-heads' },
       h('div', { className: 'sw-rl-head left' },
         h('div', { className: 'sw-rl-head-pick' },

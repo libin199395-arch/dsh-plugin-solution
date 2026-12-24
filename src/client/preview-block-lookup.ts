@@ -9,7 +9,7 @@
  */
 import type { DocPreviewBlock } from '../docgen.js'
 import type { TableCellSpec } from '../tablemerge.js'
-import { projectNodeMdToPreviewBlocks, stripInlineFormatMd } from './blockparse.ts'
+import { parseEditableBlocks, projectNodeMdToPreviewBlocks, stripInlineFormatMd } from './blockparse.ts'
 
 export interface NodeBlockIdxMatch {
   sourceBlockIdx?: number
@@ -268,4 +268,85 @@ export function buildNodeBlockIdxLookup(
   }
 
   return { projected, resolveItem }
+}
+
+export type SingleBlockItemSlotDecision =
+  | { mode: 'none' }
+  | { mode: 'replace'; preserveCaption: false; preserveContent: false }
+  | { mode: 'content'; preserveCaption: true; preserveContent: false }
+  | { mode: 'caption'; preserveCaption: false; preserveContent: true }
+
+/**
+ * 判定合稿全文预览单块直编命中某个页面渲染项时的挂载槽位策略：
+ * - 命中图片/表格主体块：走 `mode: 'content'`（保留外层容器与相邻图注/表注，支持原地直点切换编图注/表注）；
+ * - 命中图片/表格相邻图注/表注块：走 `mode: 'caption'`（保留主体图片/表格）；
+ * - 命中普通段落/标题/空节提示等块：走 `mode: 'replace'` 原位替换。
+ */
+export function resolveSingleBlockItemSlot(input: {
+  itemKind: string
+  itemNodeId: string
+  effBlockIdx?: number
+  effCaptionBlockIdx?: number
+  activeNodeId?: string | null
+  activeBlockIdx?: number | null
+}): SingleBlockItemSlotDecision {
+  const { itemKind, itemNodeId, effBlockIdx, effCaptionBlockIdx, activeNodeId, activeBlockIdx } = input
+  if (activeNodeId == null || activeNodeId === '' || activeBlockIdx == null || itemNodeId !== activeNodeId) {
+    return { mode: 'none' }
+  }
+  if (itemKind === 'emptyHint') {
+    return activeBlockIdx === 0
+      ? { mode: 'replace', preserveCaption: false, preserveContent: false }
+      : { mode: 'none' }
+  }
+  if (itemKind === 'image' || itemKind === 'table') {
+    if (effBlockIdx != null && effBlockIdx === activeBlockIdx) {
+      return { mode: 'content', preserveCaption: true, preserveContent: false }
+    }
+    if (effCaptionBlockIdx != null && effCaptionBlockIdx === activeBlockIdx) {
+      return { mode: 'caption', preserveCaption: false, preserveContent: true }
+    }
+    return { mode: 'none' }
+  }
+  if (effBlockIdx != null && effBlockIdx === activeBlockIdx) {
+    return { mode: 'replace', preserveCaption: false, preserveContent: false }
+  }
+  return { mode: 'none' }
+}
+
+export interface TableEditReplaceTarget {
+  blockIdx?: number | null
+  range?: { start: number; end: number } | null
+}
+
+/**
+ * 将表格放大编辑器产出的 `nextTblMd` 精准写回最新节点正文 `latestMd`：
+ *  1. 若提供 `blockIdx` 且最新解析结果在该下标仍为 `table` 块，优先以最新 `[blk.start, blk.end]` 替换（免疫前置文本增删或防抖延迟导致的旧 range 偏移）；
+ *  2. 否则回退到安全夹紧后的 `[range.start, range.end]` 切片替换；
+ *  3. 两者均无效时原样返回 `latestMd`。
+ */
+export function applyTableEditToNodeMd(
+  latestMd: string,
+  nextTblMd: string,
+  target: TableEditReplaceTarget,
+): string {
+  const blocks = parseEditableBlocks(latestMd)
+  if (
+    target.blockIdx != null
+    && Number.isInteger(target.blockIdx)
+    && target.blockIdx >= 0
+    && target.blockIdx < blocks.length
+  ) {
+    const blk = blocks[target.blockIdx]
+    if (blk != null && blk.kind === 'table') {
+      return latestMd.slice(0, blk.start) + nextTblMd + latestMd.slice(blk.end)
+    }
+  }
+  const range = target.range
+  if (range != null && Number.isFinite(range.start) && Number.isFinite(range.end)) {
+    const start = Math.max(0, Math.min(latestMd.length, Math.floor(range.start)))
+    const end = Math.max(start, Math.min(latestMd.length, Math.floor(range.end)))
+    return latestMd.slice(0, start) + nextTblMd + latestMd.slice(end)
+  }
+  return latestMd
 }

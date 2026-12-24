@@ -1644,6 +1644,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const idea = readIdeaThreads(scopeProject, homeMeta?.threadsFile).find((t) => t.id === threadId)
           if (idea == null) return sendErr(res, 404, '日常会话不存在：' + threadId)
           const busy = isImSessionBusy(idea.sessionId)
+          const pending = idea.sessionId !== '' ? getImPendingMessages(idea.sessionId) : []
           const { extracted, snapshot, mergedBase } = resolveImSessionMessagesCached({
             deps,
             scopeProject,
@@ -1652,6 +1653,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             kind: 'idea',
             sessionId: idea.sessionId,
             busy,
+            hasActiveError: idea.sessionId !== '' && getImSessionError(idea.sessionId) !== '',
+            hasPending: pending.length > 0,
             extractOpts: {
               ...(isHome ? {} : { projectDir: scopeProject }),
               expectedProvider: idea.llmProvider ?? undefined,
@@ -1662,7 +1665,6 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             readSnapshot: () => readThreadHistorySnapshot(deps, scopeProject, isHome, idea.id),
             readSeedEvents: () => readThreadSeedEvents(deps, scopeProject, isHome, idea.id, idea.sessionId || undefined),
           })
-          const pending = idea.sessionId !== '' ? getImPendingMessages(idea.sessionId) : []
           const messages = enrichMessageAttachments(
             mergePendingMessages(mergedBase, pending, {
               onDropStale: idea.sessionId !== ''
@@ -1743,6 +1745,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             kind: 'review',
             sessionId: reviewSid,
             busy: status === 'review',
+            hasActiveError: reviewSid !== '' && getImSessionError(reviewSid) !== '',
+            hasPending: reviewSid !== '' && getImPendingMessages(reviewSid).length > 0,
             extractOpts: { projectDir: project },
             readSnapshot: () => readThreadHistorySnapshot(deps, project, false, 'review:' + node.id),
             readSeedEvents: () => readThreadSeedEvents(deps, project, false, 'review:' + node.id, reviewSid || undefined),
@@ -1882,6 +1886,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         }
 
         const imBusy = sid !== '' && isImSessionBusy(sid)
+        const pending = sid !== '' ? getImPendingMessages(sid) : []
         const { extracted, snapshot, useSnapshot, mergedBase } = resolveImSessionMessagesCached({
           deps,
           scopeProject: project,
@@ -1890,6 +1895,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           kind: 'unit',
           sessionId: sid,
           busy: imBusy || status === 'doing' || status === 'review',
+          hasActiveError: sid !== '' && getImSessionError(sid) !== '',
+          hasPending: pending.length > 0,
           extractOpts: {
             projectDir: project,
             expectedProvider: node.llmProvider ?? undefined,
@@ -1900,7 +1907,6 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           readSnapshot: () => readThreadHistorySnapshot(deps, project, false, fullThreadId),
           readSeedEvents: () => readThreadSeedEvents(deps, project, false, fullThreadId, sid || undefined),
         })
-        const pending = sid !== '' ? getImPendingMessages(sid) : []
         const messages = enrichMessageAttachments(
           mergePendingMessages(mergedBase, pending, {
             onDropStale: sid !== ''

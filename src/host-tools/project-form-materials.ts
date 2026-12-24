@@ -3,6 +3,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
+import { outputAbs } from '../artifact.js'
 import { emitImEvent } from '../driver.js'
 import {
   formDraftFile,
@@ -22,11 +23,12 @@ import { isProjectInfoForm } from '../formschema.js'
 import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
 import { normalizeInputs, placeInLibrary, recordImport } from '../materials.js'
 import { headingNumbersOf } from '../outline.js'
+import { extractPdfImagesToProject } from '../pdfimages.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
-import { displayStage, type Board, type Unit, type UnitForm } from '../schema.js'
+import { displayStage, isFormUnit, type Board, type Unit, type UnitForm } from '../schema.js'
 import type { ChatUiAction } from '../session-diag.js'
 import { appendEvent, load, save, withLock } from '../store.js'
-import { archiveVersion, ensureFirstVersion, listVersions } from '../versions.js'
+import { archiveVersion, ensureFirstVersion, isSafeVersionId, listVersions } from '../versions.js'
 import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
 import {
   agentCwdOf,
@@ -1263,5 +1265,393 @@ export async function handleFillFormAction(ctx: {
     ...(warnings.length > 0 ? { warnings } : {}),
     preview,
     uiAction: formUiAction,
+  }
+}
+
+/**
+ * 处理 `solution_project_action(action="extract_pdf_images")`：
+ * 将白名单扫描件 PDF 附件按页提取为标准 PNG/JPG 并确定性落盘至项目 `_源/媒体/`；
+ * 可选指定 `unit` 一步写入/追加至目标节点正文并归档新版本（与工作台 `POST /unit/editor-pdf-images` 同源复用 `extractPdfImagesToProject`）。
+ */
+export async function handleExtractPdfImagesAction(ctx: {
+  deps: HostToolsDeps
+  board: Board
+  projectDir: string
+  projectName: string
+  fileRaw: unknown
+  pagesRaw?: unknown
+  pageBreakRaw?: unknown
+  unitRaw?: unknown
+  insertModeRaw?: unknown
+  noteRaw?: unknown
+  confirmed: boolean
+  confirmToken: unknown
+  exec: unknown
+}): Promise<Record<string, unknown>> {
+  const action = 'extract_pdf_images'
+  const requested = typeof ctx.fileRaw === 'string' ? ctx.fileRaw.trim() : ''
+  if (requested === '') {
+    return {
+      ok: false,
+      action,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      error: 'extract_pdf_images 需要提供非空的 file 参数（PDF 附件文件名或相对路径）',
+    }
+  }
+
+  const cand = resolveMaterialCandidates(ctx.deps, [requested], ctx.projectDir, agentCwdOf(ctx.exec))
+  if (!cand.ok || cand.items.length === 0) {
+    return {
+      ok: false,
+      action,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      error: !cand.ok ? cand.error : `未找到可访问的 PDF 附件「${requested}」`,
+    }
+  }
+  const pdfItem = cand.items[0]
+  if (!/\.pdf$/i.test(pdfItem.name) && !/\.pdf$/i.test(pdfItem.abs)) {
+    return {
+      ok: false,
+      action,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      error: `extract_pdf_images 仅支持 .pdf 文件（当前文件：${pdfItem.name}）`,
+    }
+  }
+
+  let pages: number[] | undefined
+  if (Array.isArray(ctx.pagesRaw) && ctx.pagesRaw.length > 0) {
+    const uniq = new Set<number>()
+    for (const raw of ctx.pagesRaw) {
+      const n = Math.floor(Number(raw))
+      if (!Number.isFinite(n) || n < 1) {
+        return {
+          ok: false,
+          action,
+          project: ctx.projectDir,
+          name: ctx.projectName,
+          error: `pages 参数包含非法页码：${String(raw)}（须为 1 起始正整数）`,
+        }
+      }
+      uniq.add(n)
+    }
+    pages = [...uniq].sort((a, b) => a - b)
+  }
+
+  const pageBreak = ctx.pageBreakRaw !== false
+  const insertModeRaw = typeof ctx.insertModeRaw === 'string' ? ctx.insertModeRaw.trim() : ''
+  if (insertModeRaw !== '' && insertModeRaw !== 'append' && insertModeRaw !== 'replace') {
+    return {
+      ok: false,
+      action,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      error: `insertMode 仅支持 append 或 replace（当前：${insertModeRaw}）`,
+    }
+  }
+  const insertMode: 'append' | 'replace' = insertModeRaw === 'replace' ? 'replace' : 'append'
+
+  const unitQuery = typeof ctx.unitRaw === 'string' ? ctx.unitRaw.trim() : ''
+  let targetUnit: Unit | null = null
+  if (unitQuery !== '') {
+    const ru = resolveUnitInBoard(ctx.board, unitQuery)
+    if (!ru.ok) {
+      return {
+        ok: false,
+        action,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        error: `目标节点「${unitQuery}」无法匹配：${ru.error}`,
+        unitCandidates: ru.candidates,
+      }
+    }
+    const u = ru.unit
+    if (u.type !== 'task' || u.status === 'canceled') {
+      return {
+        ok: false,
+        action,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        error: `目标节点「${u.title}（${u.id}）」不是可编辑的任务节点`,
+      }
+    }
+    if (isFormUnit(u)) {
+      return {
+        ok: false,
+        action,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        error: `目标节点「${u.title}（${u.id}）」是表单节点，不能直接嵌入图片正文`,
+      }
+    }
+    if (u.status === 'doing') {
+      return {
+        ok: false,
+        action,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        error: `目标节点「${u.title}（${u.id}）」正在生成中，请待生成结束后再嵌入图片`,
+      }
+    }
+    if (!isSafeVersionId(u.id) || outputAbs(ctx.projectDir, u.output ?? '') === '') {
+      return {
+        ok: false,
+        action,
+        project: ctx.projectDir,
+        name: ctx.projectName,
+        error: `目标节点「${u.title}（${u.id}）」缺少合法正文产物路径`,
+      }
+    }
+    targetUnit = u
+  }
+
+  let pdfBuf: Buffer
+  try {
+    pdfBuf = readFileSync(pdfItem.abs)
+  } catch (e) {
+    return {
+      ok: false,
+      action,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      error: `读取 PDF 附件失败：${e instanceof Error ? e.message : String(e)}`,
+    }
+  }
+
+  const dryPlan = extractPdfImagesToProject({
+    projectDir: ctx.projectDir,
+    pdfBuffer: pdfBuf,
+    sourceName: pdfItem.name,
+    pages,
+    pageBreakBetweenPages: pageBreak,
+    dryRun: true,
+  })
+  if (!dryPlan.ok) {
+    return {
+      ok: false,
+      action,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      error: `${dryPlan.error}。请直接向用户说明限制并请用户提供 PNG/JPG 截图，严禁尝试通过 test_unit_script 或 solution_edit_svg 手动解码 PDF 二进制流。`,
+    }
+  }
+
+  const plannedImages = dryPlan.saved.map((img) => ({
+    page: img.page,
+    relPath: img.relPath,
+    ext: img.ext,
+    widthPx: img.widthPx,
+    heightPx: img.heightPx,
+    rotate: img.rotate,
+    bytes: img.bytes,
+    reused: img.reused,
+  }))
+
+  const guard = checkLibraryConfirmGuard(
+    ctx.exec,
+    'project:extract_pdf_images',
+    {
+      projectDir: ctx.projectDir,
+      file: pdfItem.name,
+      pages: pages ?? null,
+      pageBreak,
+      unitId: targetUnit?.id ?? null,
+      insertMode: targetUnit != null ? insertMode : null,
+      relPaths: plannedImages.map((x) => x.relPath),
+    },
+    ctx.confirmed,
+    ctx.confirmToken,
+    buildConfirmTargetKey('extract_pdf_images', ctx.projectDir, pdfItem.name, targetUnit?.id ?? '*'),
+  )
+
+  if (!guard.ok) {
+    const unitDesc = targetUnit != null
+      ? `并${insertMode === 'replace' ? '替换写入' : '追加嵌入'}节点「${targetUnit.title}（${targetUnit.id}）」正文`
+      : '（落盘后可在同轮 add_unit 或 solution_edit_unit 中直接引用返回的图片路径与 Markdown；若目标父章下已有同级子章，新建附件小节优先用 add_unit(nodeType="module", title="...", children=[{ title: "同名", content }])，或由 add_unit 自动按「标题与内容节点分离」规范补齐同名标题子章）'
+    const preview = `将从 PDF「${pdfItem.name}」（共 ${dryPlan.pageCount} 页）提取 ${plannedImages.length} 张页面图片落盘至 _源/媒体/${unitDesc}${confirmBlockSuffix(guard)}`
+    const confirmDetails = [
+      `项目：${ctx.projectName}`,
+      `来源 PDF：${pdfItem.name}（共 ${dryPlan.pageCount} 页）`,
+      `提取数量：${plannedImages.length} 张标准图片（落盘至 _源/媒体/）`,
+      ...(targetUnit != null ? [`同步写入节点：${targetUnit.title}（${targetUnit.id}，模式：${insertMode === 'replace' ? '整篇替换' : '末尾追加'}）`] : []),
+      ...plannedImages.slice(0, 12).map((img, i) => `${i + 1}. 第 ${img.page} 页 → ${img.relPath}（${img.widthPx}×${img.heightPx} px，${Math.max(1, Math.round(img.bytes / 1024))} KB${img.reused ? '，已存在复用' : ''}）`),
+      ...(plannedImages.length > 12 ? [`… 其余 ${plannedImages.length - 12} 张已省略`] : []),
+    ]
+    return {
+      ok: true,
+      action,
+      needsConfirmation: true,
+      confirmToken: guard.confirmToken,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      ...(targetUnit != null ? { unitId: targetUnit.id } : {}),
+      pageCount: dryPlan.pageCount,
+      extractedImages: plannedImages,
+      extractedMarkdown: dryPlan.markdown,
+      ...(dryPlan.warnings.length > 0 ? { warnings: dryPlan.warnings } : {}),
+      preview,
+      uiAction: {
+        kind: 'confirm_action',
+        label: targetUnit != null ? '确认提取 PDF 图片并写入节点' : '确认提取 PDF 页面图片',
+        confirmToken: guard.confirmToken,
+        confirmSummary: (targetUnit != null
+          ? `提取 ${plannedImages.length} 页 PDF 图片并写入「${targetUnit.title}」`
+          : `提取 PDF「${pdfItem.name}」的 ${plannedImages.length} 张页面图片`
+        ).slice(0, 80),
+        confirmDetails,
+        confirmPreview: preview.slice(0, 160),
+        confirmStatus: 'pending',
+      },
+    }
+  }
+
+  const versionNote = (typeof ctx.noteRaw === 'string' && ctx.noteRaw.trim() !== ''
+    ? ctx.noteRaw.trim()
+    : `从 PDF 提取 ${plannedImages.length} 张页面图片`).slice(0, 120)
+
+  const committed = await withLock(ctx.projectDir, () => {
+    const execPlan = extractPdfImagesToProject({
+      projectDir: ctx.projectDir,
+      pdfBuffer: pdfBuf,
+      sourceName: pdfItem.name,
+      pages,
+      pageBreakBetweenPages: pageBreak,
+      dryRun: false,
+    })
+    if (!execPlan.ok) return execPlan
+
+    let updatedUnit: { id: string; title: string; fromVersion: number; toVersion: number } | null = null
+    if (targetUnit != null) {
+      const loaded = load(ctx.projectDir)
+      if (loaded.errors.length > 0) {
+        return { ok: false as const, error: '项目板校验未通过，无法写入节点正文' }
+      }
+      const liveNode = loaded.board.nodes.find((n) => n.id === targetUnit!.id)
+      if (liveNode == null || liveNode.type !== 'task' || liveNode.status === 'canceled') {
+        return { ok: false as const, error: `目标节点「${targetUnit.title}（${targetUnit.id}）」已不存在或已取消` }
+      }
+      if (liveNode.status === 'doing') {
+        return { ok: false as const, error: `目标节点「${liveNode.title}（${liveNode.id}）」正在生成中，拒绝并发写入` }
+      }
+      const outAbs = outputAbs(ctx.projectDir, liveNode.output ?? '')
+      if (outAbs === '') {
+        return { ok: false as const, error: `目标节点「${liveNode.title}」产物路径非法` }
+      }
+      const hadPrev = existsSync(outAbs)
+      const prevText = hadPrev ? readFileSync(outAbs, 'utf8') : ''
+      if (hadPrev && prevText.length > 0) {
+        try { ensureFirstVersion(ctx.projectDir, liveNode) } catch { /* ignore */ }
+      }
+      const prevVers = listVersions(ctx.projectDir, liveNode.id).versions
+      const fromVersion = prevVers.length > 0 ? prevVers[prevVers.length - 1].n : 0
+      const nextText = insertMode === 'replace' || prevText.trim() === ''
+        ? execPlan.markdown
+        : `${prevText.trimEnd()}\n\n${execPlan.markdown}`
+      mkdirSync(dirname(outAbs), { recursive: true })
+      writeFileAtomic(outAbs, nextText, 'utf8')
+      const arch = archiveVersion(ctx.projectDir, liveNode, 'ai', liveNode.attempts ?? 0, { note: versionNote })
+      if (!arch.ok) {
+        return { ok: false as const, error: '归档节点版本失败：' + String(arch.error) }
+      }
+      const at = new Date().toISOString()
+      const wasConfirmed = liveNode.confirmed === true
+      const statusChanged = liveNode.status === 'planned' || liveNode.status === 'blocked'
+      if (statusChanged) {
+        liveNode.status = 'done'
+        liveNode.phase = undefined
+        liveNode.owner = null
+        liveNode.lease = null
+        liveNode.lastReject = null
+        liveNode.evidence = Array.isArray(liveNode.evidence) ? liveNode.evidence : []
+        liveNode.evidence.push({ check: 'file', path: liveNode.output ?? '', ok: true, at, note: `ai · ${Buffer.byteLength(nextText, 'utf8')}B` })
+      }
+      liveNode.confirmed = false
+      if (wasConfirmed) liveNode.reconfirm = 'content'
+      liveNode.updatedAt = at
+      save(ctx.projectDir, loaded.board, { actor: 'solution:extract_pdf_images' })
+      appendEvent(ctx.projectDir, {
+        kind: 'unit_version',
+        id: liveNode.id,
+        n: arch.n,
+        outcome: 'ai',
+        unchanged: arch.unchanged,
+        via: 'extract_pdf_images',
+      })
+      updatedUnit = { id: liveNode.id, title: liveNode.title, fromVersion, toVersion: arch.n }
+    }
+
+    appendEvent(ctx.projectDir, {
+      kind: 'extract_pdf_images',
+      file: pdfItem.name,
+      count: execPlan.saved.length,
+      rels: execPlan.saved.map((x) => x.relPath),
+      ...(updatedUnit != null ? { unitId: updatedUnit.id } : {}),
+    })
+    return { ok: true as const, plan: execPlan, updatedUnit }
+  })
+
+  if (!committed.ok) {
+    return {
+      ok: false,
+      action,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      error: committed.error,
+    }
+  }
+
+  if (committed.updatedUnit != null) {
+    invalidateStateSnapshot(ctx.projectDir)
+    emitImEvent(ctx.projectDir, { type: 'thread_updated', threadId: 'unit:' + committed.updatedUnit.id, unitId: committed.updatedUnit.id })
+  }
+  try { ctx.deps.cloudDaemon?.notifyLocalProjectWrite(ctx.projectDir) } catch { /* ignore */ }
+
+  const outImages = committed.plan.saved.map((img) => ({
+    page: img.page,
+    relPath: img.relPath,
+    ext: img.ext,
+    widthPx: img.widthPx,
+    heightPx: img.heightPx,
+    rotate: img.rotate,
+    bytes: img.bytes,
+    reused: img.reused,
+  }))
+  const preview = committed.updatedUnit != null
+    ? `已从 PDF「${pdfItem.name}」提取 ${outImages.length} 张页面图片落盘至 _源/媒体/，并写入节点「${committed.updatedUnit.title}（${committed.updatedUnit.id}）」（v${committed.updatedUnit.fromVersion} → v${committed.updatedUnit.toVersion}，待确认）`
+    : `已从 PDF「${pdfItem.name}」提取 ${outImages.length} 张页面图片落盘至 _源/媒体/，可直接引用返回的相对路径或 Markdown 片段嵌入节点正文（新建附件小节若目标父章下已有同级子章，优先用 add_unit(nodeType="module", title="...", children=[{ title: "同名", content }]) 或由 add_unit 自动补齐同名标题子章）`
+
+  const uiAction: ChatUiAction = committed.updatedUnit != null
+    ? {
+      kind: 'open_unit',
+      openDiff: true,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+      unitId: committed.updatedUnit.id,
+      fromVersion: committed.updatedUnit.fromVersion,
+      toVersion: committed.updatedUnit.toVersion,
+      label: `查看「${committed.updatedUnit.title}」版本对比（v${committed.updatedUnit.fromVersion} → v${committed.updatedUnit.toVersion}）→`,
+    }
+    : {
+      kind: 'open_project',
+      label: `打开项目「${ctx.projectName}」`,
+      project: ctx.projectDir,
+      name: ctx.projectName,
+    }
+
+  return {
+    ok: true,
+    action,
+    needsConfirmation: false,
+    project: ctx.projectDir,
+    name: ctx.projectName,
+    ...(committed.updatedUnit != null ? { unitId: committed.updatedUnit.id } : {}),
+    pageCount: committed.plan.pageCount,
+    extractedImages: outImages,
+    extractedMarkdown: committed.plan.markdown,
+    ...(committed.plan.warnings.length > 0 ? { warnings: committed.plan.warnings } : {}),
+    preview,
+    uiAction,
   }
 }
