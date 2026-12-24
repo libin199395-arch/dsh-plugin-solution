@@ -627,8 +627,8 @@ export function parseCoverMd(md: string): CoverMdParseResult {
       continue
     }
 
-    // Markdown 标题 `# ` .. `###### `
-    const mdH = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line)
+    // Markdown 标题 `# ` .. `######### `
+    const mdH = /^(#{1,9})\s+(.+?)\s*#*\s*$/.exec(line)
     if (mdH != null) {
       pendingTableBorderless = false
       pendingTableStyle = undefined

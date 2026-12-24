@@ -14,11 +14,20 @@ import {
   cssFontFamily,
   DOC_PT_TO_PX,
   DocTableView,
+  findHeadingStyleSpec,
+  headingPrefixOf,
   renderInlineRich,
   renderInlineRichHighlighted,
   type DocTableData,
 } from './doc-render.js'
 import type { DocFormatRecord } from '../formatlib.js'
+import type { HeadingNumberingPreset } from '../ooxml.js'
+import {
+  advanceHeadingCounters,
+  parseHeadingNumCounters,
+  resolveEffectiveHeadingLevel,
+  stripLeadingHeadingNumber,
+} from '../headingnum.js'
 import {
   contrastTextColorForBg,
   isTableSeparatorCells,
@@ -33,7 +42,7 @@ import { RotatedImage } from './ui-shared.js'
 
 /* ---------------- v0.30.0：生成内容预览（Markdown 表格 / 图片） ---------------- */
 
-type ArtMdBlock =
+export type ArtMdBlock =
   | { kind: 'h'; level: number; text: string; font?: string; size?: number; align?: BlockTextAlign; lineSpacing?: number; color?: string }
   | { kind: 'p'; text: string; font?: string; size?: number; align?: BlockTextAlign; firstLineIndent?: number; lineSpacing?: number; color?: string }
   | { kind: 'code'; text: string }
@@ -42,6 +51,41 @@ type ArtMdBlock =
   | { kind: 'ai'; aiKey: string; text: string; font?: string; size?: number; align?: BlockTextAlign; firstLineIndent?: number; lineSpacing?: number; color?: string }
   /** v0.48.2：`〖表〗…〖/表〗` / `〖图〗…〖/图〗`（含方括号别名）→ 题注样式，不再把标记露出来 */
   | { kind: 'caption'; tag?: '表' | '图'; text: string }
+
+export interface ArtHeadingMeta {
+  effLevel: number
+  prefix: string
+}
+
+/**
+ * 与 `RenderedBlockEditor` / `docgen.ts` 100% 同源的 1–9 级标题层级换算与自动编号推算：
+ *  - 复用 `headingnum.ts` 唯一真源（`parseHeadingNumCounters` / `resolveEffectiveHeadingLevel` / `advanceHeadingCounters`）
+ *    与 `headingPrefixOf`，确保跨级跳级补 `1` 防 `.0.`；
+ *  - 未开启编号（`headingNumbering == null || headingNumbering === 'none'`）时仍准确算出 `effLevel`，`prefix` 为空串。
+ */
+export function computeArtHeadingMeta(
+  blocks: readonly ArtMdBlock[],
+  opts?: {
+    chapterNum?: number | string
+    headingNumbering?: HeadingNumberingPreset | null
+  },
+): Map<number, ArtHeadingMeta> {
+  const out = new Map<number, ArtHeadingMeta>()
+  const baseNums = parseHeadingNumCounters(opts?.chapterNum)
+  const baseDepth = baseNums.length
+  const preset = opts?.headingNumbering
+  const hasNumbering = preset != null && preset !== 'none'
+  let counters = [...baseNums]
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i]
+    if (b.kind !== 'h') continue
+    const effLevel = resolveEffectiveHeadingLevel(b.level, baseDepth, b.text)
+    counters = advanceHeadingCounters(counters, effLevel)
+    const prefix = hasNumbering ? headingPrefixOf(preset, effLevel, counters) : ''
+    out.set(i, { effLevel, prefix })
+  }
+  return out
+}
 
 /** 项目内图片预览地址（只读、服务端限项目目录与图片扩展名） */
 export function contentMediaUrl(dir: string, rel: string, rev?: number): string {
@@ -262,9 +306,10 @@ export function artBodyStyle(fmt: DocFormatRecord): Record<string, string> {
   return artBodyStyleFor(fmt, 'normal')
 }
 
-/** 按密度计算某级标题样式：取格式里对应 level 的字体/字号/加粗/对齐/段距 */
+/** 按密度计算某级标题样式：取格式里对应 level 的字体/字号/加粗/对齐/段距（缺失深层时回退到不超过目标层级的最深一级） */
 export function artHeadingStyleFor(fmt: DocFormatRecord, level: number, density: ArtDensity = 'normal'): Record<string, string | number> {
-  const hd = fmt.headings.find((x) => x.level === level) ?? fmt.headings[0]
+  const lv = Math.max(1, Math.min(9, Math.floor(level) || 1))
+  const hd = findHeadingStyleSpec(fmt.headings, lv)
   if (hd == null) return {}
   if (density === 'paper') {
     const headPx = (Number(hd.size) || fmt.body.size) * DOC_PT_TO_PX
@@ -277,7 +322,7 @@ export function artHeadingStyleFor(fmt: DocFormatRecord, level: number, density:
         linePt: hd.linePt,
         lineRule: hd.lineRule,
       }),
-      textAlign: artAlign(hd.align) ?? (level === 1 ? 'center' : 'left'),
+      textAlign: artAlign(hd.align) ?? (lv === 1 ? 'center' : 'left'),
       marginTop: artPtPx(hd.spaceBefore ?? 10, 1),
       marginBottom: artPtPx(hd.spaceAfter ?? 6, 1),
       color: '#111',
@@ -292,7 +337,7 @@ export function artHeadingStyleFor(fmt: DocFormatRecord, level: number, density:
     fontSize: headPx.toFixed(2) + 'px',
     fontWeight: hd.bold !== false ? 700 : 400,
     lineHeight: Math.max(hd.lineSpacing ?? 1.4, 1.4),
-    textAlign: artAlign(hd.align) ?? (level === 1 ? 'center' : 'left'),
+    textAlign: artAlign(hd.align) ?? (lv === 1 ? 'center' : 'left'),
     marginTop: artPtPx(hd.spaceBefore ?? 10, scale),
     marginBottom: artPtPx(hd.spaceAfter ?? 5, scale),
   }
@@ -377,15 +422,15 @@ function artTableAt(lines: string[], i: number): boolean {
   const line = lines[i]
   const next = lines[i + 1]
   if (line == null || next == null || !line.includes('|') || !next.includes('|')) return false
-  if (/^\s*#{1,6}\s/.test(line)) return false
+  if (/^\s*#{1,9}\s/.test(line)) return false
   return isTableSeparatorCells(splitPipeRow(next))
 }
 
 /**
- * 生成内容的"轻量 Markdown"解析：只认标题 / 段落 / 代码围栏 / 管道表 / 独占一行的图片。
+ * 生成内容的"轻量 Markdown"解析：只认标题（1–9 级） / 段落 / 代码围栏 / 管道表 / 独占一行的图片 / 显式空行。
  * 目的不是完整 Markdown 渲染，而是让表格和图片在面板里**能看**；其余内容按原文保留。
  */
-function parseArtMarkdown(text: string): ArtMdBlock[] {
+export function parseArtMarkdown(text: string): ArtMdBlock[] {
   const out: ArtMdBlock[] = []
   const lines = text.split(/\r?\n/)
   let buf: string[] = []
@@ -428,7 +473,7 @@ function parseArtMarkdown(text: string): ArtMdBlock[] {
         if (hasArtFmtFields(parsed)) pendingFmt = mergePendingArtFmt(pendingFmt, parsed)
         return
       }
-      const blankSpaces = parseBlankParagraphMarker(parsed.text)
+      const blankSpaces = parseBlankParagraphMarker(parsed.text.trimStart())
       const effFmt = mergePendingArtFmt(pendingFmt, parsed)
       pendingFmt = null
       out.push({
@@ -543,7 +588,7 @@ function parseArtMarkdown(text: string): ArtMdBlock[] {
       if (hasArtFmtFields(imgFmt)) pendingFmt = mergePendingArtFmt(pendingFmt, imgFmt)
       continue
     }
-    const blankSpaces = parseBlankParagraphMarker(imgFmt.text)
+    const blankSpaces = parseBlankParagraphMarker(imgFmt.text.trimStart())
     if (blankSpaces != null) {
       flush()
       const effFmt = mergePendingArtFmt(pendingFmt, imgFmt)
@@ -562,20 +607,22 @@ function parseArtMarkdown(text: string): ArtMdBlock[] {
     }
     // v0.48.2：题注标记独占一行（`【表】表名【/表】` / `〖图〗图名〖/图〗`）→ 题注样式，与合稿一致
     const cap = /^[【〖](表|图)[】〗]([\s\S]*?)[【〖][\/／]\1[】〗]$/.exec(line.trim())
-    if (cap != null) { flush(); out.push({ kind: 'caption', tag: cap[1] as '表' | '图', text: cap[2].trim() }); continue }
-    const hm = /^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line)
+    if (cap != null) { flush(); pendingFmt = null; out.push({ kind: 'caption', tag: cap[1] as '表' | '图', text: cap[2].trim() }); continue }
+    const hm = /^ {0,3}(#{1,9})\s+(.+?)\s*#*\s*$/.exec(line)
     if (hm != null) {
       flush()
       const parsed = parseBlockStyleDirective(hm[2])
+      const effFmt = mergePendingArtFmt(pendingFmt, parsed)
+      pendingFmt = null
       out.push({
         kind: 'h',
         level: hm[1].length,
         text: parsed.text,
-        ...(parsed.font != null ? { font: parsed.font } : {}),
-        ...(parsed.size != null ? { size: parsed.size } : {}),
-        ...(parsed.align != null ? { align: parsed.align } : {}),
-        ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
-        ...(parsed.color != null ? { color: parsed.color } : {}),
+        ...(effFmt.font != null ? { font: effFmt.font } : {}),
+        ...(effFmt.size != null ? { size: effFmt.size } : {}),
+        ...(effFmt.align != null ? { align: effFmt.align } : {}),
+        ...(effFmt.lineSpacing != null ? { lineSpacing: effFmt.lineSpacing } : {}),
+        ...(effFmt.color != null ? { color: effFmt.color } : {}),
       })
       continue
     }
@@ -658,7 +705,7 @@ export function localizeInfoList(md: string, labels: Record<string, string>): st
   let start = 0
   while (start < lines.length) {
     const t = lines[start].trim()
-    if (t === '' || /^#{1,6}\s/.test(t) || /^>\s?/.test(t)) { start += 1; continue }
+    if (t === '' || /^#{1,9}\s/.test(t) || /^>\s?/.test(t)) { start += 1; continue }
     break
   }
   const body = lines.slice(start)
@@ -703,6 +750,13 @@ function ArtPreviewImpl(props: {
   resolveImageSrc?: (rel: string) => string
 }): unknown {
   const blocks = useMemo(() => parseArtMarkdown(props.text), [props.text])
+  const headingMeta = useMemo(
+    () => computeArtHeadingMeta(blocks, {
+      chapterNum: props.chapterNum,
+      headingNumbering: props.docFormat?.headingNumbering,
+    }),
+    [blocks, props.chapterNum, props.docFormat?.headingNumbering],
+  )
   const capPrefixes = useMemo(
     () => computeBlockCaptionPrefixes(
       blocks.map((b, i) => ({
@@ -733,12 +787,36 @@ function ArtPreviewImpl(props: {
   }, blocks.map((b, i) => {
     const bIdx = String(i)
     if (b.kind === 'h') {
+      const hm = headingMeta.get(i)
+      const effLevel = hm?.effLevel ?? Math.max(1, Math.min(9, b.level))
+      const hPrefix = hm?.prefix ?? ''
+      const hTxt = hPrefix !== '' ? stripLeadingHeadingNumber(b.text) : b.text
+      const hStyle: Record<string, string | number> | undefined = (
+        fmt != null
+        || b.font != null
+        || b.size != null
+        || b.align != null
+        || b.lineSpacing != null
+        || b.color != null
+      )
+        ? {
+          ...(fmt != null ? artHeadingStyleFor(fmt, effLevel, density) : {}),
+          ...(b.font != null && b.font !== '' ? { fontFamily: cssFontFamily(b.font, fmt?.body.westFont) } : {}),
+          ...(b.size != null ? { fontSize: String(b.size) + 'pt' } : {}),
+          ...(b.align != null ? { textAlign: b.align } : {}),
+          ...(b.lineSpacing != null
+            ? { lineHeight: density === 'paper' ? wordAutoLineHeightCss(b.lineSpacing, b.font ?? fmt?.body.font) : String(b.lineSpacing) }
+            : {}),
+          ...(b.color != null && b.color !== '' ? { color: b.color } : {}),
+        }
+        : undefined
       return h('div', {
-        className: 'sw-md-h sw-md-h' + String(Math.min(6, b.level)),
+        className: 'sw-md-h sw-md-h' + String(Math.min(6, effLevel)),
         key: 'h' + bIdx,
         'data-block-idx': bIdx,
-        ...(fmt != null ? { style: artHeadingStyleFor(fmt, b.level, density) } : {}),
-      }, artInline(b.text, hl, counter, 'h' + bIdx))
+        'data-heading-level': String(effLevel),
+        ...(hStyle != null ? { style: hStyle } : {}),
+      }, hPrefix !== '' ? h('span', { 'data-be-prefix': 'true' }, hPrefix) : null, artInline(hTxt, hl, counter, 'h' + bIdx))
     }
     if (b.kind === 'caption') {
       const capPrefix = capPrefixes.get(bIdx) ?? ''

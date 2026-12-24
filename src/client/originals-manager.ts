@@ -6,6 +6,9 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import type { OriginalExportsListResponse, OriginalItemMeta, OriginalListResponse, OriginalPreviewResponse, ProjectExportedFileItem } from '../api.js'
+import type { DocFormatRecord } from '../formatlib.js'
+import { FORMAT_CHANGED_EVENT, loadEffectiveFormat } from './doc-render.js'
+import { UnifiedPaperZoomBar, a4PaperClassName, clampPaperZoom, usePaperWheelZoom } from './unified-doc-shell.js'
 import {
   DSHM_SHARE_SUCCESS_TOAST,
   hasDshmDirectFileShareBridge,
@@ -51,6 +54,8 @@ export {
   originalKindLabel,
   validateOriginalUploadFile,
 }
+
+const CM_PX = 96 / 2.54
 
 function broadcastAssetsMutated(): void {
   if (typeof window !== 'undefined') {
@@ -357,6 +362,38 @@ export function OriginalsManagerModal(props: {
   const [previewErr, setPreviewErr] = useState('')
   const [imgBg, setImgBg] = useState<'checker' | 'white'>('checker')
   const [zoomSrc, setZoomSrc] = useState('')
+  const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
+  const [paperZoom, setPaperZoom] = useState<number>(1)
+  const mdPaperCanvasRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    const loadFmt = (force = false): void => {
+      void loadEffectiveFormat('', force).then((f) => { if (alive) setDocFormat(f) })
+    }
+    loadFmt(false)
+    const onChanged = (): void => loadFmt(true)
+    if (typeof window !== 'undefined') window.addEventListener(FORMAT_CHANGED_EVENT, onChanged)
+    return () => {
+      alive = false
+      if (typeof window !== 'undefined') window.removeEventListener(FORMAT_CHANGED_EVENT, onChanged)
+    }
+  }, [])
+
+  const padStyle = useMemo<Record<string, string | number>>(() => {
+    const m = docFormat?.page?.margins
+    const mTop = Math.round((m?.top ?? 2.54) * CM_PX)
+    const mBot = Math.round((m?.bottom ?? 2.54) * CM_PX)
+    const mLeft = Math.round((m?.left ?? 3.17) * CM_PX)
+    const mRight = Math.round((m?.right ?? 3.17) * CM_PX)
+    return { padding: `${mTop}px ${mRight}px ${mBot}px ${mLeft}px` }
+  }, [docFormat])
+
+  usePaperWheelZoom(mdPaperCanvasRef, {
+    enabled: !isCompactMobile && preview?.kind === 'markdown',
+    onZoomDelta: (delta) => setPaperZoom((z) => clampPaperZoom(z + delta)),
+    deps: [activeId, preview?.kind, isCompactMobile],
+  })
 
   const [renamingTitle, setRenamingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
@@ -876,22 +913,46 @@ export function OriginalsManagerModal(props: {
     }
 
     if (preview.kind === 'markdown') {
-      return h('div', { className: 'sw-orig-prev-wrap sw-orig-paper-canvas' },
+      const truncFootEl = preview.truncated === true
+        ? h('div', { className: 'sw-orig-trunc-foot' },
+          hasAnyBridge
+            ? '— 已展示前段内容，点击顶部「预览 / 分享」查看完整版 —'
+            : '— 已展示前段内容，点击顶部「打开」或「下载」查看完整版 —',
+        )
+        : null
+      return h('div', { className: 'sw-orig-prev-wrap sw-orig-paper-canvas', ref: mdPaperCanvasRef },
         renderMobileInlineNote('sw-orig-paper-trunc'),
-        h('div', { className: 'sw-orig-paper-card sw-orig-md-paper' },
-          h(ArtPreview, {
-            text: preview.markdown ?? '',
-            dir: '',
-            onPreview: (src) => setZoomSrc(src),
-          }),
-          preview.truncated === true
-            ? h('div', { className: 'sw-orig-trunc-foot' },
-              hasAnyBridge
-                ? '— 已展示前段内容，点击顶部「预览 / 分享」查看完整版 —'
-                : '— 已展示前段内容，点击顶部「打开」或「下载」查看完整版 —',
-            )
-            : null,
-        ),
+        isCompactMobile
+          ? h('div', { className: 'sw-orig-paper-card sw-orig-md-paper' },
+            h(ArtPreview, {
+              text: preview.markdown ?? '',
+              dir: '',
+              docFormat,
+              onPreview: (src) => setZoomSrc(src),
+            }),
+            truncFootEl,
+          )
+          : h('div', {
+            className: 'sw-be-sheets standalone',
+            style: paperZoom !== 1 ? { zoom: paperZoom } : undefined,
+          },
+            h('div', {
+              className: a4PaperClassName('sw-be-sheet', {
+                paperSize: docFormat?.page?.size === 'A3' ? 'A3' : 'A4',
+                landscape: docFormat?.page?.orientation === 'landscape',
+              }),
+              style: padStyle,
+            },
+              h(ArtPreview, {
+                text: preview.markdown ?? '',
+                dir: '',
+                docFormat,
+                density: 'paper',
+                onPreview: (src) => setZoomSrc(src),
+              }),
+              truncFootEl,
+            ),
+          ),
       )
     }
 
@@ -1294,6 +1355,14 @@ export function OriginalsManagerModal(props: {
                       ),
                     ),
                     h('div', { className: 'sw-orig-det-acts' },
+                      !isCompactMobile && preview?.kind === 'markdown'
+                        ? h(UnifiedPaperZoomBar, {
+                          zoom: paperZoom,
+                          onChangeZoom: (next) => setPaperZoom(clampPaperZoom(next)),
+                          ariaLabel: '纸面缩放控制',
+                          selectAriaLabel: '纸面缩放比例',
+                        })
+                        : null,
                       hasDirectShare && hasPreviewBridge
                         ? [
                           h('button', {

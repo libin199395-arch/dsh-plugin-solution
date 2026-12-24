@@ -1102,6 +1102,29 @@ export interface FormatPreviewPage {
  *  - 目录节：主目录页 +（可选）独立图目录页 +（可选）独立表目录页，目录页码自然递增，页眉遵守 `header.showOnToc`；
  *  - 正文节：按各级标题 `pageBreakBefore` 与 `image.pageRules` 独立大图规则真实分页/切纸，页码按 `pageNumberStart` 从 1 起算或续编。
  */
+/**
+ * 按标题层级安全查找格式定义：
+ *  1. 优先精确命中 `x.level === lv`；
+ *  2. 未命中时取不超过目标层级的最深一级（避免 7–9 级深层标题误回退到 1 级大标题）；
+ *  3. 若仍无更浅层级，回退到数组最后一项。
+ */
+export function findHeadingStyleSpec<T extends { level: number }>(
+  headings: readonly T[] | null | undefined,
+  level: number,
+): T | undefined {
+  if (headings == null || headings.length === 0) return undefined
+  const lv = Math.max(1, Math.min(9, Math.floor(level) || 1))
+  const exact = headings.find((x) => x.level === lv)
+  if (exact != null) return exact
+  let deepest: T | undefined
+  for (const cand of headings) {
+    if (cand.level <= lv && (deepest == null || cand.level > deepest.level)) {
+      deepest = cand
+    }
+  }
+  return deepest ?? headings[headings.length - 1]
+}
+
 export function buildFormatPreviewPages(
   format: DocFormatRecord,
   sample: readonly DocSampleBlock[] = DOC_PAGE_SAMPLE,
@@ -1114,7 +1137,7 @@ export function buildFormatPreviewPages(
   const maxTocLevel = Math.max(1, Math.min(9, format.toc.maxLevel ?? 3))
 
   const headingDefOf = (level: number) =>
-    format.headings.find((x) => x.level === level) ?? format.headings[0]
+    findHeadingStyleSpec(format.headings, level)
 
   interface BodyAcc {
     size: 'A4' | 'A3'
@@ -1352,7 +1375,7 @@ export function DocPagePreview(props: DocPagePreviewProps): unknown {
   const cm = (v: number): string => (v * DOC_PX_PER_CM * scale).toFixed(2) + 'px'
 
   const headingOf = (level: number): { font: string; westFont?: string; size: number; bold?: boolean; align?: TextAlign; spaceBefore?: number; spaceAfter?: number; lineSpacing?: number; linePt?: number; lineRule?: 'auto' | 'exact' | 'atLeast' } => {
-    const hit = draft.headings.find((x) => x.level === level) ?? draft.headings[0]
+    const hit = findHeadingStyleSpec(draft.headings, level)
     return hit ?? { font: draft.body.font, size: draft.body.size }
   }
 
@@ -1691,17 +1714,32 @@ const FORMAT_LOADING = new Map<string, Promise<DocFormatRecord | null>>()
  * 宿主还没重启到带格式路由的版本时接口 404 —— 这里吞掉并返回 null，节点预览回落默认阅读样式。
  */
 export async function loadEffectiveFormat(dir: string, force = false): Promise<DocFormatRecord | null> {
-  const key = (dir ?? '').trim()
-  if (key === '') return null
-  if (!force && FORMAT_CACHE.has(key)) return FORMAT_CACHE.get(key) ?? null
+  const rawKey = (dir ?? '').trim()
+  const isGlobal = rawKey === ''
+  const cacheKey = isGlobal ? '__global__' : rawKey
+  if (!force && FORMAT_CACHE.has(cacheKey)) return FORMAT_CACHE.get(cacheKey) ?? null
   if (!force) {
-    const running = FORMAT_LOADING.get(key)
+    const running = FORMAT_LOADING.get(cacheKey)
     if (running != null) return running
   }
   const task = (async (): Promise<DocFormatRecord | null> => {
     try {
+      if (isGlobal) {
+        const listed = await apiGet<{ ok?: boolean; defaultId?: string; items?: Array<{ id: string; isDefault?: boolean }> }>(
+          API + '/formats',
+        )
+        const list = Array.isArray(listed.items) ? listed.items : []
+        const defId = (typeof listed.defaultId === 'string' && listed.defaultId.trim() !== '')
+          ? listed.defaultId.trim()
+          : (list.find((x) => x.isDefault)?.id ?? list[0]?.id ?? '')
+        if (defId === '') return null
+        const detail = await apiGet<{ ok?: boolean; item?: DocFormatRecord }>(
+          API + '/formats/item?id=' + encodeURIComponent(defId),
+        )
+        return detail.item ?? null
+      }
       const meta = await apiGet<{ ok?: boolean; effectiveFormatId?: string; effectiveFormat?: DocFormatRecord }>(
-        API + '/assemble/format?dialog=' + encodeURIComponent(key),
+        API + '/assemble/format?dialog=' + encodeURIComponent(rawKey),
       )
       if (meta.effectiveFormat != null) return meta.effectiveFormat
       const id = typeof meta.effectiveFormatId === 'string' ? meta.effectiveFormatId.trim() : ''
@@ -1714,20 +1752,23 @@ export async function loadEffectiveFormat(dir: string, force = false): Promise<D
       return null
     }
   })()
-  FORMAT_LOADING.set(key, task)
+  FORMAT_LOADING.set(cacheKey, task)
   try {
     const out = await task
-    FORMAT_CACHE.set(key, out)
+    FORMAT_CACHE.set(cacheKey, out)
     return out
   } finally {
-    FORMAT_LOADING.delete(key)
+    FORMAT_LOADING.delete(cacheKey)
   }
 }
 
 /** 失效生效格式缓存（不传 dir = 全部失效） */
 export function invalidateEffectiveFormatCache(dir?: string): void {
   if (dir == null) FORMAT_CACHE.clear()
-  else FORMAT_CACHE.delete(dir.trim())
+  else {
+    const k = dir.trim()
+    FORMAT_CACHE.delete(k === '' ? '__global__' : k)
+  }
   clearLayoutMeasureCaches()
 }
 
@@ -1799,7 +1840,10 @@ export function buildMediaDownloadUrl(dir: string, rel: string, suggestedTitle?:
     const cleanFile = raw.startsWith('./assets/')
       ? raw.slice(9)
       : (raw.startsWith('assets/') ? raw.slice(7) : raw)
-    return API + '/knowledge/asset?id=' + encodeURIComponent(kbId) + '&file=' + encodeURIComponent(cleanFile)
+    return API
+      + '/knowledge/asset?id=' + encodeURIComponent(kbId)
+      + '&file=' + encodeURIComponent(cleanFile)
+      + '&download=1&filename=' + encodeURIComponent(fileName)
   }
   return API
     + '/content/media?dialog=' + encodeURIComponent(dir)

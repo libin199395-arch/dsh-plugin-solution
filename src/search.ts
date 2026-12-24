@@ -312,7 +312,7 @@ function detectLineBlockKind(rawLine: string): Exclude<SearchBlockKind, 'svg'> {
     .replace(/^\s*(?:<!--[\s\S]*?-->\s*)+/, '')
     .replace(/(?:\s*<!--[\s\S]*?-->)+\s*$/, '')
     .trim()
-  if (/^#{1,6}\s+/.test(t)) return 'heading'
+  if (/^#{1,9}\s+/.test(t)) return 'heading'
   if (/^[【〖](?:表|图)[】〗]/.test(t)) return 'caption'
   if (/^\|.*\|$/.test(t) || (t.includes('|') && t.split('|').length >= 3)) return 'table'
   if (/^\s*(?:[-*+]|\d+[.)、])\s+/.test(t)) return 'list'
@@ -338,7 +338,7 @@ function cleanSnippetChunk(raw: string, isTable: boolean): string {
   // 4) 剥离行内 Markdown 符号、表格分隔行、行首标题/引用符
   s = s.replace(/\*\*|__|~~/g, '')
   s = s.replace(/\|(?:\s*:?-{3,}:?\s*\|)+/g, ' ')
-  s = s.replace(/(?:^|\s)#{1,6}\s+/g, ' ')
+  s = s.replace(/(?:^|\s)#{1,9}\s+/g, ' ')
   s = s.replace(/(?:^|\s)>\s+/g, ' ')
   // 5) 表格行：竖线替换为清晰分隔符 ` · `
   if (isTable) {

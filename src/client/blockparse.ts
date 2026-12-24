@@ -262,7 +262,7 @@ function isTableAt(lines: LineSpan[], i: number): boolean {
   const line = lines[i]?.text
   const next = lines[i + 1]?.text
   if (line == null || next == null || !line.includes('|') || !next.includes('|')) return false
-  if (/^\s*#{1,6}\s/.test(line)) return false
+  if (/^\s*#{1,9}\s/.test(line)) return false
   return isSeparatorCells(splitPipeRow(next))
 }
 

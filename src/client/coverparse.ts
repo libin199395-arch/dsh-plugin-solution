@@ -1050,8 +1050,8 @@ export function parseCoverBlocks(md: string): CoverBlock[] {
       continue
     }
 
-    // 0b. Markdown 标题 `# ` .. `###### `
-    const mdH = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(trimmed)
+    // 0b. Markdown 标题 `# ` .. `######### `
+    const mdH = /^(#{1,9})\s+(.+?)\s*#*\s*$/.exec(trimmed)
     if (mdH != null) {
       out.push({
         kind: 'heading',

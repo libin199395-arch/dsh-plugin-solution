@@ -13,7 +13,9 @@ import type {
   KnowledgeRefStatusView,
   ProjectKnowledgeStatusResponse,
 } from '../api.js'
-import { rebaseKnowledgeMarkdownHeadings } from '../headingnum.js'
+import type { DocFormatRecord } from '../formatlib.js'
+import { parseHeadingNumCounters, rebaseKnowledgeMarkdownHeadings } from '../headingnum.js'
+import { FORMAT_CHANGED_EVENT, loadEffectiveFormat } from './doc-render.js'
 import { API, apiGet, apiPost } from './http.js'
 import {
   KnowledgeBaseModal,
@@ -550,6 +552,21 @@ export function KnowledgeInsertModal(props: {
   const [snippet, setSnippet] = useState('')
   const [snippetMode, setSnippetMode] = useState<'view' | 'edit'>('view')
   const [adaptHeadingLevel, setAdaptHeadingLevel] = useState(true)
+  const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
+
+  useEffect(() => {
+    let alive = true
+    const loadFmt = (force = false): void => {
+      void loadEffectiveFormat(props.dir, force).then((f) => { if (alive) setDocFormat(f) })
+    }
+    loadFmt(false)
+    const onChanged = (): void => loadFmt(true)
+    if (typeof window !== 'undefined') window.addEventListener(FORMAT_CHANGED_EVENT, onChanged)
+    return () => {
+      alive = false
+      if (typeof window !== 'undefined') window.removeEventListener(FORMAT_CHANGED_EVENT, onChanged)
+    }
+  }, [props.dir])
 
   const [instruction, setInstruction] = useState('结合当前项目的名称、业主单位与建设目标，将这段知识资料自然改写为贴合本项目的方案表述，完整保留真实数据与表格')
   const [rewriting, setRewriting] = useState(false)
@@ -778,6 +795,7 @@ export function KnowledgeInsertModal(props: {
                 h(ArtPreview, {
                   text: snippet,
                   dir: 'kb:' + detail.meta.id,
+                  docFormat,
                 }),
               )
               : h('textarea', {
@@ -827,7 +845,7 @@ export function KnowledgeInsertModal(props: {
                   ),
                   rewriteViewMode === 'view'
                     ? h('div', { className: 'sw-kb-ins-prev', style: { borderColor: '#86efac' } },
-                      h(ArtPreview, { text: rewrittenText, dir: props.dir }),
+                      h(ArtPreview, { text: rewrittenText, dir: props.dir, docFormat }),
                     )
                     : h('textarea', {
                       className: 'sw-kb-snippet-box',
@@ -901,8 +919,23 @@ export function KnowledgeReplaceUnitModal(props: {
   const [detailLoading, setDetailLoading] = useState(false)
   const [secIdx, setSecIdx] = useState<number>(-1)
   const [adaptHeadingLevel, setAdaptHeadingLevel] = useState(true)
+  const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [err, setErr] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    const loadFmt = (force = false): void => {
+      void loadEffectiveFormat(props.dir, force).then((f) => { if (alive) setDocFormat(f) })
+    }
+    loadFmt(false)
+    const onChanged = (): void => loadFmt(true)
+    if (typeof window !== 'undefined') window.addEventListener(FORMAT_CHANGED_EVENT, onChanged)
+    return () => {
+      alive = false
+      if (typeof window !== 'undefined') window.removeEventListener(FORMAT_CHANGED_EVENT, onChanged)
+    }
+  }, [props.dir])
 
   useEffect(() => {
     setSelectedUnitId(defaultUnitId)
@@ -972,6 +1005,18 @@ export function KnowledgeReplaceUnitModal(props: {
     if (activeSection != null) return activeSection.markdown
     return detail.content
   }, [detail, activeSection])
+
+  const previewText = useMemo(() => {
+    const trimmed = activeText.trim()
+    if (!adaptHeadingLevel || trimmed === '' || activeUnit == null) return activeText
+    const targetDepth = parseHeadingNumCounters(activeUnit.headingNum).length
+    const targetNodeLevel = targetDepth > 0 ? targetDepth : 1
+    return rebaseKnowledgeMarkdownHeadings(trimmed, {
+      targetNodeLevel,
+      targetNodeTitle: activeUnit.title,
+      ...(activeSection != null ? { selectedSectionTitle: activeSection.title } : {}),
+    }).text
+  }, [activeText, adaptHeadingLevel, activeUnit, activeSection])
 
   const activeUnitDisplay = activeUnit != null
     ? ((activeUnit.headingNum ? activeUnit.headingNum + ' ' : '') + activeUnit.title)
@@ -1204,8 +1249,10 @@ export function KnowledgeReplaceUnitModal(props: {
 
               h('div', { key: 'rprev', className: 'sw-kb-ins-prev sw-kb-rep-prev' },
                 h(ArtPreview, {
-                  text: activeText,
+                  text: previewText,
                   dir: 'kb:' + detail.meta.id,
+                  docFormat,
+                  chapterNum: activeUnit?.headingNum,
                 }),
               ),
             ],

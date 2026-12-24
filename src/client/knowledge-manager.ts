@@ -32,7 +32,7 @@ import {
   stripMarkdownForSpeech,
 } from './dshm-file.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
-import { UnifiedDocRibbon, a4PaperClassName } from './unified-doc-shell.js'
+import { UnifiedDocRibbon, UnifiedPaperZoomBar, a4PaperClassName, clampPaperZoom, usePaperWheelZoom } from './unified-doc-shell.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { API, apiGet, apiPost } from './http.js'
 import { isLatestRequest, shouldCommitSaveResult } from './async-request-guard.js'
@@ -535,27 +535,15 @@ export function KnowledgeBaseModal(props: {
 
   // 全局/项目 Word 排版格式（与全局预览、单节点编辑保持同一套 A4 纸面边距与字体）
   const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
+  const [paperZoom, setPaperZoom] = useState<number>(1)
+  const paperCanvasRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     let alive = true
-    const loadFmt = async (force = false): Promise<void> => {
-      if (projDir !== '') {
-        const f = await loadEffectiveFormat(projDir, force)
-        if (alive) setDocFormat(f)
-        return
-      }
-      try {
-        const r = await apiGet<{ ok?: boolean; defaultId?: string; items?: Array<{ id: string; isDefault?: boolean }> }>(API + '/formats')
-        const list = Array.isArray(r.items) ? r.items : []
-        const defId = (typeof r.defaultId === 'string' && r.defaultId !== '')
-          ? r.defaultId
-          : (list.find((x) => x.isDefault)?.id ?? list[0]?.id ?? '')
-        if (defId === '') return
-        const detailRes = await apiGet<{ ok?: boolean; item?: DocFormatRecord }>(`${API}/formats/item?id=${encodeURIComponent(defId)}`)
-        if (alive && detailRes.item != null) setDocFormat(detailRes.item)
-      } catch { /* ignore */ }
+    const loadFmt = (force = false): void => {
+      void loadEffectiveFormat(projDir, force).then((f) => { if (alive) setDocFormat(f) })
     }
-    void loadFmt(false)
-    const onChanged = (): void => { void loadFmt(true) }
+    loadFmt(false)
+    const onChanged = (): void => loadFmt(true)
     if (typeof window !== 'undefined') window.addEventListener(FORMAT_CHANGED_EVENT, onChanged)
     return () => {
       alive = false
@@ -623,6 +611,15 @@ export function KnowledgeBaseModal(props: {
   const [editView, setEditView] = useState<'view' | 'edit'>('view')
   const [editingTitle, setEditingTitle] = useState(false)
   const titleBeforeRef = useRef('')
+
+  usePaperWheelZoom(paperCanvasRef, {
+    enabled: !isCompactMobile && detail != null,
+    onZoomDelta: (delta) => setPaperZoom((z) => clampPaperZoom(z + delta)),
+    deps: [detail?.meta.id, editView, isCompactMobile],
+  })
+  const paperZoomStyle: Record<string, string | number> | undefined = !isCompactMobile && paperZoom !== 1
+    ? { zoom: paperZoom }
+    : undefined
 
   const [editTitle, setEditTitle] = useState('')
   const [editTags, setEditTags] = useState<string[]>([])
@@ -1902,6 +1899,15 @@ export function KnowledgeBaseModal(props: {
                       }, '编辑'),
                     ),
 
+                    !isCompactMobile
+                      ? h(UnifiedPaperZoomBar, {
+                        zoom: paperZoom,
+                        onChangeZoom: (next) => setPaperZoom(clampPaperZoom(next)),
+                        ariaLabel: '纸面缩放控制',
+                        selectAriaLabel: '纸面缩放比例',
+                      })
+                      : null,
+
                     editView === 'view' && editContent.trim() !== '' && hasDshmReadAloudBridge()
                       ? h('button', {
                         type: 'button',
@@ -1975,42 +1981,45 @@ export function KnowledgeBaseModal(props: {
                   ribbon.topRibbonEl,
                   h('div', { key: 'work', className: 'sw-edwork' },
                     editView === 'edit'
-                      ? h('div', { className: 'sw-edpane-prev is-paper-canvas' },
-                        h(RenderedBlockEditor, {
-                          value: editContent,
-                          onChange: applyContentEdit,
-                          flushRef: editorFlushRef,
-                          dir: 'kb:' + detail.meta.id,
-                          rev: assetRev,
-                          format: docFormat,
-                          toolbarPortalTarget: ribbon.portalTarget,
-                          ...(isCompactMobile
-                            ? {}
-                            : {
-                              paperVisual: {
-                                enabled: true,
-                                initialPaperSize: docFormat?.page?.size === 'A3' ? 'A3' : 'A4',
-                                initialOrientation: docFormat?.page?.orientation === 'landscape' ? 'landscape' : 'portrait',
-                                alwaysSheet: true,
-                                standalone: true,
-                                padStyle,
-                              },
-                            }),
-                          toast: props.toast,
-                          onSave: () => { void doSave() },
-                          onPreview: setZoomSrc,
-                          onEditTable: (tbl: MdTable, range: { start: number; end: number }) => {
-                            setTableModal({ initial: tbl, range })
-                          },
-                          onInsertTableAfter: (block: EditableBlock | null) => {
-                            setTableModal({ initial: createEmptyMdTable(3, 4), range: null, insertAfterBlock: block })
-                          },
-                          onUploadImage: (file: File, target: BlockImageUploadTarget) => uploadBlockImage(file, target),
-                          imgBusy: uploadingImg,
-                        }),
+                      ? h('div', { className: 'sw-edpane-prev is-paper-canvas', ref: paperCanvasRef },
+                        h('div', { style: paperZoomStyle },
+                          h(RenderedBlockEditor, {
+                            value: editContent,
+                            onChange: applyContentEdit,
+                            flushRef: editorFlushRef,
+                            dir: 'kb:' + detail.meta.id,
+                            rev: assetRev,
+                            format: docFormat,
+                            toolbarPortalTarget: ribbon.portalTarget,
+                            ...(isCompactMobile
+                              ? {}
+                              : {
+                                paperVisual: {
+                                  enabled: true,
+                                  initialPaperSize: docFormat?.page?.size === 'A3' ? 'A3' : 'A4',
+                                  initialOrientation: docFormat?.page?.orientation === 'landscape' ? 'landscape' : 'portrait',
+                                  alwaysSheet: true,
+                                  standalone: true,
+                                  padStyle,
+                                },
+                              }),
+                            toast: props.toast,
+                            onSave: () => { void doSave() },
+                            onPreview: setZoomSrc,
+                            onEditTable: (tbl: MdTable, range: { start: number; end: number }) => {
+                              setTableModal({ initial: tbl, range })
+                            },
+                            onInsertTableAfter: (block: EditableBlock | null) => {
+                              setTableModal({ initial: createEmptyMdTable(3, 4), range: null, insertAfterBlock: block })
+                            },
+                            onUploadImage: (file: File, target: BlockImageUploadTarget) => uploadBlockImage(file, target),
+                            imgBusy: uploadingImg,
+                          }),
+                        ),
                       )
                       : h('div', {
                         className: 'sw-edpane-prev' + (isCompactMobile ? '' : ' is-paper-canvas'),
+                        ref: paperCanvasRef,
                         onDoubleClick: () => setEditView('edit'),
                         title: '提示：点右上角「编辑」或双击纸面即可直接修改内容',
                       },
@@ -2024,7 +2033,7 @@ export function KnowledgeBaseModal(props: {
                               docFormat,
                               onPreview: setZoomSrc,
                             })
-                            : h('div', { className: 'sw-be-sheets standalone' },
+                            : h('div', { className: 'sw-be-sheets standalone', style: paperZoomStyle },
                               h('div', { className: a4PaperClassName('sw-be-sheet'), style: padStyle },
                                 h(ArtPreview, {
                                   text: editContent,

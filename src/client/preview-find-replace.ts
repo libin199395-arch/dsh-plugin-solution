@@ -358,7 +358,7 @@ export function extractVisibleMarkdownMap(rawMd: string): { text: string; indexM
       }
       inTableLine = lineStr.trimStart().startsWith('|')
       // 跳过行首标题标记 `### ` / 引用 `> ` / 无序列表 `- `
-      const prefixMatch = /^(?:#{1,6}\s+|>\s*|[-*+]\s+)/.exec(lineStr)
+      const prefixMatch = /^(?:#{1,9}\s+|>\s*|[-*+]\s+)/.exec(lineStr)
       if (prefixMatch != null) {
         i += prefixMatch[0].length
       }

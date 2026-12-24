@@ -218,7 +218,7 @@ const PAGEBREAK_RE = /^<!--\s*pagebreak\s*-->$/i
 const STANDALONE_FMT_COMMENT_RE = /^<!--\s*(?:fmt|style):\s*([\s\S]*?)\s*-->$/i
 const IMAGE_LINE_RE = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)$/
 const CAPTION_LINE_RE = /^[【〖](表|图)[】〗]([\s\S]*?)[【〖][\/／]\1[】〗]$/
-const HEADING_LINE_RE = /^(#{1,6})\s+(.+?)\s*#*$/
+const HEADING_LINE_RE = /^(#{1,9})\s+(.+?)\s*#*$/
 
 const TABLE_STYLE_LABEL: Record<string, string> = {
   doubleOuter: '外双内单',
@@ -681,7 +681,7 @@ function isTableStartAt(lines: string[], idx: number): boolean {
   const next = lines[idx + 1]
   if (line == null || next == null) return false
   if (!line.includes('|') || !next.includes('|')) return false
-  if (/^\s*#{1,6}\s/.test(line)) return false
+  if (/^\s*#{1,9}\s/.test(line)) return false
   const headerCells = splitPipeRow(line)
   const sepCells = splitPipeRow(next)
   return headerCells.length >= 2 && sepCells.length >= 2 && isTableSeparatorCells(sepCells)

@@ -1149,7 +1149,7 @@ function isSeparatorRow(cells: string[]): boolean {
 function isTableStart(lines: string[], i: number): boolean {
   const line = lines[i]
   if (!line.includes('|')) return false
-  if (/^\s*#{1,6}\s/.test(line)) return false // 标题行里的 | 不算表
+  if (/^\s*#{1,9}\s/.test(line)) return false // 标题行里的 | 不算表
   const next = lines[i + 1]
   if (next == null || !next.includes('|')) return false
   return isSeparatorRow(splitTableRow(next))

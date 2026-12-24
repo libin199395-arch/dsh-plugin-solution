@@ -7,7 +7,7 @@
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, extname, join, resolve as resolvePath } from 'node:path'
+import { basename, dirname, extname, join, resolve as resolvePath } from 'node:path'
 
 import type { KnowledgeItemDetail } from '../api.js'
 import { outputAbs, withinDialog } from '../artifact.js'
@@ -700,6 +700,40 @@ export async function replaceProjectUnitWithKnowledge(
   })
 }
 
+function buildSafeKnowledgeAttachmentHeader(actualExt: string, origFilePath: string, requestedName: string): string {
+  const safeExt = actualExt.replace(/^\.+/, '').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin'
+  const origBase = basename(origFilePath)
+  const origStem = origBase.replace(/\.[^.]+$/, '').replace(/[^\w\u4e00-\u9fa5\-(). ]+/g, '_').trim() || 'asset'
+  let stem = ''
+  if (requestedName !== '') {
+    // 严防 CRLF 头注入与路径穿越：截断换行，只取最后路径段，清洗控制符与非法文件名字符
+    const firstLine = requestedName.split(/[\r\n]/)[0] ?? ''
+    const lastSeg = firstLine.replace(/\\/g, '/').split('/').filter((s) => s !== '' && s !== '.' && s !== '..').pop() ?? ''
+    const cleaned = lastSeg
+      .replace(/[\x00-\x1f\x7f<>:"/\\|?*;]+/g, ' ')
+      .replace(/^\.+|\.+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (cleaned !== '') {
+      const extRe = new RegExp('\\.' + safeExt + '$', 'i')
+      const withoutWrongExt = extRe.test(cleaned)
+        ? cleaned.replace(extRe, '')
+        : cleaned.replace(/\.(?:txt|html?|jsx?|tsx?|mjs|cjs|exe|bat|cmd|sh|ps1|php|png|jpe?g|gif|webp|bmp|tiff?|svg|emf|wmf|pdf|docx?|xlsx?|pptx?)$/i, '')
+      stem = withoutWrongExt.replace(/^\.+|\.+$/g, '').trim().slice(0, 120)
+    }
+  }
+  const finalStem = stem !== '' ? stem : origStem
+  const finalName = finalStem + '.' + safeExt
+  const asciiStemRaw = finalStem
+    .replace(/[^\x20-\x7e]+/g, '_')
+    .replace(/["\\;]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+  const asciiFallback = (asciiStemRaw !== '' ? asciiStemRaw : 'asset') + '.' + safeExt
+  const encodedUtf8 = encodeURIComponent(finalName).replace(/['()*]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase())
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`
+}
+
 export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
   const dataRoot = assetRootOf(deps)
   setActiveKnowledgeDataRoot(dataRoot)
@@ -753,13 +787,15 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
         try {
           const buf = readFileSync(target)
           const ext = extname(target).toLowerCase()
-          const wantRaw = u.searchParams.get('raw') === '1'
+          const wantDownload = u.searchParams.get('download') === '1'
+          const requestedName = (u.searchParams.get('filename') ?? '').trim()
+          const wantRaw = u.searchParams.get('raw') === '1' || wantDownload
           if (!isRaw && !wantRaw && isEmfOrWmfExt(ext)) {
             const cacheDir = join(baseDir, EMF_PREVIEW_DIR_NAME)
             const { sha1: emfSha1, path: cachePath } = emfPreviewCachePath(cacheDir, buf)
             const pngEtag = 'W/"emf-png-' + EMF_PREVIEW_CACHE_VERSION + '-' + emfSha1 + '"'
             if (req.headers['if-none-match'] === pngEtag && existsSync(cachePath)) {
-              res.writeHead(304, { ETag: pngEtag, 'Cache-Control': 'no-cache' })
+              res.writeHead(304, { etag: pngEtag, 'cache-control': 'no-cache' })
               res.end('')
               return
             }
@@ -776,10 +812,10 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
                 try { deps.cloudDaemon?.notifyLocalAssetsWrite() } catch { /* ignore */ }
               }
               res.writeHead(200, {
-                'Content-Type': 'image/png',
-                'Cache-Control': 'no-cache',
-                ETag: pngEtag,
-                'X-Content-Type-Options': 'nosniff',
+                'content-type': 'image/png',
+                'cache-control': 'no-cache',
+                etag: pngEtag,
+                'x-content-type-options': 'nosniff',
               })
               res.end(raster.png)
               return
@@ -787,15 +823,15 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
           }
           const mime = MIME_BY_EXT[ext] ?? 'application/octet-stream'
           const headers: Record<string, string> = {
-            'Content-Type': mime,
-            'Cache-Control': 'no-cache',
-            'X-Content-Type-Options': 'nosniff',
+            'content-type': mime,
+            'cache-control': 'no-cache',
+            'x-content-type-options': 'nosniff',
           }
           if (!isRaw && ext === '.svg') {
-            headers['Content-Security-Policy'] = 'sandbox'
+            headers['content-security-policy'] = 'sandbox'
           }
-          if (isRaw) {
-            headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(rawFile)}`
+          if (wantDownload || isRaw) {
+            headers['content-disposition'] = buildSafeKnowledgeAttachmentHeader(ext, target, requestedName || (isRaw ? rawFile : ''))
           }
           res.writeHead(200, headers)
           res.end(buf)

@@ -6,7 +6,7 @@ import type { AiBlockChapterOption } from './ai-block-popover.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { HighlightSpec } from './mdview.js'
 import { colWidthsCmToPcts, computeAutoTableColWidthsCm, tableCellPaddingCss, wordAutoLineHeightCss } from '../doc-metrics.js'
-import { cellBorderStylesOf, cssFontFamily, parseInlineRichRuns, renderInlineRich, renderInlineRichHighlighted, tableBorderStylesOf } from './doc-render.js'
+import { cellBorderStylesOf, cssFontFamily, findHeadingStyleSpec, parseInlineRichRuns, renderInlineRich, renderInlineRichHighlighted, tableBorderStylesOf } from './doc-render.js'
 import { isImeComposing, isModKey, isNativeHistoryInputType, isUndoRedoShortcut, shortcutKeyOf } from './editor-shortcuts.js'
 import { computeTableWidthPct, type MdTable } from './mdtable.js'
 import { contrastTextColorForBg, parseTableMerges, type TableCellSpec } from '../tablemerge.js'
@@ -717,8 +717,8 @@ export function bodyParaStyleOf(fmt: DocFormatRecord | null): Record<string, str
 
 export function headingStyleOf(fmt: DocFormatRecord | null, level: number): Record<string, string | number> | undefined {
   if (fmt == null) return undefined
-  const lv = Math.max(1, Math.min(9, level))
-  const hs = fmt.headings.find((x) => x.level === lv) ?? fmt.headings[lv - 1] ?? fmt.headings[lv]
+  const lv = Math.max(1, Math.min(9, Math.floor(level) || 1))
+  const hs = findHeadingStyleSpec(fmt.headings, lv)
   if (hs == null) return undefined
   return {
     fontFamily: cssFontFamily(hs.font, hs.westFont ?? fmt.body.westFont),
