@@ -988,6 +988,7 @@ export function DocTableView(props: DocTableViewProps): unknown {
             ? (/^[0-9a-fA-F]{6}$/.test(shading) ? '#' + shading : shading)
             : undefined)
         const cellFg = !isNoFill && cellBg != null ? contrastTextColorForBg(cellBg) : undefined
+        const isDefaultHeaderBg = isHeader && !isNoFill && (cell.shading == null || cell.shading.trim() === '') && cellBg != null
         const cellFontFamily = cell.font != null && cell.font.trim() !== ''
           ? cssFontFamily(cell.font, cfg?.westFont)
           : undefined
@@ -996,6 +997,7 @@ export function DocTableView(props: DocTableViewProps): unknown {
           : undefined
         const attrs: Record<string, unknown> = {
           key: kp + '-c' + String(ri) + '-' + String(ci),
+          ...(isDefaultHeaderBg ? { 'data-doc-default-hdr': '1' } : {}),
           style: {
             padding: cellPad,
             verticalAlign: cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle',

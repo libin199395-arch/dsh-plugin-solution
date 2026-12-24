@@ -11,11 +11,12 @@ import {
   formatTreeHeadingNum,
   getSameTitleMergedLeaf,
   isPreludeHeadingItem,
+  normalizePreludeModuleTitle,
   orderedModChildren,
   type HeadingTreeLeafLike,
   type HeadingTreeModuleLike,
 } from '../headingnum.js'
-import { resolveCoverTreePlacement, WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
+import { resolveCoverTreePlacement, WORK_COVER_LABEL, WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
 export { clampCtxMenuPos } from './ctxmenu-pos.js'
 
 /** 项目筛选键：统计格点击与顶部下拉共用同一套（避免两处各写一份枚举） */
@@ -129,6 +130,11 @@ export function displayHeadingNum(num: string | undefined, title: string, isTopL
   return formatTreeHeadingNum(num, title, isTopLevel)
 }
 
+/** 目录树节点状态是否收敛为 7px 纯状态灯（已确认 `done` 与待确认 `done wait` 对齐全局预览，其余非常态保留中文文字） */
+export function isTreeDotOnlyStatus(n: Pick<Node, 'stage' | 'status' | 'confirmed'>): boolean {
+  return n.stage === 'done'
+}
+
 export function NodeRow(props: {
   n: Node
   on: boolean
@@ -230,6 +236,7 @@ export function NodeRow(props: {
       + (props.mark != null ? ' drop-' + props.mark : ''),
     'data-node-id': n.id,
     ...(props.dragNodeId != null && props.dragNodeId !== n.id ? { 'data-merged-mod-id': props.dragNodeId } : {}),
+    ...(deps.length > 0 ? { title: '依赖节点：' + depText } : {}),
     onClick: props.onPick,
     onContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }) => {
       if (props.onContextMenu == null) return
@@ -373,8 +380,15 @@ export function NodeRow(props: {
           : (n.usage.total > 0 ? fmtTok(n.usage.total) : '¥' + fmtCny(money)))
         : null,
       n.stage === 'writing' && n.since != null ? h('span', { className: 'sw-el' }, elapsed(n.since)) : null,
-      // Task K：仅保留统一精致状态胶囊 .sw-ns，去掉重复冗余的实心小圆点 .sw-dot
-      h('span', { className: 'sw-ns ' + stageClass(n) }, stageWord),
+      // Prompt 570：目录树已确认 / 待确认收敛为 7px 纯状态灯（对齐全局预览），其余非常态保留中文状态文字
+      isTreeDotOnlyStatus(n)
+        ? h('span', {
+          className: 'sw-ns is-dot-only ' + stageClass(n),
+          title: stageWord,
+          'aria-label': stageWord,
+          role: 'img',
+        })
+        : h('span', { className: 'sw-ns ' + stageClass(n) }, stageWord),
       props.onContextMenu != null
         ? h('button', {
           type: 'button',
@@ -588,6 +602,7 @@ export function Tree(props: {
     const badgeText = covSum == null
       ? '默认封面'
       : (covSum.name !== '' ? covSum.name : (covSum.source === 'project' ? '已自定义' : '默认封面'))
+    const showCoverTotalCost = (props.totalCostText ?? '') !== ''
     return h('div', {
       key: WORK_COVER_SEL_ID,
       className: 'sw-node sw-node-cover'
@@ -596,17 +611,27 @@ export function Tree(props: {
       'data-node-id': WORK_COVER_SEL_ID,
       draggable: false,
       style: { paddingLeft: indent > 0 ? 'var(--sw-tree-indent, 16px)' : '0px' },
-      title: '文档封面：' + badgeText + (covSum?.source === 'project' ? '（项目独立副本）' : ''),
+      title: WORK_COVER_LABEL + '：' + badgeText + (covSum?.source === 'project' ? '（项目独立副本）' : ''),
       onClick: () => props.onPick(WORK_COVER_SEL_ID),
     },
       h('span', { className: 'sw-caret sw-caret-empty', 'aria-hidden': 'true' }),
       h('span', { className: 'sw-ntwrap' },
-        h('span', { className: 'sw-nt' }, '文档封面'),
+        h('span', { className: 'sw-nt' }, WORK_COVER_LABEL),
       ),
       h('span', { className: 'sw-trail' },
-        h('span', {
-          className: 'sw-ns sw-cover-tag' + (covSum?.source === 'project' ? ' is-project' : ''),
-        }, badgeText),
+        showCoverTotalCost
+          ? h('span', {
+            className: 'sw-usage sw-mod-total-cost',
+            title: props.totalCostTitle,
+            onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+          },
+            h('span', { className: 'sw-mod-total-cost-l' }, '累计消耗：'),
+            h('span', { className: 'sw-mod-total-cost-v' }, props.totalCostText),
+          )
+          : null,
+        showCoverTotalCost
+          ? h('span', { className: 'sw-mod-ns-spacer', 'aria-hidden': 'true' })
+          : null,
         props.onNodeContextMenu != null
           ? h('span', { className: 'sw-node-more sw-cover-more-spacer', 'aria-hidden': 'true' })
           : null,
@@ -624,7 +649,7 @@ export function Tree(props: {
     const fullMod = findModById(fullMods, m.id) ?? m
     const mergedLeaf = getSameTitleMergedLeaf(fullMod) != null ? getSameTitleMergedLeaf(m) : null
     if (mergedLeaf != null) {
-      const showTotalCost = level === 0 && modIdx === 0 && (props.totalCostText ?? '') !== ''
+      const showTotalCost = !coverPlace.show && level === 0 && modIdx === 0 && (props.totalCostText ?? '') !== ''
       const renameMatch = props.renameReq != null
         && (props.renameReq.id === mergedLeaf.id || props.renameReq.id === m.id)
       return h(NodeRow, {
@@ -721,9 +746,10 @@ export function Tree(props: {
           })
           : (() => {
             const modNum = pre ? '' : displayHeadingNum(effectiveHeadingNums[m.id], m.title, level === 0)
+            const modDisplayTitle = pre && level === 0 ? (normalizePreludeModuleTitle(m.title) || m.title) : m.title
             return h('span', { className: 'sw-mod-t' + (pre ? ' pre' : '') },
               modNum !== '' ? h('span', { className: 'sw-hnum' }, modNum) : null,
-              m.title,
+              modDisplayTitle,
             )
           })(),
         pre ? h('span', { className: 'sw-mod-pre-tag' }, '前置') : null,
@@ -746,7 +772,7 @@ export function Tree(props: {
               onDoubleClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
             }, '⋯')
             : null
-          const showTotalCost = level === 0 && modIdx === 0 && (props.totalCostText ?? '') !== ''
+          const showTotalCost = !coverPlace.show && level === 0 && modIdx === 0 && (props.totalCostText ?? '') !== ''
           if (!showTotalCost) return modMoreBtn
           return h('span', { className: 'sw-trail sw-mod-trail' },
             h('span', {
@@ -800,13 +826,12 @@ export function Tree(props: {
               },
             })
           }),
-          coverPlace.show && coverPlace.targetModId === m.id ? renderCoverRow(level + 1, false) : null,
         )
       })(),
     )
   }
   return h('div', { className: 'sw-tree', 'data-depth': String(depth) },
-    coverPlace.show && coverPlace.targetModId === null ? renderCoverRow(0, true) : null,
+    coverPlace.show ? renderCoverRow(0, true) : null,
     ...props.mods.map((m, idx) => {
       const nextMod = props.mods[idx + 1]
       return renderMod(m, 0, idx, null, nextMod != null ? nextMod.id : null)

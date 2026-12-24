@@ -81,6 +81,36 @@ function computeSectionHeadingPrefix(fmt: DocFormatRecord | null, level: number,
   return numStr + ' '
 }
 
+/**
+ * 拼装「编辑节点内容」弹窗桌面端标题下方副信息行：`1.1.2 建设目标 · v2 · 904 字`。
+ * 自动去除标题中重复的章节号前缀，无编号或无版本时自动省略对应分段。
+ */
+export function formatArtEditDesktopSubMeta(opts: {
+  headingNum?: string
+  nodeTitle?: string
+  sub?: string
+  charCount: number
+}): string {
+  const rawSub = (opts.sub ?? '').trim()
+  const subParts = rawSub !== ''
+    ? rawSub.split('·').map((s) => s.trim()).filter((s) => s !== '')
+    : []
+  const rawTitle = (opts.nodeTitle ?? '').trim() !== ''
+    ? (opts.nodeTitle ?? '').trim()
+    : (subParts[0] ?? '')
+  const cleanTitle = stripLeadingHeadingNumber(rawTitle).trim()
+  const num = (opts.headingNum ?? '').trim()
+  const headPart = num !== ''
+    ? (cleanTitle !== '' ? num + ' ' + cleanTitle : num)
+    : cleanTitle
+  const extraParts = subParts.slice(1)
+  const segments: string[] = []
+  if (headPart !== '') segments.push(headPart)
+  for (const ep of extraParts) segments.push(ep)
+  segments.push(String(Math.max(0, Math.floor(opts.charCount))) + ' 字')
+  return segments.join(' · ')
+}
+
 export interface ArtifactEditModalProps {
   dir: string
   nodeId: string
@@ -1383,7 +1413,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       : null,
     askCancel
       ? h('div', { className: 'sw-closeguard', role: 'alert' },
-        h('span', null, '生成内容有改动未保存，关闭会丢掉。'),
+        h('span', null, '节点内容有改动未保存，关闭会丢掉。'),
         h('span', { className: 'sw-grow' }),
         h('button', { className: 'sw-btn pri', disabled: saveBusy, onClick: () => { void saveContent() } },
           saveBusy ? '保存中…' : '保存'),
@@ -1709,14 +1739,20 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   ),
   })
 
-  const desktopSubMeta = String(draft.length) + ' 字'
+  const desktopHeadingNum = computeSectionHeadingPrefix(docFormat, effectiveHeadingLevel, effectiveChapterNum ?? '').trim()
+  const desktopSubMeta = formatArtEditDesktopSubMeta({
+    headingNum: desktopHeadingNum,
+    nodeTitle: effectiveNodeTitle,
+    sub: props.sub,
+    charCount: draft.length,
+  })
   const mobileTitle = (() => {
     const rawSub = (props.sub ?? '').trim()
     if (rawSub !== '') {
       const firstPart = rawSub.split('·')[0]?.trim() ?? ''
       if (firstPart !== '') return firstPart
     }
-    const stripped = props.title.replace(/^编辑(?:生成|本节)内容\s*[·:：-]?\s*/, '').trim()
+    const stripped = props.title.replace(/^编辑(?:生成|节点|本节)内容\s*[·:：-]?\s*/, '').trim()
     return stripped !== '' ? stripped : props.title
   })()
   const mobileVerPart = (() => {
@@ -1725,12 +1761,13 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     return parts.length > 1 ? parts.slice(1).join(' · ') : ''
   })()
   const mobileSubMeta = (mobileVerPart !== '' ? mobileVerPart + ' · ' : '') + String(draft.length) + ' 字'
+  const resolvedSubMeta = isMobile ? mobileSubMeta : desktopSubMeta
 
   return h(Sheet, {
     key: 'art-edit',
     title: isMobile ? mobileTitle : props.title,
-    sub: isMobile ? undefined : props.sub,
-    subMeta: h('span', null, isMobile ? mobileSubMeta : desktopSubMeta),
+    sub: undefined,
+    subMeta: h('span', { className: 'sw-artedit-submeta', title: resolvedSubMeta }, resolvedSubMeta),
     wide: true,
     className: 'sw-sheet-artedit' + (isFullscreen ? ' is-fullscreen' : ''),
     wrapClassName: 'sw-artedit-fullwrap'

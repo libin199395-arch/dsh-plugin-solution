@@ -52,37 +52,56 @@ export function resolvePolishTargetText(
   return { text: full, isPartial: false }
 }
 
-function readWorkspaceAvailWidthForCtx(fullW: number): number {
+function readActiveDockForCtx(): { dockW: number; side: 'left' | 'right' } {
   try {
-    const raw = typeof document !== 'undefined' ? document.documentElement?.getAttribute('data-sw-im-dock-w') : null
-    if (raw == null || raw === '') return fullW
+    const docEl = typeof document !== 'undefined' ? document.documentElement : null
+    const raw = docEl?.getAttribute('data-sw-im-dock-w')
+    if (raw == null || raw === '') return { dockW: 0, side: 'right' }
     const dockW = Number(raw)
-    return Number.isFinite(dockW) && dockW > 0 ? Math.max(320, fullW - Math.round(dockW)) : fullW
+    if (!Number.isFinite(dockW) || dockW <= 0) return { dockW: 0, side: 'right' }
+    const rawSide = docEl?.getAttribute('data-sw-im-dock-side')
+    return { dockW: Math.round(dockW), side: rawSide === 'left' ? 'left' : 'right' }
   } catch {
-    return fullW
+    return { dockW: 0, side: 'right' }
   }
 }
 
-/** 计算右键/弹出菜单坐标：自动 clamp 在视口安全区内，确保桌面与平板端永不溢出右侧或底部 */
+/** 计算右键/弹出菜单坐标：自动 clamp 在视口安全区内，确保桌面与平板端永不溢出双侧并排助手边界或底部 */
 export function clampCtxMenuPos(x: number, y: number, menuW = 220, menuH = 180, viewportW?: number, viewportH?: number): { left: number; top: number } {
   const safeX = Number.isFinite(x) ? x : CTX_MENU_EDGE_PAD_PX
   const safeY = Number.isFinite(y) ? y : CTX_MENU_EDGE_PAD_PX
-  const vw = typeof viewportW === 'number' && Number.isFinite(viewportW) && viewportW > 0
-    ? viewportW
-    : (() => {
-        const fullW = typeof window !== 'undefined' ? window.innerWidth : 1280
-        const availW = readWorkspaceAvailWidthForCtx(fullW)
-        return safeX < availW ? availW : fullW
-      })()
+  const pad = CTX_MENU_EDGE_PAD_PX
+  let minBound = pad
+  let vw: number
+  if (typeof viewportW === 'number' && Number.isFinite(viewportW) && viewportW > 0) {
+    vw = viewportW
+  } else {
+    const fullW = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const { dockW, side } = readActiveDockForCtx()
+    if (dockW > 0) {
+      if (side === 'left') {
+        if (safeX >= dockW) {
+          minBound = dockW + pad
+          vw = fullW
+        } else {
+          vw = Math.max(320, dockW)
+        }
+      } else {
+        const availW = Math.max(320, fullW - dockW)
+        vw = safeX < availW ? availW : fullW
+      }
+    } else {
+      vw = fullW
+    }
+  }
   const vh = typeof viewportH === 'number' && Number.isFinite(viewportH) && viewportH > 0
     ? viewportH
     : (typeof window !== 'undefined' ? window.innerHeight : 800)
   const safeW = Number.isFinite(menuW) && menuW > 0 ? menuW : 220
   const safeH = Number.isFinite(menuH) && menuH > 0 ? menuH : 180
-  const pad = CTX_MENU_EDGE_PAD_PX
-  const maxLeft = Math.max(pad, vw - safeW - pad)
+  const maxLeft = Math.max(minBound, vw - safeW - pad)
   const maxTop = Math.max(pad, vh - safeH - pad)
-  const left = Math.max(pad, Math.min(safeX, maxLeft))
+  const left = Math.max(minBound, Math.min(safeX, maxLeft))
   const top = Math.max(pad, Math.min(safeY, maxTop))
   return { left: Math.round(left), top: Math.round(top) }
 }

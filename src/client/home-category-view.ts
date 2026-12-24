@@ -4,8 +4,13 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiPost } from './http.js'
 import {
+  HOME_CATEGORY_DRAG_MIME,
+  decodeHomeCategoryDragPayload,
+  encodeHomeCategoryDragPayload,
   normalizeHomeCategory,
+  resolveCategoryDropPosition,
   type CategoryFilterOption,
+  type HomeCategoryDropPosition,
   type HomeCategoryGroup,
 } from './home-filter.js'
 import { Sheet, UiIcon, fmtMin } from './ui-shared.js'
@@ -395,7 +400,13 @@ export interface RenderHomeCategorySectionsContext {
     onOpen: (dir: string, name: string) => void
   }
   onToggleCollapse: (catKey: string) => void
-  onMoveCategoryOrder: (catName: string, delta: -1 | 1) => void
+  draggingCatKey: string
+  catDropTarget: { key: string; position: HomeCategoryDropPosition } | null
+  onCategoryDragStart: (catKey: string) => void
+  onCategoryDragOver: (targetKey: string, position: HomeCategoryDropPosition) => void
+  onCategoryDragLeave: (targetKey: string) => void
+  onCategoryDrop: (sourceKey: string, targetKey: string, position: HomeCategoryDropPosition) => void
+  onCategoryDragEnd: () => void
   onOpenCreateInCategory: (catName: string) => void
   onOpenManageCategory: (catName: string) => void
   onOpenRenameCategory: (catName: string) => void
@@ -440,6 +451,7 @@ function renderHomeDialogCard(
       const tgt = e.target as HTMLElement | null
       if (tgt != null && typeof tgt.closest === 'function' && tgt.closest('button') != null) return
       try {
+        e.dataTransfer?.setData('application/x-sw-dialog-dir', d.dir)
         e.dataTransfer?.setData('text/plain', d.dir)
         if (e.dataTransfer != null) e.dataTransfer.effectAllowed = 'move'
       } catch { /* ignore */ }
@@ -591,12 +603,58 @@ function renderHomeDialogCard(
 
 /** 渲染首页「我的项目」全部分类独立分栏区块 + 底部「+ 新建分类分栏」拖放区（纯渲染函数，零 Hook） */
 export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContext): unknown {
-  const { groups, namedGroupKeys, collapsedCats, draggingDlgDir, dropTargetCatKey, busy, hasFilter } = ctx
+  const {
+    groups,
+    namedGroupKeys,
+    collapsedCats,
+    draggingDlgDir,
+    dropTargetCatKey,
+    draggingCatKey,
+    catDropTarget,
+    busy,
+    hasFilter,
+  } = ctx
+
+  const isCategoryDragEvent = (e: { dataTransfer?: DataTransfer | null }): boolean => {
+    if (draggingCatKey !== '') return true
+    try {
+      const types = e.dataTransfer?.types
+      if (types != null) {
+        for (let i = 0; i < types.length; i += 1) {
+          if (types[i] === HOME_CATEGORY_DRAG_MIME) return true
+        }
+      }
+    } catch { /* ignore */ }
+    try {
+      const rawPlain = e.dataTransfer?.getData('text/plain') ?? ''
+      if (decodeHomeCategoryDragPayload(rawPlain) !== '') return true
+    } catch { /* ignore */ }
+    return false
+  }
+
+  const readDraggedCategoryKey = (e: { dataTransfer?: DataTransfer | null }): string => {
+    try {
+      const fromMime = normalizeHomeCategory(e.dataTransfer?.getData(HOME_CATEGORY_DRAG_MIME) ?? '')
+      if (fromMime !== '') return fromMime
+    } catch { /* ignore */ }
+    try {
+      const fromPlain = decodeHomeCategoryDragPayload(e.dataTransfer?.getData('text/plain') ?? '')
+      if (fromPlain !== '') return fromPlain
+    } catch { /* ignore */ }
+    return normalizeHomeCategory(draggingCatKey)
+  }
 
   const readDroppedDir = (e: { dataTransfer?: DataTransfer | null }): string => {
     try {
+      const fromMime = e.dataTransfer?.getData('application/x-sw-dialog-dir')?.trim() ?? ''
+      if (fromMime !== '') return fromMime
+    } catch { /* ignore */ }
+    try {
       const fromDt = e.dataTransfer?.getData('text/plain')?.trim() ?? ''
-      if (fromDt !== '') return fromDt
+      if (fromDt !== '') {
+        if (decodeHomeCategoryDragPayload(fromDt) !== '') return ''
+        return fromDt
+      }
     } catch { /* ignore */ }
     return draggingDlgDir
   }
@@ -604,42 +662,140 @@ export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContex
   return h('div', { className: 'sw-home-catsecs' },
     ...groups.map((grp) => {
       const collapsed = collapsedCats[grp.key] === true
-      const isDropTarget = dropTargetCatKey === grp.key && draggingDlgDir !== ''
+      const canDragCat = !grp.isUncategorized && namedGroupKeys.length > 1
       const namedIdx = grp.isUncategorized ? -1 : namedGroupKeys.indexOf(grp.key)
-      const canMoveUp = !grp.isUncategorized && namedIdx > 0
-      const canMoveDown = !grp.isUncategorized && namedIdx >= 0 && namedIdx < namedGroupKeys.length - 1
+      const isCatDragging = !grp.isUncategorized && draggingCatKey === grp.key
+      const isCatDropBefore = !grp.isUncategorized
+        && draggingCatKey !== ''
+        && draggingCatKey !== grp.key
+        && catDropTarget?.key === grp.key
+        && catDropTarget.position === 'before'
+      const isCatDropAfter = !grp.isUncategorized
+        && draggingCatKey !== ''
+        && draggingCatKey !== grp.key
+        && catDropTarget?.key === grp.key
+        && catDropTarget.position === 'after'
+      const isDropTarget = dropTargetCatKey === grp.key && draggingDlgDir !== '' && draggingCatKey === ''
 
       return h('section', {
         key: 'catsec-' + grp.key,
         className: 'sw-home-catsec'
           + (grp.isUncategorized ? ' is-uncat' : '')
           + (collapsed ? ' is-collapsed' : '')
-          + (isDropTarget ? ' is-drop-target' : ''),
+          + (isDropTarget ? ' is-drop-target' : '')
+          + (isCatDragging ? ' is-cat-dragging' : '')
+          + (isCatDropBefore ? ' is-cat-drop-before' : '')
+          + (isCatDropAfter ? ' is-cat-drop-after' : ''),
         'aria-label': (grp.isUncategorized ? '未分类项目分栏' : `分类分栏：${grp.label}`),
-        onDragOver: (e: { preventDefault(): void; dataTransfer?: DataTransfer | null }) => {
+        onDragOver: (e: {
+          preventDefault(): void
+          clientY?: number
+          currentTarget?: { getBoundingClientRect?: () => { top: number; height: number } }
+          dataTransfer?: DataTransfer | null
+        }) => {
+          if (isCategoryDragEvent(e)) {
+            if (grp.isUncategorized || draggingCatKey === grp.key) return
+            e.preventDefault()
+            try { if (e.dataTransfer != null) e.dataTransfer.dropEffect = 'move' } catch { /* ignore */ }
+            const rect = e.currentTarget?.getBoundingClientRect?.()
+            const pos = resolveCategoryDropPosition(e.clientY ?? 0, rect?.top ?? 0, rect?.height ?? 0)
+            if (catDropTarget?.key !== grp.key || catDropTarget?.position !== pos) {
+              ctx.onCategoryDragOver(grp.key, pos)
+            }
+            return
+          }
           e.preventDefault()
           try { if (e.dataTransfer != null) e.dataTransfer.dropEffect = 'move' } catch { /* ignore */ }
           if (dropTargetCatKey !== grp.key) ctx.onSectionDragOver(grp.key)
         },
-        onDragLeave: (e: { currentTarget: HTMLElement; relatedTarget: unknown }) => {
+        onDragLeave: (e: { currentTarget: HTMLElement; relatedTarget: unknown; dataTransfer?: DataTransfer | null }) => {
           const rel = e.relatedTarget as Node | null
-          if (rel != null && e.currentTarget.contains(rel)) return
+          if (rel != null && typeof e.currentTarget?.contains === 'function' && e.currentTarget.contains(rel)) return
+          if (isCategoryDragEvent(e)) {
+            ctx.onCategoryDragLeave(grp.key)
+            return
+          }
           ctx.onSectionDragLeave(grp.key)
         },
-        onDrop: (e: { preventDefault(): void; stopPropagation(): void; dataTransfer?: DataTransfer | null }) => {
+        onDrop: (e: {
+          preventDefault(): void
+          stopPropagation(): void
+          clientY?: number
+          currentTarget?: { getBoundingClientRect?: () => { top: number; height: number } }
+          dataTransfer?: DataTransfer | null
+        }) => {
           e.preventDefault()
           e.stopPropagation()
+          const draggedCat = readDraggedCategoryKey(e)
+          if (draggedCat !== '' || isCategoryDragEvent(e)) {
+            if (!grp.isUncategorized && draggedCat !== '' && draggedCat !== grp.key) {
+              const rect = e.currentTarget?.getBoundingClientRect?.()
+              const pos = rect != null && typeof e.clientY === 'number'
+                ? resolveCategoryDropPosition(e.clientY, rect.top, rect.height)
+                : (catDropTarget?.key === grp.key ? catDropTarget.position : 'after')
+              ctx.onCategoryDrop(draggedCat, grp.key, pos)
+            } else {
+              ctx.onCategoryDragEnd()
+            }
+            return
+          }
           const dir = readDroppedDir(e)
           if (dir !== '') ctx.onSectionDrop(grp.key, dir)
         },
       },
-        h('header', { className: 'sw-home-catsec-hd' },
+        h('header', {
+          className: 'sw-home-catsec-hd' + (canDragCat ? ' is-draggable' : ''),
+          draggable: canDragCat ? true : undefined,
+          title: canDragCat ? '拖动分类标题可调整顺序' : undefined,
+          onDragStart: canDragCat
+            ? (e: { preventDefault(): void; dataTransfer?: DataTransfer | null; target?: unknown }) => {
+              const tgt = e.target as HTMLElement | null
+              if (tgt != null && typeof tgt.closest === 'function' && tgt.closest('.sw-home-catsec-acts') != null) {
+                e.preventDefault()
+                return
+              }
+              try {
+                e.dataTransfer?.setData(HOME_CATEGORY_DRAG_MIME, grp.key)
+                e.dataTransfer?.setData('text/plain', encodeHomeCategoryDragPayload(grp.key))
+                if (e.dataTransfer != null) e.dataTransfer.effectAllowed = 'move'
+              } catch { /* ignore */ }
+              ctx.onCategoryDragStart(grp.key)
+            }
+            : undefined,
+          onDragEnd: canDragCat ? () => ctx.onCategoryDragEnd() : undefined,
+        },
+          canDragCat
+            ? h('span', { className: 'sw-home-catsec-grip', 'aria-hidden': true },
+              h('svg', { width: 10, height: 14, viewBox: '0 0 10 14', fill: 'currentColor' },
+                h('circle', { cx: 3, cy: 2.5, r: 1.15 }),
+                h('circle', { cx: 7, cy: 2.5, r: 1.15 }),
+                h('circle', { cx: 3, cy: 7, r: 1.15 }),
+                h('circle', { cx: 7, cy: 7, r: 1.15 }),
+                h('circle', { cx: 3, cy: 11.5, r: 1.15 }),
+                h('circle', { cx: 7, cy: 11.5, r: 1.15 }),
+              ),
+            )
+            : null,
           h('button', {
             type: 'button',
             className: 'sw-home-catsec-tog',
             'aria-expanded': !collapsed,
-            title: collapsed ? `展开「${grp.label}」分栏` : `收起「${grp.label}」分栏`,
+            title: collapsed
+              ? `展开「${grp.label}」分栏`
+              : (canDragCat ? `收起「${grp.label}」分栏（拖动或按 Alt+↑/↓ 可调整顺序）` : `收起「${grp.label}」分栏`),
             onClick: () => ctx.onToggleCollapse(grp.key),
+            onKeyDown: canDragCat
+              ? (e: { key: string; altKey?: boolean; preventDefault(): void }) => {
+                if (!e.altKey) return
+                if (e.key === 'ArrowUp' && namedIdx > 0) {
+                  e.preventDefault()
+                  ctx.onCategoryDrop(grp.key, namedGroupKeys[namedIdx - 1], 'before')
+                } else if (e.key === 'ArrowDown' && namedIdx >= 0 && namedIdx < namedGroupKeys.length - 1) {
+                  e.preventDefault()
+                  ctx.onCategoryDrop(grp.key, namedGroupKeys[namedIdx + 1], 'after')
+                }
+              }
+              : undefined,
           },
             h('span', { className: 'sw-home-catsec-chev' + (collapsed ? ' is-folded' : ''), 'aria-hidden': true },
               h('svg', { width: 13.5, height: 13.5, viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round' },
@@ -661,28 +817,6 @@ export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContex
                 }, '批量归类')
                 : null)
               : [
-                namedGroupKeys.length > 1
-                  ? h('button', {
-                    key: 'up',
-                    type: 'button',
-                    className: 'sw-home-catsec-icbtn',
-                    disabled: !canMoveUp,
-                    title: '上移此分类分栏',
-                    'aria-label': '上移分类分栏：' + grp.label,
-                    onClick: () => ctx.onMoveCategoryOrder(grp.key, -1),
-                  }, '↑')
-                  : null,
-                namedGroupKeys.length > 1
-                  ? h('button', {
-                    key: 'down',
-                    type: 'button',
-                    className: 'sw-home-catsec-icbtn',
-                    disabled: !canMoveDown,
-                    title: '下移此分类分栏',
-                    'aria-label': '下移分类分栏：' + grp.label,
-                    onClick: () => ctx.onMoveCategoryOrder(grp.key, 1),
-                  }, '↓')
-                  : null,
                 h('button', {
                   key: 'add-proj',
                   type: 'button',
@@ -740,7 +874,7 @@ export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContex
     }),
     !hasFilter
       ? h('div', {
-        className: 'sw-home-cat-dropnew' + (dropTargetCatKey === '__new__' && draggingDlgDir !== '' ? ' is-drop-target' : ''),
+        className: 'sw-home-cat-dropnew' + (dropTargetCatKey === '__new__' && draggingDlgDir !== '' && draggingCatKey === '' ? ' is-drop-target' : ''),
         role: 'button',
         tabIndex: 0,
         title: '点击新建独立分类分栏，或直接将任意项目卡片拖到此处新建分栏',
@@ -752,16 +886,19 @@ export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContex
           }
         },
         onDragOver: (e: { preventDefault(): void; dataTransfer?: DataTransfer | null }) => {
+          if (isCategoryDragEvent(e)) return
           e.preventDefault()
           try { if (e.dataTransfer != null) e.dataTransfer.dropEffect = 'move' } catch { /* ignore */ }
           if (dropTargetCatKey !== '__new__') ctx.onSectionDragOver('__new__')
         },
-        onDragLeave: (e: { currentTarget: HTMLElement; relatedTarget: unknown }) => {
+        onDragLeave: (e: { currentTarget: HTMLElement; relatedTarget: unknown; dataTransfer?: DataTransfer | null }) => {
+          if (isCategoryDragEvent(e)) return
           const rel = e.relatedTarget as Node | null
-          if (rel != null && e.currentTarget.contains(rel)) return
+          if (rel != null && typeof e.currentTarget?.contains === 'function' && e.currentTarget.contains(rel)) return
           ctx.onSectionDragLeave('__new__')
         },
         onDrop: (e: { preventDefault(): void; stopPropagation(): void; dataTransfer?: DataTransfer | null }) => {
+          if (isCategoryDragEvent(e) || readDraggedCategoryKey(e) !== '') return
           e.preventDefault()
           e.stopPropagation()
           const dir = readDroppedDir(e)
@@ -772,7 +909,7 @@ export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContex
         h(UiIcon, { name: 'plus' }),
         h('span', { className: 'sw-home-cat-dropnew-t' }, '新建分类'),
         h('span', { className: 'sw-home-cat-dropnew-sub' },
-          draggingDlgDir !== '' ? '松开鼠标，用此项目创建新分类' : '· 点击创建，或将上方项目卡片直接拖入此处',
+          draggingDlgDir !== '' && draggingCatKey === '' ? '松开鼠标，用此项目创建新分类' : '· 点击创建，或将上方项目卡片直接拖入此处',
         ),
       )
       : null,

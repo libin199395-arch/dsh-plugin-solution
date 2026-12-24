@@ -24,6 +24,7 @@ import {
   UNIT_ROLES,
   type ReasoningEffort,
 } from './schema.js'
+import { CANONICAL_PRELUDE_MODULE_TITLE, normalizePreludeModuleTitle } from './headingnum.js'
 import { resolveNodeType } from './nodetype.js'
 
 export interface EditSkip { id: string; reason: string }
@@ -698,7 +699,14 @@ export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
   }
 
   const isTopPrereqMod = (n: Unit): boolean =>
-    n.type === 'module' && (n.parent ?? null) === null && (n.doc === false || n.id === 'p0' || n.title === '方案编写前置环节')
+    n.type === 'module'
+    && (n.parent ?? null) === null
+    && (
+      n.doc === false
+      || n.id === 'p0'
+      || n.title === '方案编写前置环节'
+      || normalizePreludeModuleTitle(n.title) === CANONICAL_PRELUDE_MODULE_TITLE
+    )
 
   if (type === 'module' && unit.prepend === true && node.parent == null) {
     board.nodes.unshift(node)

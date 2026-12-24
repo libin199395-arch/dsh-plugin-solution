@@ -27,6 +27,11 @@ import { splitPendingTips } from '../pendingtips.js'
 
 export { isImageOutput }
 
+/** Prompt 575：节点详情正文区标题文案（表单节点保持「已填写内容」，其余统一为「节点内容」） */
+export function resolveUnitContentHeading(isForm: boolean): string {
+  return isForm ? '已填写内容' : '节点内容'
+}
+
 /** Task L：清理配套材料模板指令标记（预览态不裸露【页面方向】/【段落|...】等原始语法） */
 export function stripDeliverableMarkers(md: string): string {
   return md
@@ -280,19 +285,19 @@ export function UnitContent(p: UnitContentProps): unknown {
     h('figcaption', { className: 'sw-md-cap' }, n.title))
 
   return (
-    // Prompt 118：「生成内容」区始终渲染视图，卡片头仅保留带图标+文字的「编辑」「版本管理」
+    // Prompt 118 / Prompt 575：「节点内容」区始终渲染视图，卡片头仅保留带图标+文字的「编辑」「版本管理」
     h('div', { className: 'sw-block sw-block-art' },
       h('div', { className: 'sw-block-h' },
         h('div', { className: 'sw-hdr-titlewrap sw-art-titlewrap' },
-          h('span', { className: 'sw-art-title' }, isForm ? '已填写内容' : '生成内容'),
+          h('span', { className: 'sw-art-title' }, resolveUnitContentHeading(isForm)),
           h('div', { className: 'sw-hdr-submeta sw-art-submeta' },
             body == null ? null : h('span', { className: 'sw-art-cnt' }, String(body.length) + ' 字'),
             body == null ? null : h('span', { className: 'sw-art-dot', 'aria-hidden': 'true' }, '·'),
             h('span', {
               className: 'sw-vbd',
               title: n.outputVersion == null
-                ? '还没有版本：第一次生成成功 / 面板保存 / 打开「版本记录」时，会把现有生成内容补登为 v1'
-                : '当前生成内容是 v' + String(n.outputVersion.n) + '（' + verTime(n.outputVersion.at) + ' · ' + String(n.outputVersion.bytes) + ' 字节）\n每次成功生成、面板保存、回滚都会新建一版',
+                ? '还没有版本：第一次生成成功 / 面板保存 / 打开「版本记录」时，会把现有节点内容补登为 v1'
+                : '当前节点内容是 v' + String(n.outputVersion.n) + '（' + verTime(n.outputVersion.at) + ' · ' + String(n.outputVersion.bytes) + ' 字节）\n每次成功生成、面板保存、回滚都会新建一版',
             }, 'v' + String(n.outputVersion?.n ?? 0)),
             n.outputVersion != null && n.outputVersion.at !== ''
               ? h('span', { className: 'sw-art-dot', 'aria-hidden': 'true' }, '·')
@@ -306,14 +311,14 @@ export function UnitContent(p: UnitContentProps): unknown {
               : null,
           ),
         ),
-        h(HScrollBar, { className: 'sw-art-acts-scroll', innerClassName: 'sw-art-acts', size: 'sub', fadeBg: '#fafbfc' },
+        h(HScrollBar, { className: 'sw-art-acts-scroll', innerClassName: 'sw-art-acts', size: 'sub', fadeBg: 'var(--sw-pane-main, #ffffff)' },
           !isForm && n.output !== ''
             ? h('button', {
               className: 'sw-art-btn',
               disabled: editing || artBad,
               title: artBad
-                ? '生成内容读取异常（或超长被截断），先处理读取问题再编辑'
-                : '编辑生成内容（所见即所得渲染编辑）；保存会新建一个版本（manual）并取消确认',
+                ? '节点内容读取异常（或超长被截断），先处理读取问题再编辑'
+                : '编辑节点内容（所见即所得渲染编辑）；保存会新建一个版本（manual）并取消确认',
               onClick: startEdit,
             },
               h(UiIcon, { name: 'edit' }),
@@ -324,7 +329,7 @@ export function UnitContent(p: UnitContentProps): unknown {
             className: 'sw-art-btn',
             disabled: n.output === '' || p.onOpenVersions == null,
             title: n.output === ''
-              ? '这个节点没有生成内容路径，没有可看的版本历史'
+              ? '这个节点没有节点内容路径，没有可看的版本历史'
               : '打开版本管理（内容版本中心），自动定位到本节点进行查看、任意两版对比、编辑或回滚',
             onClick: () => p.onOpenVersions?.(),
           },
@@ -481,8 +486,8 @@ export function UnitContent(p: UnitContentProps): unknown {
                     // 只剩 AI建议、正文被清空：别说成"没有生成内容"，让人知道内容去哪了
                     ? '这一节正文为空：' + String(artSplit.tips.length) + ' 条【待确认】已单独列在上方「AI建议」里，不会进合稿。'
                     : primary.kind === 'fill'
-                      ? '这一节没有正文生成内容：关键信息在上方「' + primary.label + '」里填写。'
-                      : '这一节还没有生成内容。点上方「' + primary.label + '」派工，或在下方「附件管理」添加附件后再生成。')
+                      ? '这一节没有正文节点内容：关键信息在上方「' + primary.label + '」里填写。'
+                      : '这一节还没有节点内容。点上方「' + primary.label + '」派工，或在下方「附件管理」添加附件后再生成。')
                   : h('div', null,
                     h('div', {
                       className: 'sw-art-view',
@@ -509,7 +514,7 @@ export function UnitContent(p: UnitContentProps): unknown {
         key: 'art-edit-' + n.id,
         dir: p.dir,
         nodeId: n.id,
-        title: '编辑生成内容',
+        title: '编辑节点内容',
         sub: n.title + (n.outputVersion != null ? ' · v' + String(n.outputVersion.n) : ''),
         headingNum: p.headingNum,
         chapterNum: p.headingNum,

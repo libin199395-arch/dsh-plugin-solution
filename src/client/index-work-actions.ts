@@ -11,7 +11,7 @@ import { SEL_KEY, readSel, writeSel } from './log-sheet.js'
 import { DetailEmpty, UnitPanel } from './unit-panel.js'
 import { ProjectCoverPanel, resolveCoverTreePlacement, WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
 import type { DocFormatRecord } from '../formatlib.js'
-import { Sheet, fmtCny, fmtNum, fmtTok, type AuditData, type MaterialCard, type Mod, type Node, type RState, type TokUsage } from './ui-shared.js'
+import { Sheet, fmtCny, fmtNum, fmtTok, type AuditData, type ImDockSide, type MaterialCard, type Mod, type Node, type RState, type TokUsage } from './ui-shared.js'
 import type { SearchResult, SearchResultItem } from '../search.js'
 import type { UnitPatch } from '../api.js'
 import { depsActionOf, REGEN_REASON_MANUAL } from '../gatelogic.js'
@@ -498,7 +498,7 @@ const pickSearchHit = (item: SearchResultItem, occurrence: number): void => {
   return { closeSel, lastSelId, moduleOptions, openPick, pickSearchHit }
 }
 
-export function buildWorkDerivedViewState(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; complete: (id: string) => void; coverRevSeq?: number; detailExpanded: boolean; detailRef: { current: HTMLDivElement | null }; detailW: number | null; docFormat: DocFormatRecord | null; filter: FilterKey; gen: (id: string) => void; imDockWidth: number; inlineDirtyRef: { current: boolean }; isMobileViewport: any; lastSelId: string; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mods: Mod[]; narrow: boolean; nodes: any; openIm: any; openPick: (id: string, pasteHint?: boolean) => void; openSessionApi: any; openVersionsModal: any; outlineOpen: boolean; path: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
+export function buildWorkDerivedViewState(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; complete: (id: string) => void; coverRevSeq?: number; detailExpanded: boolean; detailRef: { current: HTMLDivElement | null }; detailW: number | null; docFormat: DocFormatRecord | null; filter: FilterKey; gen: (id: string) => void; imDockSide?: ImDockSide | null; imDockWidth: number; inlineDirtyRef: { current: boolean }; isMobileViewport: any; lastSelId: string; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mods: Mod[]; narrow: boolean; nodes: any; openIm: any; openPick: (id: string, pasteHint?: boolean) => void; openSessionApi: any; openVersionsModal: any; outlineOpen: boolean; path: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
   dir: string
   name: string
   toast: (s: string) => void
@@ -515,7 +515,7 @@ export function buildWorkDerivedViewState(ctx: { activeSearch: ActiveSearch | nu
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
 }; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; run: any; sel: string | null; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setDelivInitId: any; setDelivOpen: any; setDetailExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobilePane: (value: ('tree' | 'detail') | ((prev: 'tree' | 'detail') => 'tree' | 'detail')) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; sign: (id: string) => void; state: RState | null; units: any; usage: Record<string, TokUsage>; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string) => void; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void }) {
-  const { activeSearch, all, audit, auditErr, busyAny, complete, coverRevSeq, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, setSel, sign, state, units, usage, onManageChapterKnowledge, onOpenDepsConfig, onCoverChanged, onOpenAssemblePreview } = ctx
+  const { activeSearch, all, audit, auditErr, busyAny, complete, coverRevSeq, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockSide, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, setSel, sign, state, units, usage, onManageChapterKnowledge, onOpenDepsConfig, onCoverChanged, onOpenAssemblePreview } = ctx
 const selNode = all.find((n) => n.id === sel) ?? null
   /**
    * 会挡合稿的受影响节（只算 content/missing，按节去重）。
@@ -634,7 +634,7 @@ const selNode = all.find((n) => n.id === sel) ?? null
     ? { expanded: detailExpanded, onToggle: () => setDetailExpanded((v) => !v) }
     : undefined
   const onBackToTree = layoutMode === 'mobile' ? () => setMobilePane('tree') : undefined
-  const showOutlineDrawerBtn = narrow || layoutMode === 'mobile' || isMobileViewport || imDockWidth > 0
+  const showOutlineDrawerBtn = narrow || layoutMode === 'mobile' || isMobileViewport || (imDockWidth > 0 && detailExpanded)
   const openOutlineDrawer = (): void => {
     if (sel === WORK_COVER_SEL_ID) {
       const targetModId = resolveCoverTreePlacement(mods, false).targetModId
@@ -716,8 +716,14 @@ const selNode = all.find((n) => n.id === sel) ?? null
     + '\n注意：法定节假日按空闲价、未单独扣除；OCR / 语音这条流水线不调用，不计费'
   const costSummaryText = fmtTok(tokenTotal) + ' · ¥' + fmtCny(costTotal + toolTotal)
 
-  const bodyDockStyle: Record<string, string> | undefined = imDockWidth > 0
-    ? { '--sw-im-dock-w': String(imDockWidth) + 'px' }
+  const rootHasImDock = typeof document !== 'undefined'
+    && document.documentElement?.getAttribute?.('data-sw-im-dock') === '1'
+  const bodyDockStyle: Record<string, string> | undefined = imDockWidth > 0 && !rootHasImDock
+    ? {
+      '--sw-im-dock-w': String(imDockWidth) + 'px',
+      '--sw-im-dock-reserve-l': imDockSide === 'left' ? String(imDockWidth) + 'px' : '0px',
+      '--sw-im-dock-reserve-r': imDockSide === 'left' ? '0px' : String(imDockWidth) + 'px',
+    }
     : undefined
   return { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, ready, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes }
 }

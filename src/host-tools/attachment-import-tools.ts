@@ -22,7 +22,7 @@ import type { ChatUiAction } from '../session-diag.js'
 import { boardFile } from '../store.js'
 import { renderXlsxForEdit, searchXlsxWorkbook } from '../xlsxedit.js'
 import { parseXlsxFile, renderXlsxToMarkdown } from '../xlsxparse.js'
-import { agentCwdOf, assertNotScopedSubagent, castImageAttachmentRef, hostProjectBaseOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectRasterImageMeta, listRegisteredProjects, MAX_SVG_READ_BYTES, parseSvgReadableInfo, RASTER_IMAGE_EXTS, readFileHeadBytes, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, textBlock, uiActionSchema } from './shared.js'
+import { agentCwdOf, assertNotScopedSubagent, castImageAttachmentRef, hostAssetRootOf, hostProjectBaseOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectRasterImageMeta, listRegisteredProjects, MAX_SVG_READ_BYTES, parseSvgReadableInfo, RASTER_IMAGE_EXTS, readFileHeadBytes, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, textBlock, uiActionSchema } from './shared.js'
 import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 import {
   buildAttachmentCacheKey,
@@ -1611,6 +1611,7 @@ export function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
           prereqScenario: effectivePrereqSc,
           ...(mode === 'original' && args.maxTreeDepth !== undefined ? { maxTreeDepth: args.maxTreeDepth } : {}),
           nodesDir,
+          assetRoot: hostAssetRootOf(deps),
           mediaSourceDir: ext === 'docx' ? tmpMedia : undefined,
           originalFilePath: abs,
           originalFileName: fileName,

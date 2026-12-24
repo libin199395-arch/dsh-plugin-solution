@@ -9,8 +9,9 @@ import { formatOriginalBytes, originalKindBadgeMeta } from './originals-logic.js
 import { DSHM_SHARE_SUCCESS_TOAST, hasDshmFileLocationBridge, hasDshmFilePreviewBridge, invokeDshmFileLocation, invokeDshmFilePreview, invokeDshmFileShare, isMobileOrTabletShareEnv } from './dshm-file.js'
 import { stampName } from './unit-content.js'
 import { formatBatchConfirmToast, reconcileIncomingImDetail } from './im-transcript.js'
+import { computeImResizeFrame, setDocumentImDockWidthFast, setDocumentImResizing } from './im-dock-state.js'
 import { resolveLocalProjectDir } from './ui-shared.js'
-import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, PendingConfirmReceiptEntry, SerialConfirmItemOutcome } from './im-center.js'
+import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImDockSide, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, PendingConfirmReceiptEntry, SerialConfirmItemOutcome } from './im-center.js'
 
 const IM_DETAIL_CACHE_MAX = 20
 
@@ -986,7 +987,7 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
   return { clearAlertAndRerun, dismissDiagAlert, handleAbort, handleBatchConfirmUiActions, handleConfirmUiAction, handleSend, saveReplyToUnitNote, togglePlusMenu }
 }
 
-export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_DOCK_MIN_VP_W: number; IM_MOBILE_BP: any; IM_MODAL_MARGIN: any; IM_MODAL_MIN_H: any; IM_MODAL_MIN_W: any; IM_MODAL_NARROW_W: any; IM_MODAL_TOP_SAFE: any; activeId: string; activeThread: any; clampImModalOffset: any; clampImModalSize: any; computeImDockBox: any; customSize: { w: number; h: number } | null; detail: ImMessagesResp | null; dockedRight: boolean; dockedUnitId: string; draft: string; fileInputRef: { current: HTMLInputElement | null }; getImViewport: any; handleModalCloseRef: { current: () => void }; imSvg: any; isGlobalImThreadId: any; isHomeDir: boolean; isSameProjectDir: any; maskDownRef: { current: boolean }; maximized: boolean; modalRef: { current: HTMLDivElement | null }; moveStateRef: { current: {
+export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_DOCK_MIN_VP_W: number; IM_MOBILE_BP: any; IM_MODAL_MARGIN: any; IM_MODAL_MIN_H: any; IM_MODAL_MIN_W: any; IM_MODAL_NARROW_W: any; IM_MODAL_TOP_SAFE: any; activeId: string; activeThread: any; clampImModalOffset: any; clampImModalSize: any; computeImDockBox: any; customSize: { w: number; h: number } | null; detail: ImMessagesResp | null; dockSide: ImDockSide | null; dockedRight: boolean; dockedUnitId: string; draft: string; fileInputRef: { current: HTMLInputElement | null }; getImViewport: any; handleModalCloseRef: { current: () => void }; imSvg: any; isGlobalImThreadId: any; isHomeDir: boolean; isSameProjectDir: any; maskDownRef: { current: boolean }; maximized: boolean; modalRef: { current: HTMLDivElement | null }; moveStateRef: { current: {
     pointerId: number
     startX: number
     startY: number
@@ -1000,7 +1001,7 @@ export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_DOCK_MI
     offset: { x: number; y: number }
     pinnedWindow: boolean
     maximized: boolean
-  } | null }; preserveDockOnNextScopeRef: { current: { unitId: string; width: number } | null }; props: ImCenterModalProps; resizeStateRef: { current: {
+  } | null }; preferredDockSide: ImDockSide; preserveDockOnNextScopeRef: { current: { unitId: string; width: number; side: ImDockSide } | null }; props: ImCenterModalProps; resizeStateRef: { current: {
     dir: ImResizeDir
     pointerId: number
     startX: number
@@ -1011,17 +1012,24 @@ export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_DOCK_MI
     startOy: number
     curW: number
     curH: number
+    curOx: number
+    curOy: number
+    vp: { w: number; h: number }
+    pendingClientX: number
+    pendingClientY: number
+    rafId: number | null
     changed: boolean
-  } | null }; saveModalPinned: any; saveModalSize: any; sending: boolean; setCustomSize: (value: ({ w: number; h: number } | null) | ((prev: { w: number; h: number } | null) => { w: number; h: number } | null)) => void; setDockedRight: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDockedUnitId: (value: (string) | ((prev: string) => string)) => void; setInteracting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMaximized: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOffset: (value: ({ x: number; y: number }) | ((prev: { x: number; y: number }) => { x: number; y: number })) => void; setPinnedWindow: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; shouldShowHighContextHint: any; stagedFiles: string[]; uploading: boolean; vp: { w: number; h: number } }) {
-  const { HOME_IM_SCOPE, IM_DOCK_MIN_VP_W, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isHomeDir, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, openOriginalsQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preserveDockOnNextScopeRef, props, resizeStateRef, saveModalPinned, saveModalSize, sending, setCustomSize, setDockedRight, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, shouldShowHighContextHint, stagedFiles, uploading, vp } = ctx
-const isDesktop = vp.w > IM_MOBILE_BP
+  } | null }; saveDockSide: (side: ImDockSide) => void; saveModalPinned: any; saveModalSize: any; sending: boolean; setCustomSize: (value: ({ w: number; h: number } | null) | ((prev: { w: number; h: number } | null) => { w: number; h: number } | null)) => void; setDockSide: (value: (ImDockSide | null) | ((prev: ImDockSide | null) => ImDockSide | null)) => void; setDockedUnitId: (value: (string) | ((prev: string) => string)) => void; setInteracting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMaximized: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOffset: (value: ({ x: number; y: number }) | ((prev: { x: number; y: number }) => { x: number; y: number })) => void; setPinnedWindow: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPreferredDockSide: (value: ImDockSide | ((prev: ImDockSide) => ImDockSide)) => void; shouldShowHighContextHint: any; stagedFiles: string[]; toggleDockSide: (cur: ImDockSide) => ImDockSide; uploading: boolean; vp: { w: number; h: number } }) {
+  const { HOME_IM_SCOPE, IM_DOCK_MIN_VP_W, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockSide, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isHomeDir, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, openOriginalsQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preferredDockSide, preserveDockOnNextScopeRef, props, resizeStateRef, saveDockSide, saveModalPinned, saveModalSize, sending, setCustomSize, setDockSide, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, setPreferredDockSide, shouldShowHighContextHint, stagedFiles, toggleDockSide, uploading, vp } = ctx
+  const docked = dockSide != null || dockedRight
+  const isDesktop = vp.w > IM_MOBILE_BP
   const canDockRight = isDesktop && vp.w >= IM_DOCK_MIN_VP_W && vp.h >= 500
   const isPinnedActive = isDesktop && pinnedWindow
   const exitDockMode = (opts?: { restoreModal?: boolean }): void => {
-    const wasDocked = dockedRight || dockedUnitId !== ''
+    const wasDocked = docked || dockedUnitId !== ''
     const snap = preDockModalSnapRef.current
     preDockModalSnapRef.current = null
-    setDockedRight(false)
+    setDockSide(null)
     setDockedUnitId('')
     if (opts?.restoreModal !== false && snap != null) {
       setCustomSize(snap.customSize)
@@ -1040,7 +1048,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
   handleModalCloseRef.current = handleModalClose
   const togglePinnedWindow = (): void => {
     const next = !pinnedWindow
-    if (!next && dockedRight) {
+    if (!next && docked) {
       exitDockMode({ restoreModal: true })
       setPinnedWindow(false)
       saveModalPinned(false)
@@ -1051,12 +1059,12 @@ const isDesktop = vp.w > IM_MOBILE_BP
   }
   const toggleMaximized = (): void => {
     const next = !maximized
-    if (next && dockedRight) {
+    if (next && docked) {
       exitDockMode({ restoreModal: false })
     }
     setMaximized(next)
   }
-  const activeMinW = dockedRight ? 380 : IM_MODAL_MIN_W
+  const activeMinW = docked ? 380 : IM_MODAL_MIN_W
   const availH = Math.max(280, vp.h - IM_MODAL_TOP_SAFE - IM_MODAL_MARGIN)
   const clampedCustom = customSize != null ? clampImModalSize(customSize, vp.w, vp.h, activeMinW) : null
   const effectiveW = maximized
@@ -1072,10 +1080,11 @@ const isDesktop = vp.w > IM_MOBILE_BP
   const isNarrowModal = isDesktop && !maximized && effectiveW < IM_MODAL_NARROW_W
   const canDesktopResize = isDesktop && !maximized
 
-  /** 通用桌面端右贴边并排停靠（供节点定位、全局日常会话、封面/节点/格式/场景/配套材料管理与全文预览共用） */
-  const enterRightDock = (unitId = '', preserveScopeSwitch = false): void => {
+  /** 通用桌面端左/右双侧并排停靠（供节点定位、全局日常会话、管理工作台与全文预览共用） */
+  const enterDock = (side?: ImDockSide, unitId = '', preserveScopeSwitch = false): void => {
     if (!canDockRight) return
-    if (!dockedRight && preDockModalSnapRef.current == null) {
+    const targetSide: ImDockSide = side ?? preferredDockSide
+    if (!docked && preDockModalSnapRef.current == null) {
       preDockModalSnapRef.current = {
         customSize: customSize != null ? { ...customSize } : null,
         offset: { ...offset },
@@ -1083,18 +1092,49 @@ const isDesktop = vp.w > IM_MOBILE_BP
         maximized,
       }
     }
-    const box = computeImDockBox(vp, dockedRight ? effectiveW : undefined)
+    const box = computeImDockBox(vp, docked ? effectiveW : undefined, targetSide)
     if (preserveScopeSwitch) {
-      preserveDockOnNextScopeRef.current = { unitId, width: box.workbenchReserveW }
+      preserveDockOnNextScopeRef.current = { unitId, width: box.workbenchReserveW, side: targetSide }
     }
+    setPreferredDockSide(targetSide)
+    saveDockSide(targetSide)
     setPinnedWindow(true)
     setMaximized(false)
-    setDockedRight(true)
+    setDockSide(targetSide)
     setDockedUnitId(unitId)
     setCustomSize({ w: box.w, h: box.h })
     setOffset({ x: box.offsetX, y: box.offsetY })
     setMobileView('chat')
-    onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
+    onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW, side: targetSide })
+  }
+
+  /** 向后兼容别名：显式贴靠右侧并排 */
+  const enterRightDock = (unitId = '', preserveScopeSwitch = false): void => {
+    enterDock('right', unitId, preserveScopeSwitch)
+  }
+
+  /** 一键左右互切：保持当前停靠宽度、当前会话与 dockedUnitId 不丢 */
+  const switchDockSide = (): void => {
+    if (!canDockRight) return
+    const curSide: ImDockSide = dockSide ?? preferredDockSide
+    const nextSide: ImDockSide = toggleDockSide(curSide)
+    if (!docked && preDockModalSnapRef.current == null) {
+      preDockModalSnapRef.current = {
+        customSize: customSize != null ? { ...customSize } : null,
+        offset: { ...offset },
+        pinnedWindow,
+        maximized,
+      }
+    }
+    const box = computeImDockBox(vp, docked ? effectiveW : undefined, nextSide)
+    setPreferredDockSide(nextSide)
+    saveDockSide(nextSide)
+    setPinnedWindow(true)
+    setMaximized(false)
+    setDockSide(nextSide)
+    setCustomSize({ w: box.w, h: box.h })
+    setOffset({ x: box.offsetX, y: box.offsetY })
+    onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW, side: nextSide })
   }
 
   const focusAndDockUnit = (uid: string): void => {
@@ -1103,15 +1143,15 @@ const isDesktop = vp.w > IM_MOBILE_BP
       return
     }
     props.onFocusUnit(uid, true)
-    enterRightDock(uid, false)
+    enterDock(dockSide ?? preferredDockSide, uid, false)
   }
 
   /**
    * Prompt 253 + 全场景并排升级 + Prompt 514 跨设备路径映射与折叠屏视口守卫：
    *  - 统一先通过 resolveLocalProjectDir 将跨设备异构项目路径映射为本机真实项目目录；
-   *  - 同项目 open_unit：先刷新正文/版本，再复用 focusAndDockUnit（宽屏右贴边分栏，移动/折叠屏窄视口自动收起）；
-   *  - 跨项目/首页 open_unit：先切项目并传 startUnitId，移动/折叠屏自动收起，宽屏桌面端进入右贴边分栏；
-   *  - open_manager / open_deliverable / open_view / open_project / open_xlsx：宽屏桌面端自动进入右贴边分屏，移动/折叠屏自动收起防遮挡。
+   *  - 同项目 open_unit：先刷新正文/版本，再复用 focusAndDockUnit（宽屏贴边分栏，移动/折叠屏窄视口自动收起）；
+   *  - 跨项目/首页 open_unit：先切项目并传 startUnitId，移动/折叠屏自动收起，宽屏桌面端沿用偏好侧进入贴边分栏；
+   *  - open_manager / open_deliverable / open_view / open_project / open_xlsx：宽屏桌面端自动沿用偏好侧并排分屏，移动/折叠屏自动收起防遮挡。
    */
   const triggerUiAction = (act: ChatUiActionView): void => {
     const isProjAction = act.kind === 'open_unit'
@@ -1142,7 +1182,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
           const nextAct: ChatUiActionView = resolvedProj !== '' ? { ...act, project: resolvedProj } : act
           props.onUiAction?.(nextAct)
           if (canDockRight) {
-            enterRightDock(uid, false)
+            enterDock(dockSide ?? preferredDockSide, uid, false)
           } else {
             props.onClose()
           }
@@ -1157,24 +1197,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
         props.onClose()
         return
       }
-      if (!dockedRight && preDockModalSnapRef.current == null) {
-        preDockModalSnapRef.current = {
-          customSize: customSize != null ? { ...customSize } : null,
-          offset: { ...offset },
-          pinnedWindow,
-          maximized,
-        }
-      }
-      const box = computeImDockBox(vp, dockedRight ? effectiveW : undefined)
-      preserveDockOnNextScopeRef.current = { unitId: uid, width: box.workbenchReserveW }
-      setPinnedWindow(true)
-      setMaximized(false)
-      setDockedRight(true)
-      setDockedUnitId(uid)
-      setCustomSize({ w: box.w, h: box.h })
-      setOffset({ x: box.offsetX, y: box.offsetY })
-      setMobileView('chat')
-      onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
+      enterDock(dockSide ?? preferredDockSide, uid, true)
       return
     }
     if (isProjAction && actProj !== '' && resolvedProj === '') {
@@ -1191,10 +1214,73 @@ const isDesktop = vp.w > IM_MOBILE_BP
       || act.kind === 'open_xlsx'
     ) {
       if (canDockRight) {
-        enterRightDock('', true)
+        enterDock(dockSide ?? preferredDockSide, '', true)
         return
       }
       props.onClose()
+    }
+  }
+
+  const applyResizeFrame = (st: NonNullable<typeof resizeStateRef.current>): void => {
+    const curVp = st.vp
+    const maxW = Math.max(320, curVp.w - IM_MODAL_MARGIN * 2)
+    const dockMaxW = docked ? Math.max(400, Math.min(maxW, Math.round(curVp.w * 0.65))) : maxW
+    const maxH = Math.max(280, curVp.h - IM_MODAL_TOP_SAFE - IM_MODAL_MARGIN)
+    const minW = Math.min(docked ? 380 : IM_MODAL_MIN_W, dockMaxW)
+    const minH = Math.min(IM_MODAL_MIN_H, maxH)
+    const frame = computeImResizeFrame({
+      dir: st.dir,
+      docked,
+      vp: curVp,
+      startX: st.startX,
+      startY: st.startY,
+      clientX: st.pendingClientX,
+      clientY: st.pendingClientY,
+      startW: st.startW,
+      startH: st.startH,
+      startOx: st.startOx,
+      startOy: st.startOy,
+      minW,
+      maxW,
+      dockMaxW,
+      minH,
+      maxH,
+      topSafe: IM_MODAL_TOP_SAFE,
+      margin: IM_MODAL_MARGIN,
+    })
+    const clamped = docked
+      ? { x: st.curOx, y: st.curOy }
+      : clampImModalOffset({ x: frame.nextOx, y: frame.nextOy }, frame.nextW, frame.nextH, curVp.w, curVp.h)
+    if (
+      frame.nextW === st.curW
+      && frame.nextH === st.curH
+      && clamped.x === st.curOx
+      && clamped.y === st.curOy
+    ) {
+      return
+    }
+    st.curW = frame.nextW
+    st.curH = frame.nextH
+    st.curOx = clamped.x
+    st.curOy = clamped.y
+    if (frame.nextW !== st.startW || frame.nextH !== st.startH) st.changed = true
+    const modalEl = modalRef.current
+    if (docked) {
+      const dockPaneW = frame.nextW + 16
+      if (modalEl != null) {
+        modalEl.style.width = String(dockPaneW) + 'px'
+        modalEl.classList.toggle('is-narrow', frame.nextW < IM_MODAL_NARROW_W)
+        modalEl.classList.toggle('is-compact-dock', frame.nextW < 620)
+      }
+      if (curVp.w > IM_MOBILE_BP) {
+        setDocumentImDockWidthFast(dockPaneW, dockSide ?? 'right')
+      }
+    } else if (modalEl != null) {
+      modalEl.style.width = String(frame.nextW) + 'px'
+      modalEl.style.height = String(frame.nextH) + 'px'
+      modalEl.style.transform = `translate3d(${clamped.x}px, ${clamped.y}px, 0)`
+      modalEl.classList.toggle('is-narrow', frame.nextW < IM_MODAL_NARROW_W)
+      modalEl.classList.toggle('is-compact-dock', frame.nextW < 620)
     }
   }
 
@@ -1213,8 +1299,9 @@ const isDesktop = vp.w > IM_MOBILE_BP
     e.preventDefault()
     e.stopPropagation()
     maskDownRef.current = false
+    const curVp = getImViewport()
     const rect = modalRef.current?.getBoundingClientRect()
-    const startW = dockedRight ? Math.round(clampedCustom?.w ?? effectiveW) : Math.round(rect?.width ?? effectiveW)
+    const startW = docked ? Math.round(clampedCustom?.w ?? effectiveW) : Math.round(rect?.width ?? effectiveW)
     const startH = Math.round(rect?.height ?? effectiveH)
     try { e.currentTarget.setPointerCapture?.(e.pointerId) } catch { /* 静默兼容 */ }
     resizeStateRef.current = {
@@ -1228,72 +1315,62 @@ const isDesktop = vp.w > IM_MOBILE_BP
       startOy: clampedOffset.y,
       curW: startW,
       curH: startH,
+      curOx: clampedOffset.x,
+      curOy: clampedOffset.y,
+      vp: curVp,
+      pendingClientX: e.clientX,
+      pendingClientY: e.clientY,
+      rafId: null,
       changed: false,
     }
+    setDocumentImResizing(true)
     setInteracting(true)
   }
 
   const onResizePointerMove = (e: { pointerId: number; clientX: number; clientY: number }): void => {
     const st = resizeStateRef.current
     if (st == null || st.pointerId !== e.pointerId) return
-    const curVp = getImViewport()
-    const maxW = Math.max(320, curVp.w - IM_MODAL_MARGIN * 2)
-    const dockMaxW = dockedRight ? Math.max(400, Math.min(maxW, Math.round(curVp.w * 0.65))) : maxW
-    const maxH = Math.max(280, curVp.h - IM_MODAL_TOP_SAFE - IM_MODAL_MARGIN)
-    const minW = Math.min(dockedRight ? 380 : IM_MODAL_MIN_W, dockMaxW)
-    const minH = Math.min(IM_MODAL_MIN_H, maxH)
-    const dx = e.clientX - st.startX
-    const dy = e.clientY - st.startY
-
-    const centerY = IM_MODAL_TOP_SAFE + maxH / 2
-    const startLeft = curVp.w / 2 + st.startOx - st.startW / 2
-    const startRight = curVp.w / 2 + st.startOx + st.startW / 2
-    const startTop = centerY + st.startOy - st.startH / 2
-    const startBottom = centerY + st.startOy + st.startH / 2
-
-    let nextW = st.startW
-    let nextH = st.startH
-    let nextOx = st.startOx
-    let nextOy = st.startOy
-
-    if (st.dir.includes('e')) {
-      const limW = Math.min(dockMaxW, Math.max(minW, curVp.w - IM_MODAL_MARGIN - startLeft))
-      nextW = Math.round(Math.min(limW, Math.max(minW, st.startW + dx)))
-      nextOx = st.startOx + (nextW - st.startW) / 2
-    } else if (st.dir.includes('w')) {
-      const limW = Math.min(dockMaxW, Math.max(minW, startRight - IM_MODAL_MARGIN))
-      nextW = Math.round(Math.min(limW, Math.max(minW, st.startW - dx)))
-      nextOx = st.startOx - (nextW - st.startW) / 2
-    }
-
-    if (st.dir.includes('s')) {
-      const limH = Math.min(maxH, Math.max(minH, curVp.h - IM_MODAL_MARGIN - startTop))
-      nextH = Math.round(Math.min(limH, Math.max(minH, st.startH + dy)))
-      nextOy = st.startOy + (nextH - st.startH) / 2
-    } else if (st.dir.includes('n')) {
-      const limH = Math.min(maxH, Math.max(minH, startBottom - IM_MODAL_TOP_SAFE))
-      nextH = Math.round(Math.min(limH, Math.max(minH, st.startH - dy)))
-      nextOy = st.startOy - (nextH - st.startH) / 2
-    }
-
-    st.curW = nextW
-    st.curH = nextH
-    if (nextW !== st.startW || nextH !== st.startH) st.changed = true
-    setCustomSize({ w: nextW, h: nextH })
-    setOffset(clampImModalOffset({ x: nextOx, y: nextOy }, nextW, nextH, curVp.w, curVp.h))
-    if (dockedRight && curVp.w > IM_MOBILE_BP) {
-      onDockLayoutChangeRef.current?.({ active: true, width: nextW + 16 })
+    st.pendingClientX = e.clientX
+    st.pendingClientY = e.clientY
+    if (st.rafId != null) return
+    if (typeof requestAnimationFrame === 'function') {
+      const pid = st.pointerId
+      st.rafId = requestAnimationFrame(() => {
+        const active = resizeStateRef.current
+        if (active == null || active.pointerId !== pid) return
+        active.rafId = null
+        applyResizeFrame(active)
+      })
+    } else {
+      applyResizeFrame(st)
     }
   }
 
   const onResizePointerUp = (e: { pointerId: number; currentTarget: HTMLElement }): void => {
     const st = resizeStateRef.current
     if (st == null || st.pointerId !== e.pointerId) return
+    if (st.rafId != null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        try { cancelAnimationFrame(st.rafId) } catch { /* ignore */ }
+      }
+      st.rafId = null
+      applyResizeFrame(st)
+    }
     resizeStateRef.current = null
     try { e.currentTarget.releasePointerCapture?.(e.pointerId) } catch { /* 静默兼容 */ }
+    setDocumentImResizing(false)
     setInteracting(false)
     maskDownRef.current = false
-    if (st.changed && !dockedRight) saveModalSize({ w: st.curW, h: st.curH })
+    if (st.changed) {
+      setCustomSize({ w: st.curW, h: st.curH })
+      if (!docked) {
+        setOffset({ x: st.curOx, y: st.curOy })
+        saveModalSize({ w: st.curW, h: st.curH })
+      } else if (st.vp.w > IM_MOBILE_BP) {
+        const activeSide: ImDockSide = dockSide ?? 'right'
+        onDockLayoutChangeRef.current?.({ active: true, width: st.curW + 16, side: activeSide })
+      }
+    }
   }
 
   const onHeaderPointerDown = (e: {
@@ -1318,7 +1395,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
       startY: e.clientY,
       startOx: clampedOffset.x,
       startOy: clampedOffset.y,
-      curW: dockedRight ? Math.round(clampedCustom?.w ?? effectiveW) : Math.round(rect?.width ?? effectiveW),
+      curW: docked ? Math.round(clampedCustom?.w ?? effectiveW) : Math.round(rect?.width ?? effectiveW),
       curH: Math.round(rect?.height ?? effectiveH),
       moved: false,
     }
@@ -1335,9 +1412,9 @@ const isDesktop = vp.w > IM_MOBILE_BP
       setInteracting(true)
     }
     const curVp = getImViewport()
-    if (dockedRight && Math.abs(dx) > 24) {
+    if (docked && Math.abs(dx) > 24) {
       preDockModalSnapRef.current = null
-      setDockedRight(false)
+      setDockSide(null)
       setDockedUnitId('')
       onDockLayoutChangeRef.current?.({ active: false, width: 0 })
     }
@@ -1442,7 +1519,7 @@ const isDesktop = vp.w > IM_MOBILE_BP
       document.body,
     )
     : null
-  return { canDesktopResize, canDockRight, canRenameActive, canSend, clampedCustom, clampedOffset, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction }
+  return { canDesktopResize, canDockRight, canRenameActive, canSend, clampedCustom, clampedOffset, enterDock, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, switchDockSide, toggleMaximized, togglePinnedWindow, triggerUiAction }
 }
 
 export function buildImCenterActionsBlock5(ctx: { filteredLibFiles: any; filteredOrigItems: OriginalItemMeta[]; fmtAttachBytes: any; imOrigNameByRef: Map<string, string>; libFiles: Array<{ name: string; bytes: number }>; libLoading: boolean; libPopOpen: boolean; libPopRef: { current: HTMLDivElement | null }; libSearch: string; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; origItems: OriginalItemMeta[]; origLoading: boolean; origPopOpen: boolean; origPopRef: { current: HTMLDivElement | null }; origSearch: string; plusPos: { bottom: number; left: number } | null; previewImg: {

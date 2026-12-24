@@ -7,7 +7,7 @@ export const ORIGINALS_CSS = `
 .sw-orig-sheet>.sw-sheet-b{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;overflow:hidden}
 .sw-orig-sheet .sw-nlm{position:relative;display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
 .sw-orig-sheet .sw-nlm-body{display:flex;flex:1 1 auto;min-height:560px}
-.sw-orig-sheet .sw-nlm-edit{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--sw-bg,#f8fafc)}
+.sw-orig-sheet .sw-nlm-edit{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--sw-pane-main)}
 .sw-orig-viewseg{margin-left:6px;flex:none}
 .sw-orig-ltop{display:flex;flex-direction:column;gap:8px;padding:10px 10px 8px;border-bottom:1px solid var(--sw-line,#e5e7eb);background:var(--sw-card,#fff);flex:none;box-sizing:border-box}
 .sw-orig-exp-toprow{display:flex;flex-direction:column;gap:8px;width:100%;min-width:0;box-sizing:border-box}
@@ -250,11 +250,11 @@ export const ORIGINALS_CSS = `
   .sw-orig-sheet .sw-orig-sticky{padding:8px 14px;gap:6px}
 }
 
-[data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-orig-sheet){padding:0;background:var(--sw-bg,#ffffff);align-items:stretch;justify-content:stretch}
+[data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-orig-sheet){padding:var(--sw-dock-gap,8px);background:var(--sw-canvas);align-items:stretch;justify-content:stretch;box-sizing:border-box}
 [data-sw-im-dock="1"] .sw-orig-sheet,
 [data-sw-im-dock="1"] .sw-orig-sheet.is-fullscreen,
-[data-sw-im-dock="1"] .sw-sheet.sw-orig-sheet:not(.is-fullscreen){width:100%;max-width:100%;height:100%;max-height:100%;border-radius:0;border:none;box-shadow:none}
-[data-sw-theme="dark"][data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-orig-sheet){background:#141416;backdrop-filter:none}
+[data-sw-im-dock="1"] .sw-sheet.sw-orig-sheet:not(.is-fullscreen){width:100%;max-width:100%;height:100%;max-height:100%;border-radius:var(--sw-card-rad,12px);border:1px solid var(--sw-hairline);box-shadow:var(--sw-pane-shadow);overflow:hidden;box-sizing:border-box}
+[data-sw-theme="dark"][data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-orig-sheet){background:var(--sw-canvas);backdrop-filter:none}
 @container sw-leftpane (max-width:800px){
   .sw-orig-sheet .sw-nlm-body{flex-direction:column}
   .sw-orig-sheet .sw-nlm-left{flex:none;width:100%;min-width:0;max-height:36vh;border-right:none;border-bottom:1px solid var(--sw-line,#e5e7eb)}

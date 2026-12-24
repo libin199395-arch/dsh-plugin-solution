@@ -57,6 +57,7 @@ import {
   type VersionMediaSnapItem,
 } from './version-svg-preview.js'
 import {
+  COVER_VERSION_DISPLAY_LABEL,
   COVER_VERSION_UNIT_ID,
   VersionCoverComparePanel,
   VersionCoverPreviewPanel,
@@ -1010,7 +1011,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     : formatTreeHeadingNum(detailNums?.[selStat.id] ?? treeNums?.[selStat.id], selStat.title)
   const selDisplayTitle = selStat == null
     ? ''
-    : (selHeadingNum !== '' ? selHeadingNum + ' ' + selStat.title : selStat.title)
+    : (isCoverNode
+      ? COVER_VERSION_DISPLAY_LABEL
+      : (selHeadingNum !== '' ? selHeadingNum + ' ' + selStat.title : selStat.title))
 
   const toggleNoteEditor = (row: VersionRow): void => {
     if (noteEditN === row.n) {
@@ -1299,10 +1302,14 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   }
 
   const renderLeafRow = (n: NodeStat, level: number, mergedModId?: string): unknown => {
-    const rawNum = mergedModId != null
-      ? (treeNums?.[mergedModId] ?? treeNums?.[n.id] ?? detailNums?.[n.id])
-      : (treeNums?.[n.id] ?? detailNums?.[n.id])
-    const num = formatTreeHeadingNum(rawNum, n.title, level === 0)
+    const isCoverItem = n.id === COVER_VERSION_UNIT_ID || n.isCover === true
+    const displayTitle = isCoverItem ? COVER_VERSION_DISPLAY_LABEL : n.title
+    const rawNum = isCoverItem
+      ? undefined
+      : (mergedModId != null
+        ? (treeNums?.[mergedModId] ?? treeNums?.[n.id] ?? detailNums?.[n.id])
+        : (treeNums?.[n.id] ?? detailNums?.[n.id]))
+    const num = isCoverItem ? '' : formatTreeHeadingNum(rawNum, displayTitle, level === 0)
     const isRootLeaf = hasTree && level === 0 && mergedModId != null
     const verCls = n.count >= 2 ? ' is-multi' : (n.count === 1 ? ' is-single' : ' is-empty')
     const verTxt = n.count > 0 ? 'v' + String(n.current) : '—'
@@ -1311,16 +1318,16 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       : '8px'
     return h('div', {
       key: n.id,
-      className: 'sw-vc-leaf' + (n.id === sel ? ' on' : '') + (isRootLeaf ? ' is-root' : ''),
+      className: 'sw-vc-leaf' + (isCoverItem ? ' sw-vc-leaf-cover' : '') + (n.id === sel ? ' on' : '') + (isRootLeaf ? ' is-root' : ''),
       style: { paddingLeft: padLeft },
       onClick: () => handleBatchNodeSelect(n.id),
-      title: (num !== '' ? num + ' ' : '') + n.title
+      title: (num !== '' ? num + ' ' : '') + displayTitle
         + (n.count > 0 ? ' · 共 ' + String(n.count) + ' 版 · ' + fmtAt(n.lastAt) : ' · 暂无版本'),
     },
       hasTree ? h('span', { className: 'sw-vc-caret sw-caret-empty', 'aria-hidden': 'true' }) : null,
       h('span', { className: 'sw-vc-leaf-t' },
         num !== '' ? h('span', { className: 'sw-hnum sw-vc-hnum' }, num) : null,
-        n.title,
+        displayTitle,
       ),
       h('span', { className: 'sw-vc-leaf-ver' + verCls }, verTxt),
     )
@@ -1402,17 +1409,17 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               h('button', { type: 'button', className: only === 'multi' ? 'on' : undefined, onClick: () => setOnly('multi') }, '有多版'),
             ),
             hasTree
-              ? h('div', { className: 'sw-ap-toc-hacts sw-vc-fold-acts', role: 'group', 'aria-label': '目录逐级展开与收起' },
+              ? h('div', { className: 'sw-vc-fold-acts', role: 'group', 'aria-label': '目录逐级展开与收起' },
                 h('button', {
                   type: 'button',
-                  className: 'sw-ap-toc-hbtn',
+                  className: 'sw-mini',
                   disabled: filtering || !treeFoldState.hasAnyCollapsed,
                   title: filtering ? '搜索时自动展开命中章节' : treeFoldLabels.expandTitle,
                   onClick: handleTreeExpandStep,
                 }, '展开'),
                 h('button', {
                   type: 'button',
-                  className: 'sw-ap-toc-hbtn',
+                  className: 'sw-mini',
                   disabled: filtering || !treeFoldState.hasExpandedL1Plus,
                   title: filtering ? '搜索时自动展开命中章节' : treeFoldLabels.collapseTitle,
                   onClick: handleTreeCollapseStep,
@@ -1443,10 +1450,10 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                         key: COVER_VERSION_UNIT_ID,
                         className: 'sw-vc-leaf sw-vc-leaf-cover' + (sel === COVER_VERSION_UNIT_ID ? ' on' : ''),
                         onClick: () => handleBatchNodeSelect(COVER_VERSION_UNIT_ID),
-                        title: '文档封面' + (coverShown.count > 0 ? ' · 共 ' + String(coverShown.count) + ' 版 · ' + fmtAt(coverShown.lastAt) : ' · 暂无版本'),
+                        title: COVER_VERSION_DISPLAY_LABEL + (coverShown.count > 0 ? ' · 共 ' + String(coverShown.count) + ' 版 · ' + fmtAt(coverShown.lastAt) : ' · 暂无版本'),
                       },
                         h('span', { className: 'sw-vc-caret sw-caret-empty', 'aria-hidden': 'true' }),
-                        h('span', { className: 'sw-vc-leaf-t' }, '文档封面'),
+                        h('span', { className: 'sw-vc-leaf-t' }, COVER_VERSION_DISPLAY_LABEL),
                         h('span', {
                           className: 'sw-vc-leaf-ver' + (coverShown.count >= 2 ? ' is-multi' : (coverShown.count === 1 ? ' is-single' : ' is-empty')),
                         }, coverShown.count > 0 ? 'v' + String(coverShown.current) : '—'),
@@ -1489,12 +1496,12 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     ? '还没有封面历史版本。保存封面编辑或切换应用封面模板后会自动归档。'
                     : '还没有版本。生成成功、表单提交、人工保存产物或回滚后才会出现在这里。')
                   : isNonPreviewFile
-                    ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' },
+                    ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: 'var(--sw-pane-main)' },
                       h('span', { className: 'sw-hint' }, '文件类节点不支持正文对比'),
                       noteToolbarBtn,
                     )
                     : versions.length >= 2
-                      ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' },
+                      ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: 'var(--sw-pane-main)' },
                         h('select', {
                           className: 'sw-input sw-vc-sel', 'aria-label': '基准版本', value: String(cmpA),
                           onChange: (e: { target: { value: string } }) => { setCmpA(Number(e.target.value)); setCmpUpgradeNotice(null) },
@@ -1509,7 +1516,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                         cmpErr === '' ? null : h('span', { className: 'sw-warn' }, cmpErr),
                       )
                       : selectedRow != null
-                        ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: '#ffffff' }, noteToolbarBtn)
+                        ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: 'var(--sw-pane-main)' }, noteToolbarBtn)
                         : null,
             versions.length === 0 ? null : h('div', { className: 'sw-vc-vlist' },
               versions.map((v) => h('div', {
@@ -1544,7 +1551,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       ? h('div', { className: 'sw-vc-reader-pane' },
         selStat == null || versions.length === 0 || selectedVerN <= 0
           ? h('div', { className: 'sw-vc-empty' },
-            selStat == null ? '请在左侧选择章节' : (isCoverNode ? '点选中间任意版本，右侧将直接仿真渲染文档封面' : '点选中间任意版本，右侧将直接内嵌渲染正文'))
+            selStat == null ? '请在左侧选择章节' : (isCoverNode ? '点选中间任意版本，右侧将直接仿真渲染' + COVER_VERSION_DISPLAY_LABEL : '点选中间任意版本，右侧将直接内嵌渲染正文'))
           : isCoverNode && selectedRow != null
             ? h(VersionCoverPreviewPanel, {
               dir: props.dir,

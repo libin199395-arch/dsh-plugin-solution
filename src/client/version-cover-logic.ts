@@ -2,6 +2,7 @@
  * 项目「文档封面」版本前端纯逻辑模块（零外部依赖，便于客户端与原生单测直接复用）。
  */
 export const COVER_VERSION_UNIT_ID = '__project_cover__'
+export const COVER_VERSION_DISPLAY_LABEL = '封面'
 
 export const COVER_VERSION_PREVIEW_MODES = ['values', 'placeholder'] as const
 export type CoverVersionPreviewMode = (typeof COVER_VERSION_PREVIEW_MODES)[number]

@@ -3,8 +3,8 @@
  */
 import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth, notifyLibraryMutated, syncDocumentImDock } from './im-dock-state.js'
-export { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth, notifyLibraryMutated, syncDocumentImDock }
+import { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockInfo, getActiveImDockSide, getActiveImDockWidth, getWorkspaceHorizontalBounds, notifyLibraryMutated, syncDocumentImDock, type ActiveImDockInfo, type ImDockSide } from './im-dock-state.js'
+export { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockInfo, getActiveImDockSide, getActiveImDockWidth, getWorkspaceHorizontalBounds, notifyLibraryMutated, syncDocumentImDock, type ActiveImDockInfo, type ImDockSide }
 import { API } from './http.js'
 import type { ReasoningEffortValue, ScenarioNodeRowView, UnitForm } from '../api.js'
 import { DEFAULT_NODE_FORMAT_PROMPT, PROMPT_SECTION_TITLES } from '../template.js'
@@ -1437,12 +1437,15 @@ export function computeInfoHelpPopoverPos(
   viewportH: number,
   popW = 280,
   popH = 180,
+  minLeft = 0,
 ): { top: number; left?: number; right?: number } {
   const pad = 8
   const gap = 6
-  const vw = Math.max(240, viewportW)
+  const safeMinLeft = Number.isFinite(minLeft) && minLeft > 0 ? Math.round(minLeft) : 0
+  const vw = Math.max(safeMinLeft + 240, viewportW)
   const vh = Math.max(160, viewportH)
-  const w = Math.min(popW, vw - pad * 2)
+  const usableW = Math.max(160, vw - safeMinLeft)
+  const w = Math.min(popW, usableW - pad * 2)
   const hgt = Math.min(popH, vh - pad * 2)
 
   let top = rect.bottom + gap
@@ -1452,14 +1455,15 @@ export function computeInfoHelpPopoverPos(
     top = Math.max(pad, Math.min(top, Math.max(pad, vh - hgt - pad)))
   }
 
+  const minBound = safeMinLeft + pad
+  const maxBound = Math.max(minBound, vw - w - pad)
   if (align === 'left') {
-    const left = Math.max(pad, Math.min(rect.left, Math.max(pad, vw - w - pad)))
+    const left = Math.max(minBound, Math.min(rect.left, maxBound))
     return { top: Math.round(top), left: Math.round(left) }
   }
-  const rawRight = vw - rect.right
-  const maxRight = Math.max(pad, vw - w - pad)
-  const right = Math.max(pad, Math.min(rawRight, maxRight))
-  return { top: Math.round(top), right: Math.round(right) }
+  const rawLeft = rect.right - w
+  const left = Math.max(minBound, Math.min(rawLeft, maxBound))
+  return { top: Math.round(top), left: Math.round(left) }
 }
 
 export function InfoHelpButton(props: InfoHelpButtonProps): unknown {
@@ -1478,7 +1482,11 @@ export function InfoHelpButton(props: InfoHelpButtonProps): unknown {
   const hoverTitle = useMemo(() => formatInfoHelpTitle(cleanItems, props.title), [cleanItems, props.title])
 
   useEffect(() => {
-    if (!open || typeof window === 'undefined' || typeof document === 'undefined') return
+    if (!open) {
+      setPos(null)
+      return
+    }
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
     const updatePos = (): void => {
       const btn = btnRef.current
       if (btn == null) return
@@ -1487,7 +1495,8 @@ export function InfoHelpButton(props: InfoHelpButtonProps): unknown {
       const pop = popRef.current
       const popW = pop != null && pop.offsetWidth > 0 ? pop.offsetWidth : 280
       const popH = pop != null && pop.offsetHeight > 0 ? pop.offsetHeight : 180
-      setPos(computeInfoHelpPopoverPos(rect, align, Math.max(320, window.innerWidth - getActiveImDockWidth()), window.innerHeight, popW, popH))
+      const bounds = getWorkspaceHorizontalBounds(window.innerWidth)
+      setPos(computeInfoHelpPopoverPos(rect, align, bounds.maxX, window.innerHeight, popW, popH, bounds.minX))
     }
     updatePos()
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updatePos) : 0
@@ -1504,12 +1513,14 @@ export function InfoHelpButton(props: InfoHelpButtonProps): unknown {
     }
     window.addEventListener('resize', updatePos)
     window.addEventListener('scroll', updatePos, true)
+    window.addEventListener(SW_IM_DOCK_CHANGE_EVENT, updatePos)
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey, true)
     return () => {
       if (raf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
+      window.removeEventListener(SW_IM_DOCK_CHANGE_EVENT, updatePos)
       document.removeEventListener('mousedown', onDown)
       document.removeEventListener('keydown', onKey, true)
     }
@@ -1522,9 +1533,39 @@ export function InfoHelpButton(props: InfoHelpButtonProps): unknown {
   const btnCls = 'sw-info-help-btn'
     + (open ? ' on' : '')
     + (props.compact === true ? ' is-compact' : '')
+  const hasPortalTarget = typeof document !== 'undefined' && document.body != null
   const popCls = 'sw-info-help-pop'
-    + (pos == null ? ' is-abs' : '')
+    + (!hasPortalTarget && pos == null ? ' is-abs' : '')
     + (align === 'left' ? ' align-left' : ' align-right')
+
+  const popNode = open
+    ? h('div', {
+      ref: popRef,
+      className: popCls,
+      role: 'dialog',
+      'aria-label': titleText !== '' ? titleText : '说明信息',
+      style: pos == null
+        ? (hasPortalTarget ? { top: '-9999px', left: '-9999px', visibility: 'hidden', pointerEvents: 'none' } : undefined)
+        : {
+          top: String(pos.top) + 'px',
+          ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
+          ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
+        },
+      onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+    },
+      titleText !== '' ? h('div', { className: 'sw-info-help-hd' }, titleText) : null,
+      cleanItems.length > 0
+        ? h('div', { className: 'sw-info-help-list' },
+          ...cleanItems.map((it, idx) => typeof it === 'string'
+            ? h('div', { key: 't-' + String(idx), className: 'sw-info-help-text' }, it)
+            : h('div', { key: 'kv-' + String(idx), className: 'sw-info-help-kv' },
+              h('span', { className: 'sw-info-help-k' }, it.label),
+              h('span', { className: 'sw-info-help-v' }, it.value),
+            )),
+        )
+        : null,
+    )
+    : null
 
   return h('span', { className: wrapCls, ref: wrapRef },
     h('button', {
@@ -1540,32 +1581,7 @@ export function InfoHelpButton(props: InfoHelpButtonProps): unknown {
         setOpen((v) => !v)
       },
     }, h(UiIcon, { name: 'help', size: 15 })),
-    open
-      ? h('div', {
-        ref: popRef,
-        className: popCls,
-        role: 'dialog',
-        'aria-label': titleText !== '' ? titleText : '说明信息',
-        style: pos == null ? undefined : {
-          top: String(pos.top) + 'px',
-          ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
-          ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
-        },
-        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-      },
-        titleText !== '' ? h('div', { className: 'sw-info-help-hd' }, titleText) : null,
-        cleanItems.length > 0
-          ? h('div', { className: 'sw-info-help-list' },
-            ...cleanItems.map((it, idx) => typeof it === 'string'
-              ? h('div', { key: 't-' + String(idx), className: 'sw-info-help-text' }, it)
-              : h('div', { key: 'kv-' + String(idx), className: 'sw-info-help-kv' },
-                h('span', { className: 'sw-info-help-k' }, it.label),
-                h('span', { className: 'sw-info-help-v' }, it.value),
-              )),
-          )
-          : null,
-      )
-      : null,
+    popNode != null ? (hasPortalTarget ? createPortal(popNode, document.body) : popNode) : null,
   )
 }
 
@@ -1607,7 +1623,11 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
   }, [])
 
   useEffect(() => {
-    if (!open || typeof window === 'undefined' || typeof document === 'undefined') return
+    if (!open) {
+      setPos(null)
+      return
+    }
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
     const updatePos = (): void => {
       const btn = btnRef.current
       if (btn == null) return
@@ -1616,7 +1636,8 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
       const menu = menuRef.current
       const menuW = menu != null && menu.offsetWidth > 0 ? menu.offsetWidth : 228
       const menuH = menu != null && menu.offsetHeight > 0 ? menu.offsetHeight : 272
-      setPos(computeInfoHelpPopoverPos(rect, 'right', Math.max(320, window.innerWidth - getActiveImDockWidth()), window.innerHeight, menuW, menuH))
+      const bounds = getWorkspaceHorizontalBounds(window.innerWidth)
+      setPos(computeInfoHelpPopoverPos(rect, 'right', bounds.maxX, window.innerHeight, menuW, menuH, bounds.minX))
     }
     updatePos()
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updatePos) : 0
@@ -1633,12 +1654,14 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
     }
     window.addEventListener('resize', updatePos)
     window.addEventListener('scroll', updatePos, true)
+    window.addEventListener(SW_IM_DOCK_CHANGE_EVENT, updatePos)
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey, true)
     return () => {
       if (raf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
+      window.removeEventListener(SW_IM_DOCK_CHANGE_EVENT, updatePos)
       document.removeEventListener('mousedown', onDown)
       document.removeEventListener('keydown', onKey, true)
     }
@@ -1684,16 +1707,19 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
     ),
     open
       ? (() => {
+        const hasPortalTarget = typeof document !== 'undefined' && document.body != null
         const menuNode = h('div', {
           ref: menuRef,
-          className: 'sw-theme-menu' + (pos == null ? ' is-abs' : ''),
+          className: 'sw-theme-menu' + (!hasPortalTarget && pos == null ? ' is-abs' : ''),
           role: 'menu',
           'aria-label': '外观主题',
-          style: pos == null ? undefined : {
-            top: String(pos.top) + 'px',
-            ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
-            ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
-          },
+          style: pos == null
+            ? (hasPortalTarget ? { top: '-9999px', left: '-9999px', visibility: 'hidden', pointerEvents: 'none' } : undefined)
+            : {
+              top: String(pos.top) + 'px',
+              ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
+              ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
+            },
           onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
         },
           ...options.map((opt) => {
@@ -1748,7 +1774,7 @@ export function ThemeModePicker(props: ThemeModePickerProps): unknown {
             )
           }),
         )
-        return pos != null && typeof document !== 'undefined' && document.body != null
+        return hasPortalTarget
           ? createPortal(menuNode, document.body)
           : menuNode
       })()

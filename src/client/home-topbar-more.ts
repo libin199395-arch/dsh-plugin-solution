@@ -5,14 +5,15 @@
  *   - 3 颗高频直达（场景管理 / 节点管理 / 知识库）；
  *   - 2 颗分组下拉菜单（模板与资产：封面/格式/配套材料/原件/技能；系统与运维：迁移交接/AI 账单/插件配置）；
  *   - 右侧状态区常驻「云同步 + 外观切换」；
- *   - 浮层定位统一调用 `computeInfoHelpPopoverPos` + `getActiveImDockWidth()`，右侧并排打开工作台助手时绝不裁切。
+ *   - 浮层定位统一调用 `computeInfoHelpPopoverPos` + `getWorkspaceHorizontalBounds()`，左/右侧并排打开工作台助手时绝不裁切或侵入。
  * - 手机端（<= 768px）：
  *   - 顶栏单行右侧常驻「云同步 + 外观切换 + 更多」，点击「更多」展开全量 11 项管理入口 3 列网格菜单。
  */
 import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { cloudIconSvg } from './cloudsync-modal.js'
 import { ThemeModePicker, type ThemePref } from './ui-shared.js'
-import { computeInfoHelpPopoverPos, getActiveImDockWidth } from './ui-shared-base.js'
+import { SW_IM_DOCK_CHANGE_EVENT, computeInfoHelpPopoverPos, getWorkspaceHorizontalBounds } from './ui-shared-base.js'
 import {
   HOME_TOPBAR_DIRECT_IDS,
   HOME_TOPBAR_GROUPS,
@@ -95,7 +96,11 @@ export function HomeTopbarGroupMenu(props: HomeTopbarGroupMenuProps): unknown {
   onCloseRef.current = props.onClose
 
   useEffect(() => {
-    if (!props.open || typeof window === 'undefined' || typeof document === 'undefined') return
+    if (!props.open) {
+      setPos(null)
+      return
+    }
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
     const updatePos = (): void => {
       const btn = btnRef.current
       if (btn == null) return
@@ -104,8 +109,8 @@ export function HomeTopbarGroupMenu(props: HomeTopbarGroupMenuProps): unknown {
       const menu = menuRef.current
       const menuW = menu != null && menu.offsetWidth > 0 ? menu.offsetWidth : 196
       const menuH = menu != null && menu.offsetHeight > 0 ? menu.offsetHeight : (props.items.length * 38 + 16)
-      const availW = Math.max(320, window.innerWidth - getActiveImDockWidth())
-      setPos(computeInfoHelpPopoverPos(rect, 'right', availW, window.innerHeight, menuW, menuH))
+      const bounds = getWorkspaceHorizontalBounds(window.innerWidth)
+      setPos(computeInfoHelpPopoverPos(rect, 'right', bounds.maxX, window.innerHeight, menuW, menuH, bounds.minX))
     }
     updatePos()
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updatePos) : 0
@@ -122,16 +127,58 @@ export function HomeTopbarGroupMenu(props: HomeTopbarGroupMenuProps): unknown {
     }
     window.addEventListener('resize', updatePos)
     window.addEventListener('scroll', updatePos, true)
+    window.addEventListener(SW_IM_DOCK_CHANGE_EVENT, updatePos)
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey, true)
     return () => {
       if (raf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
+      window.removeEventListener(SW_IM_DOCK_CHANGE_EVENT, updatePos)
       document.removeEventListener('mousedown', onDown)
       document.removeEventListener('keydown', onKey, true)
     }
   }, [props.open, props.items.length])
+
+  const hasPortalTarget = typeof document !== 'undefined' && document.body != null
+  const menuEl = props.open
+    ? h('div', {
+      ref: menuRef,
+      className: 'sw-home-more-menu sw-home-grp-menu',
+      role: 'menu',
+      'aria-label': props.label,
+      style: pos == null
+        ? (hasPortalTarget ? { top: '-9999px', left: '-9999px', visibility: 'hidden', pointerEvents: 'none' } : undefined)
+        : {
+          top: String(pos.top) + 'px',
+          ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
+          ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
+        },
+      onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+    },
+      h('div', { className: 'sw-home-more-list' },
+        ...props.items.map((it) => h('button', {
+          key: it.id,
+          type: 'button',
+          role: 'menuitem',
+          disabled: it.disabled === true,
+          title: it.title,
+          className: 'sw-home-more-item',
+          onClick: () => {
+            if (it.disabled === true) return
+            props.onClose()
+            it.onClick()
+          },
+        },
+          h('span', { className: 'sw-home-ic sw-home-more-ic', 'aria-hidden': true }, itemIconSvg(it.iconPath)),
+          h('span', { className: 'sw-home-more-lbl' }, it.label),
+          it.badge != null && it.badge !== ''
+            ? h('span', { className: 'sw-home-cnt sw-home-more-cnt' }, it.badge)
+            : null,
+        )),
+      ),
+    )
+    : null
 
   return h('span', {
     ref: wrapRef,
@@ -153,42 +200,7 @@ export function HomeTopbarGroupMenu(props: HomeTopbarGroupMenuProps): unknown {
       h('span', null, props.label),
       h('span', { className: 'sw-home-grp-caret', 'aria-hidden': true }, caretDownSvg()),
     ),
-    props.open
-      ? h('div', {
-        ref: menuRef,
-        className: 'sw-home-more-menu sw-home-grp-menu',
-        role: 'menu',
-        'aria-label': props.label,
-        style: pos == null ? undefined : {
-          top: String(pos.top) + 'px',
-          ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
-          ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
-        },
-        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-      },
-        h('div', { className: 'sw-home-more-list' },
-          ...props.items.map((it) => h('button', {
-            key: it.id,
-            type: 'button',
-            role: 'menuitem',
-            disabled: it.disabled === true,
-            title: it.title,
-            className: 'sw-home-more-item',
-            onClick: () => {
-              if (it.disabled === true) return
-              props.onClose()
-              it.onClick()
-            },
-          },
-            h('span', { className: 'sw-home-ic sw-home-more-ic', 'aria-hidden': true }, itemIconSvg(it.iconPath)),
-            h('span', { className: 'sw-home-more-lbl' }, it.label),
-            it.badge != null && it.badge !== ''
-              ? h('span', { className: 'sw-home-cnt sw-home-more-cnt' }, it.badge)
-              : null,
-          )),
-        ),
-      )
-      : null,
+    menuEl != null ? (hasPortalTarget ? createPortal(menuEl, document.body) : menuEl) : null,
   )
 }
 
@@ -200,7 +212,11 @@ export function HomeTopbarMoreMenu(props: HomeTopbarMoreMenuProps): unknown {
   const menuRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
-    if (!open || typeof window === 'undefined' || typeof document === 'undefined') return
+    if (!open) {
+      setPos(null)
+      return
+    }
+    if (typeof window === 'undefined' || typeof document === 'undefined') return
     const updatePos = (): void => {
       const btn = btnRef.current
       if (btn == null) return
@@ -213,8 +229,8 @@ export function HomeTopbarMoreMenu(props: HomeTopbarMoreMenuProps): unknown {
       const menu = menuRef.current
       const menuW = menu != null && menu.offsetWidth > 0 ? menu.offsetWidth : 196
       const menuH = menu != null && menu.offsetHeight > 0 ? menu.offsetHeight : 190
-      const availW = Math.max(320, window.innerWidth - getActiveImDockWidth())
-      setPos(computeInfoHelpPopoverPos(rect, 'right', availW, window.innerHeight, menuW, menuH))
+      const bounds = getWorkspaceHorizontalBounds(window.innerWidth)
+      setPos(computeInfoHelpPopoverPos(rect, 'right', bounds.maxX, window.innerHeight, menuW, menuH, bounds.minX))
     }
     updatePos()
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(updatePos) : 0
@@ -231,18 +247,66 @@ export function HomeTopbarMoreMenu(props: HomeTopbarMoreMenuProps): unknown {
     }
     window.addEventListener('resize', updatePos)
     window.addEventListener('scroll', updatePos, true)
+    window.addEventListener(SW_IM_DOCK_CHANGE_EVENT, updatePos)
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey, true)
     return () => {
       if (raf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
       window.removeEventListener('resize', updatePos)
       window.removeEventListener('scroll', updatePos, true)
+      window.removeEventListener(SW_IM_DOCK_CHANGE_EVENT, updatePos)
       document.removeEventListener('mousedown', onDown)
       document.removeEventListener('keydown', onKey, true)
     }
   }, [open, props.mode])
 
   const isMobileGrid = props.mode === 'mobile'
+  const hasPortalTarget = typeof document !== 'undefined' && document.body != null
+  const menuEl = open
+    ? h('div', {
+      ref: menuRef,
+      className: 'sw-home-more-menu' + (isMobileGrid ? ' is-mobile-grid' : ''),
+      role: 'menu',
+      'aria-label': isMobileGrid ? '全部管理入口' : '更多配置入口',
+      style: pos == null
+        ? (hasPortalTarget ? { top: '-9999px', left: '-9999px', visibility: 'hidden', pointerEvents: 'none' } : undefined)
+        : (
+          isMobileGrid
+            ? { top: String(pos.top) + 'px', left: '10px', right: '10px' }
+            : {
+              top: String(pos.top) + 'px',
+              ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
+              ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
+            }
+        ),
+      onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+    },
+      isMobileGrid
+        ? h('div', { className: 'sw-home-more-hd' }, '全部管理入口')
+        : null,
+      h('div', { className: isMobileGrid ? 'sw-home-more-grid' : 'sw-home-more-list' },
+        ...props.items.map((it) => h('button', {
+          key: it.id,
+          type: 'button',
+          role: 'menuitem',
+          disabled: it.disabled === true,
+          title: it.title,
+          className: isMobileGrid ? 'sw-home-more-grid-item' : 'sw-home-more-item',
+          onClick: () => {
+            if (it.disabled === true) return
+            setOpen(false)
+            it.onClick()
+          },
+        },
+          h('span', { className: 'sw-home-ic sw-home-more-ic', 'aria-hidden': true }, itemIconSvg(it.iconPath)),
+          h('span', { className: 'sw-home-more-lbl' }, it.label),
+          it.badge != null && it.badge !== ''
+            ? h('span', { className: 'sw-home-cnt sw-home-more-cnt' }, it.badge)
+            : null,
+        )),
+      ),
+    )
+    : null
 
   return h('span', {
     ref: wrapRef,
@@ -264,49 +328,7 @@ export function HomeTopbarMoreMenu(props: HomeTopbarMoreMenuProps): unknown {
       h('span', { className: 'sw-home-ic', 'aria-hidden': true }, moreDotsIconSvg()),
       h('span', null, '更多'),
     ),
-    open
-      ? h('div', {
-        ref: menuRef,
-        className: 'sw-home-more-menu' + (isMobileGrid ? ' is-mobile-grid' : ''),
-        role: 'menu',
-        'aria-label': isMobileGrid ? '全部管理入口' : '更多配置入口',
-        style: pos == null ? undefined : (
-          isMobileGrid
-            ? { top: String(pos.top) + 'px', left: '10px', right: '10px' }
-            : {
-              top: String(pos.top) + 'px',
-              ...(pos.left != null ? { left: String(pos.left) + 'px', right: 'auto' } : {}),
-              ...(pos.right != null ? { right: String(pos.right) + 'px', left: 'auto' } : {}),
-            }
-        ),
-        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-      },
-        isMobileGrid
-          ? h('div', { className: 'sw-home-more-hd' }, '全部管理入口')
-          : null,
-        h('div', { className: isMobileGrid ? 'sw-home-more-grid' : 'sw-home-more-list' },
-          ...props.items.map((it) => h('button', {
-            key: it.id,
-            type: 'button',
-            role: 'menuitem',
-            disabled: it.disabled === true,
-            title: it.title,
-            className: isMobileGrid ? 'sw-home-more-grid-item' : 'sw-home-more-item',
-            onClick: () => {
-              if (it.disabled === true) return
-              setOpen(false)
-              it.onClick()
-            },
-          },
-            h('span', { className: 'sw-home-ic sw-home-more-ic', 'aria-hidden': true }, itemIconSvg(it.iconPath)),
-            h('span', { className: 'sw-home-more-lbl' }, it.label),
-            it.badge != null && it.badge !== ''
-              ? h('span', { className: 'sw-home-cnt sw-home-more-cnt' }, it.badge)
-              : null,
-          )),
-        ),
-      )
-      : null,
+    menuEl != null ? (hasPortalTarget ? createPortal(menuEl, document.body) : menuEl) : null,
   )
 }
 

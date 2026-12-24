@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { outputAbs } from '../artifact.js'
 import { isAbortRequested } from '../control.js'
+import { ensureProjectDefaultCover } from '../coverlib.js'
 import { buildBoard } from '../create.js'
 import { buildStarterTemplate, DELIVERABLE_SRC_REL, deliverableKindOf, listDeliverables, readPptDeck, writeDeliverableState, writePptDeck } from '../deliverable.js'
 import { allDispatchIds, canUnblockForDispatch, driverWithRunOptions, isAutoRunning, isUnitBusy, runWave } from '../driver.js'
@@ -373,6 +374,9 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
           }
         }
         save(dir, built.board, { backupFrom: 2, actor: 'chat:tool-create-project' })
+        try {
+          ensureProjectDefaultCover(dir, hostAssetRootOf(deps))
+        } catch { /* 初始化默认封面失败不阻断建项 */ }
         rememberProject(deps.stateDir, dir, name)
         return { ok: true as const, built, importedMaterials, boundUnitIds }
       })

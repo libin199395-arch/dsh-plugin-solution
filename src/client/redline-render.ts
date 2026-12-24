@@ -887,7 +887,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
       ? h(ArtifactEditModal, {
         dir: props.dir!,
         nodeId: props.nodeId!,
-        title: '编辑生成内容',
+        title: '编辑节点内容',
         sub: (props.nodeTitle != null && props.nodeTitle !== '' ? props.nodeTitle + ' · ' : '') + (props.rightLabel ?? '当前版'),
         headingNum: props.chapterNum,
         chapterNum: props.chapterNum,

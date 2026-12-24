@@ -15,6 +15,7 @@ import { buildBoard } from './create.js'
 import type { ImportedComment, ImportedSection, ParsedImport } from './docimport.js'
 import { INFO_LIST_REL } from './form.js'
 import { writeFileSyncRetry } from './fsretry.js'
+import { CANONICAL_PRELUDE_MODULE_TITLE, normalizePreludeModuleTitle } from './headingnum.js'
 import {
   DEFAULT_IMPORT_MAX_TREE_DEPTH,
   foldImportSections,
@@ -400,7 +401,7 @@ function isNonDocOrDeliverableNode(nodes: readonly Unit[], node: Unit): boolean 
 /** 从指定场景提取前置环节（`doc === false && deliverable !== true` 的模块与下属节点及内部依赖链） */
 /**
  * Prompt 252：构造最小完备且通过 lint(board) 零报错的内置通用前置环节子树（均标 doc: false）：
- *  - p0：方案编写前置环节（module）
+ *  - p0：前置环节（module）
  *  - q20：项目关键信息确认（task / mode=human / output=INFO_LIST_REL / form 覆盖 Q20_RESERVED_KEYS）
  */
 export function buildDefaultPrereqNodes(opts: { name?: string } = {}): Unit[] {
@@ -409,7 +410,7 @@ export function buildDefaultPrereqNodes(opts: { name?: string } = {}): Unit[] {
     id: 'p0',
     type: 'module',
     parent: null,
-    title: '方案编写前置环节',
+    title: CANONICAL_PRELUDE_MODULE_TITLE,
     status: 'planned',
     doc: false,
     deps: [],
@@ -509,7 +510,12 @@ export function extractScenarioPrereqNodes(opts: {
   const byId = new Map(scNodes.map((n) => [n.id, n]))
 
   const isPrereqRootModule = (node: Unit): boolean =>
-    node.type === 'module' && (node.id === 'p0' || node.title.trim() === '方案编写前置环节')
+    node.type === 'module'
+    && (
+      node.id === 'p0'
+      || node.title.trim() === '方案编写前置环节'
+      || normalizePreludeModuleTitle(node.title) === CANONICAL_PRELUDE_MODULE_TITLE
+    )
 
   const hasNonDocFlagInChain = (node: Unit): boolean => {
     if (node.status === 'canceled' || isDeliverableNode(scNodes, node)) return false
@@ -547,6 +553,9 @@ export function extractScenarioPrereqNodes(opts: {
     copy.doc = false
     if (copy.parent != null && !prereqIds.has(copy.parent)) {
       copy.parent = null
+    }
+    if (copy.type === 'module' && copy.parent == null && copy.doc === false) {
+      copy.title = normalizePreludeModuleTitle(copy.title) || CANONICAL_PRELUDE_MODULE_TITLE
     }
     if (Array.isArray(copy.deps)) {
       copy.deps = copy.deps.filter((d) => prereqIds.has(d))
@@ -1067,7 +1076,17 @@ export function hasBoardPrereqNodes(board: Board): boolean {
   return board.nodes.some(
     (n) => n.status !== 'canceled'
       && !isDeliverableNode(board.nodes, n)
-      && (n.doc === false || (n.type === 'module' && (n.id === 'p0' || n.title.trim() === '方案编写前置环节'))),
+      && (
+        n.doc === false
+        || (
+          n.type === 'module'
+          && (
+            n.id === 'p0'
+            || n.title.trim() === '方案编写前置环节'
+            || normalizePreludeModuleTitle(n.title) === CANONICAL_PRELUDE_MODULE_TITLE
+          )
+        )
+      ),
   )
 }
 

@@ -7,7 +7,7 @@ export const KNOWLEDGE_CSS = `
 .sw-kb-headacts{display:flex;align-items:center;gap:8px;flex:none}
 .sw-kb-headtools{display:inline-flex;align-items:center;gap:8px;flex:none}
 .sw-kb-sheet .sw-nlm-body{min-height:560px}
-.sw-kb-sheet .sw-nlm-edit{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--sw-bg,#f8fafc)}
+.sw-kb-sheet .sw-nlm-edit{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--sw-pane-main)}
 .sw-kb-sheet .sw-edwork{flex:1 1 auto;min-height:0;overflow:auto}
 .sw-kb-sheet .sw-edpane-prev.is-paper-canvas{border:none;border-radius:0}
 
@@ -243,11 +243,11 @@ export const KNOWLEDGE_CSS = `
   .sw-kb-sheet .sw-kb-det-acts{justify-content:flex-start}
 }
 
-[data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-kb-sheet){padding:0;background:var(--sw-bg,#ffffff);align-items:stretch;justify-content:stretch}
+[data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-kb-sheet){padding:var(--sw-dock-gap,8px);background:var(--sw-canvas);align-items:stretch;justify-content:stretch;box-sizing:border-box}
 [data-sw-im-dock="1"] .sw-kb-sheet,
 [data-sw-im-dock="1"] .sw-kb-sheet.is-fullscreen,
-[data-sw-im-dock="1"] .sw-sheet.sw-kb-sheet:not(.is-fullscreen){width:100%;max-width:100%;height:100%;max-height:100%;border-radius:0;border:none;box-shadow:none}
-[data-sw-theme="dark"][data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-kb-sheet){background:#141416;backdrop-filter:none}
+[data-sw-im-dock="1"] .sw-sheet.sw-kb-sheet:not(.is-fullscreen){width:100%;max-width:100%;height:100%;max-height:100%;border-radius:var(--sw-card-rad,12px);border:1px solid var(--sw-hairline);box-shadow:var(--sw-pane-shadow);overflow:hidden;box-sizing:border-box}
+[data-sw-theme="dark"][data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-kb-sheet){background:var(--sw-canvas);backdrop-filter:none}
 @container sw-leftpane (max-width:800px){
   .sw-kb-sheet .sw-nlm-body{flex-direction:column}
   .sw-kb-sheet .sw-nlm-left{flex:none;width:100%;min-width:0;max-height:36vh;border-right:none;border-bottom:1px solid var(--sw-line,#e5e7eb)}

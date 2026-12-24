@@ -1,11 +1,10 @@
 /**
- * 项目级「依赖配置」弹窗（Prompt 388）。
+ * 项目级「节点管理」双页签弹窗（Prompt 388 / Prompt 574）。
  *
- * 采用「左树右编」两栏布局：
- * - 左栏：本项目真实章节目录树，支持搜索与状态筛选（全部 / 有依赖 / 无依赖 / 已修改）；
- * - 右栏：单节点依赖编排（前置依赖胶囊 + 实时防成环候选列表 + 下游被依赖只读跳转）、
- *         整章批量依赖编排（选中章一键批量增删依赖）、实时开工波次分层预览；
- * - 底栏：改动计数 + 放弃全部改动 + 取消 + 原子保存（POST /units/batch-deps），带 .sw-closeguard 关闭守卫。
+ * 左上角分段切换器支持在「配置依赖」与「与节点库同步」间无损切换：
+ * - 配置依赖（左树右编）：单节点依赖编排、整章批量依赖编排、实时开工波次分层预览、原子保存（POST /units/batch-deps）与未保存关闭守卫；
+ * - 与节点库同步（拆入 project-node-sync-pane.ts）：首次切入懒加载扫描（POST /project/match-library），支持无损补齐前置环节与覆盖定制重扫；
+ * - 切页期间完整保留「配置依赖」未保存草稿，在任意页签关闭或按 Esc 时均安全触发未保存保护提示。
  */
 import { createElement as h, useMemo, useState } from 'react'
 import { API, apiPost } from './http.js'
@@ -19,6 +18,37 @@ import {
   diffProjectDepsDraft,
   wouldCreateDepCycle,
 } from './project-deps-logic.js'
+import {
+  renderProjectNodeSyncBody,
+  renderProjectNodeSyncFooter,
+  useProjectNodeSyncState,
+  type ProjectNodeManagerTab,
+} from './project-node-sync-pane.js'
+
+export const PDEPS_FULLSCREEN_KEY = 'sw-pdeps-fullscreen'
+
+export function readPdepsFullscreenPref(
+  storage?: { getItem(key: string): string | null } | null,
+): boolean {
+  try {
+    const st = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null)
+    return st?.getItem(PDEPS_FULLSCREEN_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function writePdepsFullscreenPref(
+  on: boolean,
+  storage?: { setItem(key: string, value: string): void } | null,
+): void {
+  try {
+    const st = storage !== undefined ? storage : (typeof localStorage !== 'undefined' ? localStorage : null)
+    st?.setItem(PDEPS_FULLSCREEN_KEY, on ? '1' : '0')
+  } catch {
+    /* 隐私模式忽略 */
+  }
+}
 
 export interface ProjectDepsModalProps {
   dir: string
@@ -27,6 +57,7 @@ export interface ProjectDepsModalProps {
   nodes: Node[]
   headingNums?: { tree?: Record<string, string>; detail?: Record<string, string> }
   initialUnitId?: string | null
+  initialTab?: ProjectNodeManagerTab
   toast: (s: string) => void
   onSaved: () => void | Promise<void>
   onClose: () => void
@@ -103,6 +134,7 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     [activeNodes],
   )
 
+  const [activeTab, setActiveTab] = useState<ProjectNodeManagerTab>(props.initialTab ?? 'deps')
   const [viewMode, setViewMode] = useState<ViewMode>('edit')
   const [treeQuery, setTreeQuery] = useState('')
   const [treeFilter, setTreeFilter] = useState<TreeFilter>('all')
@@ -127,6 +159,20 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
   const [saving, setSaving] = useState(false)
   const [saveErr, setSaveErr] = useState('')
   const [askClose, setAskClose] = useState(false)
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => readPdepsFullscreenPref())
+  const toggleFullscreen = (): void => {
+    setIsFullscreen((prev) => {
+      const next = !prev
+      writePdepsFullscreenPref(next)
+      return next
+    })
+  }
+  const syncState = useProjectNodeSyncState({
+    dir: props.dir,
+    active: activeTab === 'sync',
+    toast: props.toast,
+    onSaved: props.onSaved,
+  })
 
   const mergedDepsMap = useMemo(
     () => buildMergedDepsMap(activeNodes, draftDepsById),
@@ -206,12 +252,29 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
   }
 
   const requestClose = (): void => {
-    if (saving) return
+    if (saving || syncState.applying) return
     if (dirtyUpdates.length > 0) {
+      if (activeTab !== 'deps') setActiveTab('deps')
       setAskClose(true)
       return
     }
     props.onClose()
+  }
+
+  const handleEscape = (): void => {
+    if (saving || syncState.applying) return
+    if (askClose) {
+      setAskClose(false)
+      return
+    }
+    const narrowMobile = typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 768px)').matches
+    if (!narrowMobile && isFullscreen) {
+      toggleFullscreen()
+      return
+    }
+    requestClose()
   }
 
   const saveAll = async (): Promise<void> => {
@@ -802,150 +865,225 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
   const selectedUnit = effectiveSel?.kind === 'unit' ? nodeById.get(effectiveSel.id) ?? null : null
   const selectedMod = effectiveSel?.kind === 'module' ? modIndex.modById.get(effectiveSel.id) ?? null : null
 
+  const fullscreenBtn = h('button', {
+    type: 'button',
+    className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
+    title: isFullscreen ? '退出全屏 (Esc)' : '全屏展开',
+    'aria-label': isFullscreen ? '退出全屏 (Esc)' : '全屏展开',
+    'aria-pressed': isFullscreen,
+    onClick: toggleFullscreen,
+  },
+    isFullscreen
+      ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+        h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }))
+      : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+        h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' })),
+  )
+
   return h(Sheet, {
-    title: '项目依赖配置',
+    title: '节点管理',
+    titleTip: props.projectName !== '' ? '当前项目：' + props.projectName : undefined,
     wide: true,
-    className: 'sw-pdeps-sheet',
-    subMeta: h('span', { className: 'sw-pdeps-submeta' },
-      props.projectName !== '' ? h('span', { className: 'sw-pdeps-projname' }, props.projectName) : null,
-      dirtyUpdates.length > 0
-        ? h('span', { className: 'sw-pdeps-dirtypill' }, '已修改 ' + String(dirtyUpdates.length) + ' 节')
-        : h('span', { className: 'sw-pdeps-cleanpill' }, '共 ' + String(activeNodes.length) + ' 节'),
-    ),
-    headAction: h('div', { className: 'sw-pdeps-headact' },
-      h('div', { className: 'sw-seg', role: 'group', 'aria-label': '依赖配置视图切换' },
+    className: 'sw-pdeps-sheet' + (isFullscreen ? ' is-fullscreen' : ''),
+    wrapClassName: 'sw-mgr-fullwrap' + (isFullscreen ? ' is-fullscreen' : ''),
+    headLeft: h('div', { className: 'sw-pdeps-headleft' },
+      h('span', { className: 'sw-pdeps-hdsep', 'aria-hidden': 'true' }),
+      h('div', {
+        className: 'sw-seg sw-pdeps-tabseg',
+        role: 'tablist',
+        'aria-label': '节点管理功能切换',
+      },
         h('button', {
           type: 'button',
-          className: viewMode === 'edit' ? 'on' : undefined,
-          onClick: () => setViewMode('edit'),
-        }, '编辑依赖'),
+          role: 'tab',
+          'aria-selected': activeTab === 'deps',
+          className: activeTab === 'deps' ? 'on' : undefined,
+          disabled: saving || syncState.applying,
+          onClick: () => setActiveTab('deps'),
+        },
+          '配置依赖',
+          dirtyUpdates.length > 0
+            ? h('span', {
+              className: 'sw-pdeps-tabdot',
+              title: '有 ' + String(dirtyUpdates.length) + ' 节依赖修改未保存',
+              'aria-hidden': 'true',
+            })
+            : null,
+        ),
         h('button', {
           type: 'button',
-          className: viewMode === 'waves' ? 'on' : undefined,
-          onClick: () => setViewMode('waves'),
-        }, '分层预览'),
+          role: 'tab',
+          'aria-selected': activeTab === 'sync',
+          className: activeTab === 'sync' ? 'on' : undefined,
+          disabled: saving || syncState.applying,
+          onClick: () => {
+            setAskClose(false)
+            setActiveTab('sync')
+          },
+        }, '与节点库同步'),
       ),
-      h(InfoHelpButton, {
-        compact: true,
-        title: '项目依赖配置说明',
-        items: [
-          '所有依赖修改仅作用于当前项目，不会改动全局场景模板。',
-          '点击左侧具体节点进入单节点依赖编排；点击章节标题可对本章子节批量增删上游依赖。',
-          '系统会在勾选时实时检测依赖环并自动禁选会成环的节点，点击「保存」后一次原子生效。',
-        ],
-      }),
     ),
+    headAction: activeTab === 'deps'
+      ? h('div', { className: 'sw-pdeps-headact' },
+        h('div', { className: 'sw-seg', role: 'group', 'aria-label': '依赖配置视图切换' },
+          h('button', {
+            type: 'button',
+            className: viewMode === 'edit' ? 'on' : undefined,
+            onClick: () => setViewMode('edit'),
+          }, '编辑依赖'),
+          h('button', {
+            type: 'button',
+            className: viewMode === 'waves' ? 'on' : undefined,
+            onClick: () => setViewMode('waves'),
+          }, '分层预览'),
+        ),
+        h(InfoHelpButton, {
+          compact: true,
+          title: '配置依赖说明',
+          items: [
+            '所有依赖修改仅作用于当前项目，不会改动全局场景模板。',
+            '点击左侧具体节点进入单节点依赖编排；点击章节标题可对本章子节批量增删上游依赖。',
+            '系统会在勾选时实时检测依赖环并自动禁选会成环的节点，点击「保存」后一次原子生效。',
+          ],
+        }),
+        fullscreenBtn,
+      )
+      : h('div', { className: 'sw-pdeps-headact' },
+        h('button', {
+          type: 'button',
+          className: 'sw-mini',
+          disabled: syncState.loading || syncState.applying,
+          title: '重新扫描项目章节与全局节点库的同名匹配情况',
+          onClick: () => { void syncState.scan() },
+        }, h(UiIcon, { name: 'refresh' }), syncState.loading ? '扫描中…' : '重新扫描'),
+        h(InfoHelpButton, {
+          compact: true,
+          title: '与节点库同步说明',
+          items: [
+            '按章节标题同名匹配全局节点库，一键补齐写作指令、技能与验收标准。',
+            '全流程在本地执行，不会改动已有生成正文与节点确认状态。',
+            '已有手工定制写作指令的节点默认跳过，可按需勾选覆盖；缺失前置环节时支持无损补齐。',
+          ],
+        }),
+        fullscreenBtn,
+      ),
     onClose: requestClose,
-    onEscape: requestClose,
-    footer: h('div', { className: 'sw-pdeps-foot' },
-      h('div', { className: 'sw-pdeps-foot-l' },
-        dirtyUpdates.length > 0
-          ? h('span', { className: 'sw-pdeps-foot-stat is-dirty' }, '待保存改动：' + String(dirtyUpdates.length) + ' 节')
-          : h('span', { className: 'sw-pdeps-foot-stat' }, '暂无未保存改动'),
-        saveErr !== '' ? h('span', { className: 'sw-pdeps-foot-err', role: 'alert' }, saveErr) : null,
-      ),
-      h('div', { className: 'sw-pdeps-foot-r' },
-        dirtyUpdates.length > 0
-          ? h('button', {
+    onEscape: handleEscape,
+    footer: activeTab === 'deps'
+      ? h('div', { className: 'sw-pdeps-foot' },
+        h('div', { className: 'sw-pdeps-foot-l' },
+          dirtyUpdates.length > 0
+            ? h('span', { className: 'sw-pdeps-foot-stat is-dirty' }, '待保存改动：' + String(dirtyUpdates.length) + ' 节')
+            : h('span', { className: 'sw-pdeps-foot-stat' }, '暂无未保存改动'),
+          saveErr !== '' ? h('span', { className: 'sw-pdeps-foot-err', role: 'alert' }, saveErr) : null,
+        ),
+        h('div', { className: 'sw-pdeps-foot-r' },
+          dirtyUpdates.length > 0
+            ? h('button', {
+              type: 'button',
+              className: 'sw-btn',
+              disabled: saving,
+              onClick: abandonAllDrafts,
+            }, '放弃全部改动')
+            : null,
+          h('button', {
             type: 'button',
             className: 'sw-btn',
             disabled: saving,
-            onClick: abandonAllDrafts,
-          }, '放弃全部改动')
-          : null,
-        h('button', {
-          type: 'button',
-          className: 'sw-btn',
-          disabled: saving,
-          onClick: requestClose,
-        }, '取消'),
-        h('button', {
-          type: 'button',
-          className: 'sw-btn pri',
-          disabled: saving || dirtyUpdates.length === 0,
-          onClick: () => { void saveAll() },
-        }, saving
-          ? '保存中…'
-          : (dirtyUpdates.length > 0 ? '保存（' + String(dirtyUpdates.length) + ' 节）' : '保存')),
-      ),
-    ),
+            onClick: requestClose,
+          }, '取消'),
+          h('button', {
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: saving || dirtyUpdates.length === 0,
+            onClick: () => { void saveAll() },
+          }, saving
+            ? '保存中…'
+            : (dirtyUpdates.length > 0 ? '保存（' + String(dirtyUpdates.length) + ' 节）' : '保存')),
+        ),
+      )
+      : renderProjectNodeSyncFooter(syncState, requestClose),
   },
     h('div', { className: 'sw-pdeps' },
-      askClose
-        ? h('div', { className: 'sw-pdeps-banners' },
-          h('div', { className: 'sw-closeguard', role: 'alert' },
-            h('span', null, '有 ' + String(dirtyUpdates.length) + ' 个节点的依赖配置尚未保存，是否先保存？'),
-            h('span', { className: 'sw-grow' }),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
-              disabled: saving,
-              onClick: () => { void saveAll() },
-            }, saving ? '保存中…' : '保存'),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn',
-              disabled: saving,
-              onClick: () => { setAskClose(false); props.onClose() },
-            }, '放弃'),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn',
-              disabled: saving,
-              onClick: () => setAskClose(false),
-            }, '取消'),
-          ),
-        )
-        : null,
-      viewMode === 'waves'
-        ? renderWavesPreview()
-        : h('div', { className: 'sw-pdeps-body' },
-          // 左栏：章节目录树
-          h('div', { className: 'sw-pdeps-left' },
-            h('div', { className: 'sw-pdeps-ltop' },
-              h('div', { className: 'sw-pdeps-searchbox' },
-                h('input', {
-                  type: 'text',
-                  className: 'sw-input sw-pdeps-searchin',
-                  value: treeQuery,
-                  placeholder: '搜索章节号 / 节点 / 章标题…',
-                  onInput: (e: { target: { value: string } }) => setTreeQuery(e.target.value),
-                }),
-                treeQuery !== ''
-                  ? h('button', {
-                    type: 'button',
-                    className: 'sw-pdeps-searchclr',
-                    'aria-label': '清空搜索',
-                    onClick: () => setTreeQuery(''),
-                  }, '×')
-                  : null,
-              ),
-              h('div', { className: 'sw-pdeps-filters', role: 'group', 'aria-label': '节点依赖筛选' },
-                ...filterOptions.map((opt) => h('button', {
-                  key: opt.key,
+      activeTab === 'sync'
+        ? renderProjectNodeSyncBody(syncState)
+        : [
+          askClose
+            ? h('div', { key: 'guard', className: 'sw-pdeps-banners' },
+              h('div', { className: 'sw-closeguard', role: 'alert' },
+                h('span', null, '有 ' + String(dirtyUpdates.length) + ' 个节点的依赖配置尚未保存，是否先保存？'),
+                h('span', { className: 'sw-grow' }),
+                h('button', {
                   type: 'button',
-                  className: 'sw-pdeps-fbtn' + (treeFilter === opt.key ? ' on' : ''),
-                  onClick: () => setTreeFilter(opt.key),
-                }, opt.label, h('span', { className: 'sw-pdeps-fcnt' }, String(opt.count)))),
+                  className: 'sw-btn pri',
+                  disabled: saving,
+                  onClick: () => { void saveAll() },
+                }, saving ? '保存中…' : '保存'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-btn',
+                  disabled: saving,
+                  onClick: () => { setAskClose(false); props.onClose() },
+                }, '放弃'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-btn',
+                  disabled: saving,
+                  onClick: () => setAskClose(false),
+                }, '取消'),
+              ),
+            )
+            : null,
+          viewMode === 'waves'
+            ? renderWavesPreview()
+            : h('div', { key: 'body', className: 'sw-pdeps-body' },
+              // 左栏：章节目录树
+              h('div', { className: 'sw-pdeps-left' },
+                h('div', { className: 'sw-pdeps-ltop' },
+                  h('div', { className: 'sw-pdeps-searchbox' },
+                    h('input', {
+                      type: 'text',
+                      className: 'sw-input sw-pdeps-searchin',
+                      value: treeQuery,
+                      placeholder: '搜索章节号 / 节点 / 章标题…',
+                      onInput: (e: { target: { value: string } }) => setTreeQuery(e.target.value),
+                    }),
+                    treeQuery !== ''
+                      ? h('button', {
+                        type: 'button',
+                        className: 'sw-pdeps-searchclr',
+                        'aria-label': '清空搜索',
+                        onClick: () => setTreeQuery(''),
+                      }, '×')
+                      : null,
+                  ),
+                  h('div', { className: 'sw-pdeps-filters', role: 'group', 'aria-label': '节点依赖筛选' },
+                    ...filterOptions.map((opt) => h('button', {
+                      key: opt.key,
+                      type: 'button',
+                      className: 'sw-pdeps-fbtn' + (treeFilter === opt.key ? ' on' : ''),
+                      onClick: () => setTreeFilter(opt.key),
+                    }, opt.label, h('span', { className: 'sw-pdeps-fcnt' }, String(opt.count)))),
+                  ),
+                ),
+                h('div', { className: 'sw-pdeps-tree' },
+                  filteredTree.length === 0
+                    ? h('div', { className: 'sw-pdeps-listempty' }, '当前筛选条件下没有匹配的章节或节点')
+                    : filteredTree.map((item) => renderModBranch(item!, 0)),
+                ),
+              ),
+              // 右栏：单节点 / 整章编排
+              h('div', { className: 'sw-pdeps-main' },
+                selectedUnit != null
+                  ? renderUnitEditor(selectedUnit)
+                  : selectedMod != null
+                    ? renderChapterBatchEditor(selectedMod)
+                    : h('div', { className: 'sw-pdeps-empty' },
+                      h(UiIcon, { name: 'settings', size: 18 }),
+                      h('span', null, '请从左侧选择一个节点或章开始配置前置依赖')),
               ),
             ),
-            h('div', { className: 'sw-pdeps-tree' },
-              filteredTree.length === 0
-                ? h('div', { className: 'sw-pdeps-listempty' }, '当前筛选条件下没有匹配的章节或节点')
-                : filteredTree.map((item) => renderModBranch(item!, 0)),
-            ),
-          ),
-          // 右栏：单节点 / 整章编排
-          h('div', { className: 'sw-pdeps-main' },
-            selectedUnit != null
-              ? renderUnitEditor(selectedUnit)
-              : selectedMod != null
-                ? renderChapterBatchEditor(selectedMod)
-                : h('div', { className: 'sw-pdeps-empty' },
-                  h(UiIcon, { name: 'settings', size: 18 }),
-                  h('span', null, '请从左侧选择一个节点或章开始配置前置依赖')),
-          ),
-        ),
+        ],
     ),
   )
 }

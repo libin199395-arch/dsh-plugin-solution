@@ -437,7 +437,7 @@ export function unitHeaderNodes(p: UnitHeaderProps): unknown[] {
           : null,
         showGenPrimary
           ? h('button', {
-            className: isRetryGen ? 'sw-btn sw-act-danger' : 'sw-btn pri',
+            className: isRetryGen ? 'sw-btn sw-act-sec sw-act-regen' : 'sw-btn pri',
             disabled: p.busy,
             title: p.primary.hint,
             onClick: () => p.onGen(),
@@ -460,7 +460,7 @@ export function unitHeaderNodes(p: UnitHeaderProps): unknown[] {
           : null,
         showRegen
           ? h('button', {
-            className: 'sw-btn sw-act-danger',
+            className: 'sw-btn sw-act-sec sw-act-regen',
             disabled: p.busy,
             title: p.regenHint,
             onClick: () => p.onRegenClick(),

@@ -2,7 +2,7 @@
  * 客户端宿主侧栏折叠、亮暗色主题同步、分栏宽度持久化与工作台属性类型辅助（从 index.ts 拆出）。
  */
 import { Component, createElement as h, useEffect, useRef, useState } from 'react'
-import type { ImDockLayoutState } from './im-center.js'
+import type { ImDockLayoutState, ImDockSide } from './im-center.js'
 import type { Node, RUnit, Stage } from './ui-shared.js'
 import type { VersionsInitialCompareReq } from './versions.js'
 import { resolveNodeToastTitle, type NodeToastBodyLike, type NodeToastRespLike } from './material-source-label.js'
@@ -14,29 +14,91 @@ export interface ImDockWorkbenchSnapshot {
   detailW: number | null
 }
 
+/** Prompt 561：工作台助手并排时保留常驻目录树的最小主工作区可用宽度 */
+export const IM_DOCK_KEEP_OUTLINE_MIN_AVAIL_W = 820
+/** Prompt 561：三栏并排（目录 + 正文 + 助手）时目录树保底宽度 */
+export const IM_DOCK_MIN_OUTLINE_W = 260
+/** Prompt 561：三栏并排（目录 + 正文 + 助手）时正文详情保底宽度 */
+export const IM_DOCK_MIN_DETAIL_W = 480
+
+/** Prompt 560：工作台互斥主弹窗目标态，确保从助手或快捷入口切换时自动收起其他遮挡弹窗 */
+export type WorkExclusiveModalView = 'none' | 'assemble' | 'assemble_history' | 'versions' | 'deliverables'
+
+export interface WorkExclusiveModalState {
+  asmPreviewOpen: boolean
+  asmOpen: boolean
+  versionsOpen: boolean
+  delivOpen: boolean
+  closeSecondaryOverlays: true
+}
+
 /**
- * Prompt 194：工作台与消息浮窗并排定位的状态跃迁纯函数。
- * - 进入并排（active=true）：首次进入保存进入前快照 `{ detailExpanded, detailW }`，切入聚焦正文并设置右侧避让宽度；
- * - 拖拽调宽（active=true，已处于并排）：保留首次快照，仅实时同步 `imDockWidth`；
- * - 退出并排（active=false）：清零 `imDockWidth` 并完整恢复进入前保存的 `detailExpanded` 与 `detailW`。
+ * 计算工作台主视图互斥切换后的目标开关态：
+ * 仅开启 `target` 对应的主视图（`'none'` 时全关），并恒定指示同步收起所有辅助遮挡弹层。
+ */
+export function resolveWorkExclusiveModalState(target: WorkExclusiveModalView): WorkExclusiveModalState {
+  return {
+    asmPreviewOpen: target === 'assemble',
+    asmOpen: target === 'assemble_history',
+    versionsOpen: target === 'versions',
+    delivOpen: target === 'deliverables',
+    closeSecondaryOverlays: true,
+  }
+}
+
+/**
+ * Prompt 194 / Prompt 561：工作台与消息浮窗并排定位的状态跃迁纯函数（支持宽窄自适应三栏决策）。
+ * - 进入或调整并排（active=true 且 width > 0）：首次进入保存进入前快照 `{ detailExpanded, detailW }`；
+ *   - 主工作区扣除助手停靠宽度后的可用宽度 `availW >= 820px` 时，若用户进入前未手动隐藏目录，保持常驻目录树并安全钳制 `detailW`，确保目录与正文均清晰可读；
+ *   - `availW < 820px`（或未传 `availW` 安全降级）时自动折叠目录树（`detailExpanded = true`）并由抽屉按钮唤出；
+ * - 退出并排（!active 或 width <= 0）：清零 `imDockWidth` 并完整恢复进入前保存的 `detailExpanded` 与 `detailW`。
  */
 export function applyImDockWorkbenchTransition(
   current: { detailExpanded: boolean; detailW: number | null },
   snapshot: ImDockWorkbenchSnapshot | null,
   next: ImDockLayoutState,
+  opts?: { availW?: number },
 ): {
   imDockWidth: number
+  imDockSide: ImDockSide | null
   detailExpanded: boolean
   detailW: number | null
   snapshot: ImDockWorkbenchSnapshot | null
 } {
-  if (next.active) {
+  const width = next.active ? Math.max(0, Math.round(next.width || 0)) : 0
+  if (next.active && width > 0) {
     const saved = snapshot ?? {
       detailExpanded: current.detailExpanded,
       detailW: current.detailW,
     }
+    const side: ImDockSide = next.side === 'left' ? 'left' : 'right'
+    const availW = opts?.availW
+    const canKeepOutline = typeof availW === 'number' && Number.isFinite(availW) && availW >= IM_DOCK_KEEP_OUTLINE_MIN_AVAIL_W
+    if (canKeepOutline) {
+      const nextExpanded = saved.detailExpanded === true
+      if (!nextExpanded) {
+        const maxDetailW = Math.max(IM_DOCK_MIN_DETAIL_W, Math.round(availW - IM_DOCK_MIN_OUTLINE_W))
+        const baseDetailW = current.detailW ?? saved.detailW ?? Math.round(availW * 0.64)
+        const clampedDetailW = Math.max(IM_DOCK_MIN_DETAIL_W, Math.min(Math.round(baseDetailW), maxDetailW))
+        return {
+          imDockWidth: width,
+          imDockSide: side,
+          detailExpanded: false,
+          detailW: clampedDetailW,
+          snapshot: saved,
+        }
+      }
+      return {
+        imDockWidth: width,
+        imDockSide: side,
+        detailExpanded: true,
+        detailW: current.detailW,
+        snapshot: saved,
+      }
+    }
     return {
-      imDockWidth: Math.max(0, Math.round(next.width || 0)),
+      imDockWidth: width,
+      imDockSide: side,
       detailExpanded: true,
       detailW: current.detailW,
       snapshot: saved,
@@ -45,6 +107,7 @@ export function applyImDockWorkbenchTransition(
   if (snapshot != null) {
     return {
       imDockWidth: 0,
+      imDockSide: null,
       detailExpanded: snapshot.detailExpanded,
       detailW: snapshot.detailW,
       snapshot: null,
@@ -52,6 +115,7 @@ export function applyImDockWorkbenchTransition(
   }
   return {
     imDockWidth: 0,
+    imDockSide: null,
     detailExpanded: current.detailExpanded,
     detailW: current.detailW,
     snapshot: null,

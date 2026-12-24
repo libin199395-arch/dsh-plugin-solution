@@ -9,6 +9,7 @@ import { importCoverDocx } from '../coverimport.js'
 import { createCover, ensureCoverLibrary, listCovers, readCover, updateCover, type CoverEntry } from '../coverlib.js'
 import { parseCoverMd } from '../covermd.js'
 import { createDeliverableTemplate, listDeliverableTemplates, readDeliverableTemplate, updateDeliverableTemplate, type DeliverableTemplateEntry } from '../deliverablelib.js'
+import { normalizePreludeModuleTitle } from '../headingnum.js'
 import { isPptAspectRatio, isPptThemeId, normalizePptDeck, type PptAspectRatio, type PptThemeId } from '../pptschema.js'
 import { readScenarioNodeDetail } from '../libraryedit.js'
 import { loadNodeLibrary, type NodeDef } from '../nodes.js'
@@ -180,8 +181,8 @@ function listCoverAssetFileNames(coverDir: string): string[] {
   }
 }
 
-/** 预处理外部 slots 入参：为省略 key 的 task 槽位回退 id/title，并提取每项原始 title 供按标题解析。 */
-function prepareFrameworkSlotsInput(rawSlots: unknown): { nextSlots: FrameworkSlot[]; rawTitles: string[] } {
+/** 预处理外部 slots 入参：为省略 key 的 task 槽位回退 id/title，统一归一化顶层前置环节模块标题，并提取每项原始 title 供按标题解析。 */
+export function prepareFrameworkSlotsInput(rawSlots: unknown): { nextSlots: FrameworkSlot[]; rawTitles: string[] } {
   const rawTitles: string[] = []
   const preppedSlots = Array.isArray(rawSlots)
     ? rawSlots.map((item) => {
@@ -192,6 +193,18 @@ function prepareFrameworkSlotsInput(rawSlots: unknown): { nextSlots: FrameworkSl
           if (o.type === 'task' && String(o.key ?? '').trim() === '') {
             const fallbackKey = String(o.id ?? '').trim() || rawTitle
             if (fallbackKey !== '') return { ...o, key: fallbackKey }
+          }
+          if (
+            o.type === 'module'
+            && o.doc === false
+            && o.deliverable !== true
+            && (o.parent == null || String(o.parent).trim() === '')
+            && rawTitle !== ''
+          ) {
+            const normalizedTitle = normalizePreludeModuleTitle(rawTitle)
+            if (normalizedTitle !== '' && normalizedTitle !== rawTitle) {
+              return { ...o, title: normalizedTitle }
+            }
           }
         } else {
           rawTitles.push('')

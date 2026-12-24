@@ -19,7 +19,7 @@ import {
   uiActionTargetKey,
   type ConfirmSubNodeLeafView,
 } from './im-transcript.js'
-import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmFailureFeedbackInput, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImMessagesResp, ImProcessGroupView, ImTab, ImThreadView, ImToolSummaryView, ReadableToolArgsResult, SerialConfirmItemOutcome } from './im-center.js'
+import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmFailureFeedbackInput, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImDockSide, ImMessagesResp, ImProcessGroupView, ImTab, ImThreadView, ImToolSummaryView, ReadableToolArgsResult, SerialConfirmItemOutcome } from './im-center.js'
 
 function renderImErrorCard(
   rawError: string,
@@ -86,7 +86,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
   }; buildConfirmFailureFeedbackMessage: (input: ConfirmFailureFeedbackInput) => string; canDesktopResize: any; canDockRight: boolean; canRenameActive: boolean; canSend: any; classifyMessageUiActions: any; clearAlertAndRerun: (unitId: string) => Promise<void>; commitRenameIdea: () => Promise<void>; confirmBusyMap: { [token: string]: boolean }; confirmDelRef: { current: HTMLDivElement | null }; confirmDeleteId: string; confirmLocalMap: {
     [token: string]: ConfirmLocalEntry | undefined
-  }; copiedTranscript: boolean; imOrigNameByRef: Map<string, string>; imSearch: any; copiedTranscriptTimerRef: any; copyPlainText: any; counts: any; createNewIdea: (successToast?: string) => Promise<void>; deleteIdea: (t: ImThreadView) => Promise<void>; deletingThreadId: string; detail: ImMessagesResp | null; diagExpanded: boolean; dismissDiagAlert: (target: { threadId: string; unitId?: string | null; sessionId?: string | null; code?: string; at?: string }) => Promise<void>; displayAttachFileName: any; dockedRight: boolean; dockedUnitId: string; doneLabelOfImTool: any; draft: string; dragOver: boolean; editingTitle: boolean; enterRightDock: (unitId?: string, preserveScopeSwitch?: boolean) => void; exitDockMode: (opts?: { restoreModal?: boolean }) => void; expandedConfirmDetailMap: Record<string, boolean>; expandedConfirmGroupMap: Record<string, boolean>; expandedExpiredMap: Record<string, boolean>; expandedProcKeys: Record<string, boolean>; expandedShortcutMap: Record<string, boolean>; fileInputRef: { current: HTMLInputElement | null }; filteredResult: any; filteredThreads: any; fmtAttachBytes: any; fmtShortTime: any; focusAndDockUnit: (uid: string) => void; formatConfirmActionTitle: (act: ChatUiActionView) => string; formatImTokenMetricLabel: any; formatImTokenMetricTitle: any; formatImTranscriptMarkdown: any; formatToolArgsReadable: (argsText?: string) => ReadableToolArgsResult; getAttachFileBadge: any; getIdeaStarterPrompts: any; handleAbort: () => Promise<void>; handleAttachmentPrimaryClick: (att: ImAttachmentView) => void; handleBatchConfirmUiActions: (msgKey: string, tokens: readonly string[], decision: 'confirm' | 'cancel', opts?: { autoReceipt?: boolean; titlesByToken?: Record<string, string>; priorConfirmedItems?: ReadonlyArray<{ title?: string; message?: string }> }) => Promise<void>; handleCompDragLeave: (e: { currentTarget?: HTMLElement | null; relatedTarget?: unknown }) => void; handleCompDragOver: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleCompDrop: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleConfirmUiAction: (token: string, decision: 'confirm' | 'cancel', opts?: { silentToast?: boolean; skipReload?: boolean; onConfirmedMessage?: (message: string) => void; autoReceipt?: ConfirmAutoReceiptOption }) => Promise<SerialConfirmItemOutcome>; handleModalClose: () => void; handleModelPickerChange: (next: { provider: string; model: string; effort: string }) => void; handlePaste: (e: { clipboardData?: DataTransfer | null; preventDefault?: () => void }) => void; handleSend: (overrideText?: string, sendOpts?: { ignoreStaged?: boolean; fromAutoReceipt?: boolean }) => Promise<void>; hasAnyMetric: any; hasCriticalAlert: any; imSvg: any; imgLightboxPortal: any; interacting: boolean; isCompactDock: any; isDesktop: boolean; isGlobalActive: any; isHomeDir: any; isNarrowModal: any; isPinnedActive: any; isPreviewableImageExt: any; isReviewView: boolean; isThinking: boolean; jumpToDiagAlert: () => void; libPortal: any; loadingMsgs: boolean; maskDownRef: { current: boolean }; maximized: boolean; metrics: any; mobileView: 'list' | 'chat'; modalInlineStyle: Record<string, string> | undefined; modalRef: { current: HTMLDivElement | null }; modelCatalog: any; modelCatalogLoading: any; onHeaderDoubleClick: (e: { target: unknown }) => void; onHeaderPointerDown: (e: {
+  }; copiedTranscript: boolean; imOrigNameByRef: Map<string, string>; imSearch: any; copiedTranscriptTimerRef: any; copyPlainText: any; counts: any; createNewIdea: (successToast?: string) => Promise<void>; deleteIdea: (t: ImThreadView) => Promise<void>; deletingThreadId: string; detail: ImMessagesResp | null; diagExpanded: boolean; dismissDiagAlert: (target: { threadId: string; unitId?: string | null; sessionId?: string | null; code?: string; at?: string }) => Promise<void>; displayAttachFileName: any; dockSide?: ImDockSide | null; dockedRight: boolean; dockedUnitId: string; doneLabelOfImTool: any; draft: string; dragOver: boolean; editingTitle: boolean; enterDock?: (side?: ImDockSide, unitId?: string, preserveScopeSwitch?: boolean) => void; enterRightDock: (unitId?: string, preserveScopeSwitch?: boolean) => void; exitDockMode: (opts?: { restoreModal?: boolean }) => void; expandedConfirmDetailMap: Record<string, boolean>; expandedConfirmGroupMap: Record<string, boolean>; expandedExpiredMap: Record<string, boolean>; expandedProcKeys: Record<string, boolean>; expandedShortcutMap: Record<string, boolean>; fileInputRef: { current: HTMLInputElement | null }; filteredResult: any; filteredThreads: any; fmtAttachBytes: any; fmtShortTime: any; focusAndDockUnit: (uid: string) => void; formatConfirmActionTitle: (act: ChatUiActionView) => string; formatImTokenMetricLabel: any; formatImTokenMetricTitle: any; formatImTranscriptMarkdown: any; formatToolArgsReadable: (argsText?: string) => ReadableToolArgsResult; getAttachFileBadge: any; getIdeaStarterPrompts: any; handleAbort: () => Promise<void>; handleAttachmentPrimaryClick: (att: ImAttachmentView) => void; handleBatchConfirmUiActions: (msgKey: string, tokens: readonly string[], decision: 'confirm' | 'cancel', opts?: { autoReceipt?: boolean; titlesByToken?: Record<string, string>; priorConfirmedItems?: ReadonlyArray<{ title?: string; message?: string }> }) => Promise<void>; handleCompDragLeave: (e: { currentTarget?: HTMLElement | null; relatedTarget?: unknown }) => void; handleCompDragOver: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleCompDrop: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleConfirmUiAction: (token: string, decision: 'confirm' | 'cancel', opts?: { silentToast?: boolean; skipReload?: boolean; onConfirmedMessage?: (message: string) => void; autoReceipt?: ConfirmAutoReceiptOption }) => Promise<SerialConfirmItemOutcome>; handleModalClose: () => void; handleModelPickerChange: (next: { provider: string; model: string; effort: string }) => void; handlePaste: (e: { clipboardData?: DataTransfer | null; preventDefault?: () => void }) => void; handleSend: (overrideText?: string, sendOpts?: { ignoreStaged?: boolean; fromAutoReceipt?: boolean }) => Promise<void>; hasAnyMetric: any; hasCriticalAlert: any; imSvg: any; imgLightboxPortal: any; interacting: boolean; isCompactDock: any; isDesktop: boolean; isGlobalActive: any; isHomeDir: any; isNarrowModal: any; isPinnedActive: any; isPreviewableImageExt: any; isReviewView: boolean; isThinking: boolean; jumpToDiagAlert: () => void; libPortal: any; loadingMsgs: boolean; maskDownRef: { current: boolean }; maximized: boolean; metrics: any; mobileView: 'list' | 'chat'; modalInlineStyle: Record<string, string> | undefined; modalRef: { current: HTMLDivElement | null }; modelCatalog: any; modelCatalogLoading: any; onHeaderDoubleClick: (e: { target: unknown }) => void; onHeaderPointerDown: (e: {
     pointerId: number
     pointerType?: string
     button?: number
@@ -94,11 +94,21 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
     clientY: number
     target: unknown
     currentTarget: HTMLElement
-  }) => void; onHeaderPointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onHeaderPointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; onResizePointerDown: any; onResizePointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onResizePointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; openLibraryQuickPicker: () => Promise<void>; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; openToolOutputModal: (tool: ImToolSummaryView) => void; origPortal: any; pinnedWindow: boolean; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; plusPortal: any; props: ImCenterModalProps; removeStagedFile: (fname: string) => void; saveReplyToUnitNote: (targetUnitId: string, text: string) => Promise<void>; saveTargetMsgId: string; saveTargetUnitId: any; savingNote: boolean; scopeDir: any; scopeFilter: string; scopeMenuOpen: boolean; scopeWrapRef: { current: HTMLDivElement | null }; search: string; selEffort: string; selModel: string; selProvider: string; sendActionLabel: any; sending: boolean; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setCopiedTranscript: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setExpandedConfirmDetailMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedConfirmGroupMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedExpiredMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedProcKeys: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedShortcutMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSaveTargetUnitId: any; setScopeFilter: (value: (string) | ((prev: string) => string)) => void; setScopeMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearch: (value: (string) | ((prev: string) => string)) => void; setSelEffort: (value: (string) | ((prev: string) => string)) => void; setSelModel: (value: (string) | ((prev: string) => string)) => void; setSelProvider: (value: (string) | ((prev: string) => string)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; setVisibleBlockLimit: (value: number | ((prev: number) => number)) => void; showHighContextHint: any; showStopBtn: any; showTokens: any; showTurnStep: any; showUnitMat: any; stageUploadFiles: (files: File[]) => Promise<void>; stagedBytesRef: { current: Map<string, number> }; stagedFiles: string[]; startRenameIdea: () => void; statusText: any; streamError: string; streamRef: { current: HTMLDivElement | null }; taRef: { current: HTMLTextAreaElement | null }; tab: ImTab; titleDraft: string; toggleMaximized: () => void; togglePinnedWindow: () => void; togglePlusMenu: () => void; toolOutputPortal: any; triggerUiAction: (act: ChatUiActionView) => void; uiActionLabelOf: any; uploading: boolean; visibleBlockLimit: number }): any {
-  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, buildConfirmFailureFeedbackMessage, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, isThinking, jumpToDiagAlert, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit } = ctx
-  const isDockedDesktop = dockedRight && isDesktop
+  }) => void; onHeaderPointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onHeaderPointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; onResizePointerDown: any; onResizePointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onResizePointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; openLibraryQuickPicker: () => Promise<void>; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; openToolOutputModal: (tool: ImToolSummaryView) => void; origPortal: any; pinnedWindow: boolean; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; plusPortal: any; props: ImCenterModalProps; removeStagedFile: (fname: string) => void; saveReplyToUnitNote: (targetUnitId: string, text: string) => Promise<void>; saveTargetMsgId: string; saveTargetUnitId: any; savingNote: boolean; scopeDir: any; scopeFilter: string; scopeMenuOpen: boolean; scopeWrapRef: { current: HTMLDivElement | null }; search: string; selEffort: string; selModel: string; selProvider: string; sendActionLabel: any; sending: boolean; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setCopiedTranscript: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setExpandedConfirmDetailMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedConfirmGroupMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedExpiredMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedProcKeys: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedShortcutMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSaveTargetUnitId: any; setScopeFilter: (value: (string) | ((prev: string) => string)) => void; setScopeMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearch: (value: (string) | ((prev: string) => string)) => void; setSelEffort: (value: (string) | ((prev: string) => string)) => void; setSelModel: (value: (string) | ((prev: string) => string)) => void; setSelProvider: (value: (string) | ((prev: string) => string)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; setVisibleBlockLimit: (value: number | ((prev: number) => number)) => void; showHighContextHint: any; showStopBtn: any; showTokens: any; showTurnStep: any; showUnitMat: any; stageUploadFiles: (files: File[]) => Promise<void>; stagedBytesRef: { current: Map<string, number> }; stagedFiles: string[]; startRenameIdea: () => void; statusText: any; streamError: string; streamRef: { current: HTMLDivElement | null }; switchDockSide?: () => void; taRef: { current: HTMLTextAreaElement | null }; tab: ImTab; titleDraft: string; toggleMaximized: () => void; togglePinnedWindow: () => void; togglePlusMenu: () => void; toolOutputPortal: any; triggerUiAction: (act: ChatUiActionView) => void; uiActionLabelOf: any; uploading: boolean; visibleBlockLimit: number }): any {
+  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, buildConfirmFailureFeedbackMessage, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockSide, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterDock, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, isThinking, jumpToDiagAlert, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, switchDockSide, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit } = ctx
+  const activeDockSide: ImDockSide | null = dockSide !== undefined ? dockSide : (dockedRight ? 'right' : null)
+  const isDockedDesktop = activeDockSide != null && isDesktop
+  const dockSideCls = isDockedDesktop ? (activeDockSide === 'left' ? ' is-docked-left' : ' is-docked-right') : ''
+  const doEnterDock = (side?: ImDockSide, unitId = '', preserveScopeSwitch = false): void => {
+    if (typeof enterDock === 'function') enterDock(side, unitId, preserveScopeSwitch)
+    else enterRightDock(unitId, preserveScopeSwitch)
+  }
+  const doSwitchDockSide = (): void => {
+    if (typeof switchDockSide === 'function') switchDockSide()
+    else doEnterDock(activeDockSide === 'left' ? 'right' : 'left', dockedUnitId, false)
+  }
   return h('div', {
-    className: 'sw-im-mask' + (isPinnedActive ? ' is-pinned' : '') + (isDockedDesktop ? ' is-docked' : ''),
+    className: 'sw-im-mask' + (isPinnedActive ? ' is-pinned' : '') + (isDockedDesktop ? ' is-docked' + dockSideCls : ''),
     onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
       maskDownRef.current = !isPinnedActive && !interacting && e.target === e.currentTarget
     },
@@ -111,7 +121,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
     h('div', {
       ref: modalRef,
       className: 'sw-im-modal'
-        + (isDockedDesktop ? ' is-docked' : '')
+        + (isDockedDesktop ? ' is-docked' + dockSideCls : '')
         + (maximized ? ' is-max' : '')
         + (interacting ? ' is-interacting' : '')
         + (isNarrowModal ? ' is-narrow' : '')
@@ -123,9 +133,12 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
       'aria-label': '工作台助手',
       onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
     },
-      /* 桌面/平板非最大化态缩放热区（并排停靠态仅保留左边界列宽分隔拖拽条） */
+      /* 桌面/平板非最大化态缩放热区（并排停靠态按停靠侧仅保留内缘列宽分隔拖拽条：左侧用 e，右侧用 w） */
       canDesktopResize
-        ? (isDockedDesktop ? (['w'] as const) : IM_RESIZE_DIRS).map((dir: string) => h('div', {
+        ? (isDockedDesktop
+          ? (activeDockSide === 'left' ? (['e'] as const) : (['w'] as const))
+          : IM_RESIZE_DIRS
+        ).map((dir: string) => h('div', {
           key: 'rz-' + dir,
           className: 'sw-im-rz sw-im-rz-' + dir,
           'aria-hidden': 'true',
@@ -148,11 +161,21 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
           const renderSideWindowControls = (): unknown => {
             if (!showSideWindowControls) return null
             return h('div', { className: 'sw-im-side-ctls', role: 'group', 'aria-label': '并排与窗口控制' },
-              isDesktop && dockedRight
+              isDockedDesktop
                 ? h('button', {
                   type: 'button',
                   className: 'sw-im-side-undock',
-                  title: '退出右侧并排，恢复浮窗尺寸与左侧全宽界面',
+                  title: activeDockSide === 'left' ? '切换到右侧并排' : '切换到左侧并排',
+                  onClick: () => doSwitchDockSide(),
+                }, activeDockSide === 'left' ? '切到右侧' : '切到左侧')
+                : null,
+              isDockedDesktop
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-im-side-undock',
+                  title: activeDockSide === 'left'
+                    ? '退出左侧并排，恢复浮窗尺寸与全宽界面'
+                    : '退出右侧并排，恢复浮窗尺寸与全宽界面',
                   onClick: () => exitDockMode({ restoreModal: true }),
                 }, dockedUnitId !== '' ? '退出定位' : '退出并排')
                 : null,
@@ -589,17 +612,26 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
             const isUnitThread = !isHomeDir && (detail?.kind === 'unit' || detail?.kind === 'review') && detail.unitId != null
             const curUnitId = isUnitThread ? detail.unitId! : ''
             if (isUnitThread) {
-              if (isDesktop && dockedRight) {
+              if (isDockedDesktop) {
                 const isSameUnit = curUnitId === dockedUnitId || (dockedUnitId === '' && curUnitId === props.selectedUnitId)
                 if (!isSameUnit) {
                   items.push(h('button', {
                     key: 'dock-switch',
                     type: 'button',
                     className: 'sw-im-hd-link',
-                    title: '切换左侧工作台到当前章节正文',
+                    title: '切换工作台主界面到当前章节正文',
                     onClick: () => focusAndDockUnit(curUnitId),
                   }, '定位此节'))
                 }
+                items.push(h('button', {
+                  key: 'dock-flip',
+                  type: 'button',
+                  className: 'sw-im-hd-link',
+                  title: activeDockSide === 'left'
+                    ? '将工作台助手切换到右侧并排'
+                    : '将工作台助手切换到左侧并排',
+                  onClick: () => doSwitchDockSide(),
+                }, activeDockSide === 'left' ? '切到右侧' : '切到左侧'))
                 items.push(h('button', {
                   key: 'dock-exit',
                   type: 'button',
@@ -613,27 +645,45 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                   key: 'dock-enter',
                   type: 'button',
                   className: 'sw-im-hd-link',
-                  title: '定位工作台主界面至本节正文，并在桌面端自动开启右侧并排对照',
+                  title: '定位工作台主界面至本节正文，并在桌面端自动开启并排对照',
                   onClick: () => focusAndDockUnit(curUnitId),
                 }, '定位节点'))
               }
-            } else if (dockedRight || canDockRight) {
-              if (dockedRight) {
+            } else if (isDockedDesktop || canDockRight) {
+              if (isDockedDesktop) {
+                items.push(h('button', {
+                  key: 'dock-flip-generic',
+                  type: 'button',
+                  className: 'sw-im-hd-link',
+                  title: activeDockSide === 'left'
+                    ? '将工作台助手切换到右侧并排'
+                    : '将工作台助手切换到左侧并排',
+                  onClick: () => doSwitchDockSide(),
+                }, activeDockSide === 'left' ? '切到右侧' : '切到左侧'))
                 items.push(h('button', {
                   key: 'dock-exit-generic',
                   type: 'button',
                   className: 'sw-im-hd-link is-active',
                   'aria-pressed': true,
-                  title: '退出右侧并排，恢复浮窗尺寸与左侧全宽界面',
+                  title: activeDockSide === 'left'
+                    ? '退出左侧并排，恢复浮窗尺寸与全宽界面'
+                    : '退出右侧并排，恢复浮窗尺寸与全宽界面',
                   onClick: () => exitDockMode({ restoreModal: true }),
                 }, dockedUnitId !== '' ? '退出定位' : '退出并排'))
               } else {
+                items.push(h('button', {
+                  key: 'dock-enter-left',
+                  type: 'button',
+                  className: 'sw-im-hd-link',
+                  title: '将工作台助手贴靠在左侧，右侧可并排操作封面管理、节点管理、格式管理或方案页面',
+                  onClick: () => doEnterDock('left', '', false),
+                }, '左侧并排'))
                 items.push(h('button', {
                   key: 'dock-enter-generic',
                   type: 'button',
                   className: 'sw-im-hd-link',
                   title: '将工作台助手贴靠在右侧，左侧可并排操作封面管理、节点管理、格式管理或方案页面',
-                  onClick: () => enterRightDock('', false),
+                  onClick: () => doEnterDock('right', '', false),
                 }, '右侧并排'))
               }
             }
@@ -1980,7 +2030,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                                       label: '打开合稿预览',
                                     })
                                   },
-                                }, '合稿预览 / 出稿 →'),
+                                }, '合稿预览 / 出稿'),
                               ),
                             )
                           }

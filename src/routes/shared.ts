@@ -14,6 +14,7 @@ import { parseScenario, resolveBoardScenario, resolveFrom, scanScenarioRoots, ty
 import { openLibrary, readNodeIndexBindings } from '../briefkit.js'
 import { libraryKeySha1 } from '../contentlink.js'
 import { docHiddenIds, loadFrameworkLibrary, parseFramework, type Framework } from '../framework.js'
+import { CANONICAL_PRELUDE_MODULE_TITLE, normalizePreludeModuleTitle } from '../headingnum.js'
 import { parseLibraryManifest, type LibraryManifest } from '../lock.js'
 import { cardDirAbs } from '../packet.js'
 import { SNIPPET_DIR_NAME, listTemplateVars, resolveSnippetDir, type TemplateVarItem } from '../snippet.js'
@@ -631,7 +632,12 @@ export function stampDocHidden(board: Board, scenario: Scenario | null, log?: (m
     }
   }
   for (const node of board.nodes) {
-    if (node.type === 'module' && node.id === 'p0' && node.title === '方案编写前置环节' && node.doc === undefined) {
+    if (
+      node.type === 'module'
+      && node.id === 'p0'
+      && (node.title === '方案编写前置环节' || normalizePreludeModuleTitle(node.title) === CANONICAL_PRELUDE_MODULE_TITLE)
+      && node.doc === undefined
+    ) {
       node.doc = false
       changed.push(node.id)
     }

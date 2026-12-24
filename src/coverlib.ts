@@ -575,6 +575,58 @@ export function saveProjectCover(
   }
 }
 
+/**
+ * 为新建或导入项目自动初始化一份默认项目级「文档封面」（严格幂等，已有封面绝不覆写）：
+ *  - 若磁盘已存在 `_源/封面.md` 或 `_源/封面.json`，直接返回 `{ initialized: false, ... }`；
+ *  - 优先从全局封面库选取 `DEFAULT_COVER_SEED.id`（若已被删改则回退库首项；库空或无 dataRoot 时回退内置种子）；
+ *  - 调用 `saveProjectCover` 落盘 `_源/封面.md`、`_源/封面.json`、配套资源及初始 `v1` 版本。
+ */
+export function ensureProjectDefaultCover(
+  project: string,
+  dataRoot: string,
+): { initialized: boolean; id: string; name: string } | null {
+  if (String(project ?? '').trim() === '') return null
+  const existingMd = readProjectCoverMd(project)
+  const existingJson = readCoverJson(project)
+  if (existingMd != null || existingJson != null) {
+    return {
+      initialized: false,
+      id: String(existingJson?.type ?? ''),
+      name: String(existingJson?.name ?? ''),
+    }
+  }
+  const cleanRoot = String(dataRoot ?? '').trim()
+  let seedEntry: CoverEntry | null = null
+  if (cleanRoot !== '') {
+    ensureCoverLibrary(cleanRoot)
+    seedEntry = readCover(cleanRoot, DEFAULT_COVER_SEED.id)
+    if (seedEntry == null) {
+      const first = listCovers(cleanRoot)[0]
+      if (first != null) seedEntry = readCover(cleanRoot, first.id)
+    }
+  }
+  const seedId = seedEntry?.id ?? DEFAULT_COVER_SEED.id
+  const seedName = seedEntry?.name ?? DEFAULT_COVER_SEED.name
+  const seedMd = seedEntry != null && seedEntry.md.trim() !== '' ? seedEntry.md : DEFAULT_COVER_SEED.md
+  const saved = saveProjectCover(project, cleanRoot, seedId, seedMd, {
+    outcome: 'save',
+    note: '初始化默认文档封面',
+  })
+  const finalId = saved.id !== '' ? saved.id : seedId
+  const finalName = saved.name !== '' ? saved.name : seedName
+  if (saved.name === '' && finalName !== '') {
+    writeFileSyncRetry(join(project, ...COVER_REL.split('/')), JSON.stringify({
+      type: finalId,
+      name: finalName,
+    }, null, 2), 'utf8')
+  }
+  return {
+    initialized: true,
+    id: finalId,
+    name: finalName,
+  }
+}
+
 export interface ResolvedCoverLines {
   source: 'project' | 'library' | 'none'
   id?: string

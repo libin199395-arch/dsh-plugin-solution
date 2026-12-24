@@ -324,3 +324,70 @@ export function groupHomeDialogsByCategory<T extends {
 
   return out
 }
+
+export type HomeCategoryDropPosition = 'before' | 'after'
+
+export const HOME_CATEGORY_DRAG_MIME = 'application/x-sw-category-key'
+export const HOME_CATEGORY_DRAG_PREFIX = 'sw-cat:'
+
+/**
+ * 重排首页具名项目分类顺序（纯函数，不原地修改入参）：
+ * - 以 currentOrder 为起点并按序补齐 allKnownKeys 中尚未收录的具名分类（去重、跳过空串）；
+ * - sourceKey === targetKey 或任一方不在基线列表中时幂等返回基线副本；
+ * - 移除 sourceKey 后按 targetKey 的当前位置执行前插（before）或后插（after）。
+ */
+export function reorderHomeCategoryOrder(
+  currentOrder: readonly string[],
+  sourceKey: string,
+  targetKey: string,
+  position: HomeCategoryDropPosition,
+  allKnownKeys?: readonly string[],
+): string[] {
+  const base: string[] = []
+  const seen = new Set<string>()
+  const pushUnique = (raw: string): void => {
+    const k = normalizeHomeCategory(raw)
+    if (k === '' || seen.has(k)) return
+    seen.add(k)
+    base.push(k)
+  }
+  for (const item of currentOrder) pushUnique(item)
+  if (Array.isArray(allKnownKeys)) {
+    for (const item of allKnownKeys) pushUnique(item)
+  }
+  const src = normalizeHomeCategory(sourceKey)
+  const tgt = normalizeHomeCategory(targetKey)
+  if (src === '' || tgt === '' || src === tgt || !seen.has(src) || !seen.has(tgt)) {
+    return [...base]
+  }
+  const next = base.filter((k) => k !== src)
+  const targetIdx = next.indexOf(tgt)
+  if (targetIdx < 0) return [...base]
+  const insertIdx = position === 'before' ? targetIdx : targetIdx + 1
+  next.splice(insertIdx, 0, src)
+  return next
+}
+
+/** 依据指针纵坐标相对目标分栏矩形中线判定前插或后插 */
+export function resolveCategoryDropPosition(
+  clientY: number,
+  rectTop: number,
+  rectHeight: number,
+): HomeCategoryDropPosition {
+  if (rectHeight <= 0 || clientY < rectTop + rectHeight / 2) return 'before'
+  return 'after'
+}
+
+/** 编码分类拖拽 text/plain 载荷，便于与项目卡片路径载荷严格隔离 */
+export function encodeHomeCategoryDragPayload(catKey: string): string {
+  const k = normalizeHomeCategory(catKey)
+  return k === '' ? '' : HOME_CATEGORY_DRAG_PREFIX + k
+}
+
+/** 解码分类拖拽 text/plain 载荷；非分类载荷返回空串 */
+export function decodeHomeCategoryDragPayload(raw: string): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith(HOME_CATEGORY_DRAG_PREFIX)) return ''
+  return normalizeHomeCategory(trimmed.slice(HOME_CATEGORY_DRAG_PREFIX.length))
+}

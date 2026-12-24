@@ -5,7 +5,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { Sheet, TemplateEditor, buildDefaultGeneratedNodePrompt } from './ui-shared.js'
 import type { TemplateVarView, UnitTemplateResponse } from '../api.js'
-import { formatDisplayHeadingNum } from '../headingnum.js'
+import { CANONICAL_PRELUDE_MODULE_TITLE, formatDisplayHeadingNum, normalizePreludeModuleTitle } from '../headingnum.js'
 import {
   allocateLibraryNodeIdAndOutput,
   isLibraryNodeInProject,
@@ -186,7 +186,12 @@ export function AddUnitModal(props: {
   const [modAsPrereq, setModAsPrereq] = useState(false)
   const [modInsertPos, setModInsertPos] = useState('end')
   const isPrereqMod = (m: { id: string; title: string; parent?: string | null; doc?: boolean }): boolean =>
-    (m.parent ?? null) === null && (m.doc === false || m.id === 'p0' || m.title === '方案编写前置环节')
+    (m.parent ?? null) === null && (
+      m.doc === false
+      || m.id === 'p0'
+      || m.title === '方案编写前置环节'
+      || normalizePreludeModuleTitle(m.title) === CANONICAL_PRELUDE_MODULE_TITLE
+    )
   const normModTitle = (s: string): string => s.replace(/\s+/g, '').trim()
   const modById = new Map(props.modules.map((m) => [m.id, m]))
   const selectedParentMod = modById.get(parent)
@@ -494,11 +499,14 @@ export function AddUnitModal(props: {
     }
   }
 
+  const isDefaultPrereqTitle = (t: string): boolean =>
+    t === CANONICAL_PRELUDE_MODULE_TITLE || t === '方案编写前置环节'
+
   const changeModParent = (next: string): void => {
     setModParent(next)
     if (next !== '' && modAsPrereq) {
       setModAsPrereq(false)
-      if (modTitle === '方案编写前置环节') setModTitle('')
+      if (isDefaultPrereqTitle(modTitle)) setModTitle('')
     }
     setModId(nextUnitId(props.units, next, 'module'))
   }
@@ -509,10 +517,10 @@ export function AddUnitModal(props: {
       setModParent('')
       setCascadePath([])
       setModId(!unitIdSet.has('p0') ? 'p0' : nextUnitId(props.units, '', 'module'))
-      setModTitle('方案编写前置环节')
+      setModTitle(CANONICAL_PRELUDE_MODULE_TITLE)
     } else {
       setModId(nextUnitId(props.units, modParent, 'module'))
-      if (modTitle === '方案编写前置环节') setModTitle('')
+      if (isDefaultPrereqTitle(modTitle)) setModTitle('')
     }
   }
 
@@ -1122,7 +1130,7 @@ export function AddUnitModal(props: {
                 ? h('div', { className: 'sw-prereq-note' }, '当前项目已包含前置环节，如需补充节点请切到「从节点库添加」并选择对应前置章。')
                 : h('div', { className: 'sw-prereq-box' },
                   h('div', { className: 'sw-prereq-head' },
-                    h('span', { className: 'sw-prereq-title' }, '快捷引入：方案编写前置环节（不进正文合稿）'),
+                    h('span', { className: 'sw-prereq-title' }, '快捷引入：前置环节（不进正文合稿）'),
                   ),
                   h('div', { className: 'sw-prereq-picks', role: 'radiogroup', 'aria-label': '选择前置环节来源' },
                     ...prereqScenarios.map((sc) => h('button', {

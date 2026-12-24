@@ -129,14 +129,34 @@ export interface FlatHeadingItemLike<K extends string | number = string | number
   level: number
 }
 
+/** 顶层前置环节模块（`doc: false`）全链路唯一规范标题 */
+export const CANONICAL_PRELUDE_MODULE_TITLE = '前置环节'
+
+/** 匹配带数字/符号前缀或历史写法的顶层前置环节变体标题（严格线性匹配，不误伤用户自定义业务标题） */
+const PRELUDE_MODULE_TITLE_RE = /^(?:[\d０-９]+[._、，]*|[\s\-—–_])*(?:方案编写)?前置(?:环节|采集)$/
+
+/**
+ * 将前置环节章节常见前缀或历史变体标题（如 `00-前置环节`、`--前置环节`、`00-前置采集`、`方案编写前置环节`）
+ * 统一归一化为唯一规范名 `前置环节`；非前置环节的用户自定义业务标题（如「启动准备」「附表说明」）原样保留。
+ */
+export function normalizePreludeModuleTitle(rawTitle: string): string {
+  const trimmed = String(rawTitle ?? '').trim()
+  if (trimmed === '') return ''
+  if (PRELUDE_MODULE_TITLE_RE.test(trimmed)) {
+    return CANONICAL_PRELUDE_MODULE_TITLE
+  }
+  return trimmed
+}
+
 /** 是否为不参与正文目录编号的前置环节章节（工作台/导入比对/内容版本/场景树共用） */
 export function isPreludeHeadingItem(item: HeadingNodeMetaLike): boolean {
-  return item.deliverable !== true && (
-    item.prelude === true
+  if (item.deliverable === true) return false
+  const trimmedTitle = (item.title ?? '').trim()
+  return item.prelude === true
     || item.doc === false
     || item.id === 'p0'
-    || (item.title ?? '').trim() === '方案编写前置环节'
-  )
+    || trimmedTitle === '方案编写前置环节'
+    || normalizePreludeModuleTitle(trimmedTitle) === CANONICAL_PRELUDE_MODULE_TITLE
 }
 
 /** 是否跳过正文目录编号（前置环节或独立配套材料模块） */

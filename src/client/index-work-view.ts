@@ -2,13 +2,13 @@
  * 项目工作台（Work）主分栏内容区与次级业务弹层渲染视图（零 Hook，从 index.ts 拆出）。
  */
 import { createElement as h } from 'react'
-import { API, apiPost } from './http.js'
 import { VersionsPage, type VersionsInitialCompareReq } from './versions.js'
 import { RevisionCenterModal } from './revision.js'
 import { DeliverableModal } from './deliverable-modal.js'
 import { TransferModal } from './transfer-modal.js'
 import { CloudSyncModal } from './cloudsync-modal.js'
 import { DepView, OutlineDrawer, Tree, clampCtxMenuPos, countSubtree, findModById, hasDoingInMod, stepCollapseModTree, stepExpandModTree, type CtxMenuState } from './work-tree.js'
+import { findParentModuleId } from './project-node-sync-pane.js'
 import { ProjectSearchModal, type ActiveSearch } from './search-modal.js'
 import { LogSheet, SEL_KEY, writeSel } from './log-sheet.js'
 import { Drawer, nodeKindOf } from './unit-panel.js'
@@ -36,15 +36,16 @@ export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearc
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; removeInput: (libKey: string) => Promise<boolean>; renameReq: { kind: 'module' | 'unit'; id: string; tick: number } | null; sel: string | null; selNode: any; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; shownMods: any; shownNodes: any; sign: (id: string) => void; state: RState | null; titleById: any; units: any; filter?: string; projectCoverSummary?: ProjectCoverSummary | null; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string) => void }): any {
-  const { activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, coverRevSeq, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged, onOpenAssemblePreview, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units, onManageChapterKnowledge, onOpenDepsConfig } = ctx
+}; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; removeInput: (libKey: string) => Promise<boolean>; renameReq: { kind: 'module' | 'unit'; id: string; tick: number } | null; sel: string | null; selNode: any; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setAdding: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; shownMods: any; shownNodes: any; sign: (id: string) => void; state: RState | null; titleById: any; units: any; filter?: string; projectCoverSummary?: ProjectCoverSummary | null; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string) => void }): any {
+  const { activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, coverRevSeq, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged, onOpenAssemblePreview, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setAdding, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units, onManageChapterKnowledge, onOpenDepsConfig } = ctx
   return [
-h('div', { className: 'sw-scroll' },
+    h('div', { className: 'sw-left-tree-island' },
+      h('div', { className: 'sw-scroll' },
               h('div', { className: 'sw-canvas' },
                 // T-05：加载中 / 真空项目给明确空态 —— 不再拿 MOCK 画一套假进度；空项目顶部仍保留专属「文档封面」入口
                 state == null
                   ? h('div', { className: 'sw-empty' }, '正在读取…')
-                  : units.length === 0
+                  : mods.length === 0 && all.length === 0
                     ? [
                       h(Tree, {
                         key: 'cover-only-tree',
@@ -56,8 +57,18 @@ h('div', { className: 'sw-scroll' },
                         coverEntry: { summary: projectCoverSummary ?? null, filtering: false },
                       }),
                       h('div', { key: 'empty', className: 'sw-empty' },
-                        h('div', { className: 'sw-empty-t' }, '这个项目还没有节点'),
-                        h('div', { className: 'sw-empty-b' }, '点上面的「添加」建第一个节点；也可以先按场景模板导入节点。')),
+                        h('div', { className: 'sw-empty-t' }, '这个项目还没有章或节点'),
+                        h('div', { className: 'sw-empty-b' }, '点下方按钮新建第一个章或节点；已有章节后可通过右键或悬停「⋯」随时增删。'),
+                        (filter ?? '') === ''
+                          ? h('div', { className: 'sw-empty-act' },
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-mini',
+                              onClick: () => setAdding(true),
+                            }, h(UiIcon, { name: 'plus' }), '添加章 / 节点'),
+                          )
+                          : null,
+                      ),
                     ]
                     : mode === 'module'
                       ? h(Tree, {
@@ -115,7 +126,8 @@ h('div', { className: 'sw-scroll' },
                       })
                       : h(DepView, { nodes: shownNodes, all, onPick: pickSel, headingNums: state?.headingNums?.detail, totalCostText: costSummaryText, totalCostTitle: costTitle }),
               ),
-            ),
+      ),
+    ),
             narrow && (sel === WORK_COVER_SEL_ID || selNode != null) && (layoutMode !== 'mobile' || mobilePane === 'detail')
               ? (sel === WORK_COVER_SEL_ID
                 ? h(ProjectCoverPanel, {
@@ -159,30 +171,7 @@ outlineOpen && showOutlineDrawerBtn
   ]
 }
 
-export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null; adding: boolean; affectedIds: any; all: any; allModules: any; audit: AuditData | null; batchQ: string; batchSel: Record<string, boolean>; batching: boolean; blockingIds: any; cloudOpen: boolean; ctxMenu: CtxMenuState | null; ctxMenuRef: { current: HTMLDivElement | null }; delivInitId: any; delivOpen: any; doBatchRegen: (ids: string[]) => Promise<void>; doBatchRegenPicked: (ids: string[]) => Promise<void>; doBatchSign: (ids: string[]) => Promise<void>; matchLibAddPrereqs: boolean; matchLibApplying: boolean; matchLibErr: string; matchLibLoading: boolean; matchLibOpen: boolean; matchLibOverwrite: boolean; matchLibPreview: {
-    scanned: number
-    matched: number
-    willApply: number
-    skippedCustom: number
-    unmatched: number
-    missingPrereqs?: boolean
-    prereqPreview?: {
-      willAdd: number
-      source: 'scenario' | 'default'
-      scenarioName?: string
-      titles: string[]
-    }
-    items: Array<{
-      unitId: string
-      title: string
-      libKey: string
-      libTitle: string
-      hasCustomInstruction: boolean
-      willApply: boolean
-      skillsCount: number
-      acceptanceCount: number
-    }>
-  } | null; mods: Mod[]; moduleOptions: any; moving: string | null; path: any; pausedUnits: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; pickUnit: any; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; pollCloudAutoState: () => Promise<void>; props: {
+export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null; adding: boolean; affectedIds: any; all: any; allModules: any; audit: AuditData | null; batchQ: string; batchSel: Record<string, boolean>; batching: boolean; blockingIds: any; cloudOpen: boolean; ctxMenu: CtxMenuState | null; ctxMenuRef: { current: HTMLDivElement | null }; delivInitId: any; delivOpen: any; doBatchRegen: (ids: string[]) => Promise<void>; doBatchRegenPicked: (ids: string[]) => Promise<void>; doBatchSign: (ids: string[]) => Promise<void>; mods: Mod[]; moduleOptions: any; moving: string | null; path: any; pausedUnits: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; pickUnit: any; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; pollCloudAutoState: () => Promise<void>; props: {
   dir: string
   name: string
   toast: (s: string) => void
@@ -198,252 +187,9 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; reclaiming: boolean; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; removeEmptyMod: (id: string, title: string) => Promise<void>; removeInit: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null; removing: boolean; retrying: boolean; running: boolean; selNode: any; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setAddInit: (value: ({ kind?: 'task' | 'unit' | 'module'; parent?: string } | null) | ((prev: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null) => { kind?: 'task' | 'unit' | 'module'; parent?: string } | null)) => void; setAdding: (value: (boolean) | ((prev: boolean) => boolean)) => void; setBatchQ: (value: (string) | ((prev: string) => string)) => void; setBatchSel: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setBatching: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCloudOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setMatchLibAddPrereqs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibApplying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibErr: (value: (string) | ((prev: string) => string)) => void; setMatchLibLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibOverwrite: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMatchLibPreview: (value: ({
-    scanned: number
-    matched: number
-    willApply: number
-    skippedCustom: number
-    unmatched: number
-    missingPrereqs?: boolean
-    prereqPreview?: {
-      willAdd: number
-      source: 'scenario' | 'default'
-      scenarioName?: string
-      titles: string[]
-    }
-    items: Array<{
-      unitId: string
-      title: string
-      libKey: string
-      libTitle: string
-      hasCustomInstruction: boolean
-      willApply: boolean
-      skillsCount: number
-      acceptanceCount: number
-    }>
-  } | null) | ((prev: {
-    scanned: number
-    matched: number
-    willApply: number
-    skippedCustom: number
-    unmatched: number
-    missingPrereqs?: boolean
-    prereqPreview?: {
-      willAdd: number
-      source: 'scenario' | 'default'
-      scenarioName?: string
-      titles: string[]
-    }
-    items: Array<{
-      unitId: string
-      title: string
-      libKey: string
-      libTitle: string
-      hasCustomInstruction: boolean
-      willApply: boolean
-      skillsCount: number
-      acceptanceCount: number
-    }>
-  } | null) => {
-    scanned: number
-    matched: number
-    willApply: number
-    skippedCustom: number
-    unmatched: number
-    missingPrereqs?: boolean
-    prereqPreview?: {
-      willAdd: number
-      source: 'scenario' | 'default'
-      scenarioName?: string
-      titles: string[]
-    }
-    items: Array<{
-      unitId: string
-      title: string
-      libKey: string
-      libTitle: string
-      hasCustomInstruction: boolean
-      willApply: boolean
-      skillsCount: number
-      acceptanceCount: number
-    }>
-  } | null)) => void; setMoving: (value: (string | null) | ((prev: string | null) => string | null)) => void; setPicking: (value: ({ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) | ((prev: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) => { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null)) => void; setReclaiming: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRemoveInit: (value: ({ kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) | ((prev: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) => { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null)) => void; setRemoving: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenameReq: (value: ({ kind: 'module' | 'unit'; id: string; tick: number } | null) | ((prev: { kind: 'module' | 'unit'; id: string; tick: number } | null) => { kind: 'module' | 'unit'; id: string; tick: number } | null)) => void; setRetrying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setSheet: (value: ('none' | 'log') | ((prev: 'none' | 'log') => 'none' | 'log')) => void; setSheetFocusWarn: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTransferOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; sheet: 'none' | 'log'; sheetFocusWarn: boolean; state: RState | null; transferOpen: boolean; units: any; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceChapterFromKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceUnitFromKnowledge?: (unitId: string) => void }): any {
-  const { aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, path, pausedUnits, pending, pickSel, pickUnit, picking, pollCloudAutoState, props, reclaiming, refresh, refreshAfterLocalMutation, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setCtxMenu, setDelivInitId, setDelivOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units, onManageChapterKnowledge, onReplaceChapterFromKnowledge, onReplaceUnitFromKnowledge } = ctx
+}; reclaiming: boolean; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; removeEmptyMod: (id: string, title: string) => Promise<void>; removeInit: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null; removing: boolean; retrying: boolean; running: boolean; selNode: any; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setAddInit: (value: ({ kind?: 'task' | 'unit' | 'module'; parent?: string } | null) | ((prev: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null) => { kind?: 'task' | 'unit' | 'module'; parent?: string } | null)) => void; setAdding: (value: (boolean) | ((prev: boolean) => boolean)) => void; setBatchQ: (value: (string) | ((prev: string) => string)) => void; setBatchSel: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setBatching: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCloudOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setMoving: (value: (string | null) | ((prev: string | null) => string | null)) => void; setPicking: (value: ({ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) | ((prev: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) => { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null)) => void; setReclaiming: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRemoveInit: (value: ({ kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) | ((prev: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) => { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null)) => void; setRemoving: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenameReq: (value: ({ kind: 'module' | 'unit'; id: string; tick: number } | null) | ((prev: { kind: 'module' | 'unit'; id: string; tick: number } | null) => { kind: 'module' | 'unit'; id: string; tick: number } | null)) => void; setRetrying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setSheet: (value: ('none' | 'log') | ((prev: 'none' | 'log') => 'none' | 'log')) => void; setSheetFocusWarn: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTransferOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; sheet: 'none' | 'log'; sheetFocusWarn: boolean; state: RState | null; transferOpen: boolean; units: any; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceChapterFromKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceUnitFromKnowledge?: (unitId: string) => void }): any {
+  const { aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, mods, moduleOptions, moving, path, pausedUnits, pending, pickSel, pickUnit, picking, pollCloudAutoState, props, reclaiming, refresh, refreshAfterLocalMutation, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setCtxMenu, setDelivInitId, setDelivOpen, setMoving, setPicking, setReclaiming, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units, onManageChapterKnowledge, onReplaceChapterFromKnowledge, onReplaceUnitFromKnowledge } = ctx
   return [
-matchLibOpen
-      ? (() => {
-        const willApplyCount = matchLibPreview?.willApply ?? 0
-        const willAddPrereqs = matchLibPreview?.missingPrereqs === true && matchLibAddPrereqs && (matchLibPreview?.prereqPreview?.willAdd ?? 0) > 0
-        const canConfirm = !matchLibLoading && !matchLibApplying && (willApplyCount > 0 || willAddPrereqs)
-        const confirmLabel = matchLibApplying
-          ? '写入中…'
-          : (willApplyCount > 0 && willAddPrereqs
-            ? '确认补齐（含前置环节）'
-            : (willApplyCount === 0 && willAddPrereqs
-              ? '确认补齐前置环节'
-              : '确认补齐（' + String(willApplyCount) + ' 个节点）'))
-        return h(Sheet, {
-          key: 'match-lib',
-          title: '匹配节点库',
-          sub: '按章节同名补齐写作指令、技能与验收标准',
-          wide: true,
-          onClose: () => { if (!matchLibApplying) setMatchLibOpen(false) },
-          footer: h('div', { className: 'sw-sheet-f' },
-            h('span', { className: 'sw-footl' }, '本地匹配，不影响已有正文与确认状态'),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn',
-              disabled: matchLibApplying,
-              onClick: () => setMatchLibOpen(false),
-            }, '取消'),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
-              disabled: !canConfirm,
-              onClick: () => {
-                if (matchLibApplying) return
-                setMatchLibApplying(true)
-                setMatchLibErr('')
-                void apiPost<{ ok?: boolean; error?: string; applied?: number; skippedCustom?: number; prereqsAdded?: number }>(
-                  API + '/project/match-library',
-                  { dialog: path, dryRun: false, overwriteCustom: matchLibOverwrite, addPrereqs: matchLibAddPrereqs },
-                ).then((b) => {
-                  setMatchLibApplying(false)
-                  if (b?.ok !== true) {
-                    setMatchLibErr(String(b?.error ?? '写入节点库指令失败'))
-                    return
-                  }
-                  const applied = Number(b.applied ?? 0)
-                  const prereqsAdded = Number(b.prereqsAdded ?? 0)
-                  setMatchLibOpen(false)
-                  if (applied > 0 && prereqsAdded > 0) {
-                    props.toast(`已为 ${applied} 个节点补齐节点库指令，并补齐前置环节 ${prereqsAdded} 项`)
-                  } else if (prereqsAdded > 0) {
-                    props.toast(`已为当前项目补齐前置环节 ${prereqsAdded} 项（不进正文合稿）`)
-                  } else {
-                    props.toast('已为 ' + String(applied) + ' 个节点补齐同名节点库写作指令与验收标准')
-                  }
-                  void refreshAfterLocalMutation()
-                }).catch((e: unknown) => {
-                  setMatchLibApplying(false)
-                  setMatchLibErr('写入节点库指令失败：' + (e instanceof Error ? e.message : String(e)))
-                })
-              },
-            }, confirmLabel),
-          ),
-        },
-        h('div', { className: 'sw-form' },
-          matchLibLoading
-            ? h('div', { className: 'sw-pi-stats' }, '正在本地扫描项目章节与全局节点库…')
-            : matchLibPreview != null
-              ? [
-                h('div', { key: 'sum', className: 'sw-pi-stats' },
-                  '共扫描正文节点 ' + String(matchLibPreview.scanned) + ' 个 · '
-                  + '命中同名节点库 ' + String(matchLibPreview.matched) + ' 个 · '
-                  + '本次将补齐 ' + String(matchLibPreview.willApply) + ' 个'
-                  + (matchLibPreview.skippedCustom > 0 ? ' · 跳过自定义指令 ' + String(matchLibPreview.skippedCustom) + ' 个' : ''),
-                ),
-                matchLibPreview.missingPrereqs === true && (matchLibPreview.prereqPreview?.willAdd ?? 0) > 0
-                  ? h('label', { key: 'prereq', className: 'sw-pi-lib', style: { fontSize: '12.5px' } },
-                    h('input', {
-                      type: 'checkbox',
-                      checked: matchLibAddPrereqs,
-                      disabled: matchLibApplying,
-                      onChange: (e: { target: { checked: boolean } }) => setMatchLibAddPrereqs(e.target.checked),
-                    }),
-                    '同时补齐前置环节（将新增 ' + String(matchLibPreview.prereqPreview?.willAdd ?? 0) + ' 项：'
-                    + ((matchLibPreview.prereqPreview?.titles ?? []).join('、') || '项目关键信息确认')
-                    + '，不进正文合稿）',
-                  )
-                  : null,
-                matchLibPreview.skippedCustom > 0 || matchLibOverwrite
-                  ? h('label', { key: 'ov', className: 'sw-pi-lib', style: { fontSize: '12.5px' } },
-                    h('input', {
-                      type: 'checkbox',
-                      checked: matchLibOverwrite,
-                      disabled: matchLibApplying,
-                      onChange: (e: { target: { checked: boolean } }) => {
-                        const nextOv = e.target.checked
-                        setMatchLibOverwrite(nextOv)
-                        setMatchLibLoading(true)
-                        setMatchLibErr('')
-                        void apiPost<{
-                          ok?: boolean
-                          error?: string
-                          scanned?: number
-                          matched?: number
-                          willApply?: number
-                          skippedCustom?: number
-                          unmatched?: number
-                          missingPrereqs?: boolean
-                          prereqPreview?: {
-                            willAdd: number
-                            source: 'scenario' | 'default'
-                            scenarioName?: string
-                            titles: string[]
-                          }
-                          items?: Array<{
-                            unitId: string
-                            title: string
-                            libKey: string
-                            libTitle: string
-                            hasCustomInstruction: boolean
-                            willApply: boolean
-                            skillsCount: number
-                            acceptanceCount: number
-                          }>
-                        }>(API + '/project/match-library', { dialog: path, dryRun: true, overwriteCustom: nextOv, addPrereqs: matchLibAddPrereqs }).then((b) => {
-                          setMatchLibLoading(false)
-                          if (b?.ok !== true) {
-                            setMatchLibErr(String(b?.error ?? '重新扫描失败'))
-                            return
-                          }
-                          setMatchLibPreview({
-                            scanned: Number(b.scanned ?? 0),
-                            matched: Number(b.matched ?? 0),
-                            willApply: Number(b.willApply ?? 0),
-                            skippedCustom: Number(b.skippedCustom ?? 0),
-                            unmatched: Number(b.unmatched ?? 0),
-                            missingPrereqs: b.missingPrereqs === true,
-                            prereqPreview: b.prereqPreview,
-                            items: Array.isArray(b.items) ? b.items : [],
-                          })
-                        }).catch((e: unknown) => {
-                          setMatchLibLoading(false)
-                          setMatchLibErr('重新扫描失败：' + (e instanceof Error ? e.message : String(e)))
-                        })
-                      },
-                    }),
-                    '同时覆盖已有手工定制写作指令的节点',
-                  )
-                  : null,
-                matchLibPreview.items.length === 0
-                  ? h('div', { key: 'empty', className: 'sw-hint' },
-                    willAddPrereqs
-                      ? '当前项目中未找到与节点库同名的正文章节，但可直接点击下方按钮无损补齐缺失的前置环节。'
-                      : '当前项目中未找到与节点库同名的正文章节，无需修改。',
-                  )
-                  : h('div', { key: 'list', className: 'sw-ml-list' },
-                    ...matchLibPreview.items.map((it) => h('div', { key: it.unitId, className: 'sw-ml-row' + (it.willApply ? '' : ' skip') },
-                      h('span', { className: 'sw-pi-pill' }, it.unitId),
-                      h('span', { className: 'sw-ml-title', title: it.title }, it.title),
-                      h('span', { className: 'sw-ml-key', title: it.libKey }, '→ ' + it.libKey),
-                      it.willApply
-                        ? h('span', { className: 'sw-pi-tag ok' },
-                          '将补齐'
-                          + (it.skillsCount > 0 ? ' · ' + String(it.skillsCount) + '技能' : '')
-                          + (it.acceptanceCount > 0 ? ' · ' + String(it.acceptanceCount) + '验收' : ''),
-                        )
-                        : h('span', { className: 'sw-pi-tag blank', title: '该节点已有手工定制指令，默认保留' }, '已有自定义·跳过'),
-                    )),
-                  ),
-              ]
-              : null,
-          matchLibErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, matchLibErr),
-        ),
-        )
-      })()
-      : null,
     // v0.24.8 批处理：批量确认「待确认」 / 批量重生成「依赖发生变化」
     batching
       ? (() => {
@@ -645,6 +391,19 @@ matchLibOpen
           ctxMenu.kind === 'module'
             ? [
               h('button', {
+                key: 'add-sibling-mod',
+                type: 'button',
+                role: 'menuitem',
+                className: 'sw-ctxitem',
+                onClick: () => {
+                  const modId = ctxMenu.id
+                  const parentId = findParentModuleId(mods, modId)
+                  closeCtx()
+                  setAddInit({ kind: 'module', parent: parentId })
+                  setAdding(true)
+                },
+              }, '添加同级章'),
+              h('button', {
                 key: 'add-unit',
                 type: 'button',
                 role: 'menuitem',
@@ -770,6 +529,19 @@ matchLibOpen
                     },
                   }, '添加同级节')
                   : null,
+                h('button', {
+                  key: 'add-sibling-mod',
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'sw-ctxitem',
+                  onClick: () => {
+                    const modId = ctxMenu.mergedModId!
+                    const parentId = findParentModuleId(mods, modId)
+                    closeCtx()
+                    setAddInit({ kind: 'module', parent: parentId })
+                    setAdding(true)
+                  },
+                }, '添加同级章'),
                 h('button', {
                   key: 'add-child-unit',
                   type: 'button',

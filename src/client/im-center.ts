@@ -14,8 +14,8 @@ import type { OriginalItemMeta } from '../api.js'
 import { API, apiGet, apiPost } from './http.js'
 import { clearImStreamDomHighlights, collectImBlockMatches, imRenderBlockKey, splitImHighlightSegments, syncImStreamDomHighlights, type ImRemoteThreadHit } from './im-search.js'
 export { collectImBlockMatches, imRenderBlockKey, splitImHighlightSegments }
-import { hasActiveWorkspaceModalOverlay } from './im-dock-state.js'
-export { hasActiveWorkspaceModalOverlay }
+import { hasActiveWorkspaceModalOverlay, setDocumentImResizing, type ImDockSide } from './im-dock-state.js'
+export { hasActiveWorkspaceModalOverlay, type ImDockSide }
 import { resolveCatalogProviderForModel, useAvailableModels } from './node-config-editors.js'
 import { Sheet, sameProjDir, type Node } from './ui-shared.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
@@ -562,6 +562,7 @@ export interface ImMessagesResp {
 export interface ImDockLayoutState {
   active: boolean
   width: number
+  side?: ImDockSide
 }
 
 export interface ImCenterModalProps {
@@ -1054,6 +1055,7 @@ async function copyPlainText(text: string): Promise<boolean> {
 // Prompt 181 / Prompt 185 / Prompt 194：桌面/平板消息浮窗自由拖拽缩放、顶部标题栏安全区避让、置顶穿透、尺寸记忆与最小化草稿缓存
 const IM_MODAL_SIZE_KEY = 'sw-im-modal-size'
 const IM_MODAL_PINNED_KEY = 'sw-im-modal-pinned'
+export const IM_DOCK_SIDE_KEY = 'sw-im-dock-side'
 const IM_MODAL_MIN_W = 640
 const IM_MODAL_MIN_H = 420
 export const IM_MODAL_MARGIN = 12
@@ -1096,6 +1098,29 @@ function saveModalPinned(v: boolean): void {
   } catch { /* 存储不可用时静默降级 */ }
 }
 
+/** 读取上次记忆的停靠方向（首次默认 'right'，安全兜底） */
+export function readSavedDockSide(storage?: Pick<Storage, 'getItem'> | null): ImDockSide {
+  try {
+    const store = storage === undefined ? (typeof localStorage !== 'undefined' ? localStorage : null) : storage
+    return store?.getItem(IM_DOCK_SIDE_KEY) === 'left' ? 'left' : 'right'
+  } catch {
+    return 'right'
+  }
+}
+
+/** 保存用户选择的停靠方向偏好 */
+export function saveDockSide(side: ImDockSide, storage?: Pick<Storage, 'setItem'> | null): void {
+  try {
+    const store = storage === undefined ? (typeof localStorage !== 'undefined' ? localStorage : null) : storage
+    store?.setItem(IM_DOCK_SIDE_KEY, side === 'left' ? 'left' : 'right')
+  } catch { /* 存储不可用时静默降级 */ }
+}
+
+/** 停靠方向左右互切（'right' <-> 'left'） */
+export function toggleDockSide(cur: ImDockSide): ImDockSide {
+  return cur === 'left' ? 'right' : 'left'
+}
+
 export type ImResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
 const IM_RESIZE_DIRS: ImResizeDir[] = ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se']
 
@@ -1136,11 +1161,12 @@ export function clampImModalOffset(
   }
 }
 
-/** 计算桌面端右侧并排定位时的浮窗几何与工作台避让宽度（自动避开顶部 48px 标题栏安全区） */
+/** 计算桌面端左/右侧并排定位时的浮窗几何与工作台避让宽度（自动避开顶部 48px 标题栏安全区） */
 export function computeImDockBox(
   vp: { w: number; h: number },
   keepWidth?: number,
-): { w: number; h: number; offsetX: number; offsetY: number; workbenchReserveW: number } {
+  side: ImDockSide = 'right',
+): { w: number; h: number; offsetX: number; offsetY: number; workbenchReserveW: number; side: ImDockSide } {
   const availH = Math.max(280, vp.h - IM_MODAL_TOP_SAFE - IM_MODAL_MARGIN)
   const maxDockW = Math.max(400, Math.min(Math.round(vp.w * 0.62), vp.w - IM_MODAL_MARGIN * 2))
   const defaultDockW = Math.max(400, Math.min(520, Math.round(vp.w * 0.40)))
@@ -1148,13 +1174,16 @@ export function computeImDockBox(
     ? Math.round(Math.min(maxDockW, Math.max(380, keepWidth)))
     : Math.round(Math.min(maxDockW, defaultDockW))
   const h = Math.round(availH)
-  const offsetX = Math.max(0, Math.round((vp.w - w) / 2 - IM_MODAL_MARGIN))
+  const resolvedSide: ImDockSide = side === 'left' ? 'left' : 'right'
+  const absOffsetX = Math.max(0, Math.round((vp.w - w) / 2 - IM_MODAL_MARGIN))
+  const offsetX = resolvedSide === 'left' ? -absOffsetX : absOffsetX
   return {
     w,
     h,
     offsetX,
     offsetY: 0,
     workbenchReserveW: w + 16,
+    side: resolvedSide,
   }
 }
 
@@ -1244,7 +1273,9 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   ))
   const [maximized, setMaximized] = useState(false)
   const [pinnedWindow, setPinnedWindow] = useState<boolean>(() => readSavedModalPinned())
-  const [dockedRight, setDockedRight] = useState(false)
+  const [dockSide, setDockSide] = useState<ImDockSide | null>(null)
+  const [preferredDockSide, setPreferredDockSide] = useState<ImDockSide>(() => readSavedDockSide())
+  const dockedRight = dockSide != null
   const [dockedUnitId, setDockedUnitId] = useState('')
   const [vp, setVp] = useState<{ w: number; h: number }>(() => getImViewport())
   const [customSize, setCustomSize] = useState<{ w: number; h: number } | null>(() => readSavedModalSize())
@@ -1259,8 +1290,8 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     pinnedWindow: boolean
     maximized: boolean
   } | null>(null)
-  /** Prompt 253：跨项目/从首页点击 open_unit 触发桌面端右贴边分栏时，保留切域后的贴边状态与留白宽度 */
-  const preserveDockOnNextScopeRef = useRef<{ unitId: string; width: number } | null>(null)
+  /** Prompt 253：跨项目/从首页点击 open_unit 触发桌面端贴边分栏时，保留切域后的贴边状态、方向与留白宽度 */
+  const preserveDockOnNextScopeRef = useRef<{ unitId: string; width: number; side: ImDockSide } | null>(null)
   const onDockLayoutChangeRef = useRef(props.onDockLayoutChange)
   onDockLayoutChangeRef.current = props.onDockLayoutChange
   const onHomeRefreshRef = useRef(props.onHomeRefresh)
@@ -1445,8 +1476,24 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     startOy: number
     curW: number
     curH: number
+    curOx: number
+    curOy: number
+    vp: { w: number; h: number }
+    pendingClientX: number
+    pendingClientY: number
+    rafId: number | null
     changed: boolean
   } | null>(null)
+  useEffect(() => () => {
+    const st = resizeStateRef.current
+    if (st != null) {
+      if (st.rafId != null && typeof cancelAnimationFrame === 'function') {
+        try { cancelAnimationFrame(st.rafId) } catch { /* ignore */ }
+      }
+      resizeStateRef.current = null
+    }
+    setDocumentImResizing(false)
+  }, [])
   const moveStateRef = useRef<{
     pointerId: number
     startX: number
@@ -1552,16 +1599,16 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     const keepDock = preserveDockOnNextScopeRef.current
     preserveDockOnNextScopeRef.current = null
     if (keepDock != null && vp.w >= IM_DOCK_MIN_VP_W && vp.h >= 500) {
-      setDockedRight(true)
+      setDockSide(keepDock.side)
       setDockedUnitId(scopeDir !== HOME_IM_SCOPE ? keepDock.unitId : '')
-      onDockLayoutChangeRef.current?.({ active: true, width: keepDock.width })
-    } else if (dockedRight && vp.w >= IM_DOCK_MIN_VP_W && vp.h >= 500) {
-      const box = computeImDockBox(vp, customSize?.w)
+      onDockLayoutChangeRef.current?.({ active: true, width: keepDock.width, side: keepDock.side })
+    } else if (dockSide != null && vp.w >= IM_DOCK_MIN_VP_W && vp.h >= 500) {
+      const box = computeImDockBox(vp, customSize?.w, dockSide)
       setDockedUnitId('')
-      onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
+      onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW, side: dockSide })
     } else {
       preDockModalSnapRef.current = null
-      setDockedRight(false)
+      setDockSide(null)
       setDockedUnitId('')
       onDockLayoutChangeRef.current?.({ active: false, width: 0 })
     }
@@ -1923,11 +1970,11 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     el.scrollTop = el.scrollHeight
   }, [displayDetail?.threadId, displayDetail?.messages.length, displayDetail?.diagCard?.code])
 
-  // 桌面端若在管理弹窗/预览窗已打开时呼出工作台助手，自动进入右侧并排停靠，杜绝遮挡下层工作台
+  // 桌面端若在管理弹窗/预览窗已打开时呼出工作台助手，自动沿用上次停靠方向进入并排分屏，杜绝遮挡下层工作台
   useEffect(() => {
     const curVp = getImViewport()
     if (curVp.w < IM_DOCK_MIN_VP_W || curVp.h < 500) return
-    if (dockedRight || !hasActiveWorkspaceModalOverlay()) return
+    if (dockSide != null || !hasActiveWorkspaceModalOverlay()) return
     if (preDockModalSnapRef.current == null) {
       preDockModalSnapRef.current = {
         customSize: customSize != null ? { ...customSize } : null,
@@ -1936,15 +1983,16 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
         maximized,
       }
     }
-    const box = computeImDockBox(curVp)
+    const targetSide = preferredDockSide
+    const box = computeImDockBox(curVp, undefined, targetSide)
     setPinnedWindow(true)
     setMaximized(false)
-    setDockedRight(true)
+    setDockSide(targetSide)
     setDockedUnitId('')
     setCustomSize({ w: box.w, h: box.h })
     setOffset({ x: box.offsetX, y: box.offsetY })
     setMobileView('chat')
-    onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
+    onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW, side: targetSide })
   }, [props.openSeq, props.initialDraftReq?.seq])
 
   // 卸载时无条件清理搜索高亮并通知工作台退出并排定位
@@ -2314,18 +2362,18 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
     const onWinResize = (): void => {
       const nextVp = getImViewport()
       setVp(nextVp)
-      if (dockedRight) {
+      if (dockSide != null) {
         if (nextVp.w < IM_DOCK_MIN_VP_W || nextVp.h < 500) {
           preDockModalSnapRef.current = null
-          setDockedRight(false)
+          setDockSide(null)
           setDockedUnitId('')
           onDockLayoutChangeRef.current?.({ active: false, width: 0 })
           return
         }
-        const box = computeImDockBox(nextVp, customSize?.w)
+        const box = computeImDockBox(nextVp, customSize?.w, dockSide)
         setCustomSize({ w: box.w, h: box.h })
         setOffset({ x: box.offsetX, y: box.offsetY })
-        onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW })
+        onDockLayoutChangeRef.current?.({ active: true, width: box.workbenchReserveW, side: dockSide })
         return
       }
       setOffset((cur) => {
@@ -2346,9 +2394,9 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
       window.removeEventListener('resize', onWinResize)
       window.removeEventListener('orientationchange', onWinResize)
     }
-  }, [customSize, dockedRight])
+  }, [customSize, dockSide])
 
-  const { canDesktopResize, canDockRight, canRenameActive, canSend, clampedCustom, clampedOffset, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, toggleMaximized, togglePinnedWindow, triggerUiAction } = buildImCenterActionsBlock4({ HOME_IM_SCOPE, IM_DOCK_MIN_VP_W, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail: displayDetail, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isHomeDir, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, openOriginalsQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preserveDockOnNextScopeRef, props, resizeStateRef, saveModalPinned, saveModalSize, sending, setCustomSize, setDockedRight, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, shouldShowHighContextHint, stagedFiles, uploading, vp })
+  const { canDesktopResize, canDockRight, canRenameActive, canSend, clampedCustom, clampedOffset, enterDock, enterRightDock, exitDockMode, focusAndDockUnit, handleModalClose, hasAnyMetric, isCompactDock, isDesktop, isGlobalActive, isNarrowModal, isPinnedActive, isReviewView, metrics, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, plusPortal, sendActionLabel, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, switchDockSide, toggleMaximized, togglePinnedWindow, triggerUiAction } = buildImCenterActionsBlock4({ HOME_IM_SCOPE, IM_DOCK_MIN_VP_W, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail: displayDetail, dockSide, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isHomeDir, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, openOriginalsQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preferredDockSide, preserveDockOnNextScopeRef, props, resizeStateRef, saveDockSide, saveModalPinned, saveModalSize, sending, setCustomSize, setDockSide, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, setPreferredDockSide, shouldShowHighContextHint, stagedFiles, toggleDockSide, uploading, vp })
 
   const filteredLibFiles = useMemo(() => {
     const q = libSearch.trim().toLowerCase()
@@ -2533,7 +2581,7 @@ export function ImCenterModal(props: ImCenterModalProps): unknown {
   }, [isDesktop, maximized, dockedRight, clampedCustom, clampedOffset])
   useMobileBackHandler(!isDesktop && mobileView === 'chat', () => setMobileView('list'), '返回会话列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
 
-  const modalNode = renderImCenterModalNode({ HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, buildConfirmFailureFeedbackMessage, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail: effectiveDisplayDetail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, isThinking, jumpToDiagAlert, libPortal, loadingMsgs: displayLoadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider: effectiveSelProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit })
+  const modalNode = renderImCenterModalNode({ HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, buildConfirmFailureFeedbackMessage, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail: effectiveDisplayDetail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockSide, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterDock, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, isThinking, jumpToDiagAlert, libPortal, loadingMsgs: displayLoadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider: effectiveSelProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setSelEffort, setSelModel, setSelProvider, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, switchDockSide, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit })
 
   return typeof document !== 'undefined' && document.body != null
     ? createPortal(modalNode, document.body)

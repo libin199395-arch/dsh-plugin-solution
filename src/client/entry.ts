@@ -27,7 +27,7 @@ import { NewScenarioModal, ScenarioEditor } from './scenario-editor.js'
 import { NodeLibManager } from './node-manager.js'
 import { KnowledgeBaseModal } from './knowledge-manager.js'
 import { OriginalsManagerModal } from './originals-manager.js'
-import { HOME_UNCATEGORIZED_KEY, buildCategoryFilterSummary, buildScenarioFilterOptions, filterAndSortHomeDialogs, groupHomeDialogsByCategory, normalizeHomeCategory, type HomeSortMode } from './home-filter.js'
+import { HOME_UNCATEGORIZED_KEY, buildCategoryFilterSummary, buildScenarioFilterOptions, filterAndSortHomeDialogs, groupHomeDialogsByCategory, normalizeHomeCategory, reorderHomeCategoryOrder, type HomeCategoryDropPosition, type HomeSortMode } from './home-filter.js'
 import { HomeCategoryManageModal, renderHomeCategorySections, type HomeCategoryModalState } from './home-category-view.js'
 import { renderHomeTodoDrawerMount, renderHomeTodoRestoreBtn, renderHomeTodoSideMount, useHomeTodosController } from './home-todo-panel.js'
 import { renderHomeMemoDrawerMount, renderHomeMemoRestoreBtn, renderHomeMemoSideMount, useHomeMemosController } from './home-memo-panel.js'
@@ -158,6 +158,8 @@ export function Entry(props: {
   const [catMgrModal, setCatMgrModal] = useState<HomeCategoryModalState | null>(null)
   const [draggingDlgDir, setDraggingDlgDir] = useState('')
   const [dropTargetCatKey, setDropTargetCatKey] = useState('')
+  const [draggingCatKey, setDraggingCatKey] = useState('')
+  const [catDropTarget, setCatDropTarget] = useState<{ key: string; position: HomeCategoryDropPosition } | null>(null)
   // v0.26.2：项目 ↔ 工作区一对一。主按钮「新建项目」= 建目录 + 注册工作区 + 建板一步到位；
   /** v0.26.3：待删除的项目（确认弹层）+ 进行中/失败原因 */
   const [delDlg, setDelDlg] = useState<DialogView | null>(null)
@@ -884,19 +886,19 @@ export function Entry(props: {
     () => categoryGroups.filter((g) => !g.isUncategorized).map((g) => g.key),
     [categoryGroups],
   )
-  const moveCategoryOrder = (catName: string, delta: -1 | 1): void => {
-    const base = [...namedGroupKeys]
-    for (const c of catSummary.categories) {
-      if (!base.includes(c.value)) base.push(c.value)
-    }
-    const idx = base.indexOf(catName)
-    const targetIdx = idx + delta
-    if (idx < 0 || targetIdx < 0 || targetIdx >= base.length) return
-    const swapped = [...base]
-    const tmp = swapped[idx]
-    swapped[idx] = swapped[targetIdx]
-    swapped[targetIdx] = tmp
-    saveCatOrder(swapped)
+  const reorderCategoryOrder = (
+    sourceKey: string,
+    targetKey: string,
+    position: HomeCategoryDropPosition,
+  ): void => {
+    const next = reorderHomeCategoryOrder(
+      namedGroupKeys,
+      sourceKey,
+      targetKey,
+      position,
+      catSummary.categories.map((c) => c.value),
+    )
+    saveCatOrder(next)
   }
   const clearFilter = (): void => { setSearchQ(''); setScnFilter('__all__'); setCatFilter('__all__') }
   const activeCatLabel = catFilter === '__all__'
@@ -1402,7 +1404,27 @@ export function Entry(props: {
               hasFilter,
               props,
               onToggleCollapse: toggleCollapseCat,
-              onMoveCategoryOrder: moveCategoryOrder,
+              draggingCatKey,
+              catDropTarget,
+              onCategoryDragStart: (catKey) => {
+                setDraggingCatKey(catKey)
+                setCatDropTarget(null)
+              },
+              onCategoryDragOver: (targetKey, position) => {
+                setCatDropTarget({ key: targetKey, position })
+              },
+              onCategoryDragLeave: (targetKey) => {
+                setCatDropTarget((cur) => (cur?.key === targetKey ? null : cur))
+              },
+              onCategoryDrop: (sourceKey, targetKey, position) => {
+                setDraggingCatKey('')
+                setCatDropTarget(null)
+                reorderCategoryOrder(sourceKey, targetKey, position)
+              },
+              onCategoryDragEnd: () => {
+                setDraggingCatKey('')
+                setCatDropTarget(null)
+              },
               onOpenCreateInCategory: (catName) => openCreateWithCategory(catName),
               onOpenManageCategory: (catName) => setCatMgrModal({ mode: 'manage', category: catName }),
               onOpenRenameCategory: (catName) => setCatMgrModal({ mode: 'rename', category: catName }),

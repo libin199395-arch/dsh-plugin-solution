@@ -12,6 +12,7 @@ import { CoverPreview, type CoverPreviewLine } from './cover-render.js'
 import { API, apiGet } from './http.js'
 import { AlertBanner } from './ui-shared.js'
 import {
+  COVER_VERSION_DISPLAY_LABEL,
   COVER_VERSION_UNIT_ID,
   formatCoverVersionOutcome,
   normalizeCoverVersionPreviewMode,
@@ -20,6 +21,7 @@ import {
 import { fmtVersionAt, fmtVersionBytes, renderFullscreenSvgIcon } from './version-svg-preview.js'
 
 export {
+  COVER_VERSION_DISPLAY_LABEL,
   COVER_VERSION_PREVIEW_MODES,
   COVER_VERSION_UNIT_ID,
   formatCoverVersionOutcome,
@@ -150,7 +152,7 @@ export function VersionCoverPreviewPanel(props: VersionCoverPreviewPanelProps): 
     }
   }, [warnPopOpen])
 
-  const coverTitle = (props.selectedRow.coverName ?? '').trim() || '文档封面'
+  const coverTitle = (props.selectedRow.coverName ?? '').trim() || COVER_VERSION_DISPLAY_LABEL
   const warnPillEl = warnings.length > 0
     ? h('button', {
       ref: warnBtnRef,
@@ -307,7 +309,7 @@ export function VersionCoverComparePanel(props: VersionCoverComparePanelProps): 
   }, [props.dir, props.leftVersion, props.rightVersion, renderMode])
 
   const renderPane = (side: 'left' | 'right', vNum: number, row: CoverVersionRowLite | null, paneLines: CoverPreviewLine[]): unknown => {
-    const name = (row?.coverName ?? '').trim() || '文档封面'
+    const name = (row?.coverName ?? '').trim() || COVER_VERSION_DISPLAY_LABEL
     const metaParts: string[] = []
     if (row != null) {
       if (row.outcome !== '') metaParts.push(formatCoverVersionOutcome(row.outcome))
@@ -340,7 +342,7 @@ export function VersionCoverComparePanel(props: VersionCoverComparePanelProps): 
   return h('div', { className: 'sw-vc-covcmp' },
     h('div', { className: 'sw-sheet-h sw-rl-compact-h sw-rl-hdr' },
       h('div', { className: 'sw-rl-h-main' },
-        h('span', { className: 'sw-sheet-t' }, 'v' + String(props.leftVersion) + ' ⇄ v' + String(props.rightVersion) + ' 文档封面对比'),
+        h('span', { className: 'sw-sheet-t' }, 'v' + String(props.leftVersion) + ' ⇄ v' + String(props.rightVersion) + ' ' + COVER_VERSION_DISPLAY_LABEL + '对比'),
         h('div', { className: 'sw-vc-covcmp-pickers' },
           h('select', {
             className: 'sw-input sw-vc-sel',

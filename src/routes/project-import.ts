@@ -18,6 +18,7 @@ import { EMF_PREVIEW_DIR_NAME, isEmfOrWmfExt, preRasterizeEmfFiles } from '../em
 import { composeMappedSectionBodies, foldImportSections, normTitle, normalizeImportMaxTreeDepth } from '../importfold.js'
 import { importDocCommentsAsRevisionRound } from '../revisionstore.js'
 import { buildBoard } from '../create.js'
+import { ensureProjectDefaultCover } from '../coverlib.js'
 import {
   buildDefaultPrereqNodes,
   buildImportedBoard,
@@ -580,6 +581,8 @@ export interface ExecuteImportCreateProjectOpts {
   /** mode=original 时目录树最大拆分深度（默认 4，9 表示全部展开） */
   maxTreeDepth?: number
   nodesDir: string
+  /** 资产根目录（用于读取全局封面库以初始化默认项目封面） */
+  assetRoot?: string
   mediaSourceDir?: string
   originalFilePath?: string
   originalFileName?: string
@@ -707,6 +710,11 @@ export async function executeImportCreateProject(
         }
         mkdirSync(join(dir, '.plan-board'), { recursive: true })
         save(dir, built.board, { backupFrom: 2, actor })
+        try {
+          ensureProjectDefaultCover(dir, opts.assetRoot ?? '')
+        } catch (e) {
+          opts.log?.('init default project cover skipped: ' + errText(e))
+        }
         opts.rememberProject?.(dir, name)
         return {
           ok: true,
@@ -802,6 +810,11 @@ export async function executeImportCreateProject(
       }
       mkdirSync(join(dir, '.plan-board'), { recursive: true })
       save(dir, board, { backupFrom: 2, actor })
+      try {
+        ensureProjectDefaultCover(dir, opts.assetRoot ?? '')
+      } catch (e) {
+        opts.log?.('init default project cover skipped: ' + errText(e))
+      }
       opts.rememberProject?.(dir, name)
 
       const commentRes = commentEntries.length > 0

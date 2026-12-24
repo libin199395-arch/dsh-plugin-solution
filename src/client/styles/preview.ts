@@ -270,6 +270,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 /* 升级版编辑生成内容弹窗：近全屏分栏预览 + 快捷格式工具栏 + 可视化表格编辑器 */
 .sw-sheet.sw-sheet-artedit{width:min(1360px,94vw);height:min(86vh,860px);max-height:92vh}
 .sw-sheet.sw-sheet-artedit>.sw-sheet-b{display:flex;flex-direction:column;min-height:0;overflow:hidden;padding:0}
+.sw-artedit-submeta{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
 .sw-sheet.sw-sheet-artedit .sw-art-editmodal,.sw-ap-editbox .sw-art-editmodal{flex:1;min-height:0;padding:10px 14px;display:flex;flex-direction:column;gap:8px;overflow:hidden;box-sizing:border-box}
 .sw-edhead-acts{display:inline-flex;align-items:center;gap:6px;flex-wrap:nowrap}
 .sw-edhead-acts.is-mobile{max-width:100%;min-width:0;flex:0 1 auto}
@@ -1140,7 +1141,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 [data-sw-im-dock="1"] .sw-imp-overlay,
 [data-sw-im-dock="1"] .sw-rev-suboverlay,
 [data-sw-im-dock="1"] .sw-ap-editmask,
-[data-sw-im-dock="1"] .sw-tbl-xlsx-mask{top:var(--sw-im-dock-top,44px);left:var(--sw-im-dock-left,0px);right:var(--sw-im-dock-w,0px);bottom:0;width:auto;height:auto;padding:16px;box-sizing:border-box;container-type:inline-size;container-name:sw-leftpane}
+[data-sw-im-dock="1"] .sw-tbl-xlsx-mask{top:var(--sw-im-dock-top,44px);left:calc(var(--sw-im-dock-left,0px) + var(--sw-im-dock-reserve-l,0px));right:var(--sw-im-dock-reserve-r,0px);bottom:0;width:auto;height:auto;padding:16px;box-sizing:border-box;container-type:inline-size;container-name:sw-leftpane}
 [data-sw-im-dock="1"] .sw-ap-mask,
 [data-sw-im-dock="1"] .sw-ap-mask.is-fullscreen,
 [data-sw-im-dock="1"] .sw-imp-overlay,
@@ -1151,7 +1152,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 [data-sw-im-dock="1"] .sw-ap-editmask.is-fullscreen,
 [data-sw-im-dock="1"] .sw-sheetwrap.sw-artedit-fullwrap,
 [data-sw-im-dock="1"] .sw-sheetwrap.sw-artedit-fullwrap.is-fullscreen,
-[data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-sheet-cmp){padding:0;background:var(--sw-bg,#ffffff);align-items:stretch;justify-content:stretch}
+[data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-sheet-cmp){padding:var(--sw-dock-gap,8px);background:var(--sw-canvas);align-items:stretch;justify-content:stretch;box-sizing:border-box}
 [data-sw-im-dock="1"] .sw-ap-mask>.sw-ap-dialog,
 [data-sw-im-dock="1"] .sw-ap-mask>.sw-ap-dialog.is-fullscreen,
 [data-sw-im-dock="1"] .sw-imp-overlay>.sw-vc-modal,
@@ -1167,7 +1168,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 [data-sw-im-dock="1"] .sw-sheetwrap.sw-artedit-fullwrap>.sw-sheet.sw-sheet-artedit,
 [data-sw-im-dock="1"] .sw-sheetwrap.sw-artedit-fullwrap>.sw-sheet.sw-sheet-artedit.is-fullscreen,
 [data-sw-im-dock="1"] .sw-sheetwrap>.sw-sheet.wide.sw-sheet-cmp,
-[data-sw-im-dock="1"] .sw-sheetwrap>.sw-sheet.wide.sw-sheet-cmp.is-fullscreen{width:100%;max-width:100%;height:100%;max-height:100%;border-radius:0;border:none;box-shadow:none}
+[data-sw-im-dock="1"] .sw-sheetwrap>.sw-sheet.wide.sw-sheet-cmp.is-fullscreen{width:100%;max-width:100%;height:100%;max-height:100%;border-radius:var(--sw-card-rad,12px);border:1px solid var(--sw-hairline);box-shadow:var(--sw-pane-shadow);overflow:hidden;box-sizing:border-box}
 [data-sw-im-dock="1"] .sw-rev-suboverlay>.sw-rev-import-box{max-width:100%;max-height:100%}
 [data-sw-im-dock="1"] .sw-imp-fsbtn{display:none !important}
 [data-sw-im-dock="1"] .sw-ap-head{min-height:var(--sw-topbar-h,52px);box-sizing:border-box}
@@ -1184,7 +1185,7 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-rl-img,.sw-vc-svg-img{transition:box-shadow .14s,transform .14s}
 .sw-rl-img:hover,.sw-vc-svg-img:hover{box-shadow:0 3px 12px rgba(37,99,235,.22)}
 .sw-vc-imgcmp-mask{position:fixed;top:44px;left:0;right:0;bottom:0;z-index:120;background:rgba(15,23,42,.82);display:flex;align-items:stretch;justify-content:center;padding:10px 14px 14px;box-sizing:border-box;backdrop-filter:blur(2px);-webkit-app-region:no-drag;app-region:no-drag}
-[data-sw-im-dock="1"] .sw-vc-imgcmp-mask{top:var(--sw-im-dock-top,44px);left:var(--sw-im-dock-left,0px);right:var(--sw-im-dock-w,0px);bottom:0;width:auto;height:auto;box-sizing:border-box}
+[data-sw-im-dock="1"] .sw-vc-imgcmp-mask{top:var(--sw-im-dock-top,44px);left:calc(var(--sw-im-dock-left,0px) + var(--sw-im-dock-reserve-l,0px));right:var(--sw-im-dock-reserve-r,0px);bottom:0;width:auto;height:auto;box-sizing:border-box}
 /* Prompt 522：右侧并排态外层遮罩禁用 backdrop-filter/transform/filter，确保全部一级与嵌套 position:fixed 遮罩统一以根视口为唯一包含块 */
 [data-sw-im-dock="1"] :is(.sw-sheetwrap,.sw-imp-overlay,.sw-ap-mask,.sw-ppt-mask,.sw-bill-mask,.sw-rev-suboverlay){backdrop-filter:none;-webkit-backdrop-filter:none;transform:none;filter:none}
 .sw-vc-imgcmp-box{width:100%;height:100%;max-width:100%;max-height:100%;background:#0f172a;color:#f8fafc;border:1px solid rgba(148,163,184,.24);border-radius:12px;box-shadow:0 24px 64px rgba(0,0,0,.5);display:flex;flex-direction:column;overflow:hidden;container-type:inline-size;container-name:sw-imgcmp}

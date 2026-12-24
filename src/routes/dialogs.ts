@@ -11,6 +11,7 @@ import { renameSyncRetry, writeFileAtomic, writeFileSyncRetry } from '../fsretry
 import { archiveProjectBillingBeforeDelete } from '../billing.js'
 import { deleteRemoteProject, getCloudStatus, renameRemoteProject } from '../cloudsync.js'
 import { applyScenarioKnowledgeToProject } from '../knowledge.js'
+import { ensureProjectDefaultCover } from '../coverlib.js'
 import { isDeliverableNode, lint, type Board, type Unit } from '../schema.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
 import { disposeAllRuntimeHandlesForProject, hasActiveImSessionForProject, isRunning, isSameOrAncestorDir } from '../driver.js'
@@ -1013,6 +1014,11 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             built.board.plan = { ...built.board.plan, category: initCat }
           }
           let finalVersion = save(dir, built.board, { backupFrom: 2, actor: 'solution:dialog_create' }).version
+          try {
+            ensureProjectDefaultCover(dir, assetRootOf(deps))
+          } catch (e) {
+            deps.log('init default project cover skipped: ' + errText(e))
+          }
           if (scenario.knowledge != null) {
             try {
               const applied = applyScenarioKnowledgeToProject(assetRootOf(deps), dir, built.board, scenario.knowledge)
@@ -1265,6 +1271,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           items,
           maxTreeDepth,
           nodesDir,
+          assetRoot: assetRootOf(deps),
           includePrereqs,
           prereqScenario,
           mediaSourceDir: join(stagingDir, 'media'),

@@ -32,7 +32,8 @@ import { clearLayoutMeasureCaches } from './doc-layout-measure.js'
 import { stampName } from './unit-content.js'
 import { XlsxEditorModal } from './xlsx-editor-modal.js'
 import { SW_OPEN_IM_SCRIPT_ASSIST_EVENT, type OpenImScriptAssistDetail } from './script-editor.js'
-import { HOME_IM_SCOPE, IM_DOCK_MIN_VP_W, IM_MODAL_MARGIN, IM_MODAL_TOP_SAFE, ImCenterModal, ImFloatingBall, clampImModalOffset, clampImModalSize, computeImDockBox, displayAttachFileName, extractClipboardUploadFiles, filterImThreadsForTab, fmtAttachBytes, formatImTranscriptMarkdown, getAttachFileBadge, groupImMessages, groupImMessagesForRender, isAnonymousClipboardImage, isPreviewableImageExt, isThreadInScope, normalizeTabForScope, pickDefaultActiveThreadId, type ChatUiActionView, type ImDockLayoutState } from './im-center.js'
+import { HOME_IM_SCOPE, IM_DOCK_MIN_VP_W, IM_MODAL_MARGIN, IM_MODAL_TOP_SAFE, ImCenterModal, ImFloatingBall, clampImModalOffset, clampImModalSize, computeImDockBox, displayAttachFileName, extractClipboardUploadFiles, filterImThreadsForTab, fmtAttachBytes, formatImTranscriptMarkdown, getAttachFileBadge, groupImMessages, groupImMessagesForRender, isAnonymousClipboardImage, isPreviewableImageExt, isThreadInScope, normalizeTabForScope, pickDefaultActiveThreadId, readSavedDockSide, saveDockSide, toggleDockSide, type ChatUiActionView, type ImDockLayoutState, type ImDockSide } from './im-center.js'
+import { measureWorkspaceLeftOffset, setDocumentImResizing } from './im-dock-state.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { AssembleSheet, PauseModal } from './work-modals.js'
 import { WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
@@ -41,7 +42,7 @@ import type { SearchResult } from '../search.js'
 import type { DialogListResponse } from '../api.js'
 import { depsActionOf, isRegenReasons } from '../gatelogic.js'
 import { orderedModChildren } from '../headingnum.js'
-import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, readDetailWidth, readPaneSwapped, isSwLightPalette, readStoredLightPalette, readStoredThemePref, resolveNodeToastTitle, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_PALETTE_CHANGE_EVENT, SW_THEME_CHANGE_EVENT, type SwLightPalette, type SwThemeMode, type SwThemePref, syncDocumentLightPalette, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkImBridge, writeThemePref } from './index-theme-host.js'
+import { applyImDockWorkbenchTransition, Boundary, debugOn, DETAIL_W_KEY, detectHostDarkTheme, IconSolution, IM_DOCK_KEEP_OUTLINE_MIN_AVAIL_W, IM_DOCK_MIN_DETAIL_W, IM_DOCK_MIN_OUTLINE_W, type ImDockWorkbenchSnapshot, LayoutProbe, listLen, NS, PANEL_ID, readDetailWidth, readPaneSwapped, isSwLightPalette, readStoredLightPalette, readStoredThemePref, resolveNodeToastTitle, resolveWorkExclusiveModalState, saveDetailWidth, savePaneSwapped, skippedTail, type SlotsCtx, stageOf, SW_PALETTE_CHANGE_EVENT, SW_THEME_CHANGE_EVENT, type SwLightPalette, type SwThemeMode, type SwThemePref, syncDocumentLightPalette, syncDocumentTheme, TAB_ID, TAB_KIND, tryCollapseHostLeftSidebar, UI_REV, type WorkExclusiveModalState, type WorkExclusiveModalView, type WorkImBridge, writeThemePref } from './index-theme-host.js'
 import { buildWorkActionsBlock1, buildWorkActionsBlock2, buildWorkActionsBlock3, buildWorkActionsBlock4, buildWorkActionsBlock5, buildWorkActionsBlock6, buildWorkDerivedViewState } from './index-work-actions.js'
 import { renderWorkCanvasAndMobileDrawer, renderWorkOutlineDrawerNode, renderWorkOverlaysPart1, renderWorkOverlaysPart2 } from './index-work-view.js'
 export {
@@ -64,10 +65,16 @@ export {
   isThreadInScope,
   normalizeTabForScope,
   pickDefaultActiveThreadId,
+  readSavedDockSide,
+  saveDockSide,
+  toggleDockSide,
   parseInlineRichRuns,
   stampName,
 }
 export {
+  IM_DOCK_KEEP_OUTLINE_MIN_AVAIL_W,
+  IM_DOCK_MIN_DETAIL_W,
+  IM_DOCK_MIN_OUTLINE_W,
   SW_LIGHT_PALETTE_KEY,
   SW_PALETTE_CHANGE_EVENT,
   SW_THEME_STORAGE_KEY,
@@ -79,6 +86,7 @@ export {
   readStoredThemeMode,
   readStoredThemePref,
   readThemeMode,
+  resolveWorkExclusiveModalState,
   saveThemeMode,
   syncDocumentLightPalette,
   syncDocumentTheme,
@@ -92,6 +100,8 @@ export type {
   SwLightPalette,
   SwThemeMode,
   SwThemePref,
+  WorkExclusiveModalState,
+  WorkExclusiveModalView,
 } from './index-theme-host.js'
 
 let mountedThemeDockCount = 0
@@ -185,7 +195,24 @@ function Work(props: {
   const [detailW, setDetailW] = useState<number | null>(() => readDetailWidth())
   const [paneSwapped, setPaneSwapped] = useState<boolean>(() => readPaneSwapped())
   const detailRef = useRef<HTMLDivElement | null>(null)
-  const detailDrag = useRef<{ startX: number; startW: number; lastW: number } | null>(null)
+  const detailDrag = useRef<{
+    startX: number
+    startW: number
+    lastW: number
+    pendingClientX: number
+    rafId: number | null
+    changed: boolean
+  } | null>(null)
+  useEffect(() => () => {
+    const d = detailDrag.current
+    if (d != null) {
+      if (d.rafId != null && typeof cancelAnimationFrame === 'function') {
+        try { cancelAnimationFrame(d.rafId) } catch { /* ignore */ }
+      }
+      detailDrag.current = null
+      setDocumentImResizing(false)
+    }
+  }, [])
   const startDetailDrag = (e: {
     preventDefault(): void
     clientX: number
@@ -200,28 +227,68 @@ function Work(props: {
     e.preventDefault()
     const swappedAtStart = paneSwapped
     const startW = el.getBoundingClientRect().width
-    detailDrag.current = { startX: e.clientX, startW, lastW: startW }
+    detailDrag.current = {
+      startX: e.clientX,
+      startW,
+      lastW: Math.round(startW),
+      pendingClientX: e.clientX,
+      rafId: null,
+      changed: false,
+    }
     document.body.style.cursor = 'col-resize'
     document.body.style.userSelect = 'none'
-    const minW = Math.min(360, Math.max(280, Math.floor((midRef.current?.clientWidth ?? 1200) * 0.28)))
-    const maxW = Math.max(minW, (midRef.current?.clientWidth ?? 1200) - minW)
+    setDocumentImResizing(true)
+    const dockReserve = imDockWidthRef.current > 0 ? imDockWidthRef.current : 0
+    const midAvailW = Math.max(
+      320,
+      (midRef.current?.clientWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 1200)) - dockReserve,
+    )
+    const minW = dockReserve > 0
+      ? Math.min(IM_DOCK_MIN_DETAIL_W, Math.max(280, Math.floor(midAvailW * 0.42)))
+      : Math.min(360, Math.max(280, Math.floor(midAvailW * 0.28)))
+    const minOutlineReserve = dockReserve > 0 ? IM_DOCK_MIN_OUTLINE_W : minW
+    const maxW = Math.max(minW, midAvailW - minOutlineReserve)
     const usePointer = typeof PointerEvent !== 'undefined' && typeof e.pointerId === 'number'
     const pointerId = usePointer ? e.pointerId : null
     const captureTarget = e.currentTarget instanceof Element ? e.currentTarget : null
     if (usePointer && pointerId != null && captureTarget != null && typeof captureTarget.setPointerCapture === 'function') {
       try { captureTarget.setPointerCapture(pointerId) } catch { /* 忽略不支持或非活动指针 */ }
     }
+    const flushDetailFrame = (d: NonNullable<typeof detailDrag.current>): void => {
+      const delta = swappedAtStart ? (d.startX - d.pendingClientX) : (d.pendingClientX - d.startX)
+      const w = Math.round(Math.min(maxW, Math.max(minW, d.startW + delta)))
+      if (w === d.lastW) return
+      d.lastW = w
+      d.changed = true
+      el.style.width = String(w) + 'px'
+    }
     const move = (ev: MouseEvent | PointerEvent): void => {
       if (pointerId != null && 'pointerId' in ev && ev.pointerId !== pointerId) return
       const d = detailDrag.current
       if (d == null) return
-      const delta = swappedAtStart ? (d.startX - ev.clientX) : (ev.clientX - d.startX)
-      const w = Math.round(Math.min(maxW, Math.max(minW, d.startW + delta)))
-      d.lastW = w
-      setDetailW(w)
+      d.pendingClientX = ev.clientX
+      if (d.rafId != null) return
+      if (typeof requestAnimationFrame === 'function') {
+        d.rafId = requestAnimationFrame(() => {
+          const cur = detailDrag.current
+          if (cur == null) return
+          cur.rafId = null
+          flushDetailFrame(cur)
+        })
+      } else {
+        flushDetailFrame(d)
+      }
     }
     const up = (ev?: MouseEvent | PointerEvent): void => {
       if (pointerId != null && ev != null && 'pointerId' in ev && ev.pointerId !== pointerId) return
+      const d = detailDrag.current
+      if (d != null && d.rafId != null) {
+        if (typeof cancelAnimationFrame === 'function') {
+          try { cancelAnimationFrame(d.rafId) } catch { /* ignore */ }
+        }
+        d.rafId = null
+        flushDetailFrame(d)
+      }
       if (usePointer) {
         document.removeEventListener('pointermove', move)
         document.removeEventListener('pointerup', up)
@@ -235,9 +302,12 @@ function Work(props: {
       }
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
-      const d = detailDrag.current
+      setDocumentImResizing(false)
       detailDrag.current = null
-      if (d != null) saveDetailWidth(d.lastW)
+      if (d != null) {
+        if (d.changed) setDetailW(d.lastW)
+        if (imDockWidthRef.current <= 0) saveDetailWidth(d.lastW)
+      }
     }
     if (usePointer) {
       document.addEventListener('pointermove', move)
@@ -303,22 +373,57 @@ function Work(props: {
   const [transferOpen, setTransferOpen] = useState(false)
   const [cloudOpen, setCloudOpen] = useState(false)
   const [imDockWidth, setImDockWidth] = useState(0)
+  const [imDockSide, setImDockSide] = useState<ImDockSide | null>(null)
+  const imDockWidthRef = useRef(imDockWidth)
+  imDockWidthRef.current = imDockWidth
+  const imDockSideRef = useRef(imDockSide)
+  imDockSideRef.current = imDockSide
   const imDockSnapshotRef = useRef<ImDockWorkbenchSnapshot | null>(null)
   const detailExpandedRef = useRef(detailExpanded)
   detailExpandedRef.current = detailExpanded
   const detailWRef = useRef(detailW)
   detailWRef.current = detailW
+  const computeWorkAvailWidth = (dockW: number): number | undefined => {
+    const safeDockW = Number.isFinite(dockW) && dockW > 0 ? Math.round(dockW) : 0
+    const midW = midRef.current?.clientWidth ?? 0
+    if (midW > 0) {
+      return Math.max(0, Math.round(midW - safeDockW))
+    }
+    if (typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0) {
+      return Math.max(0, Math.round(window.innerWidth - measureWorkspaceLeftOffset() - safeDockW))
+    }
+    return undefined
+  }
   const handleImDockLayoutChange = (next: ImDockLayoutState): void => {
+    const nextW = next.active ? Math.max(0, Math.round(next.width || 0)) : 0
+    const availW = next.active && nextW > 0 ? computeWorkAvailWidth(nextW) : undefined
     const res = applyImDockWorkbenchTransition(
       { detailExpanded: detailExpandedRef.current, detailW: detailWRef.current },
       imDockSnapshotRef.current,
       next,
+      availW != null ? { availW } : undefined,
     )
     imDockSnapshotRef.current = res.snapshot
     setImDockWidth(res.imDockWidth)
+    setImDockSide(res.imDockSide)
     if (res.detailExpanded !== detailExpandedRef.current) setDetailExpanded(res.detailExpanded)
     if (res.detailW !== detailWRef.current) setDetailW(res.detailW)
+    if (!res.detailExpanded) setOutlineOpen(false)
   }
+  useEffect(() => {
+    if (imDockWidth <= 0 || typeof window === 'undefined') return
+    const onResize = (): void => {
+      const w = imDockWidthRef.current
+      if (w <= 0) return
+      handleImDockLayoutChange({
+        active: true,
+        width: w,
+        side: imDockSideRef.current ?? 'right',
+      })
+    }
+    window.addEventListener('resize', onResize)
+    return () => { window.removeEventListener('resize', onResize) }
+  }, [imDockWidth > 0])
   const openIm = (threadId = ''): void => {
     props.onOpenIm?.(threadId)
   }
@@ -336,37 +441,6 @@ function Work(props: {
   const [picking, setPicking] = useState<{ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null>(null)
   /** 上游依赖变更轻提醒条：用户点 × 临时收起 */
   const [depsBarClosed, setDepsBarClosed] = useState(false)
-  /** Prompt 247 / Prompt 252：存量项目一键按同名补匹配节点库 + 无损补齐前置环节 */
-  const [matchLibOpen, setMatchLibOpen] = useState(false)
-  const [matchLibLoading, setMatchLibLoading] = useState(false)
-  const [matchLibApplying, setMatchLibApplying] = useState(false)
-  const [matchLibOverwrite, setMatchLibOverwrite] = useState(false)
-  const [matchLibAddPrereqs, setMatchLibAddPrereqs] = useState(true)
-  const [matchLibErr, setMatchLibErr] = useState('')
-  const [matchLibPreview, setMatchLibPreview] = useState<{
-    scanned: number
-    matched: number
-    willApply: number
-    skippedCustom: number
-    unmatched: number
-    missingPrereqs?: boolean
-    prereqPreview?: {
-      willAdd: number
-      source: 'scenario' | 'default'
-      scenarioName?: string
-      titles: string[]
-    }
-    items: Array<{
-      unitId: string
-      title: string
-      libKey: string
-      libTitle: string
-      hasCustomInstruction: boolean
-      willApply: boolean
-      skillsCount: number
-      acceptanceCount: number
-    }>
-  } | null>(null)
   /** R8：/audit 只读数据（缓存一次，详情切换不重复拉） */
   const [audit, setAudit] = useState<AuditData | null>(null)
   const [auditErr, setAuditErr] = useState('')
@@ -387,32 +461,6 @@ function Work(props: {
       writeVersionsFullscreenPref(next)
       return next
     })
-  }
-  useEffect(() => {
-    if (props.startCompareReq != null) {
-      setVersionsInitialNodeId(props.startCompareReq.nodeId)
-      setVersionsCompareReq(props.startCompareReq)
-      setVersionsOpen(true)
-    } else if (props.startView === 'versions') setVersionsOpen(true)
-    else if (props.startView === 'assemble') setAsmPreviewOpen(true)
-    else if (props.startView === 'assemble_history') {
-      setAsmDefaultTrackChanges(false)
-      setAsmMode('history')
-      setAsmOpen(true)
-    } else if (props.startView === 'deliverables' || (props.startDeliverableId ?? '') !== '') {
-      if ((props.startDeliverableId ?? '') !== '') setDelivInitId(props.startDeliverableId!)
-      setDelivOpen(true)
-    }
-  }, [props.startView, props.startDeliverableId, props.startCompareReq, props.startViewSeq])
-  const openVersionsModal = (nodeId = ''): void => {
-    setVersionsCompareReq(null)
-    setVersionsInitialNodeId(nodeId)
-    setVersionsOpen(true)
-  }
-  const openVersionsCompare = (req: VersionsInitialCompareReq): void => {
-    setVersionsInitialNodeId(req.nodeId)
-    setVersionsCompareReq(req)
-    setVersionsOpen(true)
   }
   const [kbProjOpen, setKbProjOpen] = useState(false)
   const [origLibOpen, setOrigLibOpen] = useState(false)
@@ -472,6 +520,76 @@ function Work(props: {
   const [activeSearch, setActiveSearch] = useState<ActiveSearch | null>(null)
   const searchSeqRef = useRef(0)
 
+  /** Prompt 560：统一互斥主视图切换，自动收起所有竞争全屏弹窗与辅助遮罩，确保目标窗口立刻置顶可见（保留侧边并排助手） */
+  const activateExclusiveWorkView = (target: WorkExclusiveModalView): void => {
+    const next = resolveWorkExclusiveModalState(target)
+    setAsmPreviewOpen(next.asmPreviewOpen)
+    if (!next.asmPreviewOpen) setAsmPreviewJumpTarget(null)
+    setAsmOpen(next.asmOpen)
+    if (!next.asmOpen) setAsmReqErr('')
+    setVersionsOpen(next.versionsOpen)
+    setDelivOpen(next.delivOpen)
+    if (next.closeSecondaryOverlays) {
+      setRevisionOpen(false)
+      setSearchOpen(false)
+      setKbProjOpen(false)
+      setOrigLibOpen(false)
+      setBatching(false)
+      setRunScopeOpen(false)
+      setTransferOpen(false)
+      setCloudOpen(false)
+      setChapterKbTarget(null)
+      setKbReplaceTarget(null)
+      setDepsModalOpen(false)
+      setDepsModalInitId(null)
+      setSheet('none')
+      setSheetFocusWarn(false)
+      setAdding(false)
+      setAddInit(null)
+      setRemoving(false)
+      setRemoveInit(null)
+      setMoving(null)
+      setPicking(null)
+      setReclaiming(false)
+      setRetrying(false)
+      setAborting(false)
+      setPauseAsk(false)
+      setCtxMenu(null)
+      setOutlineOpen(false)
+    }
+  }
+  useEffect(() => {
+    if (props.startCompareReq != null) {
+      setVersionsInitialNodeId(props.startCompareReq.nodeId)
+      setVersionsCompareReq(props.startCompareReq)
+      activateExclusiveWorkView('versions')
+    } else if (props.startView === 'versions') {
+      setVersionsCompareReq(null)
+      activateExclusiveWorkView('versions')
+    } else if (props.startView === 'assemble') {
+      activateExclusiveWorkView('assemble')
+    } else if (props.startView === 'assemble_history') {
+      setAsmDefaultTrackChanges(false)
+      setAsmMode('history')
+      activateExclusiveWorkView('assemble_history')
+    } else if (props.startView === 'deliverables' || (props.startDeliverableId ?? '') !== '') {
+      if ((props.startDeliverableId ?? '') !== '') setDelivInitId(props.startDeliverableId!)
+      activateExclusiveWorkView('deliverables')
+    } else if (props.startView === 'project') {
+      activateExclusiveWorkView('none')
+    }
+  }, [props.startView, props.startDeliverableId, props.startCompareReq, props.startViewSeq])
+  const openVersionsModal = (nodeId = ''): void => {
+    setVersionsCompareReq(null)
+    setVersionsInitialNodeId(nodeId)
+    activateExclusiveWorkView('versions')
+  }
+  const openVersionsCompare = (req: VersionsInitialCompareReq): void => {
+    setVersionsInitialNodeId(req.nodeId)
+    setVersionsCompareReq(req)
+    activateExclusiveWorkView('versions')
+  }
+
   // 切换项目页签（path 变化）时清空搜索词、结果与高亮状态
   useEffect(() => {
     setSearchOpen(false)
@@ -501,11 +619,11 @@ function Work(props: {
     setOutlineOpen(false)
   }, [path])
   useEffect(() => {
-    if (imDockWidth > 0) return
+    if (imDockWidth > 0 && detailExpanded) return
     if (mobilePane === 'tree' || (!narrow && layoutMode !== 'mobile' && !isMobileViewport)) {
       setOutlineOpen(false)
     }
-  }, [mobilePane, narrow, layoutMode, isMobileViewport, imDockWidth])
+  }, [mobilePane, narrow, layoutMode, isMobileViewport, imDockWidth, detailExpanded])
   useMobileBackHandler(layoutMode === 'mobile' && mobilePane === 'detail', () => {
     setMobilePane('tree')
     setOutlineOpen(false)
@@ -840,7 +958,7 @@ function Work(props: {
     // T-05：空板 / 还在加载一律返回空数组。以前这里回落 MOCK：
     // 新建的空项目会显示一套「第1章 项目概述 已确认」的假进度，还能对它点确认（服务端 404）。
     // 空态由渲染层统一给（见下方 sw-empty 分支）。
-    if (units.length === 0) return []
+    if (units.length === 0 && !nodes.some((n) => n.type === 'module')) return []
     const nodeDocById = new Map<string, boolean>()
     const orderById = new Map<string, number>()
     for (let i = 0; i < nodes.length; i += 1) {
@@ -1018,10 +1136,13 @@ function Work(props: {
   /** 从全项目搜索结果跳转到目标节点：展开右侧大纲对应祖先模块、选中节点、临时收起弹窗并下发高亮词 */
   const { closeSel, lastSelId, moduleOptions, openPick, pickSearchHit } = buildWorkActionsBlock6({ all, closedRef, filter, path, pickSel, searchCase, searchQuery, searchRes, searchSeqRef, setActiveSearch, setCollapsed, setFilter, setPicking, setSearchOpen, setSel, state })
 
-  // Prompt 202 / Prompt 203：将当前项目屏状态与操作回调实时桥接给顶层 Dock 的「工作台助手」（必须位于所有早退 return 之前，杜绝 React #310）
+  // Prompt 202 / Prompt 203 / Prompt 560：将当前项目屏状态与操作回调实时桥接给顶层 Dock 的「工作台助手」（必须位于所有早退 return 之前，杜绝 React #310）
   const imBridgeCbRef = useRef({
     onDockLayoutChange: handleImDockLayoutChange,
-    onFocusUnit: (uid: string) => focusUnitInTree(uid),
+    onFocusUnit: (uid: string) => {
+      activateExclusiveWorkView('none')
+      focusUnitInTree(uid)
+    },
     onOpenVersionsCompare: (req: VersionsInitialCompareReq) => openVersionsCompare(req),
     onPickFiles: (uid: string) => openPick(uid, false),
     onRunUnit: (uid: string) => { void gen(uid) },
@@ -1030,7 +1151,10 @@ function Work(props: {
   })
   imBridgeCbRef.current = {
     onDockLayoutChange: handleImDockLayoutChange,
-    onFocusUnit: (uid: string) => focusUnitInTree(uid),
+    onFocusUnit: (uid: string) => {
+      activateExclusiveWorkView('none')
+      focusUnitInTree(uid)
+    },
     onOpenVersionsCompare: (req: VersionsInitialCompareReq) => openVersionsCompare(req),
     onPickFiles: (uid: string) => openPick(uid, false),
     onRunUnit: (uid: string) => { void gen(uid) },
@@ -1079,20 +1203,22 @@ function Work(props: {
 
   if (state == null && err !== '') {
     return h('div', { className: 'sw-body' + (narrow ? ' sw-narrow' : '') + bodyModeCls },
-      h('div', { className: 'sw-head' },
-        h('div', { className: 'sw-h1' },
-          h('div', { className: 'sw-h1-acts' }),
-          h('div', { className: 'sw-h1-mid' },
-            h('button', {
-              type: 'button',
-              className: 'sw-title sw-title-btn',
-              onClick: handleBack,
-              title: '场景：未绑定 · 节点表 v?\n路径：' + path + '\n点击返回首页',
-            }, '方案工作台'),
-            h('span', { className: 'sw-badge' }, '未读到节点表'),
-          ),
-          h('div', { className: 'sw-h1-end' },
-            h('button', { className: 'sw-btn', onClick: handleBack, title: '返回对话列表' }, '返回'),
+      h('div', { className: 'sw-top-island' },
+        h('div', { className: 'sw-head' },
+          h('div', { className: 'sw-h1' },
+            h('div', { className: 'sw-h1-acts' }),
+            h('div', { className: 'sw-h1-mid' },
+              h('button', {
+                type: 'button',
+                className: 'sw-title sw-title-btn',
+                onClick: handleBack,
+                title: '场景：未绑定 · 节点表 v?\n路径：' + path + '\n点击返回首页',
+              }, '方案工作台'),
+              h('span', { className: 'sw-badge' }, '未读到节点表'),
+            ),
+            h('div', { className: 'sw-h1-end' },
+              h('button', { className: 'sw-btn', onClick: handleBack, title: '返回对话列表' }, '返回'),
+            ),
           ),
         ),
       ),
@@ -1162,12 +1288,13 @@ function Work(props: {
       setAsmPreviewOpen(true)
     }
   }
-  const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, ready, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, coverRevSeq, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, setSel, sign, state, units, usage })
+  const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, ready, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, coverRevSeq, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockSide, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, setSel, sign, state, units, usage })
 
   return h('div', {
     className: 'sw-body' + (narrow ? ' sw-narrow' : '') + bodyModeCls + (imDockWidth > 0 ? ' sw-im-docked' : ''),
     style: bodyDockStyle,
   },
+    h('div', { className: 'sw-top-island' },
     h('div', { className: 'sw-head' },
       h('div', { className: 'sw-h1 sw-h1-proj' },
         // 左：全工具与辅助出稿横滑轨（小屏单行横向滑动、不与右侧「合稿预览」重叠，禁止触发页内滑屏返回；支持滚轮/拖拽/步进箭头）
@@ -1352,8 +1479,9 @@ function Work(props: {
         )
         : null,
     ),
-    // v0.24.3：项目页签条从"标题上方"挪到"标题下方"（老板：放到工作台下方；标签行自带底色太抢眼）。
+    // v0.24.3 / Prompt 566：项目页签条与顶栏合包在顶部悬浮岛内
     props.tabsbar == null ? null : props.tabsbar,
+    ),
     h('div', { className: 'sw-mid' + (paneSwapped ? ' is-swapped' : ''), ref: midRef },
       // v0.16.2：先详情（左）、再模块树/项目（右，占满剩余宽度）；窄屏详情走 .sw-main 里的抽屉
       detailEl,
@@ -1370,236 +1498,166 @@ function Work(props: {
       }),
       h('div', { className: 'sw-left' },
         h('div', { className: 'sw-main' },
-            h(Stats, {
-              nodes: all,
-              warnings: state?.warnings.length ?? 0,
-              filter,
-              onFilter: (k: FilterKey) => { setFilter(k); setCollapsed({}) },
-              onWarn: () => { setSheetFocusWarn(true); setSheet('log') },
-              onLog: () => { setSheetFocusWarn(false); setSheet('log') },
-            }),
-            // 轻提醒可选条：上下两行紧凑结构（第 1 行：图标 + 精简文案 + 右上角关闭；第 2 行：两个操作按钮并排）
-            depsBarClosed || blockingIds.size === 0
-              ? null
-              : h('div', { className: 'sw-depsbar' },
-                h('div', { className: 'sw-depsbar-top' },
-                  h('svg', {
-                    className: 'sw-depsbar-ico',
-                    width: 15,
-                    height: 15,
-                    viewBox: '0 0 16 16',
-                    fill: 'none',
-                    stroke: 'currentColor',
-                    strokeWidth: 1.6,
-                    strokeLinecap: 'round',
-                    strokeLinejoin: 'round',
-                    'aria-hidden': true,
-                  },
-                    h('circle', { cx: 8, cy: 8, r: 6.5 }),
-                    h('line', { x1: 8, y1: 7.2, x2: 8, y2: 11 }),
-                    h('circle', { cx: 8, cy: 4.8, r: 0.7, fill: 'currentColor', stroke: 'none' }),
+            h('div', { className: 'sw-left-ctrl-island' },
+              h(Stats, {
+                nodes: all,
+                warnings: state?.warnings.length ?? 0,
+                filter,
+                onFilter: (k: FilterKey) => { setFilter(k); setCollapsed({}) },
+                onWarn: () => { setSheetFocusWarn(true); setSheet('log') },
+                onLog: () => { setSheetFocusWarn(false); setSheet('log') },
+              }),
+              // 轻提醒可选条：上下两行紧凑结构（第 1 行：图标 + 精简文案 + 右上角关闭；第 2 行：两个操作按钮并排）
+              depsBarClosed || blockingIds.size === 0
+                ? null
+                : h('div', { className: 'sw-depsbar' },
+                  h('div', { className: 'sw-depsbar-top' },
+                    h('svg', {
+                      className: 'sw-depsbar-ico',
+                      width: 15,
+                      height: 15,
+                      viewBox: '0 0 16 16',
+                      fill: 'none',
+                      stroke: 'currentColor',
+                      strokeWidth: 1.6,
+                      strokeLinecap: 'round',
+                      strokeLinejoin: 'round',
+                      'aria-hidden': true,
+                    },
+                      h('circle', { cx: 8, cy: 8, r: 6.5 }),
+                      h('line', { x1: 8, y1: 7.2, x2: 8, y2: 11 }),
+                      h('circle', { cx: 8, cy: 4.8, r: 0.7, fill: 'currentColor', stroke: 'none' }),
+                    ),
+                    h('span', { className: 'sw-depsbar-main' }, '有 ' + String(blockingIds.size) + ' 个节点上游已更新，可选是否重新生成'),
+                    h('button', {
+                      className: 'sw-depsbar-x',
+                      title: '暂时收起这条提醒',
+                      'aria-label': '暂时收起这条提醒',
+                      onClick: () => { setDepsBarClosed(true); if (filter === 'upstream') setFilter('') },
+                    }, '×'),
                   ),
-                  h('span', { className: 'sw-depsbar-main' }, '有 ' + String(blockingIds.size) + ' 个节点上游已更新，可选是否重新生成'),
-                  h('button', {
-                    className: 'sw-depsbar-x',
-                    title: '暂时收起这条提醒',
-                    'aria-label': '暂时收起这条提醒',
-                    onClick: () => { setDepsBarClosed(true); if (filter === 'upstream') setFilter('') },
-                  }, '×'),
+                  h('div', { className: 'sw-depsbar-acts' },
+                    h('button', {
+                      className: 'sw-depsbar-btn' + (filter === 'upstream' ? ' on' : ''),
+                      'aria-pressed': filter === 'upstream',
+                      title: filter === 'upstream'
+                        ? '当前正在只看上游内容已更新的节点，再点一次恢复全部'
+                        : '只看这 ' + String(blockingIds.size) + ' 个上游内容已更新的节点，再点一次恢复全部',
+                      onClick: () => { setFilter(filter === 'upstream' ? '' : 'upstream'); setCollapsed({}) },
+                    }, filter === 'upstream' ? '恢复全部' : '查看'),
+                    h('button', {
+                      className: 'sw-depsbar-pri',
+                      disabled: pending['deps'],
+                      title: '退回后自动开跑',
+                      onClick: () => { void regenDeps() },
+                    }, '重新生成'),
+                  ),
                 ),
-                h('div', { className: 'sw-depsbar-acts' },
-                  h('button', {
-                    className: 'sw-depsbar-btn' + (filter === 'upstream' ? ' on' : ''),
-                    'aria-pressed': filter === 'upstream',
-                    title: filter === 'upstream'
-                      ? '当前正在只看上游内容已更新的节点，再点一次恢复全部'
-                      : '只看这 ' + String(blockingIds.size) + ' 个上游内容已更新的节点，再点一次恢复全部',
-                    onClick: () => { setFilter(filter === 'upstream' ? '' : 'upstream'); setCollapsed({}) },
-                  }, filter === 'upstream' ? '恢复全部' : '查看'),
-                  h('button', {
-                    className: 'sw-depsbar-pri',
-                    disabled: pending['deps'],
-                    title: '退回后自动开跑',
-                    onClick: () => { void regenDeps() },
-                  }, '重新生成'),
-                ),
-              ),
-            // 右侧控制条：空闲且无额外动作按钮时将轻量累计耗费收紧到第 1 行「开工」右侧，释放垂直空间；窄屏由 HScrollBar 承接横滑与渐隐引导
-            h('div', { className: 'sw-workhead' },
-              h(HScrollBar, { className: 'sw-workhead-hs', size: 'none', fadeBg: 'var(--sw-bg, #ffffff)' },
-                h('div', { className: 'sw-toolbar' + (compactCtrl ? ' compact' : '') },
-                // 第 1 行（主控行）：左主操作（空闲「开工」/ 运行中直接切换为「暂停」+「中止」，无置灰「进行中」假按钮）+ 右 [按模块 | 按依赖]
-                h('div', { className: 'sw-toolbar-r1' },
-                  h('div', { className: 'sw-toolbar-pri' },
-                    !running
-                      ? h('button', {
-                        className: 'sw-mini pri' + (dispatchable === 0 ? ' sw-tb-run-idle' : ''),
-                        disabled: pending['run'] || dispatchable === 0,
-                        // Prompt 320：点击「开工」先弹出生成范围选择弹窗（默认全选，一键即可全量开跑，也支持局部选章）
-                        onClick: () => setRunScopeOpen(true),
-                        title: ready.length === 0
-                          ? (pausedUnits.length > 0
-                            ? '没有可派工的节点：' + String(pausedUnits.length) + ' 个阻塞（失败暂停）不会被开工捡到，点右边的「节点阻塞重试」'
-                            : '没有可派工的节点（都在跑/已完成/问答型）')
-                          : '一路派到底：一波最多 ' + String(ready.length) + ' 个（写池并发），跑完自动接下一波，直到没有可派节点',
-                      }, pending['run'] ? '…' : '开工')
-                      : null,
-                    running ? h('button', {
-                      className: 'sw-mini danger solid',
-                      disabled: state?.pausing === true,
-                      title: '暂停：这一波跑完就停，不再派新节（不打断正在跑的）；之后点「开工」继续。'
-                        + '要立刻停并打断在飞的，用「中止」。',
-                      onClick: () => setPauseAsk(true),
-                    }, state?.pausing === true ? '暂停中…' : '暂停') : null,
-                    running ? h('button', {
-                      className: 'sw-mini danger solid',
-                      title: '中止本轮：停派新节点，并请求打断正在跑的（与「节点出错重试」不同）',
-                      onClick: () => setAborting(true),
-                    }, '中止') : null,
-                    pausedUnits.length === 0
-                      ? null
-                      : h('button', {
+              // 右侧控制条：空闲且无额外动作按钮时将轻量累计耗费收紧到第 1 行「开工」右侧，释放垂直空间；窄屏由 HScrollBar 承接横滑与渐隐引导
+              h('div', { className: 'sw-workhead' },
+                h(HScrollBar, { className: 'sw-workhead-hs', size: 'none', fadeBg: 'var(--sw-pane-main, #ffffff)' },
+                  h('div', { className: 'sw-toolbar' + (compactCtrl ? ' compact' : '') },
+                  // 第 1 行（主控行）：左主操作（空闲「开工」/ 运行中直接切换为「暂停」+「中止」，无置灰「进行中」假按钮）+ 右 [按模块 | 按依赖]
+                  h('div', { className: 'sw-toolbar-r1' },
+                    h('div', { className: 'sw-toolbar-pri' },
+                      !running
+                        ? h('button', {
+                          className: 'sw-mini pri' + (dispatchable === 0 ? ' sw-tb-run-idle' : ''),
+                          disabled: pending['run'] || dispatchable === 0,
+                          // Prompt 320：点击「开工」先弹出生成范围选择弹窗（默认全选，一键即可全量开跑，也支持局部选章）
+                          onClick: () => setRunScopeOpen(true),
+                          title: ready.length === 0
+                            ? (pausedUnits.length > 0
+                              ? '没有可派工的节点：' + String(pausedUnits.length) + ' 个阻塞（失败暂停）不会被开工捡到，点右边的「节点阻塞重试」'
+                              : '没有可派工的节点（都在跑/已完成/问答型）')
+                            : '一路派到底：一波最多 ' + String(ready.length) + ' 个（写池并发），跑完自动接下一波，直到没有可派节点',
+                        }, pending['run'] ? '…' : '开工')
+                        : null,
+                      running ? h('button', {
                         className: 'sw-mini danger solid',
-                        disabled: busy || running,
-                        title: running
-                          ? '本轮还在跑，等结算后再重试'
-                          : '把这 ' + String(pausedUnits.length) + ' 个失败暂停（阻塞）的节点放回「待生成」，抛开失败历史、新开干净对话重新生成',
-                        onClick: () => setRetrying(true),
-                      }, '节点阻塞重试'),
-                    !running && all.some((n) => n.status === 'doing')
-                      ? h('button', {
-                        className: 'sw-mini',
-                        disabled: busyAny,
-                        title: '有节点卡在「生成中」但没人跑了：把它们放回「待生成」再开工（失败暂停的节点不归这里，用「节点阻塞重试」）',
-                        onClick: () => setReclaiming(true),
-                      }, '节点出错重试')
-                      : null,
-                    filter === '' ? null : h('span', { className: 'sw-filter-n' }, '筛出 ' + String(shownNodes.length) + ' 个'),
+                        disabled: state?.pausing === true,
+                        title: '暂停：这一波跑完就停，不再派新节（不打断正在跑的）；之后点「开工」继续。'
+                          + '要立刻停并打断在飞的，用「中止」。',
+                        onClick: () => setPauseAsk(true),
+                      }, state?.pausing === true ? '暂停中…' : '暂停') : null,
+                      running ? h('button', {
+                        className: 'sw-mini danger solid',
+                        title: '中止本轮：停派新节点，并请求打断正在跑的（与「节点出错重试」不同）',
+                        onClick: () => setAborting(true),
+                      }, '中止') : null,
+                      pausedUnits.length === 0
+                        ? null
+                        : h('button', {
+                          className: 'sw-mini danger solid',
+                          disabled: busy || running,
+                          title: running
+                            ? '本轮还在跑，等结算后再重试'
+                            : '把这 ' + String(pausedUnits.length) + ' 个失败暂停（阻塞）的节点放回「待生成」，抛开失败历史、新开干净对话重新生成',
+                          onClick: () => setRetrying(true),
+                        }, '节点阻塞重试'),
+                      !running && all.some((n) => n.status === 'doing')
+                        ? h('button', {
+                          className: 'sw-mini',
+                          disabled: busyAny,
+                          title: '有节点卡在「生成中」但没人跑了：把它们放回「待生成」再开工（失败暂停的节点不归这里，用「节点阻塞重试」）',
+                          onClick: () => setReclaiming(true),
+                        }, '节点出错重试')
+                        : null,
+                      filter === '' ? null : h('span', { className: 'sw-filter-n' }, '筛出 ' + String(shownNodes.length) + ' 个'),
+                    ),
+                    h('div', { className: 'sw-seg', role: 'group', 'aria-label': '视图' },
+                      h('button', { className: mode === 'module' ? 'on' : undefined, onClick: () => setMode('module') }, '按模块'),
+                      h('button', { className: mode === 'dep' ? 'on' : undefined, onClick: () => setMode('dep'), title: '按依赖分层：第 1 层没有上游，同层互不依赖可并行开工' }, '按依赖'),
+                    ),
                   ),
-                  h('div', { className: 'sw-seg', role: 'group', 'aria-label': '视图' },
-                    h('button', { className: mode === 'module' ? 'on' : undefined, onClick: () => setMode('module') }, '按模块'),
-                    h('button', { className: mode === 'dep' ? 'on' : undefined, onClick: () => setMode('dep'), title: '按依赖分层：第 1 层没有上游，同层互不依赖可并行开工' }, '按依赖'),
-                  ),
-                ),
-                // 第 2 行（辅助操作行）：右对齐「展开 / 收起」「+ 添加」「删除」「匹配节点库」（累计消耗已移至列表首行右对齐节点用量列）
-                h('div', { className: 'sw-toolbar-r2' },
-                  h('div', { className: 'sw-toolbar-aux' },
-                    (() => {
-                      const foldState = computeModTreeFoldState(mods, collapsed)
-                      const foldLabels = getModTreeFoldLabels(foldState, {
-                        filtering: filter !== '',
-                        inactiveReason: mode !== 'module' ? '仅在「按模块」视图下可用' : undefined,
-                      })
-                      return h('div', { className: 'sw-tb-fold-grp', role: 'group', 'aria-label': '目录逐级展开与收起' },
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-mini sw-tb-fold-btn',
-                          disabled: foldLabels.expandDisabled,
-                          title: foldLabels.expandTitle,
-                          onClick: () => setCollapsed((cur) => stepExpandModTree(mods, cur)),
-                        }, '展开'),
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-mini sw-tb-fold-btn',
-                          disabled: foldLabels.collapseDisabled,
-                          title: foldLabels.collapseTitle,
-                          onClick: () => setCollapsed((cur) => stepCollapseModTree(mods, cur)),
-                        }, '收起'),
-                      )
-                    })(),
-                    h('button', {
-                      className: 'sw-mini',
-                      disabled: state == null,
-                      title: '添加节点或添加章',
-                      onClick: () => setAdding(true),
-                    }, h(UiIcon, { name: 'plus' }), '添加'),
-                    h('button', {
-                      className: 'sw-mini danger sw-tb-del',
-                      disabled: busy || state == null || (all.length === 0 && allModules.length === 0),
-                      title: selNode != null
-                        ? '从项目移除节点（当前选中 ' + selNode.id + '）或移除章'
-                        : (all.length > 0 || allModules.length > 0 ? '从项目移除节点或章' : '没有可移除的节点或章'),
-                      onClick: () => setRemoving(true),
-                    }, h(UiIcon, { name: 'trash' }), '删除'),
-                    h('button', {
-                      type: 'button',
-                      className: 'sw-mini',
-                      disabled: busy || state == null || all.length === 0,
-                      title: '集中查看和调整本项目节点的前置依赖（支持整章批量编排与实时开工波次预览，不影响全局场景模板）',
-                      onClick: () => openDepsConfig(selNode?.id ?? all[0]?.id ?? ''),
-                    }, h(UiIcon, { name: 'settings' }), '依赖配置'),
-                    h('button', {
-                      className: 'sw-mini',
-                      disabled: busy || state == null || all.length === 0 || matchLibLoading,
-                      title: '按章节同名一键匹配节点库写作指令、技能与验收标准（本地直接执行，不影响已有正文与确认状态）',
-                      onClick: () => {
-                        setMatchLibOpen(true)
-                        setMatchLibOverwrite(false)
-                        setMatchLibAddPrereqs(true)
-                        setMatchLibErr('')
-                        setMatchLibPreview(null)
-                        setMatchLibLoading(true)
-                        void apiPost<{
-                          ok?: boolean
-                          error?: string
-                          scanned?: number
-                          matched?: number
-                          willApply?: number
-                          skippedCustom?: number
-                          unmatched?: number
-                          missingPrereqs?: boolean
-                          prereqPreview?: {
-                            willAdd: number
-                            source: 'scenario' | 'default'
-                            scenarioName?: string
-                            titles: string[]
-                          }
-                          items?: Array<{
-                            unitId: string
-                            title: string
-                            libKey: string
-                            libTitle: string
-                            hasCustomInstruction: boolean
-                            willApply: boolean
-                            skillsCount: number
-                            acceptanceCount: number
-                          }>
-                        }>(API + '/project/match-library', { dialog: path, dryRun: true, overwriteCustom: false, addPrereqs: true }).then((b) => {
-                          setMatchLibLoading(false)
-                          if (b?.ok !== true) {
-                            setMatchLibErr(String(b?.error ?? '扫描节点库失败'))
-                            return
-                          }
-                          setMatchLibPreview({
-                            scanned: Number(b.scanned ?? 0),
-                            matched: Number(b.matched ?? 0),
-                            willApply: Number(b.willApply ?? 0),
-                            skippedCustom: Number(b.skippedCustom ?? 0),
-                            unmatched: Number(b.unmatched ?? 0),
-                            missingPrereqs: b.missingPrereqs === true,
-                            prereqPreview: b.prereqPreview,
-                            items: Array.isArray(b.items) ? b.items : [],
-                          })
-                        }).catch((e: unknown) => {
-                          setMatchLibLoading(false)
-                          setMatchLibErr('扫描节点库失败：' + (e instanceof Error ? e.message : String(e)))
+                  // 第 2 行（辅助操作行）：右对齐「展开 / 收起」「节点管理」（章节增删由目录树右键/悬停「⋯」及空树引导承接）
+                  h('div', { className: 'sw-toolbar-r2' },
+                    h('div', { className: 'sw-toolbar-aux' },
+                      (() => {
+                        const foldState = computeModTreeFoldState(mods, collapsed)
+                        const foldLabels = getModTreeFoldLabels(foldState, {
+                          filtering: filter !== '',
+                          inactiveReason: mode !== 'module' ? '仅在「按模块」视图下可用' : undefined,
                         })
-                      },
-                    }, h(UiIcon, { name: 'refresh' }), matchLibLoading ? '匹配中…' : '匹配节点库'),
-                    // 布局诊断：只在 sw-debug=1 / ?swdebug=1 时出现，正常使用看不到
-                    debugOn() ? h(LayoutProbe, { key: 'diag' }) : null,
+                        return h('div', { className: 'sw-tb-fold-grp', role: 'group', 'aria-label': '目录逐级展开与收起' },
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini sw-tb-fold-btn',
+                            disabled: foldLabels.expandDisabled,
+                            title: foldLabels.expandTitle,
+                            onClick: () => setCollapsed((cur) => stepExpandModTree(mods, cur)),
+                          }, '展开'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini sw-tb-fold-btn',
+                            disabled: foldLabels.collapseDisabled,
+                            title: foldLabels.collapseTitle,
+                            onClick: () => setCollapsed((cur) => stepCollapseModTree(mods, cur)),
+                          }, '收起'),
+                        )
+                      })(),
+                      h('span', { className: 'sw-tb-sep', 'aria-hidden': 'true' }),
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        disabled: busy || state == null || all.length === 0,
+                        title: '集中配置本项目节点前置依赖或与全局节点库同步写作指令与验收标准',
+                        onClick: () => openDepsConfig(selNode?.id ?? all[0]?.id ?? ''),
+                      }, h(UiIcon, { name: 'settings' }), '节点管理'),
+                      // 布局诊断：只在 sw-debug=1 / ?swdebug=1 时出现，正常使用看不到
+                      debugOn() ? h(LayoutProbe, { key: 'diag' }) : null,
+                    ),
                   ),
                 ),
-              ),
+                ),
               ),
             ),
-            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, coverRevSeq, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
+            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, coverRevSeq, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setAdding, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
         ),
       ),
       ...renderWorkOutlineDrawerNode({ collapsed, coverSummary: projectCoverSummary, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state }),
     ),
-    // Prompt 247 / Prompt 252：存量项目一键按同名补匹配节点库 + 无损补齐前置环节确认弹层
-    ...renderWorkOverlaysPart1({ aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, matchLibAddPrereqs, matchLibApplying, matchLibErr, matchLibLoading, matchLibOpen, matchLibOverwrite, matchLibPreview, mods, moduleOptions, moving, onManageChapterKnowledge: openChapterKb, onReplaceChapterFromKnowledge: openChapterKbReplace, onReplaceUnitFromKnowledge: openUnitKbReplace, path, pausedUnits, pending, pickSel, pickUnit, picking, pollCloudAutoState, props, reclaiming, refresh, refreshAfterLocalMutation, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setCtxMenu, setDelivInitId, setDelivOpen, setMatchLibAddPrereqs, setMatchLibApplying, setMatchLibErr, setMatchLibLoading, setMatchLibOpen, setMatchLibOverwrite, setMatchLibPreview, setMoving, setPicking, setReclaiming, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units }),
+    ...renderWorkOverlaysPart1({ aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, mods, moduleOptions, moving, onManageChapterKnowledge: openChapterKb, onReplaceChapterFromKnowledge: openChapterKbReplace, onReplaceUnitFromKnowledge: openUnitKbReplace, path, pausedUnits, pending, pickSel, pickUnit, picking, pollCloudAutoState, props, reclaiming, refresh, refreshAfterLocalMutation, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setCtxMenu, setDelivInitId, setDelivOpen, setMoving, setPicking, setReclaiming, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units }),
     asmPreviewOpen
       ? h(AssemblePreviewModal, {
         key: 'asm-preview',
@@ -2185,8 +2243,9 @@ function Dock(props?: { sessionId?: string }): unknown {
   const [projManagerReq, setProjManagerReq] = useState<EntryOpenManagerReq | null>(null)
   const [openXlsxReq, setOpenXlsxReq] = useState<{ dir: string; fileRel: string; title: string } | null>(null)
   const applyRootDockLayout = (next: ImDockLayoutState): void => {
+    const side: ImDockSide = next.side === 'left' ? 'left' : 'right'
     const normalized: ImDockLayoutState = next.active && next.width > 0
-      ? { active: true, width: Math.round(next.width) }
+      ? { active: true, width: Math.round(next.width), side }
       : { active: false, width: 0 }
     imDockLayoutRef.current = normalized
     syncDocumentImDock(normalized)
@@ -2238,6 +2297,7 @@ function Dock(props?: { sessionId?: string }): unknown {
     }
     if (action.kind === 'open_unit') {
       setProjManagerReq(null)
+      setOpenXlsxReq(null)
       const projDir = resolveUiActionProjDir(action)
       const unitId = (action.unitId ?? '').trim()
       if (projDir == null || projDir === '') return
@@ -2290,6 +2350,7 @@ function Dock(props?: { sessionId?: string }): unknown {
     }
     if (action.kind === 'open_project' || action.kind === 'open_deliverable' || action.kind === 'open_view') {
       setProjManagerReq(null)
+      setOpenXlsxReq(null)
       const projDir = resolveUiActionProjDir(action)
       if (projDir == null || projDir === '') return
       setHomeRefreshSeq((s) => s + 1)
@@ -2301,7 +2362,7 @@ function Dock(props?: { sessionId?: string }): unknown {
       } else if (action.kind === 'open_view') {
         openFromEntry(projDir, projName, { view: action.view })
       } else {
-        openFromEntry(projDir, projName)
+        openFromEntry(projDir, projName, { view: 'project' })
       }
       return
     }
@@ -2494,6 +2555,8 @@ function Dock(props?: { sessionId?: string }): unknown {
             activeWorkIm?.onDockLayoutChange(next)
           },
           onFocusUnit: (uid: string, keepOpen?: boolean) => {
+            setProjManagerReq(null)
+            setOpenXlsxReq(null)
             if (keepOpen !== true) {
               applyRootDockLayout({ active: false, width: 0 })
               activeWorkIm?.onDockLayoutChange({ active: false, width: 0 })
