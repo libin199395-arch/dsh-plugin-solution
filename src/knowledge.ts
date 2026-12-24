@@ -262,6 +262,12 @@ export function normalizeKnowledgeMarkdown(raw: string): string {
   return String(raw ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim()
 }
 
+export {
+  rebaseKnowledgeMarkdownHeadings,
+  type RebaseKnowledgeHeadingsOptions,
+  type RebaseKnowledgeHeadingsResult,
+} from './headingnum.js'
+
 export function summarizeKnowledgeContent(markdown: string, explicitSummary?: string): string {
   const exp = String(explicitSummary ?? '').replace(/\s+/g, ' ').trim()
   if (exp !== '') return exp.slice(0, 160)

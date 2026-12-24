@@ -9,6 +9,7 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { matchStandalonePageRule, type DocFormatImagePageRule } from '../imagepagerule.js'
+import { advanceHeadingCounters, parseHeadingNumCounters, resolveEffectiveHeadingLevel } from '../headingnum.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { FORMAT_CHANGED_EVENT, headingPrefixOf, loadEffectiveFormat } from './doc-render.js'
 import { DocInsertToolbar, RibbonPlaceholderBar, useFloatingBarClamp } from './unified-toolbar.js'
@@ -201,36 +202,23 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     }
   }, [props.dir, props.format])
 
-  const headingPrefixes = useMemo(() => {
-    const map = new Map<string, string>()
-    if (effFormat?.headingNumbering == null || effFormat.headingNumbering === 'none') return map
-    const rawChap = props.chapterNum != null ? String(props.chapterNum).trim() : ''
-    const baseNums = rawChap !== '' && /^\d+(?:\.\d+)*$/.test(rawChap)
-      ? rawChap.split('.').map((x) => Math.max(1, Number(x) || 1))
-      : []
+  const { baseHeadingDepth, headingPrefixes, headingEffLevels } = useMemo(() => {
+    const prefixes = new Map<string, string>()
+    const effLevels = new Map<string, number>()
+    const baseNums = parseHeadingNumCounters(props.chapterNum)
     const baseDepth = baseNums.length
-    const counters = Array.from({ length: 9 }, (_, i) => (i < baseDepth ? baseNums[i] : 0))
+    const hasNumbering = effFormat?.headingNumbering != null && effFormat.headingNumbering !== 'none'
+    let counters = [...baseNums]
     for (const b of blocks) {
       if (b.kind !== 'heading') continue
-      // 若正文标题自身已带有显式多级数字编号（如 "3.1.1.1 xxx"），按实际层级计算，绝不重置为第 1 章
-      const explicitMatch = /^(\d+(?:\.\d+)*)(?:\s+|$)/.exec(b.text.trim())
-      if (explicitMatch != null) {
-        const parts = explicitMatch[1].split('.').map((x) => Math.max(1, Number(x) || 1))
-        const lv = Math.max(1, Math.min(9, parts.length))
-        for (let k = 0; k < lv; k += 1) counters[k] = parts[k]
-        for (let k = lv; k < 9; k += 1) counters[k] = 0
-        map.set(b.id, headingPrefixOf(effFormat.headingNumbering, lv, counters.slice(0, lv)))
-        continue
+      const effLv = resolveEffectiveHeadingLevel(b.level, baseDepth, b.text)
+      effLevels.set(b.id, effLv)
+      counters = advanceHeadingCounters(counters, effLv)
+      if (hasNumbering) {
+        prefixes.set(b.id, headingPrefixOf(effFormat.headingNumbering, effLv, counters))
       }
-      // 当编辑某个子节点正文（如 3.1.1）时，其内部 #/## 标题偏移到 baseDepth + b.level，杜绝误渲染为「第 1 章」
-      const effLv = baseDepth > 0
-        ? Math.max(baseDepth + 1, Math.min(9, baseDepth + b.level))
-        : Math.max(1, Math.min(9, b.level))
-      counters[effLv - 1] += 1
-      for (let k = effLv; k < 9; k += 1) counters[k] = 0
-      map.set(b.id, headingPrefixOf(effFormat.headingNumbering, effLv, counters.slice(0, effLv)))
     }
-    return map
+    return { baseHeadingDepth: baseDepth, headingPrefixes: prefixes, headingEffLevels: effLevels }
   }, [blocks, effFormat, props.chapterNum])
   const captionPrefixes = useMemo(
     () => computeBlockCaptionPrefixes(blocks, {
@@ -1922,9 +1910,12 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       if (k === '[' || k === ']') {
         stopAll()
         const delta: 1 | -1 = k === ']' ? 1 : -1
+        const effLv = b.kind === 'heading'
+          ? (headingEffLevels.get(b.id) ?? resolveEffectiveHeadingLevel(b.level, baseHeadingDepth, b.text))
+          : 1
         const basePt = b.kind === 'paragraph'
           ? (b.size ?? effFormat?.body.size ?? 12)
-          : (b.size ?? effFormat?.headings[Math.max(1, Math.min(9, b.level))]?.size ?? Math.max(12, 22 - (b.level - 1) * 2))
+          : (b.size ?? (effFormat?.headings.find((x) => x.level === effLv) ?? effFormat?.headings[effLv - 1])?.size ?? Math.max(12, 22 - (effLv - 1) * 2))
         const nextSize = stepFontSizePt(basePt, delta)
         const st = b.kind === 'paragraph'
           ? { font: b.font, size: nextSize, align: b.align, firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color }
@@ -1997,5 +1988,5 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   if (blocks.length === 0) return renderEmptyBodyView()
   if (isEffectivelyEmpty) return renderEmptyBodyView()
 
-  return renderNonEmptyBlockEditorView({ activateBlock, activeAiAnchorRef, activeInputRef, activeIsTable, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pasteParagraphMultiline, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal })
+  return renderNonEmptyBlockEditorView({ activateBlock, activeAiAnchorRef, activeInputRef, activeIsTable, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, baseHeadingDepth, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingEffLevels, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pasteParagraphMultiline, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal })
 }

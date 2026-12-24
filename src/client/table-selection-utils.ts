@@ -278,3 +278,95 @@ export function shouldCaptureEditorShortcut(ctx: EditorShortcutGuardContext): bo
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return false
   return true
 }
+
+export interface MergedCellLike {
+  merged?: boolean
+  vmerge?: 'restart' | 'continue'
+  colspan?: number
+}
+
+export interface MergedCellBox {
+  r: number
+  c: number
+  r0: number
+  r1: number
+  c0: number
+  c1: number
+}
+
+export interface MergedSelectionBox {
+  selR0: number
+  selR1: number
+  selC0: number
+  selC1: number
+  owners: Map<string, MergedCellBox>
+}
+
+/** 仅当逻辑单元格归属主格数量 > 1 时，才认定为多格选区（点击单个跨行/跨列合并单元格恒为 false） */
+export function isMultiLogicalCellSelection(ownerCount: number): boolean {
+  return Number.isFinite(ownerCount) && ownerCount > 1
+}
+
+/**
+ * 将原始行列选区 `[minR..maxR, minC..maxC]` 沿合并单元格边界闭环展开，
+ * 返回物理覆盖矩形与去重后的逻辑主格集合 `owners`（键为 `r:c`）。
+ */
+export function resolveMergedSelectionBox(
+  cells: ReadonlyArray<ReadonlyArray<MergedCellLike>>,
+  minR: number,
+  maxR: number,
+  minC: number,
+  maxC: number,
+): MergedSelectionBox {
+  const totalRows = cells.length
+  const totalCols = cells[0]?.length ?? 0
+  const owners = new Map<string, MergedCellBox>()
+  if (totalRows <= 0 || totalCols <= 0) {
+    return { selR0: 0, selR1: 0, selC0: 0, selC1: 0, owners }
+  }
+  const rowSpanOf = (r: number, c: number): number => {
+    if (cells[r]?.[c]?.vmerge !== 'restart') return 1
+    let n = 1
+    while (r + n < totalRows && cells[r + n]?.[c]?.vmerge === 'continue') n += 1
+    return n
+  }
+  const ownerOf = (r: number, c: number): MergedCellBox | null => {
+    if (r < 0 || r >= totalRows || c < 0 || c >= totalCols) return null
+    let tr = r
+    let tc = c
+    while (tc > 0 && cells[tr]?.[tc]?.merged === true) tc -= 1
+    while (tr > 0 && cells[tr]?.[tc]?.vmerge === 'continue') tr -= 1
+    const cell = cells[tr]?.[tc]
+    if (cell == null) return null
+    const rs = rowSpanOf(tr, tc)
+    const cs = Math.max(1, Number(cell.colspan) || 1)
+    return {
+      r: tr,
+      c: tc,
+      r0: tr,
+      r1: Math.min(totalRows - 1, tr + rs - 1),
+      c0: tc,
+      c1: Math.min(totalCols - 1, tc + cs - 1),
+    }
+  }
+  let selR0 = clampIndex(Math.min(minR, maxR), totalRows)
+  let selR1 = clampIndex(Math.max(minR, maxR), totalRows)
+  let selC0 = clampIndex(Math.min(minC, maxC), totalCols)
+  let selC1 = clampIndex(Math.max(minC, maxC), totalCols)
+  let expanded = true
+  while (expanded) {
+    expanded = false
+    for (let r = selR0; r <= selR1; r += 1) {
+      for (let c = selC0; c <= selC1; c += 1) {
+        const o = ownerOf(r, c)
+        if (o == null) continue
+        owners.set(String(o.r) + ':' + String(o.c), o)
+        if (o.r0 < selR0) { selR0 = o.r0; expanded = true }
+        if (o.r1 > selR1) { selR1 = o.r1; expanded = true }
+        if (o.c0 < selC0) { selC0 = o.c0; expanded = true }
+        if (o.c1 > selC1) { selC1 = o.c1; expanded = true }
+      }
+    }
+  }
+  return { selR0, selR1, selC0, selC1, owners }
+}

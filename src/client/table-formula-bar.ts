@@ -35,6 +35,8 @@ import { getWorkspaceAvailWidth } from './im-dock-state.js'
 export {
   buildFullTableSelection,
   isFullTableSelection,
+  isMultiLogicalCellSelection,
+  resolveMergedSelectionBox,
   buildColSelection,
   buildRowSelection,
   formatTableSelectionCoord,
@@ -43,6 +45,9 @@ export {
   clearTableRangeCells,
   shouldCaptureEditorShortcut,
   type EditorShortcutGuardContext,
+  type MergedCellBox,
+  type MergedCellLike,
+  type MergedSelectionBox,
   type TableCellCoord,
   type TableGridLike,
   type TableSelectionRange,

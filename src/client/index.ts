@@ -1725,7 +1725,10 @@ function Work(props: {
           setKbReplaceTarget(null)
           void refreshAfterLocalMutation()
           pickSel(res.unitId)
-          props.toast(`已用知识库「${res.kbTitle}」替换「${res.unitTitle}」（v${String(res.n)} · 已设为待确认）`)
+          const rebaseTip = typeof res.rebasedHeadings === 'number' && res.rebasedHeadings > 0
+            ? ` · 已适配 ${String(res.rebasedHeadings)} 处子标题`
+            : ''
+          props.toast(`已用知识库「${res.kbTitle}」替换「${res.unitTitle}」（v${String(res.n)} · 已设为待确认${rebaseTip}）`)
         },
         onClose: () => setKbReplaceTarget(null),
       })

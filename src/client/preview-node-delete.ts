@@ -13,6 +13,7 @@ import type {
   DocPreviewSpec,
   DocPreviewTocItem,
 } from '../docgen.js'
+import { advanceHeadingCounters } from '../headingnum.ts'
 import { hasVisiblePreviewBody } from './blockparse.ts'
 
 const MAX_HEADING_LEVEL = 9
@@ -311,12 +312,10 @@ export function buildFilteredPreviewView(
     return { spec, tocItems }
   }
 
-  const counters: number[] = []
+  let counters: number[] = []
   const nextHeadingNum = (level: number): string => {
     const lv = Math.max(1, Math.min(MAX_HEADING_LEVEL, level))
-    if (counters.length > lv) counters.length = lv
-    while (counters.length < lv) counters.push(0)
-    counters[lv - 1] += 1
+    counters = advanceHeadingCounters(counters, lv)
     return counters.join('.')
   }
 
@@ -341,12 +340,10 @@ export function buildFilteredPreviewView(
   }
 
   // 若存在测试或极端场景下仅在 tocItems 出现而不在 blocks 中的标题，启用独立回退计数器
-  const fallbackCounters: number[] = []
+  let fallbackCounters: number[] = []
   const nextFallbackNum = (level: number): string => {
     const lv = Math.max(1, Math.min(MAX_HEADING_LEVEL, level))
-    if (fallbackCounters.length > lv) fallbackCounters.length = lv
-    while (fallbackCounters.length < lv) fallbackCounters.push(0)
-    fallbackCounters[lv - 1] += 1
+    fallbackCounters = advanceHeadingCounters(fallbackCounters, lv)
     return fallbackCounters.join('.')
   }
 

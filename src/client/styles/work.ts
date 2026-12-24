@@ -911,7 +911,7 @@ label.sw-edit-l{cursor:pointer}
 .sw-ap-fig.sw-ap-fig-clickable{position:relative;cursor:pointer;border-radius:4px;transition:outline-color .12s ease,background-color .12s ease}
 .sw-ap-fig.sw-ap-fig-clickable:hover{outline:1px dashed #60a5fa;outline-offset:4px;background:rgba(37,99,235,.03)}
 .sw-ap-fig.sw-ap-fig-selected{position:relative;outline:2px solid #2563eb;outline-offset:4px;border-radius:4px;background:rgba(37,99,235,.04)}
-.sw-ap-fig.sw-ap-fig-selected .sw-ap-svgedit-btn{top:10px;right:22px}
+.sw-ap-fig.sw-ap-fig-selected .sw-ap-fig-actions{top:10px;right:22px}
 /* 全场景选中图片拖拽缩放手柄（四角 + 左右中点 + 实时尺寸浮标） */
 .sw-img-resize-frame{position:relative;display:inline-block;max-width:100%;line-height:0;vertical-align:top;box-sizing:border-box;outline:1.5px solid #2563eb;outline-offset:1px;border-radius:2px}
 .sw-img-resize-frame.is-dragging{outline-color:#1d4ed8;outline-width:2px;user-select:none}
@@ -931,11 +931,15 @@ label.sw-edit-l{cursor:pointer}
 [data-sw-theme="dark"] .sw-img-resize-frame,.sw-dark .sw-img-resize-frame{outline-color:#60a5fa}
 [data-sw-theme="dark"] .sw-img-resize-handle.is-nw,[data-sw-theme="dark"] .sw-img-resize-handle.is-ne,[data-sw-theme="dark"] .sw-img-resize-handle.is-sw,[data-sw-theme="dark"] .sw-img-resize-handle.is-se,[data-sw-theme="dark"] .sw-img-resize-handle.is-w,[data-sw-theme="dark"] .sw-img-resize-handle.is-e,.sw-dark .sw-img-resize-handle.is-nw,.sw-dark .sw-img-resize-handle.is-ne,.sw-dark .sw-img-resize-handle.is-sw,.sw-dark .sw-img-resize-handle.is-se,.sw-dark .sw-img-resize-handle.is-w,.sw-dark .sw-img-resize-handle.is-e{background:#1e293b;border-color:#60a5fa;box-shadow:0 1px 4px rgba(0,0,0,.55)}
 [data-sw-theme="dark"] .sw-img-resize-hud,.sw-dark .sw-img-resize-hud{background:rgba(248,250,252,.94);color:#0f172a;border-color:rgba(37,99,235,.4)}
-.sw-ap-svgedit-btn{position:absolute;top:8px;right:8px;z-index:4;display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:3px 10px;border-radius:999px;border:1px solid rgba(37,99,235,.32);background:rgba(255,255,255,.94);color:#1d4ed8;font:600 12px/1.2 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;box-shadow:0 2px 8px rgba(15,23,42,.14);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .15s ease,background-color .15s ease}
-.sw-ap-fig.sw-ap-fig-editable:hover .sw-ap-svgedit-btn,.sw-ap-fig.sw-ap-fig-selected .sw-ap-svgedit-btn,.sw-ap-svgedit-btn:focus-visible{opacity:1;pointer-events:auto}
+.sw-ap-fig-actions{position:absolute;top:8px;right:8px;z-index:4;display:inline-flex;align-items:center;gap:6px;opacity:0;pointer-events:none;transition:opacity .15s ease}
+.sw-ap-fig.sw-ap-fig-editable:hover .sw-ap-fig-actions,.sw-ap-fig.sw-ap-fig-selected .sw-ap-fig-actions,.sw-ap-fig-actions:focus-within{opacity:1;pointer-events:auto}
+.sw-ap-svgedit-btn{display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:3px 10px;border-radius:999px;border:1px solid rgba(37,99,235,.32);background:rgba(255,255,255,.94);color:#1d4ed8;font:600 12px/1.2 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;box-shadow:0 2px 8px rgba(15,23,42,.14);cursor:pointer;transition:background-color .15s ease,border-color .15s ease}
 .sw-ap-svgedit-btn:hover{background:#eff6ff;border-color:#2563eb}
+.sw-ap-imgdl-btn{color:#0f172a;border-color:rgba(148,163,184,.55)}
+.sw-ap-imgdl-btn:hover{background:#f8fafc;border-color:#2563eb;color:#1d4ed8}
 @media (pointer:coarse),(max-width:768px){
-  .sw-ap-svgedit-btn{opacity:1;pointer-events:auto;min-height:34px;padding:5px 12px;font-size:12.5px}
+  .sw-ap-fig-actions{opacity:1;pointer-events:auto}
+  .sw-ap-svgedit-btn{min-height:34px;padding:5px 12px;font-size:12.5px}
 }
 /* 手机/窄屏节点详情页左侧滑出目录抽屉（覆盖全屏详情层，点选节点即切节并自动收起） */
 .sw-outline-wrap{position:absolute;inset:0;z-index:20;display:flex;align-items:stretch}

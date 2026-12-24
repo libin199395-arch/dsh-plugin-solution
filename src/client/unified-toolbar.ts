@@ -1972,6 +1972,11 @@ export interface UnifiedImageFormatControlsOptions {
     onClick: () => void
   }
   onEditSvg?: () => void
+  download?: {
+    label?: string
+    title?: string
+    onClick: () => void
+  }
   onBackfill?: () => void
   preview?: {
     title?: string
@@ -2091,7 +2096,7 @@ export function renderUnifiedImageFormatControls(opts: UnifiedImageFormatControl
     }, String(curRot) + '°'))
   }
 
-  if (opts.replace != null || opts.onEditSvg != null || opts.onBackfill != null || opts.preview != null) {
+  if (opts.replace != null || opts.onEditSvg != null || opts.download != null || opts.onBackfill != null || opts.preview != null) {
     nodes.push(h('span', { key: 'img-sep-media', className: 'sw-be-sep' }))
   }
 
@@ -2115,6 +2120,17 @@ export function renderUnifiedImageFormatControls(opts: UnifiedImageFormatControl
       onMouseDown: preventUnifiedBlur,
       onClick: opts.onEditSvg,
     }, '编辑 SVG'))
+  }
+
+  if (opts.download != null) {
+    nodes.push(h('button', {
+      key: 'img-download',
+      type: 'button',
+      className: 'sw-be-btn',
+      title: opts.download.title ?? '下载图片到本地',
+      onMouseDown: preventUnifiedBlur,
+      onClick: opts.download.onClick,
+    }, opts.download.label ?? '下载'))
   }
 
   if (opts.onBackfill != null) {

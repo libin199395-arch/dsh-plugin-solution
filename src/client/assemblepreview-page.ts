@@ -14,7 +14,7 @@ import { buildNodeBlockIdxLookup, resolveSingleBlockItemSlot, type NodeBlockIdxL
 import { parseTableMerges } from '../tablemerge.js'
 import { HeaderFieldInsertMenu, toolbarMoreDotsIconSvg, toolbarSparkleIconSvg, type FormVarMenuField } from './unified-toolbar.js'
 import { a4PaperClassName } from './unified-doc-shell.js'
-import { cssFontFamily, formatPageNumByFmt, headingPrefixOf, renderInlineRich } from './doc-render.js'
+import { buildMediaDownloadUrl, cssFontFamily, formatPageNumByFmt, headingPrefixOf, renderInlineRich, suggestMediaDownloadFilename, triggerFileDownload } from './doc-render.js'
 import { resolveCoverTextStyle } from '../covermd.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { computeStandaloneImageMaxHeightPx, normalizeDocPaperSize, resolvePaperSizeCm, wordAutoLineHeightCss } from '../doc-metrics.js'
@@ -1312,7 +1312,11 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
                 : renderInlineRich(displayParaText)))))
       }
       if (it.kind === 'image') {
-        const canEditSvgNow = viewMode === 'edit' && /\.svg$/i.test(it.path)
+        const isSvgImg = /\.svg$/i.test(it.path)
+        const canEditSvgNow = viewMode === 'edit' && isSvgImg
+        const canDownloadImg = contentEditor == null && props.dir !== '' && !/^https?:/i.test(it.path)
+        const hasOverlayActions = (canEditSvgNow && contentEditor == null) || canDownloadImg
+        const imgDownloadTitle = (it.caption ?? it.captionLabel ?? '').trim()
         const isFigureNode = resolvedBlockIdx == null && nid != null && nid !== '' && data?.nodeStates[nid]?.kind === 'figure'
         const isFigureSelected = viewMode === 'edit' && !(reviewMode && reviewDisplay === 'markup') && isFigureNode && selectedFigureId === nid
         const isStandalone = page.standaloneImage === true
@@ -1405,7 +1409,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         return h('figure', {
           key: k,
           className: 'sw-ap-fig'
-            + (canEditSvgNow && contentEditor == null ? ' sw-ap-fig-editable' : '')
+            + (hasOverlayActions ? ' sw-ap-fig-editable' : '')
             + (viewMode === 'edit' && isFigureNode ? ' sw-ap-fig-clickable' : '')
             + (isFigureSelected ? ' sw-ap-fig-selected' : ''),
           'data-node-id': isStandalone && !isFigureNode ? undefined : nid,
@@ -1427,19 +1431,36 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
               marginBottom: String(hasFigCaption ? figCapStyle.spaceAfterPt : capMetrics.imgAfterPt) + 'pt',
             },
         },
-          canEditSvgNow && contentEditor == null
-            ? h('button', {
-              type: 'button',
-              className: 'sw-ap-svgedit-btn',
-              title: '编辑 SVG',
-              onClick: (e: { stopPropagation(): void }) => {
-                e.stopPropagation()
-                setSvgEditTarget({ rel: it.path, nodeId: nid !== '' ? nid : undefined })
-              },
-              onDoubleClick: (e: { stopPropagation(): void }) => {
-                e.stopPropagation()
-              },
-            }, '编辑 SVG')
+          hasOverlayActions
+            ? h('div', {
+              className: 'sw-ap-fig-actions',
+              onClick: (e: { stopPropagation(): void }) => { e.stopPropagation() },
+              onDoubleClick: (e: { stopPropagation(): void }) => { e.stopPropagation() },
+            },
+              canEditSvgNow && contentEditor == null
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-ap-svgedit-btn',
+                  title: '编辑 SVG',
+                  onClick: (e: { stopPropagation(): void }) => {
+                    e.stopPropagation()
+                    setSvgEditTarget({ rel: it.path, nodeId: nid !== '' ? nid : undefined })
+                  },
+                }, '编辑 SVG')
+                : null,
+              canDownloadImg
+                ? h('button', {
+                  type: 'button',
+                  className: 'sw-ap-svgedit-btn sw-ap-imgdl-btn',
+                  title: isSvgImg ? '下载 SVG 原图到本地' : '下载图片到本地',
+                  onClick: (e: { stopPropagation(): void }) => {
+                    e.stopPropagation()
+                    const fileName = suggestMediaDownloadFilename(it.path, imgDownloadTitle)
+                    triggerFileDownload(buildMediaDownloadUrl(props.dir, it.path, imgDownloadTitle), fileName)
+                  },
+                }, isSvgImg ? '下载 SVG' : '下载')
+                : null,
+            )
             : null,
           isStandalone && !isFigureNode
             ? h('div', {

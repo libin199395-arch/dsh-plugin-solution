@@ -13,6 +13,7 @@ import type {
   KnowledgeRefStatusView,
   ProjectKnowledgeStatusResponse,
 } from '../api.js'
+import { rebaseKnowledgeMarkdownHeadings } from '../headingnum.js'
 import { API, apiGet, apiPost } from './http.js'
 import {
   KnowledgeBaseModal,
@@ -534,7 +535,8 @@ export function KnowledgeInsertModal(props: {
   dir: string
   unitId: string
   unitTitle?: string
-  onInsert: (markdown: string) => void
+  unitLevel?: number
+  onInsert: (markdown: string, meta?: { rebasedHeadings?: number }) => void
   onClose: () => void
   toast: (s: string) => void
 }): unknown {
@@ -547,6 +549,7 @@ export function KnowledgeInsertModal(props: {
   const [secIdx, setSecIdx] = useState<number>(-1) // -1 = 整篇
   const [snippet, setSnippet] = useState('')
   const [snippetMode, setSnippetMode] = useState<'view' | 'edit'>('view')
+  const [adaptHeadingLevel, setAdaptHeadingLevel] = useState(true)
 
   const [instruction, setInstruction] = useState('结合当前项目的名称、业主单位与建设目标，将这段知识资料自然改写为贴合本项目的方案表述，完整保留真实数据与表格')
   const [rewriting, setRewriting] = useState(false)
@@ -623,6 +626,23 @@ export function KnowledgeInsertModal(props: {
     }
   }
 
+  const prepareInsertMarkdown = (raw: string): { text: string; rebasedHeadings: number } => {
+    const trimmed = raw.trim()
+    if (!adaptHeadingLevel || trimmed === '') return { text: trimmed, rebasedHeadings: 0 }
+    const activeSec = detail != null && secIdx >= 0
+      ? (detail.sections ?? []).find((s) => s.index === secIdx)
+      : null
+    const targetNodeLevel = typeof props.unitLevel === 'number' && Number.isFinite(props.unitLevel) && props.unitLevel >= 1
+      ? Math.min(9, Math.floor(props.unitLevel))
+      : 1
+    const rebased = rebaseKnowledgeMarkdownHeadings(trimmed, {
+      targetNodeLevel,
+      targetNodeTitle: props.unitTitle,
+      ...(activeSec != null ? { selectedSectionTitle: activeSec.title } : {}),
+    })
+    return { text: rebased.text.trim(), rebasedHeadings: rebased.adjustedCount }
+  }
+
   return h(Sheet, {
     title: '从知识库引用内容',
     sub: (props.unitTitle ? `当前章节：${props.unitTitle} · ` : '') + '可按小节直接插入本节末尾，或由 AI 按当前项目信息自动改写后插入',
@@ -631,7 +651,18 @@ export function KnowledgeInsertModal(props: {
     wrapClassName: 'sw-artedit-over',
     onClose: props.onClose,
     footer: h('div', { className: 'sw-sheet-f' },
-      h('span', { className: 'sw-hint' }, '插入后可在编辑器内随时按 Ctrl+Z 撤销'),
+      h('label', {
+        className: 'sw-kb-adapt-toggle',
+        title: '插入时将知识库内部标题按相对深度自动衔接至当前小节下级，并清理旧来源多级编号与同名重复首行',
+      },
+        h('input', {
+          type: 'checkbox',
+          checked: adaptHeadingLevel,
+          onChange: (e: { target: { checked: boolean } }) => setAdaptHeadingLevel(e.target.checked),
+        }),
+        h('span', null, '自动适配标题层级'),
+      ),
+      h('span', { className: 'sw-hint' }, '插入后可随时按 Ctrl+Z 撤销'),
       h('span', { className: 'sw-grow' }),
       h('button', { type: 'button', className: 'sw-btn', onClick: props.onClose }, '取消'),
       h('button', {
@@ -639,7 +670,8 @@ export function KnowledgeInsertModal(props: {
         className: rewrittenText.trim() !== '' ? 'sw-btn' : 'sw-btn pri',
         disabled: snippet.trim() === '',
         onClick: () => {
-          props.onInsert(snippet.trim())
+          const prepared = prepareInsertMarkdown(snippet)
+          props.onInsert(prepared.text, { rebasedHeadings: prepared.rebasedHeadings })
           props.onClose()
         },
       }, '直接插入原文段落'),
@@ -648,7 +680,8 @@ export function KnowledgeInsertModal(props: {
           type: 'button',
           className: 'sw-btn pri',
           onClick: () => {
-            props.onInsert(rewrittenText.trim())
+            const prepared = prepareInsertMarkdown(rewrittenText)
+            props.onInsert(prepared.text, { rebasedHeadings: prepared.rebasedHeadings })
             props.onClose()
           },
         }, '采用并插入 AI 改写稿')
@@ -842,6 +875,7 @@ export function KnowledgeReplaceUnitModal(props: {
     kbTitle: string
     n: number
     copiedImages: number
+    rebasedHeadings?: number
   }) => void
   onClose: () => void
 }): unknown {
@@ -866,6 +900,7 @@ export function KnowledgeReplaceUnitModal(props: {
   const [detail, setDetail] = useState<KnowledgeItemDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [secIdx, setSecIdx] = useState<number>(-1)
+  const [adaptHeadingLevel, setAdaptHeadingLevel] = useState(true)
   const [submitting, setSubmitting] = useState(false)
   const [err, setErr] = useState('')
 
@@ -960,6 +995,7 @@ export function KnowledgeReplaceUnitModal(props: {
         dialog: props.dir,
         unitId: activeUnit.id,
         kbId: detail.meta.id,
+        adaptHeadingLevel,
       }
       if (activeSection != null) {
         payload.text = activeSection.markdown
@@ -971,6 +1007,7 @@ export function KnowledgeReplaceUnitModal(props: {
         n?: number
         copiedImages?: number
         kbTitle?: string
+        rebasedHeadings?: number
         error?: string
       }>(API + '/knowledge/replace-unit', payload)
       if (j.ok !== true) {
@@ -983,6 +1020,7 @@ export function KnowledgeReplaceUnitModal(props: {
         kbTitle: typeof j.kbTitle === 'string' && j.kbTitle !== '' ? j.kbTitle : detail.meta.title,
         n: typeof j.n === 'number' ? j.n : 1,
         copiedImages: typeof j.copiedImages === 'number' ? j.copiedImages : 0,
+        ...(typeof j.rebasedHeadings === 'number' ? { rebasedHeadings: j.rebasedHeadings } : {}),
       })
       props.onClose()
     } catch (e) {
@@ -1007,11 +1045,24 @@ export function KnowledgeReplaceUnitModal(props: {
         ...(!isChapterMode && activeUnitDisplay !== '' ? [{ label: '目标小节', value: activeUnitDisplay }] : []),
         '零 AI Token 消耗：直接将所选知识条目的整篇或单节正文、表格与配图套用到目标小节。',
         '知识库内的配图会自动去重迁移至本项目 _源/内容源/媒体/，预览与 Word 导出即刻生效。',
+        '自动适配标题层级：默认将知识库内部标题按相对深度顺接至目标小节下级，清理旧来源多级编号并避免与目标节标题同名套娃（可在底部取消勾选以保留原文层级）。',
         '替换前原有正文会自动留痕至「版本记录」，替换后目标节点统一置为「待确认」以便人工核对。',
       ],
     }),
     footer: h('div', { className: 'sw-sheet-f' },
-      h('span', { className: 'sw-hint' }, '零 AI 消耗 · 自动迁图 · 旧版自动留痕'),
+      h('label', {
+        className: 'sw-kb-adapt-toggle',
+        title: '将知识库内部标题按相对深度自动衔接至目标小节下级，并清理旧来源多级编号与同名重复首行',
+      },
+        h('input', {
+          type: 'checkbox',
+          checked: adaptHeadingLevel,
+          disabled: submitting,
+          onChange: (e: { target: { checked: boolean } }) => setAdaptHeadingLevel(e.target.checked),
+        }),
+        h('span', null, '自动适配目标章节标题层级'),
+      ),
+      h('span', { className: 'sw-hint' }, '零 AI 消耗 · 自动迁图 · 旧版留痕'),
       h('span', { className: 'sw-grow' }),
       h('button', {
         type: 'button',

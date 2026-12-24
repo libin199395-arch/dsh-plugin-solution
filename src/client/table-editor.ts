@@ -23,8 +23,10 @@ import {
   formatTableSelectionCoord,
   formulaErrorTooltip,
   isFullTableSelection,
+  isMultiLogicalCellSelection,
   renderFormulaRefRing,
   renderTableFillHandle,
+  resolveMergedSelectionBox,
   resolveTableCtrlAAction,
   serializeTableRangeToTsv,
   shouldCaptureEditorShortcut,
@@ -891,29 +893,12 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     }
   }
 
-  const getSelectionBoxes = (): { selR0: number; selR1: number; selC0: number; selC1: number; owners: Map<string, CellBox> } => {
-    let selR0 = minR
-    let selR1 = maxR
-    let selC0 = minC
-    let selC1 = maxC
-    const owners = new Map<string, CellBox>()
-    let expanded = true
-    while (expanded) {
-      expanded = false
-      for (let r = selR0; r <= selR1; r += 1) {
-        for (let c = selC0; c <= selC1; c += 1) {
-          const o = ownerOf(r, c)
-          if (o == null) continue
-          owners.set(cellKey(o.r, o.c), o)
-          if (o.r0 < selR0) { selR0 = o.r0; expanded = true }
-          if (o.r1 > selR1) { selR1 = o.r1; expanded = true }
-          if (o.c0 < selC0) { selC0 = o.c0; expanded = true }
-          if (o.c1 > selC1) { selC1 = o.c1; expanded = true }
-        }
-      }
-    }
-    return { selR0, selR1, selC0, selC1, owners }
-  }
+  const getSelectionBoxes = (): { selR0: number; selR1: number; selC0: number; selC1: number; owners: Map<string, CellBox> } => (
+    resolveMergedSelectionBox(cells, minR, maxR, minC, maxC)
+  )
+
+  const selRangeBox = getSelectionBoxes()
+  const isMultiCellSelected = isMultiLogicalCellSelection(selRangeBox.owners.size)
 
   const showQuickTip = (msg: string): void => {
     if (props.toast != null) {
@@ -926,7 +911,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     }
   }
 
-  const canMerge = maxR > minR || maxC > minC
+  const canMerge = isMultiCellSelected
   const mergeSelected = (): void => {
     if (!canMerge) return
     const g = cloneGrid()
@@ -1349,7 +1334,6 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     setResizeTip('宽 ' + origTotalCm.toFixed(1) + 'cm × 高 ' + (origTotalPt / PT_PER_CM).toFixed(1) + 'cm')
   }
 
-  const selRangeBox = getSelectionBoxes()
   const selRowIndices = Array.from(
     { length: Math.max(1, selRangeBox.selR1 - selRangeBox.selR0 + 1) },
     (_, i) => selRangeBox.selR0 + i,
@@ -1556,7 +1540,6 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const curCellFont = cells[ancOwner?.r ?? anchor.r]?.[ancOwner?.c ?? anchor.c]?.font ?? ''
   const hasCustomFontOpt = curCellFont !== '' && !TABLE_FONT_OPTIONS.some((o) => o.value === curCellFont)
   const curCellFontSize = cells[anchor.r]?.[anchor.c]?.fontSize
-  const isMultiCellSelected = selRangeBox.selR1 > selRangeBox.selR0 || selRangeBox.selC1 > selRangeBox.selC0
   const isAllSelected = isFullTableSelection(anchor, extent, totalRows, totalCols)
 
   const extractCleanCellBody = (raw: string): string => {
@@ -2400,9 +2383,9 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
               const colSpan = Math.max(1, Number(cell.colspan) || 1)
               const isHeader = ri === 0
               const tag = isHeader ? 'th' : 'td'
-              const isSelected = ri >= minR && ri <= maxR && ci >= minC && ci <= maxC
-              const isAnchor = ri === anchor.r && ci === anchor.c
               const cKey = cellKey(ri, ci)
+              const isSelected = selRangeBox.owners.has(cKey)
+              const isAnchor = ri === anchor.r && ci === anchor.c
               const cCoord = formatCellCoord(ri, ci)
               const cellFormula = table.formulas?.[cCoord]
               const cellFormulaRes = cellFormula != null ? fx.formulaResults[cCoord] : undefined
@@ -2438,7 +2421,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
                   ? { title: cellFormulaErr != null ? formulaErrorTooltip(cellFormulaErr) + ' · ' + cellFormula.f : '公式：' + cellFormula.f }
                   : {}),
                 className: 'sw-be-tbl-cell sw-utbl-cell'
-                  + (isSelected && (maxR > minR || maxC > minC) ? ' sel' : '')
+                  + (isSelected && isMultiCellSelected ? ' sel' : '')
                   + (isAnchor ? ' anc' : '')
                   + (cellFormula != null ? ' has-formula' : '')
                   + (cellFormulaErr != null ? ' has-formula-err' : '')

@@ -319,3 +319,328 @@ export function stripLeadingHeadingNumber(text: string): string {
   }
   return cur === '' ? raw.trim() : cur
 }
+
+/** 标题内手写多级点号编号（如 `4.4.4.3.1 业务架构` / `4.4.4.3.1、业务架构` / `4.4.4.3.1`） */
+const EXPLICIT_MULTI_LEVEL_HEADING_RE = /^\s*(\d+(?:\.\d+)+)(?:\s*(?:[、．.]\s*|\s+)|$)/
+
+/** 将章号字符串（如 `'4.4.4.3'` 或 `2`）解析为正整数层级计数器数组 */
+export function parseHeadingNumCounters(rawHeadingNum: string | number | null | undefined): number[] {
+  const s = rawHeadingNum != null ? String(rawHeadingNum).trim() : ''
+  if (s === '' || !/^\d+(?:\.\d+)*$/.test(s)) return []
+  return s.split('.').map((x) => Math.max(1, Math.floor(Number(x)) || 1))
+}
+
+/**
+ * 标题层级正算唯一真源（单节点编辑 / 全局合稿预览 / Word 出稿同口径）：
+ *  - `baseDepth <= 0`（独立文档）：直接返回钳制在 `[1, 9]` 的 Markdown 井号数；
+ *  - `baseDepth >= 1`（位于某级节正文内，如 4 级节 `4.4.4.3` 的 `baseDepth = 4`）：
+ *    - 若标题文本自带显式多级点号编号（如 `4.4.4.3.1 xxx`）且段数深于 `baseDepth`，按显式段数定级（上限 9）；
+ *    - 否则按相对层级推算：`#`/`##` 均为本节直接子标题 `baseDepth + 1`，`###` 为 `baseDepth + 2`，以此类推（上限 9）。
+ */
+export function resolveEffectiveHeadingLevel(
+  hashes: number,
+  baseDepth: number,
+  headingText?: string,
+): number {
+  const safeHashes = Math.max(1, Math.min(9, Math.floor(hashes) || 1))
+  const depth = Math.max(0, Math.floor(baseDepth) || 0)
+  if (depth <= 0) return safeHashes
+  if (headingText != null && headingText !== '') {
+    const m = EXPLICIT_MULTI_LEVEL_HEADING_RE.exec(headingText)
+    if (m != null) {
+      const explicitDepth = m[1].split('.').length
+      if (explicitDepth > depth) {
+        return Math.min(9, Math.max(1, explicitDepth))
+      }
+    }
+  }
+  return Math.min(9, Math.max(depth + 1, depth + Math.max(1, safeHashes - 1)))
+}
+
+/**
+ * 标题层级反算唯一真源（由目标文档标题级别反推应写入正文 Markdown 的 `#` 个数）：
+ *  - `baseDepth <= 0`（独立文档）：返回钳制在 `[1, 9]` 的 `targetLevel`；
+ *  - `baseDepth >= 1`（节内正文）：将 `targetLevel` 钳制到 `[min(9, baseDepth + 1), 9]`，
+ *    返回相对 `#` 数量 `max(2, min(9, (clampedTarget - baseDepth) + 1))`；
+ *    例：4 级节内选「标题 5」写 `##`（2 个 `#`），选「标题 6」写 `###`（3 个 `#`），
+ *    再经 `resolveEffectiveHeadingLevel` 正算回读精确还原为 5 级 / 6 级。
+ */
+export function hashesForTargetHeadingLevel(targetLevel: number, baseDepth: number): number {
+  const safeTarget = Math.max(1, Math.min(9, Math.floor(targetLevel) || 1))
+  const depth = Math.max(0, Math.floor(baseDepth) || 0)
+  if (depth <= 0) return safeTarget
+  const minTarget = Math.min(9, depth + 1)
+  const clampedTarget = Math.max(minTarget, Math.min(9, safeTarget))
+  return Math.max(2, Math.min(9, (clampedTarget - depth) + 1))
+}
+
+/**
+ * Word 多级列表同口径标题计数器推进纯函数：
+ * 跨级跳级时，所有缺失或为 0 的中间父级一律按默认起始值补 `1`（绝不填 `0`），
+ * 仅目标层级 `targetLevel` 自增 `+1`，并截断更深层级。
+ */
+export function advanceHeadingCounters(counters: readonly number[], targetLevel: number): number[] {
+  const lv = Math.max(1, Math.min(9, Math.floor(targetLevel) || 1))
+  const next = counters.slice(0, lv)
+  for (let i = 0; i < lv - 1; i += 1) {
+    const v = next[i]
+    if (v == null || !Number.isFinite(v) || v < 1) {
+      next[i] = 1
+    } else {
+      next[i] = Math.floor(v)
+    }
+  }
+  const cur = next[lv - 1]
+  next[lv - 1] = (cur != null && Number.isFinite(cur) && cur >= 0 ? Math.floor(cur) : 0) + 1
+  return next
+}
+
+export interface RebaseKnowledgeHeadingsOptions {
+  /** 目标节点在文档大纲中的真实标题层级（1..9，如 2 级节传 2；未知或独立文档传 0） */
+  targetNodeLevel: number
+  /** 可选：目标节点标题（用于剥离首行与目标节完全同名的重复顶层标题，防套娃） */
+  targetNodeTitle?: string
+  /** 可选：用户点选的知识库小节标题（若首行就是该小节的头部标题且整段仅有这一处最浅标题时辅助判定） */
+  selectedSectionTitle?: string
+}
+
+export interface RebaseKnowledgeHeadingsResult {
+  text: string
+  /** 实际发生层级/编号调整的标题条数 */
+  adjustedCount: number
+  /** 是否剥离了与目标节同名的首行重复标题 */
+  strippedLeadingTitle: boolean
+}
+
+const KB_FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/
+const KB_FENCE_CLOSE_RE = /^\s*([`~]+)\s*$/
+const KB_ATX_HEADING_RE = /^(\s*)(#{1,9})\s+(.+?)\s*$/
+const KB_LEADING_STYLE_RE = /^((?:<!--\s*(?:fmt|style)\s*:[\s\S]*?-->[ \t]*)+)/i
+const KB_TRAILING_STYLE_RE = /([ \t]*(?:<!--\s*(?:fmt|style)\s*:[\s\S]*?-->[ \t]*)+)$/i
+const KB_MULTI_LEVEL_NUM_RE = /^\d+(?:\.\d+)+(?:\s*[、．.]\s*|\s+)/
+const KB_CHAPTER_PREFIX_RE = /^第\s*[0-9一二三四五六七八九十百千零〇]+\s*章(?:\s*[、.．:：]\s*|\s+)/
+
+function normalizeKbTitleForCompare(raw: string): string {
+  const clean = stripLeadingHeadingNumber(String(raw ?? '').trim())
+  return clean.replace(/[\s\u3000\p{P}\p{S}]+/gu, '').toLowerCase()
+}
+
+interface ParsedKbHeadingLine {
+  lineIdx: number
+  indent: string
+  origHashes: number
+  leadingStyle: string
+  trailingStyle: string
+  cleanBody: string
+  strippedNumber: boolean
+}
+
+/**
+ * 从知识库替换或插入正文时，按目标章节大纲层级自动重排内部标题（前后端同源纯函数，零 Node 依赖）：
+ *  1. 跳过围栏代码块（``` / ~~~），不误改代码注释中的 `#`；
+ *  2. 保留行内 `<!-- fmt: ... -->` / `<!-- style: ... -->` 样式注释，剥离旧来源多级点号编号（不误伤「一、」「（一）」「1.」）；
+ *  3. 首行标题与目标节标题同名时自动剥离该行及紧随单个空行防套娃，并列多标题则全部保留；
+ *  4. 剩余标题按相对深度平移至目标节直接子级（`##` 起步，目标为独立文档 `<=0` 时 `#` 起步），上限封顶 9 级。
+ */
+export function rebaseKnowledgeMarkdownHeadings(
+  markdown: string,
+  opts: RebaseKnowledgeHeadingsOptions,
+): RebaseKnowledgeHeadingsResult {
+  const raw = String(markdown ?? '')
+  if (raw === '') return { text: raw, adjustedCount: 0, strippedLeadingTitle: false }
+
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n'
+  const lines = raw.split(/\r?\n/)
+  const targetLevel = Math.max(0, Math.min(9, Math.floor(opts.targetNodeLevel) || 0))
+
+  const headings: ParsedKbHeadingLine[] = []
+  let fenceChar = ''
+  let fenceLen = 0
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (fenceChar !== '') {
+      const cm = KB_FENCE_CLOSE_RE.exec(line)
+      if (cm != null && cm[1][0] === fenceChar && cm[1].length >= fenceLen) {
+        fenceChar = ''
+        fenceLen = 0
+      }
+      continue
+    }
+    const fm = KB_FENCE_OPEN_RE.exec(line)
+    if (fm != null) {
+      const ch = fm[1][0]
+      const rest = line.slice(fm[0].length)
+      if (ch === '~' || !rest.includes('`')) {
+        fenceChar = ch
+        fenceLen = fm[1].length
+        continue
+      }
+    }
+
+    const hm = KB_ATX_HEADING_RE.exec(line)
+    if (hm == null) continue
+
+    const indent = hm[1]
+    const origHashes = hm[2].length
+    let content = hm[3]
+
+    const withoutClosingHashes = content.replace(/[ \t]+#+$/, '').trimEnd()
+    if (withoutClosingHashes !== '') content = withoutClosingHashes
+
+    let trailingStyle = ''
+    const tm = KB_TRAILING_STYLE_RE.exec(content)
+    if (tm != null) {
+      const before = content.slice(0, content.length - tm[0].length)
+      if (before.trim() !== '') {
+        trailingStyle = tm[0].trimEnd()
+        content = before
+      }
+    }
+
+    let leadingStyle = ''
+    const lm = KB_LEADING_STYLE_RE.exec(content)
+    if (lm != null) {
+      const after = content.slice(lm[0].length)
+      if (after.trim() !== '') {
+        leadingStyle = lm[0]
+        content = after
+      }
+    }
+
+    let cleanBody = content
+    let strippedNumber = false
+    const numMatch = KB_MULTI_LEVEL_NUM_RE.exec(cleanBody)
+    if (numMatch != null) {
+      const rest = cleanBody.slice(numMatch[0].length).trimStart()
+      if (rest !== '') {
+        cleanBody = rest
+        strippedNumber = true
+      }
+    } else if (targetLevel >= 1) {
+      const chapMatch = KB_CHAPTER_PREFIX_RE.exec(cleanBody)
+      if (chapMatch != null) {
+        const rest = cleanBody.slice(chapMatch[0].length).trimStart()
+        if (rest !== '') {
+          cleanBody = rest
+          strippedNumber = true
+        }
+      }
+    }
+
+    headings.push({
+      lineIdx: i,
+      indent,
+      origHashes,
+      leadingStyle,
+      trailingStyle,
+      cleanBody,
+      strippedNumber,
+    })
+  }
+
+  if (headings.length === 0) {
+    return { text: raw, adjustedCount: 0, strippedLeadingTitle: false }
+  }
+
+  let firstNonEmptyIdx = -1
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].trim() !== '') {
+      firstNonEmptyIdx = i
+      break
+    }
+  }
+
+  let strippedLeadingTitle = false
+  const removedLineIndices = new Set<number>()
+  let remainingHeadings = headings
+
+  const h0 = headings[0]
+  if (h0 != null && h0.lineIdx === firstNonEmptyIdx) {
+    const targetNorm = normalizeKbTitleForCompare(opts.targetNodeTitle ?? '')
+    const h0Norm = normalizeKbTitleForCompare(h0.cleanBody)
+    const selNorm = normalizeKbTitleForCompare(opts.selectedSectionTitle ?? '')
+    const titleMatches = targetNorm !== ''
+      && h0Norm !== ''
+      && (h0Norm === targetNorm || (selNorm !== '' && selNorm === targetNorm && h0Norm === selNorm))
+
+    if (titleMatches) {
+      let hasContentAfter = false
+      for (let i = h0.lineIdx + 1; i < lines.length; i += 1) {
+        if (lines[i].trim() !== '') {
+          hasContentAfter = true
+          break
+        }
+      }
+      if (hasContentAfter) {
+        let minAllHashes = h0.origHashes
+        for (const h of headings) {
+          if (h.origHashes < minAllHashes) minAllHashes = h.origHashes
+        }
+        let shallowestCount = 0
+        for (const h of headings) {
+          if (h.origHashes === minAllHashes) shallowestCount += 1
+        }
+        const isUniqueShallowest = h0.origHashes === minAllHashes && shallowestCount === 1
+
+        let hasBodyOrDeeperAfter = false
+        const nextHeadingLineIdx = headings.length > 1 ? headings[1].lineIdx : lines.length
+        for (let i = h0.lineIdx + 1; i < nextHeadingLineIdx; i += 1) {
+          if (lines[i].trim() !== '') {
+            hasBodyOrDeeperAfter = true
+            break
+          }
+        }
+        if (!hasBodyOrDeeperAfter) {
+          for (let i = 1; i < headings.length; i += 1) {
+            if (headings[i].origHashes > h0.origHashes) {
+              hasBodyOrDeeperAfter = true
+              break
+            }
+          }
+        }
+
+        if (isUniqueShallowest || hasBodyOrDeeperAfter) {
+          strippedLeadingTitle = true
+          removedLineIndices.add(h0.lineIdx)
+          if (h0.lineIdx + 1 < lines.length && lines[h0.lineIdx + 1].trim() === '') {
+            removedLineIndices.add(h0.lineIdx + 1)
+          }
+          remainingHeadings = headings.slice(1)
+        }
+      }
+    }
+  }
+
+  let adjustedCount = 0
+  if (remainingHeadings.length > 0) {
+    let minHashLevel = remainingHeadings[0].origHashes
+    for (const h of remainingHeadings) {
+      if (h.origHashes < minHashLevel) minHashLevel = h.origHashes
+    }
+    const baseHashes = targetLevel >= 1 ? 2 : 1
+    const maxHashes = targetLevel >= 1 ? Math.max(2, 9 - targetLevel + 1) : 9
+
+    for (const h of remainingHeadings) {
+      const relDepth = h.origHashes - minHashLevel
+      const nextHashes = Math.min(maxHashes, baseHashes + relDepth)
+      if (nextHashes !== h.origHashes || h.strippedNumber) {
+        lines[h.lineIdx] = `${h.indent}${'#'.repeat(nextHashes)} ${h.leadingStyle}${h.cleanBody}${h.trailingStyle}`
+        adjustedCount += 1
+      }
+    }
+  }
+
+  if (adjustedCount === 0 && !strippedLeadingTitle) {
+    return { text: raw, adjustedCount: 0, strippedLeadingTitle: false }
+  }
+
+  const outLines = strippedLeadingTitle
+    ? lines.filter((_, idx) => !removedLineIndices.has(idx))
+    : lines
+  return {
+    text: outLines.join(eol),
+    adjustedCount,
+    strippedLeadingTitle,
+  }
+}

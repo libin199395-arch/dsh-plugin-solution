@@ -32,6 +32,7 @@ import {
   normalizeKnowledgeMarkdown,
   parseKnowledgeBufferSync,
   readKnowledgeItem,
+  rebaseKnowledgeMarkdownHeadings,
   sanitizeFileName,
   saveKnowledgeAsset,
   saveKnowledgeItem,
@@ -41,9 +42,10 @@ import {
   setUnitKnowledgeRefs,
   syncProjectKnowledgeRefVersion,
 } from '../knowledge.js'
+import { buildOutline } from '../outline.js'
 import { POLISH_OUTPUT_SCHEMA, stripPolishFences } from '../polish.js'
 import { runQuickLlmText } from '../quickllm.js'
-import { isDeliverableNode } from '../schema.js'
+import { isDeliverableNode, type Board, type Unit } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { archiveVersion, isSafeVersionId, listVersions } from '../versions.js'
 import {
@@ -513,12 +515,31 @@ export interface ReplaceUnitWithKnowledgeOptions {
   kbId: string
   customText?: string
   sectionTitle?: string
+  /** 是否按目标章节大纲层级自动重排知识库内部标题并清理旧编号（默认 true） */
+  adaptHeadingLevel?: boolean
   deps: Partial<Pick<RouteDeps, 'spawn' | 'platform' | 'log'>>
 }
 
 export type ReplaceUnitWithKnowledgeResult =
-  | { ok: true; id: string; n: number; bytes: number; copiedImages: number; kbTitle: string }
+  | { ok: true; id: string; n: number; bytes: number; copiedImages: number; kbTitle: string; rebasedHeadings?: number }
   | { ok: false; status: number; error: string; errors?: string[] }
+
+function resolveTargetNodeOutlineLevel(board: Board, node: Unit): number {
+  const activeHit = buildOutline(board).find((it) => it.id === node.id)
+  if (activeHit != null) return Math.max(1, Math.min(9, activeHit.level))
+  const allHit = buildOutline(board, { includeCanceled: true }).find((it) => it.id === node.id)
+  if (allHit != null) return Math.max(1, Math.min(9, allHit.level))
+  const byId = new Map(board.nodes.map((x) => [x.id, x]))
+  let depth = 1
+  const seen = new Set<string>([node.id])
+  let cur = node.parent
+  while (cur != null && cur !== '' && !seen.has(cur)) {
+    seen.add(cur)
+    depth += 1
+    cur = byId.get(cur)?.parent
+  }
+  return Math.max(1, Math.min(9, depth))
+}
 
 /** 同源共享：将知识库正文（或改写后正文）定向替换写入项目正文节点（自动留痕旧稿快照、迁移配图与重算公式） */
 export async function replaceProjectUnitWithKnowledge(
@@ -574,7 +595,19 @@ export async function replaceProjectUnitWithKnowledge(
       markdown: rawMd,
       deps: opts.deps,
     })
-    const finalMd = recalculateMarkdownTables(migrated.text).text
+    let bodyText = migrated.text
+    let rebasedHeadings = 0
+    if (opts.adaptHeadingLevel !== false) {
+      const targetNodeLevel = resolveTargetNodeOutlineLevel(loaded.board, node)
+      const rebased = rebaseKnowledgeMarkdownHeadings(bodyText, {
+        targetNodeLevel,
+        targetNodeTitle: node.title,
+        ...(sectionTitle !== '' ? { selectedSectionTitle: sectionTitle } : {}),
+      })
+      bodyText = rebased.text
+      rebasedHeadings = rebased.adjustedCount
+    }
+    const finalMd = recalculateMarkdownTables(bodyText).text
     if (finalMd.trim() === '') return { ok: false, status: 400, error: '待替换的知识库正文为空' }
 
     const hadPrev = existsSync(outAbs)
@@ -662,6 +695,7 @@ export async function replaceProjectUnitWithKnowledge(
       bytes: arch.bytes,
       copiedImages: migrated.copiedImages,
       kbTitle: kbDetail.meta.title,
+      rebasedHeadings,
     }
   })
 }
@@ -1040,12 +1074,14 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
         const kbId = typeof body.kbId === 'string' ? body.kbId.trim() : ''
         const customText = typeof body.text === 'string' ? body.text : undefined
         const sectionTitle = typeof body.sectionTitle === 'string' ? body.sectionTitle.trim() : ''
+        const adaptHeadingLevel = body.adaptHeadingLevel !== false
 
         const replaced = await replaceProjectUnitWithKnowledge(dataRoot, dialog, {
           unitId,
           kbId,
           customText,
           sectionTitle,
+          adaptHeadingLevel,
           deps,
         })
         if (!replaced.ok) {

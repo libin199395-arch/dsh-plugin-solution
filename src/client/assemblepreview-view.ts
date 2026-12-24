@@ -13,7 +13,7 @@ import { insertBlockAfter, type FocusTableHint } from './blockeditor.js'
 import { computeTableSliceRowIndex, resolveUnprojectedClickBlockIdx } from './blockparse.js'
 import { applyTableEditToNodeMd, type NodeBlockIdxLookup } from './preview-block-lookup.js'
 import { RibbonPlaceholderBar, ToolbarSelect, renderUnifiedImageFormatControls, type ToolbarSelectOption } from './unified-toolbar.js'
-import { notifyFormatChanged } from './doc-render.js'
+import { buildMediaDownloadUrl, notifyFormatChanged, suggestMediaDownloadFilename, triggerFileDownload } from './doc-render.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { classifyAssembleWarning, summarizeAssembleWarnings, type AssembleWarningKind } from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'
@@ -473,6 +473,17 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
           },
           onEditSvg: /\.svg$/i.test(selectedFigureBlock.path)
             ? () => setSvgEditTarget({ rel: selectedFigureBlock.path, nodeId: selectedFigureId })
+            : undefined,
+          download: !/^https?:/i.test(selectedFigureBlock.path) && props.dir !== ''
+            ? {
+              label: /\.svg$/i.test(selectedFigureBlock.path) ? '下载 SVG' : '下载',
+              title: /\.svg$/i.test(selectedFigureBlock.path) ? '下载 SVG 原图到本地' : '下载图片到本地',
+              onClick: () => {
+                const capHint = (selectedFigureBlock.caption ?? selectedFigureBlock.sourceTitle ?? '').trim()
+                const fileName = suggestMediaDownloadFilename(selectedFigureBlock.path, capHint)
+                triggerFileDownload(buildMediaDownloadUrl(props.dir, selectedFigureBlock.path, capHint), fileName)
+              },
+            }
             : undefined,
         }),
       )

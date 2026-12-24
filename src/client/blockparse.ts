@@ -12,7 +12,9 @@ import { parseSectionDirectiveComment, type DocPaperSize } from '../doc-metrics.
 import type { TableCellSpec, TableColAlign } from '../tablemerge.js'
 import type { DocFormatImagePageRule } from '../imagepagerule.js'
 import type { DocPreviewBlock } from '../docgen.js'
+import { advanceHeadingCounters, hashesForTargetHeadingLevel, parseHeadingNumCounters, resolveEffectiveHeadingLevel } from '../headingnum.ts'
 import { parseHandwrittenTableCaption } from './editor-format-painter-core.ts'
+export { advanceHeadingCounters, hashesForTargetHeadingLevel, resolveEffectiveHeadingLevel }
 
 export interface EditableBlockBase {
   /** 稳定块序号（从 0 起） */
@@ -2251,6 +2253,8 @@ export function projectNodeMdToPreviewBlocks(
     out.push(nodeHeading)
   }
   let hSeq = 1
+  const baseHeadingCounters = hasNodeHeading ? parseHeadingNumCounters(nodeHeading.headingNum) : []
+  let subCounters: number[] | null = baseHeadingCounters.length > 0 ? [...baseHeadingCounters] : null
   for (let i = startIdx; i < parsed.length; i += 1) {
     if (consumedCapIdx.has(i)) continue
     const b = parsed[i]
@@ -2273,12 +2277,14 @@ export function projectNodeMdToPreviewBlocks(
     if (b.kind === 'heading') {
       const subIdx = hSeq - 1
       const origSub = origSubHeadings[subIdx]
-      const numMatch = /^\s*(\d+(?:\.\d+)+)(?:\s|$)/.exec(b.text)
-      const explicitDepth = numMatch != null ? numMatch[1].split('.').length : 0
-      const computedLv = explicitDepth > baseLevel
-        ? Math.min(9, explicitDepth)
-        : Math.min(9, Math.max(1, baseLevel + Math.max(1, b.level - 1)))
-      const effLv = origSub != null && origSub.text === b.text ? origSub.level : computedLv
+      const effLv = resolveEffectiveHeadingLevel(b.level, baseLevel, b.text)
+      let computedHeadingNum: string | undefined
+      if (subCounters != null) {
+        subCounters = advanceHeadingCounters(subCounters, effLv)
+        computedHeadingNum = subCounters.join('.')
+      } else if (origSub?.headingNum != null && origSub.level === effLv) {
+        computedHeadingNum = origSub.headingNum
+      }
       out.push({
         kind: 'heading',
         level: effLv,
@@ -2290,7 +2296,7 @@ export function projectNodeMdToPreviewBlocks(
         ...(b.color != null ? { color: b.color } : {}),
         sourceNodeId: nid,
         sourceTitle: title,
-        ...(origSub?.headingNum != null && origSub.level === effLv ? { headingNum: origSub.headingNum } : {}),
+        ...(computedHeadingNum != null && computedHeadingNum !== '' ? { headingNum: computedHeadingNum } : {}),
         anchorId: nid + '#h' + String(hSeq++),
         sourceBlockIdx: i,
       })

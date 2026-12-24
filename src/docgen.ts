@@ -16,6 +16,7 @@ import { buildDocVars, cnDate, sanitizeOutputRel, shortDate, type DocVars } from
 import { readCoverJson, readProjectCoverMd, resolveCoverForDoc } from './coverlib.js'
 import { resolveCoverTextStyle } from './covermd.js'
 import { parseSectionDirectiveComment } from './doc-metrics.js'
+import { advanceHeadingCounters, resolveEffectiveHeadingLevel } from './headingnum.js'
 import { buildOutline, headingNumbersOf, type OutlineItem } from './outline.js'
 import { splitPendingTips } from './pendingtips.js'
 import { renderTemplate } from './render.js'
@@ -525,13 +526,11 @@ function buildDocSpecCore(
   const warn = (msg: string): void => {
     warnings.push(msg)
   }
-  // 与 Word 多级列表一致的 1~9 级标题计数器（覆盖大纲节点标题与正文内解析出的子标题）
-  const headingCounters: number[] = []
+  // 与 Word 多级列表一致的 1~9 级标题计数器（覆盖大纲节点标题与正文内解析出的子标题，跨级跳级中间层补 1 不补 0）
+  let headingCounters: number[] = []
   const nextHeadingNum = (level: number, _titleText: string): string => {
     const lv = Math.max(1, Math.min(MAX_HEADING_LEVEL, level))
-    if (headingCounters.length > lv) headingCounters.length = lv
-    while (headingCounters.length < lv) headingCounters.push(0)
-    headingCounters[lv - 1] += 1
+    headingCounters = advanceHeadingCounters(headingCounters, lv)
     return headingCounters.join('.')
   }
   const tagBlock = <T extends DocBlock>(b: T, it: OutlineItem, hNum?: string, anchorId?: string): DocPreviewBlock => {
@@ -1077,9 +1076,6 @@ const MD_HEADING_RE = /^ {0,3}(#{1,9})[ \t]+(.+?)[ \t#]*$/
 const MD_IMAGE_RE = /^ {0,3}!\[([^\]]*)\]\(([^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\)\s*$/
 /** 标题最深支持到几级：Word 内置「标题 1–9」与院内母版 heading 1–9（没有第 10 级样式，10 级当 9 级） */
 const MAX_HEADING_LEVEL = 9
-/** 小标题里手写的章节号：`2.1.1 业务诉求` / `2.1.1、业务诉求` */
-const HEADING_NUMBER_RE = /^(\d+(?:\.\d+)*)\s*(?:[、．.]\s*|\s+)/
-
 /**
  * 一节产物里的小标题落在第几级。
  *
@@ -1089,14 +1085,7 @@ const HEADING_NUMBER_RE = /^(\d+(?:\.\d+)*)\s*(?:[、．.]\s*|\s+)/
  * 上限 MAX_HEADING_LEVEL（9 级，Word/母版的内置标题上限）。
  */
 function headingLevelOf(text: string, hashes: number, baseLevel: number): number {
-  const m = HEADING_NUMBER_RE.exec(text)
-  if (m != null && m[1].includes('.')) {
-    const depth = m[1].split('.').length
-    if (depth > baseLevel) {
-      return Math.min(MAX_HEADING_LEVEL, Math.max(1, depth))
-    }
-  }
-  return Math.min(MAX_HEADING_LEVEL, Math.max(1, baseLevel + Math.max(1, hashes - 1)))
+  return Math.min(MAX_HEADING_LEVEL, resolveEffectiveHeadingLevel(hashes, baseLevel, text))
 }
 
 /** 一个表格行拆成单元格：处理 `\|` 转义、行内 code 里的管道、去掉首尾空白与外层竖线 */

@@ -11,7 +11,8 @@
  */
 import { createElement as h } from 'react'
 
-import { stripLeadingHeadingNumber } from '../headingnum.js'
+import { advanceHeadingCounters, hashesForTargetHeadingLevel, resolveEffectiveHeadingLevel, stripLeadingHeadingNumber } from '../headingnum.js'
+export { advanceHeadingCounters, hashesForTargetHeadingLevel, resolveEffectiveHeadingLevel }
 import { matchStandalonePageRule } from '../imagepagerule.js'
 import {
   colWidthsCmToPcts,
@@ -1146,7 +1147,7 @@ export function buildFormatPreviewPages(
     cur = null
   }
 
-  const headingCounters: number[] = []
+  let headingCounters: number[] = []
   const tocEntryMeta: Array<{ level: number; text: string; bodyPageIdx: number }> = []
   const lofEntries: Array<{ text: string; bodyPageIdx: number }> = []
   const lotEntries: Array<{ text: string; bodyPageIdx: number }> = []
@@ -1155,9 +1156,7 @@ export function buildFormatPreviewPages(
     const block = sample[bi]
     if (block.kind === 'heading') {
       const lv = Math.max(1, Math.min(9, block.level))
-      if (headingCounters.length > lv) headingCounters.length = lv
-      while (headingCounters.length < lv) headingCounters.push(0)
-      headingCounters[lv - 1] += 1
+      headingCounters = advanceHeadingCounters(headingCounters, lv)
       const prefix = headingPrefixOf(format.headingNumbering, lv, [...headingCounters])
       const hText = prefix !== '' ? stripLeadingHeadingNumber(block.text) : block.text
       const hd = headingDefOf(lv)
@@ -1740,5 +1739,90 @@ export function notifyFormatChanged(dir?: string): void {
   invalidateEffectiveFormatCache(dir)
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(FORMAT_CHANGED_EVENT))
+  }
+}
+
+/* ================================ 8. 图片/SVG 统一本地下载工具 ================================ */
+
+/**
+ * 为图片或 SVG 生成安全且易读的本地下载文件名：
+ *  - 优先采用关联图注/标题，清洗路径分隔符与非法文件名字符并确保附带原扩展名（或 `forceExt`）；
+ *  - 无图注时回退为路径原文件名。
+ */
+export function suggestMediaDownloadFilename(
+  rel: string,
+  suggestedTitle?: string,
+  forceExt?: string,
+): string {
+  const cleanRel = String(rel ?? '').trim().replace(/[?#].*$/, '').replace(/\\/g, '/')
+  const origBase = cleanRel.split('/').filter((s) => s !== '' && s !== '.' && s !== '..').pop() ?? ''
+  const origExt = (/\.([a-z0-9]+)$/i.exec(origBase)?.[1] ?? '').toLowerCase()
+  const ext = (forceExt != null && forceExt.trim() !== ''
+    ? forceExt.trim().replace(/^\.+/, '').toLowerCase()
+    : origExt) || 'png'
+  const extRe = new RegExp('\\.' + ext + '$', 'i')
+  const sanitizeStem = (raw: string): string => (
+    raw
+      .replace(/[\r\n\x00-\x1f\x7f<>:"/\\|?*;]+/g, ' ')
+      .replace(/^\.+|\.+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80)
+  )
+  const rawTitle = String(suggestedTitle ?? '').trim()
+  if (rawTitle !== '') {
+    const cleanedTitle = sanitizeStem(rawTitle)
+    if (cleanedTitle !== '') {
+      const stem = extRe.test(cleanedTitle)
+        ? cleanedTitle.replace(extRe, '').trim()
+        : cleanedTitle
+      if (stem !== '') return stem + '.' + ext
+    }
+  }
+  const origStem = sanitizeStem(origBase.replace(/\.[^.]+$/, ''))
+  return (origStem !== '' ? origStem : 'image') + '.' + ext
+}
+
+/** 构造指向 `/content/media?download=1&filename=...` 的图片附件下载链接 */
+export function buildMediaDownloadUrl(dir: string, rel: string, suggestedTitle?: string): string {
+  const raw = String(rel ?? '').trim()
+  const low = raw.toLowerCase()
+  if (
+    low.startsWith('http://')
+    || low.startsWith('https://')
+    || low.startsWith('data:')
+    || low.startsWith('blob:')
+  ) return raw
+  const fileName = suggestMediaDownloadFilename(raw, suggestedTitle)
+  if (dir.startsWith('kb:')) {
+    const kbId = dir.slice(3).trim()
+    const cleanFile = raw.startsWith('./assets/')
+      ? raw.slice(9)
+      : (raw.startsWith('assets/') ? raw.slice(7) : raw)
+    return API + '/knowledge/asset?id=' + encodeURIComponent(kbId) + '&file=' + encodeURIComponent(cleanFile)
+  }
+  return API
+    + '/content/media?dialog=' + encodeURIComponent(dir)
+    + '&rel=' + encodeURIComponent(raw)
+    + '&download=1&filename=' + encodeURIComponent(fileName)
+}
+
+/** 统一触发浏览器文件下载（支持 URL 字符串或内存 Blob，并自动回收 ObjectURL） */
+export function triggerFileDownload(urlOrBlob: string | Blob, fileName: string): void {
+  if (typeof document === 'undefined') return
+  const isBlob = typeof Blob !== 'undefined' && urlOrBlob instanceof Blob
+  const href = isBlob ? URL.createObjectURL(urlOrBlob) : String(urlOrBlob)
+  const a = document.createElement('a')
+  a.href = href
+  a.download = fileName || 'download'
+  a.rel = 'noopener'
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  if (isBlob) {
+    window.setTimeout(() => {
+      try { URL.revokeObjectURL(href) } catch { /* ignore */ }
+    }, 1500)
   }
 }

@@ -1675,14 +1675,18 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       ? h(KnowledgeInsertModal, {
         dir: props.dir,
         unitId: props.nodeId,
-        unitTitle: props.sub ?? props.title,
+        unitTitle: effectiveNodeTitle || props.sub || props.title,
+        unitLevel: effectiveHeadingLevel,
         toast: props.toast,
-        onInsert: (snippetMd: string) => {
+        onInsert: (snippetMd: string, meta?: { rebasedHeadings?: number }) => {
           editorFlushRef.current?.()
           const base = draftRef.current
           const sep = base.trim() === '' ? '' : (base.endsWith('\n\n') ? '' : (base.endsWith('\n') ? '\n' : '\n\n'))
           applyDraftEdit(base + sep + snippetMd.trim() + '\n')
-          props.toast('已插入知识库片段（Ctrl+Z 可撤销）')
+          const rebaseTip = meta?.rebasedHeadings != null && meta.rebasedHeadings > 0
+            ? `（已自动适配 ${String(meta.rebasedHeadings)} 处子标题，Ctrl+Z 可撤销）`
+            : '（Ctrl+Z 可撤销）'
+          props.toast('已插入知识库片段' + rebaseTip)
         },
         onClose: () => setKbInsertOpen(false),
       })

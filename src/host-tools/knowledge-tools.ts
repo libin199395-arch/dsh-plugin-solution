@@ -495,6 +495,10 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
         type: 'string',
         description: '可选：replace_unit 时记录到版本备注中的片段标题说明',
       },
+      adaptHeadingLevel: {
+        type: 'boolean',
+        description: '可选：replace_unit 时是否按目标章节层级自动重排知识库内部标题并清理旧来源编号（默认 true）',
+      },
       snippet: {
         type: 'string',
         description: '可选：rewrite_with_knowledge 时待改写的知识库片段（省略则取该知识条目全文，上限 16000 字）',
@@ -578,6 +582,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           version: { type: 'integer' },
           bytes: { type: 'integer' },
           copiedImages: { type: 'integer' },
+          rebasedHeadings: { type: 'integer' },
           rewrittenText: { type: 'string' },
           channel: { type: 'string' },
           uiAction: uiActionSchema,
@@ -1464,6 +1469,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
         const kb = kbHit.detail
         const customText = typeof args.text === 'string' ? args.text : undefined
         const sectionTitle = typeof args.sectionTitle === 'string' ? args.sectionTitle.trim() : ''
+        const adaptHeadingLevel = args.adaptHeadingLevel !== false
         const effectiveText = (customText !== undefined ? customText : kb.content).trim()
         if (effectiveText === '') {
           return { ok: false, action, project: projectDir, projectName, error: '待替换的知识库正文为空' }
@@ -1472,13 +1478,13 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
         const guard = checkLibraryConfirmGuard(
           exec,
           'knowledge:replace_unit',
-          { projectDir, unitId: unit.id, kbId: kb.meta.id, customText: customText ?? null, sectionTitle, kbSha1: kb.meta.sha1 },
+          { projectDir, unitId: unit.id, kbId: kb.meta.id, customText: customText ?? null, sectionTitle, adaptHeadingLevel, kbSha1: kb.meta.sha1 },
           args.confirmed === true,
           args.confirmToken,
         )
         if (!guard.ok) {
           const confirmSummary = `用知识「${kb.meta.title}」替换节点 [${unit.id}]`.slice(0, 80)
-          const preview = `将把知识条目 [${kb.meta.id}]「${kb.meta.title}」${customText !== undefined ? '（自定义/改写文本）' : ''}写入项目「${projectName}」节点 [${unit.id}] ${unit.title}（${effectiveText.length} 字；原稿自动归档版本快照并重算表格公式）。${confirmBlockSuffix(guard)}`
+          const preview = `将把知识条目 [${kb.meta.id}]「${kb.meta.title}」${customText !== undefined ? '（自定义/改写文本）' : ''}写入项目「${projectName}」节点 [${unit.id}] ${unit.title}（${effectiveText.length} 字；${adaptHeadingLevel ? '自动按目标章节层级重排内部标题，' : '保留原文标题层级，'}原稿自动归档版本快照并重算表格公式）。${confirmBlockSuffix(guard)}`
           return {
             ok: true,
             action,
@@ -1501,6 +1507,9 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
                 `目标节点：[${unit.id}] ${unit.title}`,
                 `知识来源：[${kb.meta.id}] ${kb.meta.title}`,
                 `写入字符数：${effectiveText.length} 字`,
+                adaptHeadingLevel
+                  ? '标题层级：自动按目标章节层级重排内部标题并清理旧编号'
+                  : '标题层级：保留知识库原文标题层级',
                 '保护机制：替换前自动备份旧稿快照，替换后归档新版本并重算 Markdown 表格公式',
               ],
               confirmPreview: preview.slice(0, 160),
@@ -1514,6 +1523,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           kbId: kb.meta.id,
           customText,
           sectionTitle,
+          adaptHeadingLevel,
           deps: {
             spawn: deps.spawn,
             platform: deps.platform,
@@ -1524,6 +1534,8 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           return { ok: false, action, project: projectDir, projectName, error: replaced.error }
         }
         notifyProjectKnowledgeMutated(deps, projectDir, unit.id)
+        const rebasedHeadings = typeof replaced.rebasedHeadings === 'number' ? replaced.rebasedHeadings : 0
+        const rebaseNote = rebasedHeadings > 0 ? `，已按目标章节层级自动适配 ${rebasedHeadings} 处子标题` : ''
         return {
           ok: true,
           action,
@@ -1536,7 +1548,8 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           version: replaced.n,
           bytes: replaced.bytes,
           copiedImages: replaced.copiedImages,
-          preview: `✓ 已用知识「${replaced.kbTitle}」替换节点 [${unit.id}] ${unit.title}（归档为 v${replaced.n}，${replaced.bytes} B，迁移配图 ${replaced.copiedImages} 张）`,
+          rebasedHeadings,
+          preview: `✓ 已用知识「${replaced.kbTitle}」替换节点 [${unit.id}] ${unit.title}（归档为 v${replaced.n}，${replaced.bytes} B，迁移配图 ${replaced.copiedImages} 张${rebaseNote}）`,
         }
       }
 

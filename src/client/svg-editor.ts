@@ -23,7 +23,7 @@ import {
 } from './unified-toolbar.js'
 import { ImageLightbox, Sheet } from './ui-shared.js'
 import { getWorkspaceAvailWidth } from './im-dock-state.js'
-import { cssFontFamily } from './doc-render.js'
+import { cssFontFamily, suggestMediaDownloadFilename, triggerFileDownload } from './doc-render.js'
 import { isModKey, shortcutKeyOf, WORD_ALL_FONT_OPTIONS } from './editor-shortcuts.js'
 import {
   SVG_MAX_ZOOM,
@@ -1445,6 +1445,85 @@ export function SvgEditorModal(props: {
     setPreviewUrl(url)
   }
 
+  const resolveCurrentSvgXml = (): string => {
+    if (editingTextUid != null) commitTextEdit()
+    const root = svgElRef.current
+    if (root != null) return serializeSvgDom(root)
+    return hist.present
+  }
+
+  const doDownloadSvg = (): void => {
+    if (loading) return
+    const xml = resolveCurrentSvgXml()
+    if (xml.trim() === '') {
+      props.toast('当前 SVG 内容为空')
+      return
+    }
+    const fileName = suggestMediaDownloadFilename(props.rel, undefined, 'svg')
+    const blob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' })
+    triggerFileDownload(blob, fileName)
+    props.toast('已下载 SVG：' + fileName)
+  }
+
+  const doExportPng = (): void => {
+    if (loading) return
+    const xml = resolveCurrentSvgXml()
+    if (xml.trim() === '') {
+      props.toast('当前 SVG 内容为空')
+      return
+    }
+    const baseW = Math.max(1, Math.round(metrics.width || 800))
+    const baseH = Math.max(1, Math.round(metrics.height || 500))
+    const maxEdge = Math.max(baseW, baseH)
+    const scale = maxEdge * 2 > 8192 ? Math.max(1, Math.floor(8192 / maxEdge)) : 2
+    let rasterXml = xml
+    try {
+      const parsed = parseSvgDom(xml)
+      if (!parsed.getAttribute('xmlns')) parsed.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+      if (!parsed.getAttribute('viewBox')) parsed.setAttribute('viewBox', metrics.viewBox)
+      parsed.setAttribute('width', String(baseW))
+      parsed.setAttribute('height', String(baseH))
+      rasterXml = new XMLSerializer().serializeToString(parsed)
+    } catch { /* fallback to xml directly */ }
+    const svgBlob = new Blob([rasterXml], { type: 'image/svg+xml;charset=utf-8' })
+    const svgUrl = URL.createObjectURL(svgBlob)
+    const pngName = suggestMediaDownloadFilename(props.rel, undefined, 'png')
+    const img = new Image()
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas')
+        canvas.width = Math.max(1, Math.round(baseW * scale))
+        canvas.height = Math.max(1, Math.round(baseH * scale))
+        const ctx2d = canvas.getContext('2d')
+        if (ctx2d == null) {
+          props.toast('导出 PNG 失败：浏览器不支持画布渲染')
+          return
+        }
+        ctx2d.fillStyle = '#ffffff'
+        ctx2d.fillRect(0, 0, canvas.width, canvas.height)
+        ctx2d.scale(scale, scale)
+        ctx2d.drawImage(img, 0, 0, baseW, baseH)
+        canvas.toBlob((pngBlob) => {
+          if (pngBlob == null) {
+            props.toast('导出 PNG 失败，请先尝试下载 SVG')
+            return
+          }
+          triggerFileDownload(pngBlob, pngName)
+          props.toast('已导出高清 PNG：' + pngName)
+        }, 'image/png')
+      } catch {
+        props.toast('导出 PNG 失败，请先尝试下载 SVG')
+      } finally {
+        URL.revokeObjectURL(svgUrl)
+      }
+    }
+    img.onerror = () => {
+      URL.revokeObjectURL(svgUrl)
+      props.toast('导出 PNG 失败，请先尝试下载 SVG')
+    }
+    img.src = svgUrl
+  }
+
   useEffect(() => () => {
     if (previewUrlRef.current !== '') {
       URL.revokeObjectURL(previewUrlRef.current)
@@ -1969,6 +2048,20 @@ export function SvgEditorModal(props: {
           title: '预览当前修改效果（白底纯净视图，不含网格与选框）',
           onClick: openPreview,
         }, '预览'),
+        h('button', {
+          type: 'button',
+          className: 'sw-mini',
+          disabled: loading,
+          title: '下载当前画布实时 SVG 文件到本地（未保存的编辑也会一并导出）',
+          onClick: doDownloadSvg,
+        }, '下载 SVG'),
+        h('button', {
+          type: 'button',
+          className: 'sw-mini',
+          disabled: loading,
+          title: '将当前 SVG 按 2× 高清白底光栅化并导出为 PNG',
+          onClick: doExportPng,
+        }, '导出 PNG'),
         h('span', { className: 'sw-edbar-sep' }),
         h('button', {
           type: 'button',

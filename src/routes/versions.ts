@@ -1016,7 +1016,41 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
           const st = statSync(abs)
           if (!st.isFile()) return sendErr(res, 400, '不是文件：' + rel)
           if (st.size > 25 * 1024 * 1024) return sendErr(res, 413, '图片超过 25MB：' + rel)
-          const wantRaw = u.searchParams.get('raw') === '1'
+          const wantDownload = u.searchParams.get('download') === '1'
+          const requestedName = (u.searchParams.get('filename') ?? '').trim()
+          const buildDownloadHeaders = (actualExt: string): Record<string, string> => {
+            if (!wantDownload) return {}
+            const safeExt = actualExt.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin'
+            const origBase = baseName(abs)
+            const origStem = origBase.replace(/\.[^.]+$/, '').replace(/[^\w\u4e00-\u9fa5\-(). ]+/g, '_').trim() || 'image'
+            let stem = ''
+            if (requestedName !== '') {
+              // 严防 CRLF 头注入与路径穿越：截断换行，只取最后路径段，清洗控制符与非法文件名字符
+              const firstLine = requestedName.split(/[\r\n]/)[0] ?? ''
+              const lastSeg = firstLine.replace(/\\/g, '/').split('/').filter((s) => s !== '' && s !== '.' && s !== '..').pop() ?? ''
+              const cleaned = lastSeg
+                .replace(/[\x00-\x1f\x7f<>:"/\\|?*;]+/g, ' ')
+                .replace(/^\.+|\.+$/g, '')
+                .replace(/\s+/g, ' ')
+                .trim()
+              if (cleaned !== '') {
+                const extRe = new RegExp('\\.' + safeExt + '$', 'i')
+                const withoutWrongExt = extRe.test(cleaned)
+                  ? cleaned.replace(extRe, '')
+                  : cleaned.replace(/\.(?:txt|html?|jsx?|tsx?|mjs|cjs|exe|bat|cmd|sh|ps1|php|png|jpe?g|gif|webp|bmp|tiff?|svg|emf|wmf|pdf|docx?|xlsx?|pptx?)$/i, '')
+                stem = withoutWrongExt.replace(/^\.+|\.+$/g, '').trim().slice(0, 120)
+              }
+            }
+            const finalStem = stem !== '' ? stem : origStem
+            const finalName = finalStem + '.' + safeExt
+            const asciiStemRaw = finalStem.replace(/[^\x20-\x7e]+/g, '_').replace(/["\\;]+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '')
+            const asciiFallback = (asciiStemRaw !== '' ? asciiStemRaw : 'image') + '.' + safeExt
+            const encodedUtf8 = encodeURIComponent(finalName).replace(/['()*]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase())
+            return {
+              'content-disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`,
+            }
+          }
+          const wantRaw = u.searchParams.get('raw') === '1' || wantDownload
           if (!wantRaw && isEmfOrWmfExt(ext)) {
             const rawBuf = readFileSync(abs)
             const cacheDir = join(project, '_源', '媒体', EMF_PREVIEW_DIR_NAME)
@@ -1069,7 +1103,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
            * 所以不能再用 `max-age=3600` —— 换成 ETag + `no-cache`（每次回来都校验，没变就 304）。
            */
           const etag = 'W/"' + String(st.size) + '-' + String(Math.round(st.mtimeMs)) + '"'
-          if (req.headers['if-none-match'] === etag) {
+          if (!wantDownload && req.headers['if-none-match'] === etag) {
             res.writeHead(304, { etag, 'cache-control': 'private, no-cache' })
             res.end('')
             return
@@ -1080,6 +1114,7 @@ export function createVersionsHandlers(ctx: VersionsCtx): RouteHandler[] {
             'cache-control': 'private, no-cache',
             etag,
             'x-content-type-options': 'nosniff',
+            ...buildDownloadHeaders(ext),
             ...(ext === 'svg' ? { 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'" } : {}),
           })
           res.end(buf)
