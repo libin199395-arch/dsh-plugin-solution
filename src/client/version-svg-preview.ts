@@ -7,6 +7,7 @@
  *  3. 融合进统一宽对比弹窗（`sw-sheet-cmp`）的独立图片/SVG 并排视觉对比面板 `VersionSvgComparePanel`。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { AlertBanner } from './ui-shared.js'
 import {
   computeFittedImageSize,
@@ -668,7 +669,7 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
     ? { width: String(curtainBoxSize.width) + 'px', height: String(curtainBoxSize.height) + 'px', maxWidth: 'none', maxHeight: 'none' }
     : undefined
 
-  return h('div', {
+  const maskEl = h('div', {
     className: 'sw-vc-imgcmp-mask',
     role: 'dialog',
     'aria-modal': 'true',
@@ -869,4 +870,7 @@ export function ImageCompareLightbox(props: ImageCompareLightboxProps): unknown 
       ),
     ),
   )
+  return typeof document !== 'undefined' && document.body != null
+    ? createPortal(maskEl, document.body)
+    : maskEl
 }

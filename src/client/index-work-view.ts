@@ -2,6 +2,7 @@
  * 项目工作台（Work）主分栏内容区与次级业务弹层渲染视图（零 Hook，从 index.ts 拆出）。
  */
 import { createElement as h } from 'react'
+import { createPortal } from 'react-dom'
 import { VersionsPage, type VersionsInitialCompareReq } from './versions.js'
 import { RevisionCenterModal } from './revision.js'
 import { DeliverableModal } from './deliverable-modal.js'
@@ -922,30 +923,35 @@ pendingSwitchSel != null
       })
       : null,
     versionsOpen
-      ? h('div', {
-        className: 'sw-imp-overlay sw-vc-overlay' + (versionsFullscreen ? ' is-fullscreen' : ''),
-        onMouseDown: (e: { target: unknown; currentTarget: unknown }) => { if (e.target === e.currentTarget) setVersionsOpen(false) },
-      },
-        h('div', {
-          className: 'sw-vc-modal' + (versionsFullscreen ? ' is-fullscreen' : ''),
-          onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
+      ? (() => {
+        const overlayEl = h('div', {
+          className: 'sw-imp-overlay sw-vc-overlay' + (versionsFullscreen ? ' is-fullscreen' : ''),
+          onMouseDown: (e: { target: unknown; currentTarget: unknown }) => { if (e.target === e.currentTarget) setVersionsOpen(false) },
         },
-          h(VersionsPage, {
-            key: 'versions-modal',
-            dir: path,
-            docFormat,
-            mods,
-            headingNums: state?.headingNums,
-            initialNodeId: versionsInitialNodeId || undefined,
-            initialCompareReq: versionsCompareReq,
-            fullscreen: versionsFullscreen,
-            onToggleFullscreen: toggleVersionsFullscreen,
-            toast: props.toast,
-            onContentChanged: () => { void refreshAfterLocalMutation() },
-            onBack: () => setVersionsOpen(false),
-          }),
-        ),
-      )
+          h('div', {
+            className: 'sw-vc-modal' + (versionsFullscreen ? ' is-fullscreen' : ''),
+            onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
+          },
+            h(VersionsPage, {
+              key: 'versions-modal',
+              dir: path,
+              docFormat,
+              mods,
+              headingNums: state?.headingNums,
+              initialNodeId: versionsInitialNodeId || undefined,
+              initialCompareReq: versionsCompareReq,
+              fullscreen: versionsFullscreen,
+              onToggleFullscreen: toggleVersionsFullscreen,
+              toast: props.toast,
+              onContentChanged: () => { void refreshAfterLocalMutation() },
+              onBack: () => setVersionsOpen(false),
+            }),
+          ),
+        )
+        return typeof document !== 'undefined' && document.body != null
+          ? createPortal(overlayEl, document.body)
+          : overlayEl
+      })()
       : null
   ]
 }

@@ -537,12 +537,14 @@ label.sw-edit-l{cursor:pointer}
 .sw-sheetwrap.sw-artedit-over{z-index:55}
 .sw-sheetwrap.sw-fmt-over{z-index:62}
 .sw-sheetwrap.sw-svge-over{z-index:70}
+.sw-sheetwrap.sw-vc-cmp-wrap{z-index:90;font-family:var(--sw-font-sans);color:var(--sw-ink)}
 [data-sw-editing="1"]{visibility:hidden}
 .sw-sheet{width:min(780px,94vw);max-height:82vh;background:var(--sw-pane-main);border-radius:12px;box-shadow:0 18px 48px rgba(16,24,40,.28);display:flex;flex-direction:column;overflow:hidden}
 .sw-sheet.wide{width:min(1000px,96vw)}
 .sw-sheetwrap.is-fullscreen{padding:44px 0 0;-webkit-app-region:no-drag;app-region:no-drag}
 /* 全场景双侧并排（Prompt 572）：全屏管理/对比遮罩改为统一画布底布 + 8px 呼吸缝，内层同步为 12px 圆角悬浮岛，左右严格对称 */
 [data-sw-im-dock="1"] .sw-sheetwrap{top:var(--sw-im-dock-top,44px);left:calc(var(--sw-im-dock-left,0px) + var(--sw-im-dock-reserve-l,0px));right:var(--sw-im-dock-reserve-r,0px);bottom:0;width:auto;height:auto;padding:20px;box-sizing:border-box;container-type:inline-size;container-name:sw-leftpane}
+[data-sw-im-dock="1"] .sw-sheetwrap.sw-vc-cmp-wrap{container-type:normal;container-name:none}
 [data-sw-im-dock="1"] .sw-sheetwrap.sw-mgr-fullwrap,[data-sw-im-dock="1"] .sw-sheetwrap.sw-svge-over,[data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-fdm-sheet),[data-sw-im-dock="1"] .sw-sheetwrap.is-fullscreen,[data-sw-im-dock="1"] .sw-sheetwrap.sw-mgr-fullwrap.is-fullscreen,[data-sw-im-dock="1"] .sw-sheetwrap.sw-mgr-fullwrap.is-maximized,[data-sw-im-dock="1"] .sw-sheetwrap.sw-artedit-fullwrap,[data-sw-im-dock="1"] .sw-sheetwrap.sw-artedit-fullwrap.is-fullscreen,[data-sw-im-dock="1"] .sw-sheetwrap:has(>.sw-sheet.sw-sheet-cmp){padding:var(--sw-dock-gap,8px);background:var(--sw-canvas);align-items:stretch;justify-content:stretch;box-sizing:border-box}
 [data-sw-im-dock="1"] .sw-sheetwrap>.sw-sheet{max-width:100%}
 [data-sw-im-dock="1"] .sw-sheetwrap>.sw-sheet.wide,[data-sw-im-dock="1"] .sw-sheetwrap>.sw-sheet.cfg{width:100%;max-width:100%;max-height:calc(100% - 8px)}

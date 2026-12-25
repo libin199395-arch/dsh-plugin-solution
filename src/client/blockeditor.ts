@@ -1970,7 +1970,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     const wrapInSheet = !isSingleBlockMode && !isDocked && props.paperVisual?.enabled === true && props.paperVisual.alwaysSheet === true
     const emptyPaperSize: 'A4' | 'A3' = props.paperVisual?.initialPaperSize ?? (effFormat?.page?.size === 'A3' ? 'A3' : 'A4')
     const emptyLandscape = (props.paperVisual?.initialOrientation ?? effFormat?.page?.orientation) === 'landscape'
-    return h('div', { className: 'sw-be' + (useFixedBar ? ' is-quiet' : '') + (wrapInSheet ? ' has-sheets' : '') },
+    return h('div', { className: 'sw-be' + (useFixedBar ? ' is-quiet' : '') + (wrapInSheet ? ' has-sheets sw-md-paper' : '') },
       hiddenFileInput,
       useRibbonPortal
         ? createPortal(h(RibbonPlaceholderBar, { extraActions: emptyInsertBar }), props.toolbarPortalTarget!)

@@ -1252,7 +1252,7 @@ export function ImageLightbox(props: ImageLightboxProps): unknown {
 
   if (props.src === '') return null
 
-  return h('div', {
+  const lightboxEl = h('div', {
     className: 'sw-matview',
     title: '点一下关闭',
     onClick: () => props.onClose(),
@@ -1278,6 +1278,9 @@ export function ImageLightbox(props: ImageLightboxProps): unknown {
       }),
     ),
   )
+  return typeof document !== 'undefined' && document.body != null
+    ? createPortal(lightboxEl, document.body)
+    : lightboxEl
 }
 
 export type UiIconName =

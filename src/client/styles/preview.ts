@@ -5,7 +5,7 @@ export const PREVIEW_CSS = `
 .sw-imp-changed{background:#fef2f2;color:#b91c1c}
 .sw-imp-applybar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 14px;border-top:1px solid var(--sw-line);background:var(--sw-card);flex:none}
 /* v0.32.0 内容版本弹窗（内部仍是整页 VersionsPage，只是套一层弹窗壳） */
-.sw-vc-modal{width:min(1480px,94vw);height:min(900px,90vh);background:var(--sw-card);border:1px solid rgba(255,255,255,.6);border-radius:14px;box-shadow:0 30px 80px rgba(15,23,42,.35),0 2px 8px rgba(15,23,42,.15);overflow:hidden;display:flex;flex-direction:column}
+.sw-vc-modal{width:min(1480px,94vw);height:min(900px,90vh);background:var(--sw-card);color:var(--sw-ink);font-family:var(--sw-font-sans);border:1px solid rgba(255,255,255,.6);border-radius:14px;box-shadow:0 30px 80px rgba(15,23,42,.35),0 2px 8px rgba(15,23,42,.15);overflow:hidden;display:flex;flex-direction:column}
 .sw-vc-modal.is-fullscreen{width:100vw;max-width:100vw;height:calc(100vh - 44px);max-height:calc(100vh - 44px);border-radius:0;border-left:none;border-right:none;border-bottom:none}
 .sw-vc-modal .sw-vc{flex:1;min-height:0}
 @media (max-width:1100px){ .sw-vc-modal{width:98vw;height:94vh} }
@@ -1184,7 +1184,10 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 /* Prompt 294 / Prompt 518 / Prompt 522：全屏双图同步对比灯箱（避让 44px 宿主顶栏与右侧助手分屏，Flex margin:auto 居中缩放，字号严格 >= 12px） */
 .sw-rl-img,.sw-vc-svg-img{transition:box-shadow .14s,transform .14s}
 .sw-rl-img:hover,.sw-vc-svg-img:hover{box-shadow:0 3px 12px rgba(37,99,235,.22)}
-.sw-vc-imgcmp-mask{position:fixed;top:44px;left:0;right:0;bottom:0;z-index:120;background:rgba(15,23,42,.82);display:flex;align-items:stretch;justify-content:center;padding:10px 14px 14px;box-sizing:border-box;backdrop-filter:blur(2px);-webkit-app-region:no-drag;app-region:no-drag}
+.sw-vc-imgcmp-mask{position:fixed;top:44px;left:0;right:0;bottom:0;z-index:120;background:rgba(15,23,42,.82);display:flex;align-items:stretch;justify-content:center;padding:10px 14px 14px;box-sizing:border-box;backdrop-filter:blur(2px);-webkit-app-region:no-drag;app-region:no-drag;font-family:var(--sw-font-sans)}
+@media (pointer:coarse),(hover:none){
+  .sw-vc-imgcmp-mask{backdrop-filter:none;-webkit-backdrop-filter:none}
+}
 [data-sw-im-dock="1"] .sw-vc-imgcmp-mask{top:var(--sw-im-dock-top,44px);left:calc(var(--sw-im-dock-left,0px) + var(--sw-im-dock-reserve-l,0px));right:var(--sw-im-dock-reserve-r,0px);bottom:0;width:auto;height:auto;box-sizing:border-box}
 /* Prompt 522：右侧并排态外层遮罩禁用 backdrop-filter/transform/filter，确保全部一级与嵌套 position:fixed 遮罩统一以根视口为唯一包含块 */
 [data-sw-im-dock="1"] :is(.sw-sheetwrap,.sw-imp-overlay,.sw-ap-mask,.sw-ppt-mask,.sw-bill-mask,.sw-rev-suboverlay){backdrop-filter:none;-webkit-backdrop-filter:none;transform:none;filter:none}

@@ -1868,7 +1868,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
   const isTextPainting = formatPainter.mode !== 'off' && formatPainter.sample?.kind === 'text-block'
   return h('div', {
     ref: rootRef,
-    className: (isDocked ? 'sw-be sw-be-docked' : 'sw-be sw-md')
+    className: (isDocked ? 'sw-be sw-be-docked' : 'sw-be sw-md' + (usePaperSheets ? ' sw-md-paper' : ''))
       + (useFixedBar ? ' is-quiet' : '')
       + (isSingleBlockMode ? ' is-single-block' : '')
       + (isTextPainting ? ' is-format-painting' : ''),

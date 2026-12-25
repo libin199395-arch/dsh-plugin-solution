@@ -8,6 +8,7 @@
  * 本页是 Work 的整页视图（不是 Sheet 弹层）：窄侧栏下自动退化成上下布局。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import {
   hasDshmFileLocationBridge,
@@ -1737,8 +1738,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           setCmpUpgradeNotice(null)
           void runCompare({ a: next.left, b: next.right })
         }
-        return h('div', {
-          className: 'sw-sheetwrap' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
+        const cmpOverlayEl = h('div', {
+          className: 'sw-sheetwrap sw-vc-cmp-wrap' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
           onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
             maskDown.current = e.target === e.currentTarget
           },
@@ -1886,6 +1887,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               ),
             ),
           ))
+        return typeof document !== 'undefined' && document.body != null
+          ? createPortal(cmpOverlayEl, document.body)
+          : cmpOverlayEl
       })()
       : null,
     /** 合稿版本对比宽弹窗：左右两列对照 + 下方「组成变化」折叠区 */
@@ -1893,8 +1897,8 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       ? null
       : (() => {
         const changedNodes = mcmp.nodes.filter((x) => x.changed)
-        return h('div', {
-          className: 'sw-sheetwrap' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
+        const mcmpOverlayEl = h('div', {
+          className: 'sw-sheetwrap sw-vc-cmp-wrap' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
           onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
             maskDown.current = e.target === e.currentTarget
           },
@@ -1962,6 +1966,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               ),
             ),
           ))
+        return typeof document !== 'undefined' && document.body != null
+          ? createPortal(mcmpOverlayEl, document.body)
+          : mcmpOverlayEl
       })(),
     h(ImageLightbox, { src: artZoom, onClose: () => setArtZoom('') }),
     h(ImageCompareLightbox, { pair: cmpImgPair, onClose: () => setCmpImgPair(null) }),
