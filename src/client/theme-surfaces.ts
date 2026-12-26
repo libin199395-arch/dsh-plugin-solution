@@ -57,6 +57,15 @@ export const THEME_CANVAS_TOKENS: Readonly<Record<SwThemeSurfaceKey, string>> = 
   'default-light': '#f9fafb',
 } as const
 
+/** 各主题纸页与幻灯片预览舞台底色语义真源（浅色清晰深于白纸与主浮岛，暗黑呈柔和凹陷炭灰舞台） */
+export const THEME_PAPER_STAGE_TOKENS: Readonly<Record<SwThemeSurfaceKey, string>> = {
+  dark: '#222224',
+  'soft-print': '#ebeef3',
+  'warm-print': '#edeae3',
+  'crisp-slate': '#e4e9f0',
+  'default-light': '#ebeef3',
+} as const
+
 /** 各主题极淡结构分割线语义真源（用于悬浮卡片外轮廓与内部轻分隔，降噪不抢眼） */
 export const THEME_HAIRLINE_TOKENS: Readonly<Record<SwThemeSurfaceKey, string>> = {
   dark: 'rgba(255,255,255,0.065)',
@@ -102,6 +111,18 @@ export function getThemeCanvasToken(
     return THEME_CANVAS_TOKENS[palette]
   }
   return THEME_CANVAS_TOKENS['default-light']
+}
+
+/** 查询指定明暗模式与浅色调色板对应的纸页/幻灯片预览舞台底色 */
+export function getThemePaperStageToken(
+  themeMode: SwThemeSurfaceMode,
+  palette?: SwLightPalette | string | null,
+): string {
+  if (themeMode === 'dark') return THEME_PAPER_STAGE_TOKENS.dark
+  if (palette === 'soft-print' || palette === 'warm-print' || palette === 'crisp-slate') {
+    return THEME_PAPER_STAGE_TOKENS[palette]
+  }
+  return THEME_PAPER_STAGE_TOKENS['default-light']
 }
 
 /** 查询指定明暗模式对应的悬浮卡片微投影 */
@@ -189,4 +210,22 @@ export function isValidThemeCanvasOrder(
   if (!Number.isFinite(canvasLum) || !Number.isFinite(sideLum) || !Number.isFinite(mainLum)) return false
   if (mode === 'dark') return canvasLum < 0.2 && canvasLum < sideLum && sideLum < mainLum
   return canvasLum > 0.8 && canvasLum < sideLum && sideLum < mainLum
+}
+
+/** 校验纸页/幻灯片预览舞台底色与画布、主浮岛的亮度层次关系，杜绝「白纸融白底」与暗黑塌陷 */
+export function isValidThemePaperStage(
+  paperStage: string,
+  canvas: string,
+  tokens: ThemeSurfaceTokens,
+  mode: SwThemeSurfaceMode,
+): boolean {
+  if (!isHexColor6(paperStage) || !isValidThemeCanvasOrder(canvas, tokens, mode)) return false
+  const paperStageLum = hexRelativeLuminance(paperStage)
+  const canvasLum = hexRelativeLuminance(canvas)
+  const mainLum = hexRelativeLuminance(tokens.paneMain)
+  if (!Number.isFinite(paperStageLum) || !Number.isFinite(canvasLum) || !Number.isFinite(mainLum)) {
+    return false
+  }
+  if (mode === 'dark') return canvasLum < paperStageLum && paperStageLum < mainLum && mainLum < 0.2
+  return paperStageLum > 0.8 && paperStageLum < canvasLum && canvasLum < mainLum && (mainLum - paperStageLum) >= 0.05
 }

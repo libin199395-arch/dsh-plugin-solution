@@ -611,6 +611,11 @@ interface HomeCategorySectionActionsProps {
   open?: boolean
   onToggle?: () => void
   onClose?: () => void
+  canReorder?: boolean
+  canMoveUp?: boolean
+  canMoveDown?: boolean
+  onMoveUp?: () => void
+  onMoveDown?: () => void
   onOpenCreateInCategory: (catName: string) => void
   onOpenManageCategory: (catName: string) => void
   onOpenRenameCategory: (catName: string) => void
@@ -679,6 +684,34 @@ function HomeCategorySectionActions(props: HomeCategorySectionActionsProps): unk
           props.onOpenRenameCategory(group.key)
         },
       }, '重命名'),
+      ...(props.canReorder === true
+        ? [
+          h('button', {
+            key: 'move-up',
+            type: 'button',
+            role: 'menuitem',
+            className: 'sw-split-more-item',
+            disabled: busy || props.canMoveUp !== true,
+            title: `将「${group.label}」分栏上移一位`,
+            onClick: () => {
+              closeMenu()
+              if (props.canMoveUp === true) props.onMoveUp?.()
+            },
+          }, '上移分栏'),
+          h('button', {
+            key: 'move-down',
+            type: 'button',
+            role: 'menuitem',
+            className: 'sw-split-more-item',
+            disabled: busy || props.canMoveDown !== true,
+            title: `将「${group.label}」分栏下移一位`,
+            onClick: () => {
+              closeMenu()
+              if (props.canMoveDown === true) props.onMoveDown?.()
+            },
+          }, '下移分栏'),
+        ]
+        : []),
       h('div', { key: 'sep', className: 'sw-split-more-sep', role: 'separator' }),
       h('button', {
         key: 'dissolve',
@@ -921,6 +954,15 @@ export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContex
               open: ctx.openCatMenuKey !== undefined ? ctx.openCatMenuKey === grp.key : undefined,
               onToggle: ctx.onToggleCatMenu != null ? () => ctx.onToggleCatMenu?.(grp.key) : undefined,
               onClose: ctx.onCloseCatMenu,
+              canReorder: canDragCat,
+              canMoveUp: canDragCat && namedIdx > 0,
+              canMoveDown: canDragCat && namedIdx >= 0 && namedIdx < namedGroupKeys.length - 1,
+              onMoveUp: canDragCat && namedIdx > 0
+                ? () => ctx.onCategoryDrop(grp.key, namedGroupKeys[namedIdx - 1], 'before')
+                : undefined,
+              onMoveDown: canDragCat && namedIdx >= 0 && namedIdx < namedGroupKeys.length - 1
+                ? () => ctx.onCategoryDrop(grp.key, namedGroupKeys[namedIdx + 1], 'after')
+                : undefined,
               onOpenCreateInCategory: ctx.onOpenCreateInCategory,
               onOpenManageCategory: ctx.onOpenManageCategory,
               onOpenRenameCategory: ctx.onOpenRenameCategory,

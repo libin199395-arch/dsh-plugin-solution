@@ -20,7 +20,8 @@ import {
 } from './split-modal-shell.js'
 import { UiBadge, UiButton, UiEmptyState, UiSegmented } from './ui-primitives.js'
 import { UiSelectMenu, type UiSelectOption } from './ui-select-menu.js'
-import { InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
+import { InfoHelpButton, Sheet, UiIcon, useCompactMobile } from './ui-shared.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import {
   HeaderFieldInsertMenu,
   ToolbarSelect,
@@ -212,7 +213,7 @@ export function FormatLibraryModal(props: {
   mode?: 'library' | 'project'
   projectName?: string
 }) {
-  const isMobile = useMobileNarrow(768)
+  const isMobile = useCompactMobile(768)
   const canProjectMode = Boolean(props.projectDir)
   const [editorMode, setEditorMode] = useState<'library' | 'project'>(() =>
     props.mode === 'project' && canProjectMode ? 'project' : 'library',
@@ -254,6 +255,7 @@ export function FormatLibraryModal(props: {
   const [mobileTab, setMobileTab] = useState<'list' | 'params' | 'preview'>(() =>
     props.mode === 'project' && Boolean(props.projectDir) ? 'params' : 'list',
   )
+  useMobileBackHandler(isMobile && mobileTab !== 'list', () => setMobileTab('list'), '返回格式列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
   const [items, setItems] = useState<DocFormatMeta[]>([])
   const [defaultId, setDefaultId] = useState<string>('')
   const [defaultFormat, setDefaultFormat] = useState<DocFormatRecord | null>(null)
@@ -1561,7 +1563,7 @@ export function FormatLibraryModal(props: {
                   }, mp.label)
                 }),
               ),
-              h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '6px' } },
+              h('div', { className: 'sw-fmt-grid4' },
                 h('label', { style: labelStyle }, '上(cm)', h('input', { type: 'number', step: '0.1', style: inputStyle, value: d.page.margins.top, onChange: (e: Event) => patchDraft((p) => ({ ...p, page: { ...p.page, margins: { ...p.page.margins, top: Number((e.target as HTMLInputElement).value) } } })) })),
                 h('label', { style: labelStyle }, '下(cm)', h('input', { type: 'number', step: '0.1', style: inputStyle, value: d.page.margins.bottom, onChange: (e: Event) => patchDraft((p) => ({ ...p, page: { ...p.page, margins: { ...p.page.margins, bottom: Number((e.target as HTMLInputElement).value) } } })) })),
                 h('label', { style: labelStyle }, '左(cm)', h('input', { type: 'number', step: '0.1', style: inputStyle, value: d.page.margins.left, onChange: (e: Event) => patchDraft((p) => ({ ...p, page: { ...p.page, margins: { ...p.page.margins, left: Number((e.target as HTMLInputElement).value) } } })) })),
@@ -1612,7 +1614,7 @@ export function FormatLibraryModal(props: {
                 ),
                 h('label', { style: labelStyle }, '缩进(字)', h('input', { type: 'number', step: '0.5', style: inputStyle, value: d.body.firstLineIndent ?? 0, onChange: (e: Event) => patchDraft((p) => ({ ...p, body: { ...p.body, firstLineIndent: Number((e.target as HTMLInputElement).value) } })) })),
               ),
-              h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(88px, 1.35fr) repeat(3, minmax(0, 1fr))', gap: '6px' } },
+              h('div', { className: 'sw-fmt-grid4 is-wide-first' },
                 h('label', { style: labelStyle }, '行距规则',
                   renderFmtSelect({
                     ariaLabel: '行距规则',
@@ -1942,7 +1944,7 @@ export function FormatLibraryModal(props: {
             )),
             // 5. 图片与标注
             renderSectionCard('grp-media', 'media', '图片与标注', (d) => h('div', { className: 'sw-fmt-card-b' },
-              h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '6px' } },
+              h('div', { className: 'sw-fmt-grid4' },
                 h('label', { style: labelStyle }, '缩放模式',
                   renderFmtSelect({
                     ariaLabel: '图片缩放模式',
@@ -2797,7 +2799,7 @@ export function FormatLibraryModal(props: {
               : null,
         ])
       : undefined,
-    onEscape: () => { if (pendingAction != null) { setPendingAction(null); return } if (saveGlobalOpen) { setSaveGlobalOpen(false); return } if (creatorOpen) { setCreatorOpen(false); return } if (renamingId !== '') { setRenamingId(''); return } if (!isMobile && isFullscreen) { toggleFullscreen(); return } handleClose() },
+    onEscape: () => { if (pendingAction != null) { setPendingAction(null); return } if (saveGlobalOpen) { setSaveGlobalOpen(false); return } if (creatorOpen) { setCreatorOpen(false); return } if (renamingId !== '') { setRenamingId(''); return } if (isMobile && mobileTab !== 'list') { setMobileTab('list'); return } if (!isMobile && isFullscreen) { toggleFullscreen(); return } handleClose() },
     headAction: isMobile
       ? h('div', { className: 'sw-covlib-headr' },
         !isProjectMode && props.mode === 'project' && canProjectMode
@@ -2877,21 +2879,20 @@ export function FormatLibraryModal(props: {
         }),
       )
       : [
-        h('div', { key: 'mob-tabs', className: 'sw-fmt-mobtabs', role: 'tablist', 'aria-label': '格式管理视图切换' },
-          ...([
-            ['list', '格式列表'],
-            ['params', '参数设置'],
-            ['preview', '实时预览'],
-          ] as const).map(([key, label]) =>
-            h('button', {
-              key,
-              type: 'button',
-              role: 'tab',
-              'aria-selected': mobileTab === key,
-              className: 'sw-fmt-mobtab' + (mobileTab === key ? ' on' : ''),
-              onClick: () => setMobileTab(key),
-            }, label),
-          ),
+        h('div', { key: 'mob-tabs', className: 'sw-fmt-mobtabs' },
+          h(UiSegmented<'list' | 'params' | 'preview'>, {
+            value: mobileTab,
+            size: 'md',
+            block: true,
+            role: 'tablist',
+            ariaLabel: '格式管理视图切换',
+            options: [
+              { value: 'list', label: '格式列表' },
+              { value: 'params', label: '参数设置' },
+              { value: 'preview', label: '实时预览' },
+            ],
+            onChange: setMobileTab,
+          }),
         ),
         feedbackBannerEl,
         unsavedBannerEl,

@@ -12,6 +12,7 @@ import type {
   KnowledgeItemDetail,
   KnowledgeItemMeta,
   KnowledgeRefStatusView,
+  OriginalItemMeta,
   ProjectKnowledgeStatusResponse,
 } from '../api.js'
 import type { LineDiff } from '../contentlink.js'
@@ -510,6 +511,7 @@ export function KnowledgeBaseModal(props: {
   projectChapters?: Array<{ id: string; title: string }>
   onProjectBindingChanged?: () => void
   onJumpUnit?: (unitId: string) => void
+  onOpenOriginal?: (origId: string) => void
   onClose: () => void
   toast: (s: string) => void
 }): unknown {
@@ -526,9 +528,14 @@ export function KnowledgeBaseModal(props: {
     try { if (typeof localStorage !== 'undefined') localStorage.setItem('sw-kb-fullscreen', fullscreen ? '1' : '0') } catch { /* ignore */ }
   }, [fullscreen])
   const isFullscreen = !isCompactMobile && fullscreen
-  const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
+  const initKbId = (props.initialKbId ?? '').trim()
+  const [mobilePane, setMobilePane] = useState<'list' | 'detail'>(() => (initKbId !== '' && isCompactMobile ? 'detail' : 'list'))
   const inMobileDetail = isCompactMobile && mobilePane === 'detail'
-  useMobileBackHandler(inMobileDetail, () => setMobilePane('list'), '返回知识列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
+  useMobileBackHandler(inMobileDetail, () => {
+    setDetailMenuOpen(false)
+    setAskDelete(false)
+    setMobilePane('list')
+  }, '返回知识列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
 
   // 全局/项目 Word 排版格式（与全局预览、单节点编辑保持同一套 A4 纸面边距与字体）
   const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
@@ -637,6 +644,7 @@ export function KnowledgeBaseModal(props: {
     insertAfterBlock?: EditableBlock | null
   } | null>(null)
   const [tagMgrOpen, setTagMgrOpen] = useState(false)
+  const [detailMenuOpen, setDetailMenuOpen] = useState(false)
   const [askDelete, setAskDelete] = useState(false)
   const [rowMenuId, setRowMenuId] = useState('')
   const [rowDeleteConfirmId, setRowDeleteConfirmId] = useState('')
@@ -708,7 +716,13 @@ export function KnowledgeBaseModal(props: {
     }
   }
 
-  useEffect(() => { void loadList(props.initialKbId) }, [projDir])
+  useEffect(() => {
+    void loadList(initKbId || undefined).then((loaded) => {
+      if (initKbId !== '' && isCompactMobile) {
+        setMobilePane(loaded.some((x) => x.id === initKbId) ? 'detail' : 'list')
+      }
+    })
+  }, [projDir, initKbId])
 
   const loadDetail = async (id: string): Promise<void> => {
     const seq = ++detailReqSeqRef.current
@@ -1128,11 +1142,20 @@ export function KnowledgeBaseModal(props: {
     setUploadingDoc(true)
     let lastCreatedId = ''
     let okCount = 0
+    let archivedNewCount = 0
+    let archivedDedupCount = 0
     const defaultTags = tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? [tagFilter] : []
     try {
       for (const f of fileArr) {
         const b64 = await kbReadFileAsBase64(f)
-        const j = await apiPost<{ ok?: boolean; item?: KnowledgeItemDetail; warnings?: string[]; error?: string }>(
+        const j = await apiPost<{
+          ok?: boolean
+          item?: KnowledgeItemDetail
+          original?: OriginalItemMeta
+          originalDeduplicated?: boolean
+          warnings?: string[]
+          error?: string
+        }>(
           API + '/knowledge/import-file',
           {
             name: f.name,
@@ -1143,6 +1166,10 @@ export function KnowledgeBaseModal(props: {
         if (j.ok === true && j.item != null) {
           okCount += 1
           lastCreatedId = j.item.meta.id
+          if (j.original != null) {
+            if (j.originalDeduplicated === true) archivedDedupCount += 1
+            else archivedNewCount += 1
+          }
         } else {
           props.toast(`导入「${f.name}」失败：${String(j.error ?? '解析错误')}`)
         }
@@ -1154,7 +1181,14 @@ export function KnowledgeBaseModal(props: {
         setEditView('view')
         if (isCompactMobile) setMobilePane('detail')
         kbBroadcastMutated()
-        props.toast(`已导入 ${String(okCount)} 份文档（原件已自动归档）`)
+        const toastMsg = archivedDedupCount > 0
+          ? (archivedNewCount > 0
+            ? `已导入 ${String(okCount)} 份文档，原件已同步至文件管理（含 ${String(archivedDedupCount)} 份复用文件管理中已有原件）`
+            : `已导入 ${String(okCount)} 份文档（含 ${String(archivedDedupCount)} 份复用文件管理中已有原件）`)
+          : (archivedNewCount > 0
+            ? `已导入 ${String(okCount)} 份文档，原件已同步至文件管理`
+            : `已导入 ${String(okCount)} 份文档`)
+        props.toast(toastMsg)
       }
     } catch (e) {
       props.toast('导入解析失败：' + (e instanceof Error ? e.message : String(e)))
@@ -1406,7 +1440,7 @@ export function KnowledgeBaseModal(props: {
       h('div', { className: 'sw-kb-onboard-grid' },
         h('div', { className: 'sw-kb-onboard-card' },
           h('b', null, '1. 导入既有文档'),
-          h('span', null, '点击左上角「+ 新增知识 → 导入文档」，自动提取 Word、PDF、Excel 或 Markdown 中的正文、表格与内嵌配图供编辑复用；如需归档、下载或挂载原始文件请使用「文件管理」。'),
+          h('span', null, '点击左上角「+ 新增知识 → 导入文档」，自动提取 Word、PDF、Excel 或 Markdown 中的正文、表格与内嵌配图供编辑复用，并自动将原件同步归档至「文件管理」（按内容指纹去重）。'),
         ),
         h('div', { className: 'sw-kb-onboard-card' },
           h('b', null, '2. 直接新建编写'),
@@ -1456,7 +1490,7 @@ export function KnowledgeBaseModal(props: {
     title: '知识库怎么存、怎么用？',
     align: 'right',
     items: [
-      { label: '1. 导入与自动云同步', value: '导入文档自动提取正文、表格与内嵌配图供编辑复用（支持自动云同步）；如需归档、下载或挂载原始文件请使用「文件管理」。也可直接在纸面新建编写，或在项目写好的章节右上角点「存入知识库」。' },
+      { label: '1. 导入与自动云同步', value: '导入文档自动提取正文、表格与内嵌配图供编辑复用，并自动将原件同步归档至「文件管理」（支持自动云同步与按内容指纹去重）。也可直接在纸面新建编写，或在项目写好的章节右上角点「存入知识库」。' },
       { label: '2. 全项目共用', value: '在项目内打开「知识库」，点击右上角「设为本项目通用参考」，该项目生成所有章节时 AI 都会自动参考这份资料。' },
       { label: '3. 按章/单节与写稿引用', value: '可在项目目录树右键某章配置「本章知识库」（整章自动继承），或在某节「节点配置 → 本地文件」单独关联；也可在正文编辑器点「引用知识库」截取段落直插 / AI 按本项目改写后插入。' },
     ],
@@ -1581,7 +1615,7 @@ export function KnowledgeBaseModal(props: {
       {
         key: 'import-doc',
         label: '导入文档',
-        desc: '自动提取 Word / PDF / Excel / Markdown 正文与配图',
+        desc: '解析文档入库并自动同步原件至文件管理',
         disabled: uploadingDoc,
         onSelect: () => { docInputRef.current?.click() },
       },
@@ -1664,6 +1698,36 @@ export function KnowledgeBaseModal(props: {
           className: 'sw-kb-meta-prov',
           title: kbProvenanceTextOf(detail.meta, editContent.length),
         }, kbProvenanceTextOf(detail.meta, editContent.length)),
+        (detail.meta.sourceOriginalId ?? '').trim() !== ''
+          ? h(UiBadge, {
+            key: 'kb-orig-link',
+            tone: 'green',
+            size: 'xs',
+            title: props.onOpenOriginal != null
+              ? '在「文件管理」中查看并定位对应原件'
+              : '在新窗口查看或下载对应原件',
+            onClick: () => {
+              const origId = (detail.meta.sourceOriginalId ?? '').trim()
+              if (origId === '') return
+              if (props.onOpenOriginal != null) {
+                props.onOpenOriginal(origId)
+                return
+              }
+              const url = `${API}/originals/file?id=${encodeURIComponent(origId)}`
+              try {
+                if (typeof window !== 'undefined' && typeof window.open === 'function') {
+                  window.open(url, '_blank', 'noopener,noreferrer')
+                } else if (typeof document !== 'undefined') {
+                  const a = document.createElement('a')
+                  a.href = url
+                  a.target = '_blank'
+                  a.rel = 'noopener noreferrer'
+                  a.click()
+                }
+              } catch { /* ignore */ }
+            },
+          }, '查看原件 ↗')
+          : null,
         inProject && curChapterRefs.length > 0
           ? h('span', { className: 'sw-kb-meta-sep', 'aria-hidden': 'true' }, '·')
           : null,
@@ -1781,17 +1845,16 @@ export function KnowledgeBaseModal(props: {
   return h(Sheet, {
     title: inMobileDetail ? '知识详情' : (inProject ? '知识库' : '全局知识库'),
     bare: !isCompactMobile,
-    sub: !isCompactMobile || inMobileDetail
-      ? undefined
-      : (inProject
-        ? `已启用 ${String(projStatus?.baseline.length ?? 0)} 条通用参考`
-        : `共 ${String(items.length)} 条资料`),
     headLeft: inMobileDetail
       ? h('button', {
         type: 'button',
-        className: 'sw-mini sw-kb-mob-back',
+        className: 'sw-mob-backbtn sw-kb-mob-back',
         'data-sw-no-swipe-back': '1',
-        onClick: () => setMobilePane('list'),
+        onClick: () => {
+          setDetailMenuOpen(false)
+          setAskDelete(false)
+          setMobilePane('list')
+        },
       }, '‹ 知识列表')
       : undefined,
     wide: true,
@@ -1799,8 +1862,10 @@ export function KnowledgeBaseModal(props: {
     wrapClassName: 'sw-mgr-fullwrap' + (props.overSheet === true ? ' sw-asm-over' : '') + (isFullscreen ? ' is-fullscreen' : ''),
     onClose: requestClose,
     onEscape: () => {
-      if (tableModal != null || tagMgrOpen || diffTarget != null || zoomSrc !== '' || askDelete || askClose || pendingSelectId != null) return
+      if (tableModal != null || tagMgrOpen || diffTarget != null || zoomSrc !== '' || askClose || pendingSelectId != null) return
+      if (detailMenuOpen || askDelete) { setDetailMenuOpen(false); setAskDelete(false); return }
       if (rowMenuId !== '') { setRowMenuId(''); setRowDeleteConfirmId(''); return }
+      if (inMobileDetail) { setMobilePane('list'); return }
       if (isFullscreen) { setFullscreen(false); return }
       requestClose()
     },
@@ -2059,20 +2124,50 @@ export function KnowledgeBaseModal(props: {
               : null,
 
             includeMobileDelete
-              ? (!askDelete
-                ? h('button', {
-                  key: 'kb-act-del',
-                  type: 'button',
-                  className: 'sw-mini sw-kb-del-btn',
-                  disabled: saving,
-                  title: '从全局知识库删除该资料',
-                  onClick: () => setAskDelete(true),
-                }, h(UiIcon, { name: 'trash' }), '删除')
-                : h('span', { key: 'kb-act-delcf', className: 'sw-inline-confirm', role: 'alert' },
-                  h('span', { className: 'sw-inline-txt' }, '确认删除？'),
-                  h('button', { type: 'button', className: 'sw-mini danger', disabled: saving, onClick: () => { void doDeleteCurrent() } }, '确认'),
-                  h('button', { type: 'button', className: 'sw-mini', onClick: () => setAskDelete(false) }, '取消'),
-                ))
+              ? h(SplitRowMoreMenu, {
+                key: 'kb-act-more',
+                open: detailMenuOpen,
+                onToggle: () => {
+                  setAskDelete(false)
+                  setDetailMenuOpen((v) => !v)
+                },
+                onClose: () => {
+                  setDetailMenuOpen(false)
+                  setAskDelete(false)
+                },
+                ariaLabel: '更多知识操作',
+                title: '更多操作',
+              },
+                !askDelete
+                  ? h('button', {
+                    type: 'button',
+                    role: 'menuitem',
+                    className: 'sw-split-more-item danger',
+                    disabled: saving,
+                    title: '从全局知识库删除该资料',
+                    onClick: () => setAskDelete(true),
+                  }, '删除知识')
+                  : h('div', { className: 'sw-split-more-confirm', role: 'alert' },
+                    h('div', { className: 'sw-split-more-confirm-t' }, '确认从全局知识库删除该知识？'),
+                    h('div', { className: 'sw-split-more-confirm-acts' },
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini danger',
+                        disabled: saving,
+                        onClick: () => {
+                          setDetailMenuOpen(false)
+                          void doDeleteCurrent()
+                        },
+                      }, saving ? '删除中…' : '确认删除'),
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        disabled: saving,
+                        onClick: () => setAskDelete(false),
+                      }, '取消'),
+                    ),
+                  ),
+              )
               : null,
           ]
 

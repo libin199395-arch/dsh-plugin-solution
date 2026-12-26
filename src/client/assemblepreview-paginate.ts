@@ -14,10 +14,12 @@ import {
   measureParaHeightDom,
   measureTableRowsDom,
   preMeasureParaAndHeadingHeightsDom,
+  preMeasureTablesDom,
   splitOversizedTableRow,
   type HeadingBatchTask,
   type ParaBatchTask,
   type ParaMeasureOpts,
+  type TableRowMeasureInput,
 } from './doc-layout-measure.js'
 import {
   colWidthsCmToPcts,
@@ -900,6 +902,7 @@ export function paginateDocPreview(
 
   // 2. 预处理正文块（加图表编号 + 空节提示）
   const flatItems: BodyRenderItem[] = []
+  let totalTableBlocks = 0
   let chapterIdx = 0
   let tblSeq = 0
   let figSeq = 0
@@ -944,6 +947,7 @@ export function paginateDocPreview(
       continue
     }
     if (b.kind === 'table') {
+      if (b.rows.length > 0) totalTableBlocks += 1
       const capText = b.caption != null ? b.caption.trim() : ''
       let captionLabel: string | undefined
       if (capText !== '') {
@@ -1027,20 +1031,75 @@ export function paginateDocPreview(
     flatItems.push(b)
   }
 
-  // 2.5 浏览器离屏 DOM 批量预热（仅 >60 项且浏览器 DOM 可用时执行；将数千次逐段回流压缩至十余次）
-  if (flatItems.length > 60 && typeof document !== 'undefined' && document.body != null) {
+  /** 步骤 2.5 批量预测与步骤 3 装箱测量共用的表格入参构造器（保证 buildTableSignature 100% 同源命中） */
+  const buildTableMeasureInput = (
+    tbl: {
+      rows: string[][]
+      cells?: TableCellSpec[][]
+      colAligns?: TableColAlign[]
+      colWidths?: number[]
+      rowHeights?: Array<number | null>
+      fontSize?: number
+      style?: TableStylePreset
+    },
+    targetContentW: number,
+    refWidthCm: number,
+  ) => {
+    const effStyle = resolveEffectiveTableStyleSpec(tbl, tblDefaults)
+    const colW = estimateTableColWidths(tbl.rows, targetContentW, effStyle.fontPx, {
+      cells: tbl.cells,
+      explicitColWidthsCm: tbl.colWidths,
+      compact: effStyle.isCompact,
+    })
+    const colWidthPcts = toColWidthPcts(colW)
+    const tableWidthPct = computeTableWidthPct(tbl.colWidths, refWidthCm)
+    const measureBase = {
+      contentW: targetContentW,
+      colWidthPcts,
+      colWidthsPx: colW,
+      explicitColWidthsCm: tbl.colWidths,
+      tableWidthPct,
+      preset: effStyle.preset,
+      fontFamily: tblFontCss,
+      fontSizePt: effStyle.fontSizePt,
+      lineHeightCss: tblLineHeightCss,
+      lineMult: tblLineMult,
+      headerBold: tblHeaderBold,
+      borderless: effStyle.isCompact,
+      colAligns: tbl.colAligns,
+      westFont: tblWestFont,
+      resolveFontFamily: cssFontFamily,
+    }
+    const input: TableRowMeasureInput = {
+      ...measureBase,
+      rows: tbl.rows,
+      cells: tbl.cells,
+      rowHeights: tbl.rowHeights,
+    }
+    return { input, colWidthPcts, measureBase, effStyle }
+  }
+
+  // 2.5 浏览器离屏 DOM 批量预热（仅 >60 项或含 >=4 张表且浏览器 DOM 可用时执行；将逐段/逐表回流压缩为少量批测）
+  if ((flatItems.length > 60 || totalTableBlocks >= 4) && typeof document !== 'undefined' && document.body != null) {
     const scanLimit = stopBodyLimit != null ? Math.min(flatItems.length, stopBodyLimit * 40) : flatItems.length
     let scanPaperSize: DocPaperSize = basePaperSize
     let scanOrientation: DocPageOrientation = baseOrientation
     let scanContentW = Math.max(320, resolvePaperSizePx(scanPaperSize, scanOrientation).widthPx - mLeft - mRight)
+    let scanRefWidthCm = getRefWidthCm(scanOrientation, scanPaperSize)
     const batchParas: ParaBatchTask[] = []
     const batchHeadings: HeadingBatchTask[] = []
+    const batchTables: TableRowMeasureInput[] = []
     for (let k = 0; k < scanLimit; k += 1) {
       const it = flatItems[k]
       if (it.kind === 'orientation') {
         scanOrientation = it.orientation
         scanPaperSize = normalizeDocPaperSize(it.paperSize ?? basePaperSize)
         scanContentW = Math.max(320, resolvePaperSizePx(scanPaperSize, scanOrientation).widthPx - mLeft - mRight)
+        scanRefWidthCm = getRefWidthCm(scanOrientation, scanPaperSize)
+        continue
+      }
+      if (it.kind === 'table' && it.rows.length > 0) {
+        batchTables.push(buildTableMeasureInput(it, scanContentW, scanRefWidthCm).input)
         continue
       }
       if (it.kind === 'heading') {
@@ -1109,7 +1168,12 @@ export function paginateDocPreview(
         })
       }
     }
-    preMeasureParaAndHeadingHeightsDom({ paras: batchParas, headings: batchHeadings })
+    if (batchParas.length > 0 || batchHeadings.length > 0) {
+      preMeasureParaAndHeadingHeightsDom({ paras: batchParas, headings: batchHeadings })
+    }
+    if (batchTables.length > 0) {
+      preMeasureTablesDom(batchTables)
+    }
   }
 
   // 3. 正文装箱分页（含强制换页、杜绝孤儿标题 keepNext 与超长表自动拆页重复表头）
@@ -1193,37 +1257,8 @@ export function paginateDocPreview(
     targetContentW: number,
     refWidthCm: number,
   ) => {
-    const effStyle = resolveEffectiveTableStyleSpec(tbl, tblDefaults)
-    const colW = estimateTableColWidths(tbl.rows, targetContentW, effStyle.fontPx, {
-      cells: tbl.cells,
-      explicitColWidthsCm: tbl.colWidths,
-      compact: effStyle.isCompact,
-    })
-    const colWidthPcts = toColWidthPcts(colW)
-    const tableWidthPct = computeTableWidthPct(tbl.colWidths, refWidthCm)
-    const measureBase = {
-      contentW: targetContentW,
-      colWidthPcts,
-      colWidthsPx: colW,
-      explicitColWidthsCm: tbl.colWidths,
-      tableWidthPct,
-      preset: effStyle.preset,
-      fontFamily: tblFontCss,
-      fontSizePt: effStyle.fontSizePt,
-      lineHeightCss: tblLineHeightCss,
-      lineMult: tblLineMult,
-      headerBold: tblHeaderBold,
-      borderless: effStyle.isCompact,
-      colAligns: tbl.colAligns,
-      westFont: tblWestFont,
-      resolveFontFamily: cssFontFamily,
-    }
-    const measured = measureTableRowsDom({
-      ...measureBase,
-      rows: tbl.rows,
-      cells: tbl.cells,
-      rowHeights: tbl.rowHeights,
-    })
+    const { input, colWidthPcts, measureBase, effStyle } = buildTableMeasureInput(tbl, targetContentW, refWidthCm)
+    const measured = measureTableRowsDom(input)
     return { colWidthPcts, rowHeights: measured.rowHeights, tableChromeH: measured.tableChromeH, measureBase, effStyle }
   }
 

@@ -1171,20 +1171,9 @@ function buildTableSignature(input: TableRowMeasureInput): string {
   return fnv1aHash(parts.join('|')) + ':' + String(rowCount) + ':' + String(Math.round(input.contentW))
 }
 
-/**
- * 浏览器真实表格行高测量（带 LRU 缓存；无 `document` 时自动无缝回退至 `estimateTableRowHeightFallback`）。
- */
-export function measureTableRowsDom(input: TableRowMeasureInput): TableRowMeasureResult {
-  const rowCount = input.cells != null && input.cells.length > 0 ? input.cells.length : input.rows.length
-  if (rowCount === 0) return { rowHeights: [], tableChromeH: 0, measuredByDom: false }
-
-  const host = getOffscreenMeasureHost()
-  if (host == null) return estimateTableRowHeightFallback(input)
-
-  const sig = buildTableSignature(input)
-  const cached = lruGet(TABLE_MEASURE_CACHE, sig)
-  if (cached != null) return cached
-
+function buildTableMeasureElement(
+  input: TableRowMeasureInput,
+): { wrap: HTMLDivElement; table: HTMLTableElement; trs: HTMLTableRowElement[] } {
   const preset: TableStylePreset = input.borderless === true ? 'borderless' : (input.preset ?? 'doubleOuter')
   const isCompact = preset === 'borderless'
   const cellPad = tableCellPaddingCss(isCompact)
@@ -1294,28 +1283,122 @@ export function measureTableRowsDom(input: TableRowMeasureInput): TableRowMeasur
   }
   table.appendChild(tbody)
   wrap.appendChild(table)
+  return { wrap, table, trs }
+}
+
+function extractTableMeasureResult(
+  table: HTMLTableElement,
+  trs: readonly HTMLTableRowElement[],
+  _input: TableRowMeasureInput,
+): TableRowMeasureResult | null {
+  const tableH = table.getBoundingClientRect().height
+  if (!Number.isFinite(tableH) || tableH <= 0) {
+    return null
+  }
+  const rowHeights: number[] = new Array<number>(trs.length)
+  let sumTr = 0
+  for (let i = 0; i < trs.length; i += 1) {
+    const h = trs[i].getBoundingClientRect().height
+    const safeH = Number.isFinite(h) && h > 0 ? h : 20
+    rowHeights[i] = safeH
+    sumTr += safeH
+  }
+  const tableChromeH = Math.max(0, tableH - sumTr)
+  return { rowHeights, tableChromeH, measuredByDom: true }
+}
+
+/**
+ * 浏览器真实表格行高测量（带 LRU 缓存；无 `document` 时自动无缝回退至 `estimateTableRowHeightFallback`）。
+ */
+export function measureTableRowsDom(input: TableRowMeasureInput): TableRowMeasureResult {
+  const rowCount = input.cells != null && input.cells.length > 0 ? input.cells.length : input.rows.length
+  if (rowCount === 0) return { rowHeights: [], tableChromeH: 0, measuredByDom: false }
+
+  const host = getOffscreenMeasureHost()
+  if (host == null) return estimateTableRowHeightFallback(input)
+
+  const sig = buildTableSignature(input)
+  const cached = lruGet(TABLE_MEASURE_CACHE, sig)
+  if (cached != null) return cached
+
+  const { wrap, table, trs } = buildTableMeasureElement(input)
   host.appendChild(wrap)
 
   try {
-    const tableH = table.getBoundingClientRect().height
-    if (!Number.isFinite(tableH) || tableH <= 0) {
+    const result = extractTableMeasureResult(table, trs, input)
+    if (result == null) {
       return estimateTableRowHeightFallback(input)
     }
-    const rowHeights: number[] = new Array<number>(trs.length)
-    let sumTr = 0
-    for (let i = 0; i < trs.length; i += 1) {
-      const h = trs[i].getBoundingClientRect().height
-      const safeH = Number.isFinite(h) && h > 0 ? h : 20
-      rowHeights[i] = safeH
-      sumTr += safeH
-    }
-    const tableChromeH = Math.max(0, tableH - sumTr)
-    const result: TableRowMeasureResult = { rowHeights, tableChromeH, measuredByDom: true }
     lruSet(TABLE_MEASURE_CACHE, sig, result, TABLE_MEASURE_CACHE_MAX)
     return result
   } finally {
     host.removeChild(wrap)
   }
+}
+
+/**
+ * 批量离屏真实 DOM 表格测高预测（Batch Pre-Measure）：
+ *  - 与 `measureTableRowsDom` 共用完全一致的 DOM 构造与读高逻辑，确保缓存结果逐像素 0px 等价；
+ *  - 先按 `buildTableSignature` 去重，跳过空表与已命中 `TABLE_MEASURE_CACHE` 的任务；
+ *  - 剩余未命中表按 `batchSize`（默认 32）分批拼入同一 `DocumentFragment` 一次性挂载，
+ *    统一读完 `getBoundingClientRect().height` 写入缓存，再一次性 `host.textContent = ''` 清空，
+ *    消除大文档表格串行同步回流。
+ */
+export function preMeasureTablesDom(
+  tasks: readonly TableRowMeasureInput[],
+  batchSize = 32,
+): { measuredTables: number } {
+  const host = getOffscreenMeasureHost()
+  if (host == null) return { measuredTables: 0 }
+
+  const pending: Array<{ sig: string; task: TableRowMeasureInput }> = []
+  const seen = new Set<string>()
+  for (let i = 0; i < tasks.length; i += 1) {
+    const task = tasks[i]
+    const rowCount = task.cells != null && task.cells.length > 0 ? task.cells.length : task.rows.length
+    if (rowCount === 0) continue
+    const sig = buildTableSignature(task)
+    if (seen.has(sig) || TABLE_MEASURE_CACHE.has(sig)) continue
+    seen.add(sig)
+    pending.push({ sig, task })
+  }
+
+  if (pending.length === 0) return { measuredTables: 0 }
+
+  const chunkSize = Math.max(1, Math.floor(Number.isFinite(batchSize) ? batchSize : 32))
+  let measuredTables = 0
+
+  for (let offset = 0; offset < pending.length; offset += chunkSize) {
+    const end = Math.min(pending.length, offset + chunkSize)
+    const frag = document.createDocumentFragment()
+    const batch: Array<{
+      sig: string
+      task: TableRowMeasureInput
+      table: HTMLTableElement
+      trs: HTMLTableRowElement[]
+    }> = []
+    for (let k = offset; k < end; k += 1) {
+      const item = pending[k]
+      const { wrap, table, trs } = buildTableMeasureElement(item.task)
+      frag.appendChild(wrap)
+      batch.push({ sig: item.sig, task: item.task, table, trs })
+    }
+    host.appendChild(frag)
+    try {
+      for (let k = 0; k < batch.length; k += 1) {
+        const entry = batch[k]
+        const result = extractTableMeasureResult(entry.table, entry.trs, entry.task)
+        if (result != null) {
+          lruSet(TABLE_MEASURE_CACHE, entry.sig, result, TABLE_MEASURE_CACHE_MAX)
+          measuredTables += 1
+        }
+      }
+    } finally {
+      host.textContent = ''
+    }
+  }
+
+  return { measuredTables }
 }
 
 export interface HeadingMeasureInput {

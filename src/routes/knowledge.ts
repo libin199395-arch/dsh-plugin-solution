@@ -9,7 +9,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, join, resolve as resolvePath } from 'node:path'
 
-import type { KnowledgeItemDetail } from '../api.js'
+import type { KnowledgeItemDetail, OriginalItemMeta } from '../api.js'
 import { outputAbs, withinDialog } from '../artifact.js'
 import { parseDocx } from '../docimport.js'
 import { EMF_PREVIEW_CACHE_VERSION, EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
@@ -30,6 +30,7 @@ import {
   listKnowledgeItems,
   manageKnowledgeTag,
   normalizeKnowledgeMarkdown,
+  normalizeKnowledgeTags,
   parseKnowledgeBufferSync,
   readKnowledgeItem,
   rebaseKnowledgeMarkdownHeadings,
@@ -42,6 +43,7 @@ import {
   setUnitKnowledgeRefs,
   syncProjectKnowledgeRefVersion,
 } from '../knowledge.js'
+import { KNOWLEDGE_ORIGINAL_TAG, saveOriginalUpload, updateOriginalMeta } from '../originals.js'
 import { buildOutline } from '../outline.js'
 import { POLISH_OUTPUT_SCHEMA, stripPolishFences } from '../polish.js'
 import { runQuickLlmText } from '../quickllm.js'
@@ -288,13 +290,23 @@ export interface ImportKnowledgeBufferOptions {
   title?: string
   tags?: unknown
   summary?: string
+  /** 是否默认自动同步原件二进制至全局「文件管理」（默认 true，按 sha1 去重复用） */
+  archiveToOriginals?: boolean
+  /** 已知关联的「文件管理」原件条目 ID（由文件管理转入知识库时透传） */
+  sourceOriginalId?: string
   spawn?: RouteDeps['spawn']
   platform?: RouteDeps['platform']
   log?: RouteDeps['log']
 }
 
 export type ImportKnowledgeBufferResult =
-  | { ok: true; item: KnowledgeItemDetail; warnings: string[] }
+  | {
+    ok: true
+    item: KnowledgeItemDetail
+    warnings: string[]
+    original?: OriginalItemMeta
+    originalDeduplicated?: boolean
+  }
   | { ok: false; status: number; error: string }
 
 /** 同源共享：解析多格式文档缓冲（.docx/.doc/.pdf/.xlsx/.md/.txt/.csv）并写入全局知识库 */
@@ -385,15 +397,71 @@ export async function importKnowledgeBufferToLibrary(
       }
     }
 
+    const cleanTitle = typeof opts.title === 'string' && opts.title.trim() !== '' ? opts.title.trim() : undefined
+    const safeRawName = sanitizeFileName(cleanName, 'source.bin')
+    const detailTitle = cleanTitle ?? (safeRawName.replace(/\.[^.]+$/, '').trim() || '导入知识文档')
+
+    let archivedOriginal: OriginalItemMeta | undefined
+    let originalDeduplicated = false
+    let linkedOriginalId: string | undefined
+    let mergedOrigTags: string[] | undefined
+
+    if (opts.archiveToOriginals !== false) {
+      const normalizedKbTags = normalizeKnowledgeTags(opts.tags)
+      const origTags = Array.from(new Set([KNOWLEDGE_ORIGINAL_TAG, ...normalizedKbTags]))
+      try {
+        const saved = saveOriginalUpload(dataRoot, {
+          fileName: cleanName,
+          buffer: buf,
+          title: detailTitle,
+          tags: origTags,
+          deduplicate: true,
+        })
+        archivedOriginal = saved.item
+        linkedOriginalId = saved.item.id
+        if (saved.duplicateOf != null) {
+          originalDeduplicated = true
+          mergedOrigTags = Array.from(new Set([...(saved.item.tags ?? []), KNOWLEDGE_ORIGINAL_TAG, ...normalizedKbTags]))
+        } else {
+          mergedOrigTags = Array.from(new Set([...(saved.item.tags ?? []), ...origTags]))
+        }
+      } catch (origErr) {
+        warnings.push('原件自动同步至「文件管理」失败（知识条目已入库）：' + errText(origErr))
+      }
+    } else if (typeof opts.sourceOriginalId === 'string' && opts.sourceOriginalId.trim() !== '') {
+      linkedOriginalId = opts.sourceOriginalId.trim()
+    }
+
     const detail = archiveAndSaveUploadedKnowledge(dataRoot, {
       id: reqId,
-      title: typeof opts.title === 'string' && opts.title.trim() !== '' ? opts.title.trim() : undefined,
+      title: cleanTitle,
       tags: opts.tags,
       summary: typeof opts.summary === 'string' ? opts.summary : undefined,
       fileName: cleanName,
+      rawBytes: buf.length,
+      ...(linkedOriginalId != null ? { sourceOriginalId: linkedOriginalId } : {}),
       markdown,
     })
-    return { ok: true, item: detail, warnings: warnings.slice(0, 8) }
+
+    if (archivedOriginal != null) {
+      try {
+        const updatedOrig = updateOriginalMeta(dataRoot, archivedOriginal.id, {
+          convertedKbId: detail.meta.id,
+          convertedKbTitle: detail.meta.title,
+          ...(mergedOrigTags != null ? { tags: mergedOrigTags } : {}),
+        })
+        if (updatedOrig != null) archivedOriginal = updatedOrig
+      } catch (origErr) {
+        warnings.push('原件关联信息回写失败：' + errText(origErr))
+      }
+    }
+
+    return {
+      ok: true,
+      item: detail,
+      warnings: warnings.slice(0, 8),
+      ...(archivedOriginal != null ? { original: archivedOriginal, originalDeduplicated } : {}),
+    }
   } catch (e) {
     return { ok: false, status: 500, error: '解析导入知识文档失败：' + errText(e) }
   } finally {
@@ -935,12 +1003,21 @@ export function createKnowledgeHandlers(deps: RouteDeps): RouteHandler[] {
           title: typeof body.title === 'string' ? body.title : undefined,
           tags: body.tags,
           summary: typeof body.summary === 'string' ? body.summary : undefined,
+          archiveToOriginals: body.archiveToOriginals !== false,
           spawn: deps.spawn,
           platform: deps.platform,
           log: deps.log,
         })
         if (!imported.ok) return sendErr(res, imported.status, imported.error)
-        sendJson(res, 200, { ok: true, item: imported.item, warnings: imported.warnings })
+        try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
+        sendJson(res, 200, {
+          ok: true,
+          item: imported.item,
+          warnings: imported.warnings,
+          ...(imported.original != null
+            ? { original: imported.original, originalDeduplicated: imported.originalDeduplicated === true }
+            : {}),
+        })
       },
     },
     {

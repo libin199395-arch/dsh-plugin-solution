@@ -6,9 +6,8 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import type { OriginalExportsListResponse, OriginalItemMeta, OriginalListResponse, OriginalPreviewResponse, ProjectExportedFileItem } from '../api.js'
-import type { DocFormatRecord } from '../formatlib.js'
-import { FORMAT_CHANGED_EVENT, loadEffectiveFormat } from './doc-render.js'
-import { UnifiedPaperZoomBar, a4PaperClassName, clampPaperZoom, usePaperWheelZoom } from './unified-doc-shell.js'
+import { UnifiedPaperZoomBar, clampPaperZoom, usePaperWheelZoom } from './unified-doc-shell.js'
+import { UnifiedPaperDocumentPreview, useEffectiveDocFormat } from './unified-paper-preview.js'
 import { FloatingHoverPill, SplitModalAzRail, SplitModalFrame, SplitModalSearchInput, SplitModalWinControls, SplitRowMoreMenu, groupItemsByInitial } from './split-modal-shell.js'
 import { UiBadge, UiButton, UiEmptyState, UiFilterPills, UiSegmented } from './ui-primitives.js'
 import {
@@ -21,10 +20,10 @@ import {
 } from './dshm-file.js'
 import { API, apiGet, apiPost } from './http.js'
 import { kbPinyinInitialsSequenceOf, splitKnowledgeSearchTerms } from './knowledge-logic.js'
-import { ArtPreview } from './mdview.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { CompactTagsRow, compareTextByPinyin } from './node-manager-dialogs.js'
 import { OriginalsExportsView } from './originals-exports-view.js'
+import { OriginalCoverDocPreview, OriginalSlideDeckPreview } from './original-rich-preview.js'
 import { SpreadsheetPreview } from './spreadsheet-preview.js'
 import {
   ORIGINAL_KIND_FILTER_OPTIONS,
@@ -56,11 +55,14 @@ export {
   validateOriginalUploadFile,
 }
 
-const CM_PX = 96 / 2.54
+let selfOriginalsBroadcastDepth = 0
 
 function broadcastAssetsMutated(): void {
   if (typeof window !== 'undefined') {
-    try { window.dispatchEvent(new CustomEvent(SW_LIBRARY_MUTATED_EVENT)) } catch { /* ignore */ }
+    selfOriginalsBroadcastDepth += 1
+    try { window.dispatchEvent(new CustomEvent(SW_LIBRARY_MUTATED_EVENT)) } catch { /* ignore */ } finally {
+      selfOriginalsBroadcastDepth = Math.max(0, selfOriginalsBroadcastDepth - 1)
+    }
   }
 }
 
@@ -325,9 +327,12 @@ export function OriginalsManagerModal(props: {
   onClose: () => void
   toast: (s: string) => void
   overSheet?: boolean
+  initialOriginalId?: string
+  onOpenKnowledge?: (kbId: string) => void
   onConvertedToKnowledge?: (kbId: string) => void
 }): unknown {
   const isCompactMobile = useCompactOrigViewport()
+  const initOrigId = (props.initialOriginalId ?? '').trim()
   const [viewMode, setViewMode] = useState<'originals' | 'exports'>('originals')
   const [fullscreen, setFullscreen] = useState<boolean>(() => {
     try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-orig-fullscreen') === '1' } catch { return false }
@@ -336,7 +341,7 @@ export function OriginalsManagerModal(props: {
     try { if (typeof localStorage !== 'undefined') localStorage.setItem('sw-orig-fullscreen', fullscreen ? '1' : '0') } catch { /* ignore */ }
   }, [fullscreen])
   const isFullscreen = !isCompactMobile && fullscreen
-  const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
+  const [mobilePane, setMobilePane] = useState<'list' | 'detail'>(() => (initOrigId !== '' && isCompactMobile ? 'detail' : 'list'))
 
   const [items, setItems] = useState<OriginalItemMeta[]>([])
   const [presetTags, setPresetTags] = useState<string[]>([])
@@ -352,39 +357,16 @@ export function OriginalsManagerModal(props: {
   const [q, setQ] = useState('')
   const [kindFilter, setKindFilter] = useState('all')
   const [tagFilter, setTagFilter] = useState('')
-  const [activeId, setActiveId] = useState('')
+  const [activeId, setActiveId] = useState(initOrigId)
 
   const [preview, setPreview] = useState<OriginalPreviewResponse | null>(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewErr, setPreviewErr] = useState('')
   const [imgBg, setImgBg] = useState<'checker' | 'white'>('checker')
   const [zoomSrc, setZoomSrc] = useState('')
-  const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
+  const { docFormat, padStyle } = useEffectiveDocFormat('')
   const [paperZoom, setPaperZoom] = useState<number>(1)
   const mdPaperCanvasRef = useRef<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    let alive = true
-    const loadFmt = (force = false): void => {
-      void loadEffectiveFormat('', force).then((f) => { if (alive) setDocFormat(f) })
-    }
-    loadFmt(false)
-    const onChanged = (): void => loadFmt(true)
-    if (typeof window !== 'undefined') window.addEventListener(FORMAT_CHANGED_EVENT, onChanged)
-    return () => {
-      alive = false
-      if (typeof window !== 'undefined') window.removeEventListener(FORMAT_CHANGED_EVENT, onChanged)
-    }
-  }, [])
-
-  const padStyle = useMemo<Record<string, string | number>>(() => {
-    const m = docFormat?.page?.margins
-    const mTop = Math.round((m?.top ?? 2.54) * CM_PX)
-    const mBot = Math.round((m?.bottom ?? 2.54) * CM_PX)
-    const mLeft = Math.round((m?.left ?? 3.17) * CM_PX)
-    const mRight = Math.round((m?.right ?? 3.17) * CM_PX)
-    return { padding: `${mTop}px ${mRight}px ${mBot}px ${mLeft}px` }
-  }, [docFormat])
 
   usePaperWheelZoom(mdPaperCanvasRef, {
     enabled: !isCompactMobile && preview?.kind === 'markdown',
@@ -400,6 +382,7 @@ export function OriginalsManagerModal(props: {
   const [uploading, setUploading] = useState(false)
   const [uploadProgressText, setUploadProgressText] = useState('')
   const [converting, setConverting] = useState(false)
+  const [detailMenuOpen, setDetailMenuOpen] = useState(false)
   const [confirmDel, setConfirmDel] = useState(false)
   const [rowMenuId, setRowMenuId] = useState('')
   const [rowDeleteConfirmId, setRowDeleteConfirmId] = useState('')
@@ -422,10 +405,14 @@ export function OriginalsManagerModal(props: {
     if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
   }, [])
 
+  const prevViewModeRef = useRef<'originals' | 'exports'>(viewMode)
   useEffect(() => {
+    if (prevViewModeRef.current === viewMode) return
+    prevViewModeRef.current = viewMode
     setMobilePane('list')
     setRowMenuId('')
     setRowDeleteConfirmId('')
+    setDetailMenuOpen(false)
     setConfirmDel(false)
   }, [viewMode])
 
@@ -433,6 +420,8 @@ export function OriginalsManagerModal(props: {
     if (mobilePane === 'list') {
       setEditingNote(false)
       setRenamingTitle(false)
+      setDetailMenuOpen(false)
+      setConfirmDel(false)
     }
   }, [mobilePane])
 
@@ -492,8 +481,32 @@ export function OriginalsManagerModal(props: {
   }
 
   useEffect(() => {
-    void loadList('')
+    if (initOrigId !== '') {
+      prevViewModeRef.current = 'originals'
+      setViewMode('originals')
+      setActiveId(initOrigId)
+      if (isCompactMobile) setMobilePane('detail')
+    }
+    void loadList(initOrigId).then((nextItems) => {
+      if (initOrigId !== '' && isCompactMobile) {
+        setMobilePane(nextItems.some((x) => x.id === initOrigId) ? 'detail' : 'list')
+      }
+    })
     void loadExports()
+  }, [initOrigId])
+
+  const origLiveRef = useRef({ activeId: '', uploading: false, converting: false, deleting: false })
+  origLiveRef.current = { activeId, uploading, converting, deleting }
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    const onMutated = (): void => {
+      if (selfOriginalsBroadcastDepth > 0) return
+      const cur = origLiveRef.current
+      if (cur.uploading || cur.converting || cur.deleting) return
+      void loadList(cur.activeId)
+    }
+    window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
+    return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
   }, [])
 
   const activeItem = useMemo(
@@ -870,9 +883,9 @@ export function OriginalsManagerModal(props: {
     return h('div', { className: 'sw-orig-note-inline' + (extraClass !== '' ? ' ' + extraClass : '') },
       h('span', { className: 'sw-orig-note-lbl' }, '备注'),
       h('span', { className: 'sw-orig-note-inline-txt' }, activeItem.note),
-      h('button', {
-        type: 'button',
-        className: 'sw-mini',
+      h(UiButton, {
+        variant: 'soft',
+        size: 'sm',
         onClick: () => { setNoteDraft(activeItem.note); setEditingNote(true) },
       }, '编辑'),
     )
@@ -931,7 +944,7 @@ export function OriginalsManagerModal(props: {
           h('div', { className: 'sw-orig-prev-bar' },
             h('span', null, '如浏览器内无法直接显示 PDF，可点右侧新标签打开或下载查看'),
             h('a', {
-              className: 'sw-mini',
+              className: 'sw-uip-btn is-soft is-sm',
               href: inlineUrl,
               target: '_blank',
               rel: 'noopener',
@@ -956,7 +969,41 @@ export function OriginalsManagerModal(props: {
       )
     }
 
+    if (preview.kind === 'coverdoc') {
+      return h(OriginalCoverDocPreview, {
+        lines: preview.coverLines ?? [],
+        docFormat: preview.extractedFormat ?? docFormat,
+        isCompactMobile,
+        headerNode: renderMobileInlineNote(isCompactMobile ? '' : 'sw-orig-paper-trunc'),
+      })
+    }
+
+    if (preview.kind === 'slide' && preview.slideDeck != null) {
+      return h(OriginalSlideDeckPreview, {
+        deck: preview.slideDeck,
+        mediaHash: preview.slideMediaHash,
+        warnings: preview.slideWarnings,
+        isCompactMobile,
+        headerNode: renderMobileInlineNote(isCompactMobile ? '' : 'sw-orig-paper-trunc'),
+      })
+    }
+
     if (preview.kind === 'markdown') {
+      const truncBarEl = preview.truncated === true
+        ? h('div', {
+          key: 'orig-trunc-bar',
+          className: 'sw-orig-trunc-bar' + (isCompactMobile ? '' : ' sw-orig-paper-trunc'),
+          role: 'status',
+        },
+          preview.note || (hasAnyBridge
+            ? '原文档内容较长，在线预览已展示前段内容，查看完整版可点击顶部「预览 / 分享」或「下载」。'
+            : '原文档内容较长，在线预览已展示前段内容，查看完整版可点击顶部「打开」或「下载」。'),
+        )
+        : null
+      const mobileNoteEl = renderMobileInlineNote(isCompactMobile ? '' : 'sw-orig-paper-trunc')
+      const mdHeaderNode = mobileNoteEl != null && truncBarEl != null
+        ? [mobileNoteEl, truncBarEl]
+        : (truncBarEl ?? mobileNoteEl)
       const truncFootEl = preview.truncated === true
         ? h('div', { className: 'sw-orig-trunc-foot' },
           hasAnyBridge
@@ -964,40 +1011,20 @@ export function OriginalsManagerModal(props: {
             : '— 已展示前段内容，点击顶部「打开」或「下载」查看完整版 —',
         )
         : null
-      return h('div', { className: 'sw-orig-prev-wrap sw-orig-paper-canvas', ref: mdPaperCanvasRef },
-        renderMobileInlineNote('sw-orig-paper-trunc'),
-        isCompactMobile
-          ? h('div', { className: 'sw-orig-paper-card sw-orig-md-paper' },
-            h(ArtPreview, {
-              text: preview.markdown ?? '',
-              dir: '',
-              docFormat,
-              onPreview: (src) => setZoomSrc(src),
-            }),
-            truncFootEl,
-          )
-          : h('div', {
-            className: 'sw-be-sheets standalone',
-            style: paperZoom !== 1 ? { zoom: paperZoom } : undefined,
-          },
-            h('div', {
-              className: a4PaperClassName('sw-be-sheet', {
-                paperSize: docFormat?.page?.size === 'A3' ? 'A3' : 'A4',
-                landscape: docFormat?.page?.orientation === 'landscape',
-              }),
-              style: padStyle,
-            },
-              h(ArtPreview, {
-                text: preview.markdown ?? '',
-                dir: '',
-                docFormat,
-                density: 'paper',
-                onPreview: (src) => setZoomSrc(src),
-              }),
-              truncFootEl,
-            ),
-          ),
-      )
+      const effectiveDocFormat = preview.extractedFormat ?? docFormat
+      return h(UnifiedPaperDocumentPreview, {
+        markdown: preview.markdown ?? '',
+        onPreviewImage: (src) => setZoomSrc(src),
+        docFormat: effectiveDocFormat,
+        padStyle: preview.extractedFormat != null ? undefined : padStyle,
+        frontCoverLines: preview.coverLines,
+        isCompactMobile,
+        zoom: paperZoom,
+        dir: '',
+        headerNode: mdHeaderNode,
+        footerNode: truncFootEl,
+        canvasRef: mdPaperCanvasRef,
+      })
     }
 
     if (preview.kind === 'text') {
@@ -1006,9 +1033,9 @@ export function OriginalsManagerModal(props: {
         h('div', { className: 'sw-orig-text-wrap' },
           h('div', { className: 'sw-orig-prev-bar' },
             h('span', null, `${activeItem.fileName} · ${formatOriginalBytes(activeItem.bytes)}`),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
+            h(UiButton, {
+              variant: 'soft',
+              size: 'sm',
               onClick: () => { void copyPreviewText() },
             }, '复制文本'),
           ),
@@ -1036,22 +1063,22 @@ export function OriginalsManagerModal(props: {
         h('div', { className: 'sw-orig-unsup-tip' }, preview.note || '该文件格式暂不支持在线正文预览，请下载文件查看完整内容。'),
         h('div', { className: 'sw-orig-unsup-acts' },
           hasAnyBridge
-            ? h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
+            ? h(UiButton, {
+              variant: 'primary',
+              size: 'sm',
               disabled: openingSystem,
               onClick: () => { void openOriginalWithSystem('share') },
             }, openingSystem ? '正在打开…' : '系统预览 / 分享')
             : (!isMobileShareEnv
-              ? h('button', {
-                type: 'button',
-                className: 'sw-btn pri',
+              ? h(UiButton, {
+                variant: 'primary',
+                size: 'sm',
                 disabled: openingSystem,
                 onClick: () => { void openOriginalWithSystem('preview') },
               }, openingSystem ? '正在打开…' : '用本机程序打开')
               : null),
           h('a', {
-            className: hasAnyBridge || !isMobileShareEnv ? 'sw-btn' : 'sw-btn pri',
+            className: hasAnyBridge || !isMobileShareEnv ? 'sw-uip-btn is-soft is-sm' : 'sw-uip-btn is-primary is-sm',
             href: downloadUrl,
             download: activeItem.fileName,
           }, '下载文件查看'),
@@ -1176,7 +1203,12 @@ export function OriginalsManagerModal(props: {
           ? h(UiBadge, {
             tone: 'green',
             size: 'xs',
-            title: activeItem.convertedKbTitle ? '知识库条目：' + activeItem.convertedKbTitle : '已转入全局知识库',
+            title: props.onOpenKnowledge != null
+              ? (activeItem.convertedKbTitle ? `点击打开知识库条目：${activeItem.convertedKbTitle}` : '点击在知识库中查看对应条目')
+              : (activeItem.convertedKbTitle ? '知识库条目：' + activeItem.convertedKbTitle : '已转入全局知识库'),
+            onClick: props.onOpenKnowledge != null
+              ? () => { props.onOpenKnowledge?.(activeItem.convertedKbId!) }
+              : undefined,
           }, '已入知识库')
           : null,
         h('span', {
@@ -1206,37 +1238,37 @@ export function OriginalsManagerModal(props: {
     : [
       hasDirectShare && hasPreviewBridge
         ? [
-          h('button', {
+          h(UiButton, {
             key: 'orig-sys-share',
-            type: 'button',
-            className: 'sw-btn pri',
+            variant: 'primary',
+            size: 'sm',
             disabled: openingSystem,
             title: '通过系统分享面板转发该文件',
             onClick: () => { void openOriginalWithSystem('share') },
           }, '分享'),
-          h('button', {
+          h(UiButton, {
             key: 'orig-sys-preview',
-            type: 'button',
-            className: 'sw-btn',
+            variant: 'soft',
+            size: 'sm',
             disabled: openingSystem,
             title: '使用系统文档预览打开完整文件',
             onClick: () => { void openOriginalWithSystem('preview') },
           }, openingSystem ? '打开中…' : '系统预览'),
         ]
         : (hasAnyBridge
-          ? h('button', {
+          ? h(UiButton, {
             key: 'orig-sys-any',
-            type: 'button',
-            className: 'sw-btn pri',
+            variant: 'primary',
+            size: 'sm',
             disabled: openingSystem,
             title: '使用系统文档预览查看完整版，并可在预览窗左下角直接分享',
             onClick: () => { void openOriginalWithSystem('share') },
           }, openingSystem ? '打开中…' : '预览 / 分享')
           : (!isMobileShareEnv
-            ? h('button', {
+            ? h(UiButton, {
               key: 'orig-sys-open',
-              type: 'button',
-              className: 'sw-btn',
+              variant: 'soft',
+              size: 'sm',
               disabled: openingSystem,
               title: '使用本机默认程序打开文件',
               onClick: () => { void openOriginalWithSystem('preview') },
@@ -1244,15 +1276,15 @@ export function OriginalsManagerModal(props: {
             : null)),
       h('a', {
         key: 'orig-dl',
-        className: 'sw-btn',
+        className: 'sw-uip-btn is-soft is-sm',
         href: downloadUrl,
         download: activeItem.fileName,
       }, '下载'),
       convertible
-        ? h('button', {
+        ? h(UiButton, {
           key: 'orig-to-kb',
-          type: 'button',
-          className: 'sw-btn',
+          variant: 'soft',
+          size: 'sm',
           disabled: converting,
           title: '解析文件正文与表格并生成全局知识库条目，同时保留原始文件与双向溯源',
           onClick: () => { void handleConvertToKnowledge() },
@@ -1277,16 +1309,16 @@ export function OriginalsManagerModal(props: {
               if (e.key === 'Escape') { setEditingNote(false); setNoteDraft(activeItem.note) }
             },
           }),
-          h('button', {
+          h(UiButton, {
             key: 'note-ok',
-            type: 'button',
-            className: 'sw-mini pri',
+            variant: 'primary',
+            size: 'sm',
             onClick: () => { void commitNoteEdit() },
           }, '保存'),
-          h('button', {
+          h(UiButton, {
             key: 'note-cancel',
-            type: 'button',
-            className: 'sw-mini',
+            variant: 'soft',
+            size: 'sm',
             onClick: () => { setEditingNote(false); setNoteDraft(activeItem.note) },
           }, '取消'),
         ]
@@ -1296,10 +1328,10 @@ export function OriginalsManagerModal(props: {
             className: 'sw-orig-note-txt',
             title: activeItem.note,
           }, activeItem.note),
-          h('button', {
+          h(UiButton, {
             key: 'note-edit',
-            type: 'button',
-            className: 'sw-mini',
+            variant: 'soft',
+            size: 'sm',
             onClick: () => { setNoteDraft(activeItem.note); setEditingNote(true) },
           }, '编辑备注'),
         ],
@@ -1321,9 +1353,13 @@ export function OriginalsManagerModal(props: {
         ? (inMobileDetail
           ? h('button', {
             type: 'button',
-            className: 'sw-mini sw-orig-mob-back',
+            className: 'sw-mob-backbtn sw-orig-mob-back',
             'data-sw-no-swipe-back': '1',
-            onClick: () => setMobilePane('list'),
+            onClick: () => {
+              setDetailMenuOpen(false)
+              setConfirmDel(false)
+              setMobilePane('list')
+            },
           }, viewMode === 'exports' ? '‹ 成稿列表' : '‹ 文件列表')
           : h(UiSegmented<'originals' | 'exports'>, {
             value: viewMode,
@@ -1350,9 +1386,11 @@ export function OriginalsManagerModal(props: {
       onClose: props.onClose,
       onEscape: () => {
         if (zoomSrc !== '' || tagMgrOpen) return
+        if (detailMenuOpen) { setDetailMenuOpen(false); setConfirmDel(false); return }
         if (rowMenuId !== '') { setRowMenuId(''); setRowDeleteConfirmId(''); return }
         if (renamingTitle) { setRenamingTitle(false); return }
         if (editingNote) { setEditingNote(false); return }
+        if (inMobileDetail) { setMobilePane('list'); return }
         if (isFullscreen) { setFullscreen(false); return }
         props.onClose()
       },
@@ -1362,23 +1400,23 @@ export function OriginalsManagerModal(props: {
             ? null
             : (viewMode === 'originals'
               ? h('div', { className: 'sw-kb-headtools', 'data-sw-no-swipe-back': '1' },
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn',
+                h(UiButton, {
+                  variant: 'soft',
+                  size: 'md',
                   onClick: () => setTagMgrOpen(true),
                 }, '标签管理'),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn pri',
+                h(UiButton, {
+                  variant: 'primary',
+                  size: 'md',
                   disabled: uploading,
                   title: '上传任意文件（PDF、资质扫描件、Word/Excel/PPT、高清架构图/SVG/EMF 等，单文件上限 50MB）',
                   onClick: () => fileInputRef.current?.click(),
                 }, uploading ? (uploadProgressText || '上传中…') : '+ 上传文件'),
               )
               : h('div', { className: 'sw-kb-headtools is-single', 'data-sw-no-swipe-back': '1' },
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn',
+                h(UiButton, {
+                  variant: 'soft',
+                  size: 'sm',
                   disabled: exportsLoading,
                   title: '重新扫描所有项目的导出成稿',
                   onClick: () => { void loadExports() },
@@ -1601,27 +1639,48 @@ export function OriginalsManagerModal(props: {
                       h('div', { className: 'sw-nlm-sticky-l' }, renderDetailTitleMetaContent()),
                       h('div', { className: 'sw-orig-det-acts' },
                         renderPrimaryDetActs(),
-                        confirmDel
-                          ? h('span', { className: 'sw-inline-confirm' },
-                            h('button', {
+                        h(SplitRowMoreMenu, {
+                          open: detailMenuOpen,
+                          onToggle: () => {
+                            setConfirmDel(false)
+                            setDetailMenuOpen((v) => !v)
+                          },
+                          onClose: () => {
+                            setDetailMenuOpen(false)
+                            setConfirmDel(false)
+                          },
+                          ariaLabel: '更多文件操作',
+                          title: '更多操作',
+                        },
+                          !confirmDel
+                            ? h('button', {
                               type: 'button',
-                              className: 'sw-mini danger',
+                              role: 'menuitem',
+                              className: 'sw-split-more-item danger',
                               disabled: deleting,
-                              onClick: () => { void handleDeleteCurrent() },
-                            }, deleting ? '删除中…' : '确认'),
-                            h('button', {
-                              type: 'button',
-                              className: 'sw-mini',
-                              disabled: deleting,
-                              onClick: () => setConfirmDel(false),
-                            }, '取消'),
-                          )
-                          : h('button', {
-                            type: 'button',
-                            className: 'sw-btn',
-                            disabled: deleting,
-                            onClick: () => setConfirmDel(true),
-                          }, '删除'),
+                              onClick: () => setConfirmDel(true),
+                            }, '删除文件')
+                            : h('div', { className: 'sw-split-more-confirm', role: 'alert' },
+                              h('div', { className: 'sw-split-more-confirm-t' }, '确认从文件库删除该文件？'),
+                              h('div', { className: 'sw-split-more-confirm-acts' },
+                                h('button', {
+                                  type: 'button',
+                                  className: 'sw-mini danger',
+                                  disabled: deleting,
+                                  onClick: () => {
+                                    setDetailMenuOpen(false)
+                                    void handleDeleteCurrent()
+                                  },
+                                }, deleting ? '删除中…' : '确认删除'),
+                                h('button', {
+                                  type: 'button',
+                                  className: 'sw-mini',
+                                  disabled: deleting,
+                                  onClick: () => setConfirmDel(false),
+                                }, '取消'),
+                              ),
+                            ),
+                        ),
                       ),
                     ),
                     noteBarEl,

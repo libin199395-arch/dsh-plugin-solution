@@ -98,6 +98,10 @@ export const IM_CSS = `
 .sw-im-item-del{position:absolute;right:6px;top:6px;width:18px;height:18px;border:none;border-radius:4px;background:rgba(248,250,252,.92);color:var(--sw-mut,#64748b);font-size:13px;line-height:1;cursor:pointer;display:none;align-items:center;justify-content:center;padding:0}
 .sw-im-item:hover .sw-im-item-del{display:inline-flex}
 .sw-im-item-del:hover{background:#fee2e2;color:#dc2626}
+@media (hover:none),(pointer:coarse),(max-width:768px){
+  .sw-im-item:not(.is-confirm-del){padding-right:38px}
+  .sw-im-item-del{display:inline-flex;width:28px;height:28px;right:6px;top:50%;transform:translateY(-50%);font-size:15px}
+}
 /* Prompt 194：日常会话就地删除二次确认条（高对比度、220px 窄栏不溢出） */
 .sw-im-item.is-confirm-del{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 8px;padding:8px 9px;background:#fef2f2;border:1px solid #fecaca;cursor:default}
 .sw-im-item.is-confirm-del:hover{background:#fef2f2}
@@ -403,6 +407,11 @@ export const IM_CSS = `
 .sw-im-fab.is-approval-pulse:not(.is-dragging):not(.is-hidden){background:#d97706;border-color:#d97706;animation:sw-im-appr-bounce 1.35s ease-in-out infinite}
 .sw-im-fab.is-approval-pulse:hover:not(.is-dragging){background:#b45309;border-color:#b45309}
 .sw-im-fab-badge.is-approval{background:#dc2626;color:#fff}
+@media (max-width:960px),(pointer:coarse){
+  .sw-im-fab{height:38px;min-width:0;padding:0 13px;gap:6px;left:12px;bottom:calc(14px + env(safe-area-inset-bottom, 0px));font-size:13px;box-shadow:0 6px 18px rgba(37,99,235,.28),0 2px 5px rgba(15,23,42,.10)}
+  .sw-im-fab-lbl{font-size:13px}
+  .sw-im-fab svg{width:15px;height:15px;flex:none}
+}
 @keyframes sw-im-appr-bounce{0%,100%{transform:translateY(0);box-shadow:0 6px 20px rgba(217,119,6,.36),0 0 0 0 rgba(245,158,11,.55)}50%{transform:translateY(-4px);box-shadow:0 10px 24px rgba(217,119,6,.48),0 0 0 8px rgba(245,158,11,0)}}
 .sw-tab.is-approval-pulse{border-color:#f59e0b !important;background:#fffbeb !important;color:#92400e !important;animation:sw-tab-appr-glow 1.4s ease-in-out infinite}
 .sw-tab-appr{display:inline-flex;align-items:center;height:16px;padding:0 5px;border-radius:999px;background:#f59e0b;color:#fff;font-size:10.5px;font-weight:600;line-height:1;white-space:nowrap;flex:none}
@@ -411,8 +420,13 @@ export const IM_CSS = `
 /* 目录树运行中节点轻量步骤副行（无厚重边框） */
 .sw-nrow-phase{padding:0 12px 4px 28px;font-size:12px;line-height:1.4;color:var(--sw-ink2,#475569);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none}
 
-/* 手机端响应式（<=768px 自动全屏单栏，顶部返回列表，隐藏桌面缩放热区与放大钮） */
+/* 手机竖屏（<=768px）与横屏矮手机（<=960px 且 <=520px 高）全屏弹层/贴底菜单开启时自动避让隐藏悬浮胶囊 */
+@media (max-width:768px),(max-width:960px) and (max-height:520px){
+  body:has(.sw-sheetwrap, .sw-ap-mask, .sw-ap-editmask, .sw-imp-overlay, .sw-rev-suboverlay, .sw-ppt-mask, .sw-bill-mask, .sw-tbl-xlsx-mask, .sw-vnote-mask, .sw-todo-drawer-mask, .sw-ctxmenu, .sw-be-ctx, .sw-ap-ctx) .sw-im-fab{opacity:0;pointer-events:none;transform:translateY(16px)}
+}
+/* 手机端响应式（<=768px 自动全屏单栏，顶部返回列表，隐藏桌面缩放热区与放大钮；全屏弹层/贴底菜单开启时自动避让隐藏悬浮胶囊） */
 @media (max-width:768px){
+  body:has(.sw-sheetwrap, .sw-ap-mask, .sw-ap-editmask, .sw-imp-overlay, .sw-rev-suboverlay, .sw-ppt-mask, .sw-bill-mask, .sw-tbl-xlsx-mask, .sw-vnote-mask, .sw-todo-drawer-mask, .sw-ctxmenu, .sw-be-ctx, .sw-ap-ctx) .sw-im-fab{opacity:0;pointer-events:none;transform:translateY(16px)}
   .sw-im-mask,.sw-im-mask.is-pinned{padding:0;pointer-events:auto;background:rgba(15,23,42,.36)}
   .sw-im-modal,.sw-im-modal.is-max{width:100vw !important;height:100dvh !important;max-width:100vw;max-height:100dvh;border-radius:0;border:none;transform:none !important;padding-bottom:env(safe-area-inset-bottom, 0px)}
   .sw-im-rz{display:none}

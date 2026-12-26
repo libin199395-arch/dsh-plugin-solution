@@ -13,6 +13,7 @@ import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { API, apiGet, apiPost, bodyOf } from './http.js'
 import { readVersionsFullscreenPref, writeVersionsFullscreenPref, type VersionsInitialCompareReq } from './versions.js'
 import { AssemblePreviewModal } from './assemblepreview.js'
+import { invalidateAssemblePreviewCache, prefetchAssemblePreview, type PreviewInitialOutlineItem } from './assemblepreview-cache.js'
 import { ChapterKnowledgeModal, KnowledgeReplaceUnitModal, ProjectKnowledgeModal, type KnowledgeReplaceUnitCandidate } from './knowledge-project-modals.js'
 import { OriginalsManagerModal } from './originals-manager.js'
 import { RunScopeModal } from './run-scope-modal.js'
@@ -141,6 +142,7 @@ function Work(props: {
   useEffect(() => {
     const onFormatChanged = (): void => {
       invalidateEffectiveFormatCache(path)
+      invalidateAssemblePreviewCache(path)
       setFormatRev((x) => x + 1)
     }
     window.addEventListener(FORMAT_CHANGED_EVENT, onFormatChanged)
@@ -477,7 +479,9 @@ function Work(props: {
     })
   }
   const [kbProjOpen, setKbProjOpen] = useState(false)
+  const [kbFocusId, setKbFocusId] = useState('')
   const [origLibOpen, setOrigLibOpen] = useState(false)
+  const [origFocusId, setOrigFocusId] = useState('')
   const [runScopeOpen, setRunScopeOpen] = useState(false)
   const [chapterKbTarget, setChapterKbTarget] = useState<{ id: string; title: string } | null>(null)
   const [kbReplaceTarget, setKbReplaceTarget] = useState<{
@@ -551,7 +555,9 @@ function Work(props: {
       setRevisionOpen(false)
       setSearchOpen(false)
       setKbProjOpen(false)
+      setKbFocusId('')
       setOrigLibOpen(false)
+      setOrigFocusId('')
       setBatching(false)
       setRunScopeOpen(false)
       setTransferOpen(false)
@@ -1111,6 +1117,76 @@ function Work(props: {
     ),
   )
   const all = useMemo(() => flatten(mods), [mods])
+  /** 供合稿全文预览首次无缓存打开时先行渲染左侧真实章节目录（零额外网络请求） */
+  const previewInitialOutline = useMemo<PreviewInitialOutlineItem[]>(() => {
+    const out: PreviewInitialOutlineItem[] = []
+    const nums = state?.headingNums?.detail ?? {}
+    const walk = (ms: Mod[], level: number): void => {
+      for (const m of ms) {
+        if (m.doc === false) continue
+        const children = orderedModChildren(m.nodes, m.children)
+        const hasVisibleChild = children.some((entry) =>
+          entry.kind === 'mod'
+            ? entry.item.doc !== false
+            : (entry.item.doc !== false && entry.item.deliverable !== true && entry.item.form == null),
+        )
+        if (m.id !== '__other' && (hasVisibleChild || level === 1)) {
+          out.push({
+            id: m.id,
+            level: Math.min(6, level),
+            title: m.title,
+            headingNum: nums[m.id] ?? '',
+            hasOutput: true,
+            confirmed: true,
+            reconfirm: 'none',
+          })
+        }
+        for (const entry of children) {
+          if (entry.kind === 'mod') {
+            walk([entry.item], level + 1)
+          } else {
+            const n = entry.item
+            if (n.doc === false || n.deliverable === true || n.form != null) continue
+            out.push({
+              id: n.id,
+              level: Math.min(6, m.id === '__other' ? level : level + 1),
+              title: n.title,
+              headingNum: nums[n.id] ?? '',
+              isFigure: n.figure === true,
+              hasOutput: n.stage === 'done'
+                || n.stage === 'review'
+                || (typeof n.outputVersion === 'number' ? n.outputVersion > 0 : (n.outputVersion?.n ?? 0) > 0),
+              confirmed: n.confirmed === true,
+              reconfirm: n.reconfirm ?? 'none',
+            })
+          }
+        }
+      }
+    }
+    walk(mods, 1)
+    return out
+  }, [mods, state?.headingNums?.detail])
+  const asmPrefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const clearAsmPrefetchTimer = (): void => {
+    if (asmPrefetchTimerRef.current != null) {
+      clearTimeout(asmPrefetchTimerRef.current)
+      asmPrefetchTimerRef.current = null
+    }
+  }
+  useEffect(() => clearAsmPrefetchTimer, [path])
+  const scheduleAsmPreviewPrefetch = (): void => {
+    if (assembling || path === '' || asmPreviewOpen) return
+    clearAsmPrefetchTimer()
+    asmPrefetchTimerRef.current = setTimeout(() => {
+      asmPrefetchTimerRef.current = null
+      if (!assembling && path !== '') void prefetchAssemblePreview(path)
+    }, 150)
+  }
+  const triggerAsmPreviewPrefetchNow = (): void => {
+    clearAsmPrefetchTimer()
+    if (assembling || path === '' || asmPreviewOpen) return
+    void prefetchAssemblePreview(path)
+  }
   /** 2026-11-24：节点 id → 标题（行内「依赖节点：…」用；state 里是含模块的全量） */
   const titleById = useMemo(() => new Map((state?.nodes ?? []).map((n) => [n.id, n.title])), [state?.nodes])
   /** 2026-11-24：整块项目有依赖才显示行尾依赖列（没有就不占宽度） */
@@ -1509,8 +1585,8 @@ function Work(props: {
             onOpenRevision: () => setRevisionOpen(true),
             onOpenBatch: () => { setBatchSel({}); setBatchQ(''); setBatching(true) },
             onOpenVersions: () => openVersionsModal(''),
-            onOpenKb: () => setKbProjOpen(true),
-            onOpenOriginals: () => setOrigLibOpen(true),
+            onOpenKb: () => { setKbFocusId(''); setKbProjOpen(true) },
+            onOpenOriginals: () => { setOrigFocusId(''); setOrigLibOpen(true) },
             onTogglePaneSwap: () => {
               const next = !paneSwapped
               setPaneSwapped(next)
@@ -1536,7 +1612,11 @@ function Work(props: {
                 : (state?.lastAssemble?.finishedAt != null
                   ? (state.lastAssemble.ok === true ? '上次合稿成功：' + String(state.lastAssemble.output ?? '') : '上次合稿失败：' + String(state.lastAssemble.error ?? ''))
                   : '按场景排版合成整册（需全部节点已确认）'),
-              onClick: () => { if (assembling) { setAsmMode('assemble'); setAsmOpen(true) } else setAsmPreviewOpen(true) },
+              onMouseEnter: scheduleAsmPreviewPrefetch,
+              onMouseLeave: clearAsmPrefetchTimer,
+              onFocus: triggerAsmPreviewPrefetchNow,
+              onMouseDown: triggerAsmPreviewPrefetchNow,
+              onClick: () => { clearAsmPrefetchTimer(); if (assembling) { setAsmMode('assemble'); setAsmOpen(true) } else setAsmPreviewOpen(true) },
             }, navIcon(['M3 3.5h10v9H3z', 'M5.5 6.5h5', 'M5.5 9h5', 'M5.5 11.5h3']), assembling ? '合稿中…' : '合稿预览'),
           ),
         ),
@@ -1677,7 +1757,7 @@ function Work(props: {
             ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, coverRevSeq, depsBar: depsBarNode, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, projectRunActions: projectRunActionsNode, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setAdding, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
         ),
       ),
-      ...renderWorkOutlineDrawerNode({ collapsed, coverSummary: projectCoverSummary, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state }),
+      ...renderWorkOutlineDrawerNode({ collapsed, coverSummary: projectCoverSummary, mods, onBackToTree, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state }),
     ),
     depsModalOpen
       ? h(ProjectDepsModal, {
@@ -1713,6 +1793,7 @@ function Work(props: {
         externalRev: mediaRevSeq,
         jumpTarget: asmPreviewJumpTarget,
         suspended: asmOpen,
+        initialOutline: previewInitialOutline,
         onOpenFiles: () => { setAsmDefaultTrackChanges(false); setAsmMode('history'); setAsmOpen(true) },
         onOpenCoverVersions: () => openVersionsModal(WORK_COVER_SEL_ID),
         onProceedAssemble: (opts) => { setAsmDefaultTrackChanges(opts?.trackChanges === true); setAsmMode('assemble'); setAsmOpen(true) },
@@ -1787,22 +1868,36 @@ function Work(props: {
     ...renderWorkOverlaysPart2({ closeVersionsModal, closedRef, docFormat, inlineDirtyRef, mods, nodeById, path, pendingSwitchSel, pickSearchHit, props, refreshAfterLocalMutation, revisionOpen, searchBusy, searchCase, searchContentOnly, searchErr, searchFocusTrigger, searchIncludeSvg, searchOpen, searchQuery, searchReplaceMode, searchRes, setPendingSwitchSel, setRevisionOpen, setRevisionOpenCount, setSearchBusy, setSearchCase, setSearchContentOnly, setSearchErr, setSearchFocusTrigger, setSearchIncludeSvg, setSearchOpen, setSearchQuery, setSearchReplaceMode, setSearchRes, setSel, setVersionsDirectCompare, setVersionsOpen, state, toggleVersionsFullscreen, units, versionsCompareReq, versionsDirectCompare, versionsFullscreen, versionsInitialNodeId, versionsOpen }),
     kbProjOpen
       ? h(ProjectKnowledgeModal, {
-        key: 'proj-kb-modal',
+        key: 'proj-kb-modal:' + kbFocusId,
         dir: path,
         projectName: state?.plan?.name ?? '',
         nodes: all,
         chapters: allModules.map((m) => ({ id: m.id, title: m.title })),
+        initialKbId: kbFocusId || undefined,
+        onOpenOriginal: (origId: string) => {
+          setKbProjOpen(false)
+          setKbFocusId('')
+          setOrigFocusId(origId)
+          setOrigLibOpen(true)
+        },
         toast: props.toast,
         onRefreshState: () => { void refreshAfterLocalMutation(); refreshKbRevisedCount() },
-        onJumpUnit: (uid: string) => { setKbProjOpen(false); setSel(uid) },
-        onClose: () => { setKbProjOpen(false); refreshKbRevisedCount() },
+        onJumpUnit: (uid: string) => { setKbProjOpen(false); setKbFocusId(''); setSel(uid) },
+        onClose: () => { setKbProjOpen(false); setKbFocusId(''); refreshKbRevisedCount() },
       })
       : null,
     origLibOpen
       ? h(OriginalsManagerModal, {
-        key: 'proj-orig-modal',
+        key: 'proj-orig-modal:' + origFocusId,
         overSheet: true,
-        onClose: () => setOrigLibOpen(false),
+        initialOriginalId: origFocusId || undefined,
+        onOpenKnowledge: (kbId: string) => {
+          setOrigLibOpen(false)
+          setOrigFocusId('')
+          setKbFocusId(kbId)
+          setKbProjOpen(true)
+        },
+        onClose: () => { setOrigLibOpen(false); setOrigFocusId('') },
         toast: props.toast,
       })
       : null,
@@ -1996,6 +2091,7 @@ function Dock(props?: { sessionId?: string }): unknown {
   const [workIm, setWorkIm] = useState<WorkImBridge | null>(null)
   const [homeRefreshSeq, setHomeRefreshSeq] = useState(0)
   const [openManagerReq, setOpenManagerReq] = useState<EntryOpenManagerReq | null>(null)
+  const mgrReqSeqRef = useRef(0)
   const [toastMsg, setToastMsg] = useState('')
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -2063,6 +2159,8 @@ function Dock(props?: { sessionId?: string }): unknown {
           cur = null
           dialogRef.current = null
           writeCurrent(null)
+          setOpenManagerReq(null)
+          setProjManagerReq(null)
           setDialog(null)
         } else if (cur != null) {
           sorted.unshift({ dir: cur, name: dialogName(cur) })
@@ -2141,6 +2239,8 @@ function Dock(props?: { sessionId?: string }): unknown {
           if (cur != null && dead.includes(cur)) {
             const fb = remaining[0] ?? null
             writeCurrent(fb?.dir ?? null)
+            setOpenManagerReq(null)
+            setProjManagerReq(null)
             setDialog(fb?.dir ?? null)
           }
           setTabs(remaining)
@@ -2168,6 +2268,8 @@ function Dock(props?: { sessionId?: string }): unknown {
     setHiddenDirs((prev) => (prev.includes(dir) ? prev.filter((d) => d !== dir) : prev))
     const meta = allProjects.find((p) => p.dir === dir)
     setTabs((prev) => (prev.some((t) => t.dir === dir) ? prev : [meta ?? { dir, name }, ...prev]))
+    setOpenManagerReq(null)
+    setProjManagerReq(null)
     setDialog(dir)
     if (dir !== dialog) {
       toast('已打开「' + name + '」')
@@ -2185,6 +2287,8 @@ function Dock(props?: { sessionId?: string }): unknown {
       compareReq?: VersionsInitialCompareReq | null
     },
   ): void => {
+    setOpenManagerReq(null)
+    setProjManagerReq(null)
     setStartDeliverableId(opts?.deliverableId ?? '')
     setStartUnitId(opts?.unitId ?? '')
     setStartView(opts?.compareReq != null ? 'versions' : (opts?.view ?? ''))
@@ -2399,7 +2503,7 @@ function Dock(props?: { sessionId?: string }): unknown {
       setHomeRefreshSeq((s) => s + 1)
       notifyLibraryMutated()
       const nextReq: EntryOpenManagerReq = {
-        seq: ((dialogRef.current != null ? projManagerReq?.seq : openManagerReq?.seq) ?? 0) + 1 + Math.floor(Date.now() % 1000),
+        seq: ++mgrReqSeqRef.current,
         manager: action.manager ?? 'scenarios',
         scenario: action.scenario,
         nodeKey: action.nodeKey,
@@ -2421,6 +2525,8 @@ function Dock(props?: { sessionId?: string }): unknown {
     setStartUnitId('')
     setStartView('')
     setStartCompareReq(null)
+    setOpenManagerReq(null)
+    setProjManagerReq(null)
     setDialog(t.dir)
   }
 
@@ -2432,12 +2538,24 @@ function Dock(props?: { sessionId?: string }): unknown {
     setTabs(next)
     if (dir !== dialog) return
     const fallback = next[idx] ?? next[idx - 1] ?? null
-    if (fallback == null) { writeCurrent(null); setStartDeliverableId(''); setStartUnitId(''); setStartView(''); setStartCompareReq(null); setDialog(null); return }
+    if (fallback == null) {
+      writeCurrent(null)
+      setStartDeliverableId('')
+      setStartUnitId('')
+      setStartView('')
+      setStartCompareReq(null)
+      setOpenManagerReq(null)
+      setProjManagerReq(null)
+      setDialog(null)
+      return
+    }
     writeCurrent(fallback.dir)
     setStartDeliverableId('')
     setStartUnitId('')
     setStartView('')
     setStartCompareReq(null)
+    setOpenManagerReq(null)
+    setProjManagerReq(null)
     setDialog(fallback.dir)
   }
 
@@ -2448,6 +2566,8 @@ function Dock(props?: { sessionId?: string }): unknown {
     setStartUnitId('')
     setStartView('')
     setStartCompareReq(null)
+    setOpenManagerReq(null)
+    setProjManagerReq(null)
     setDialog(null)
   }
 
@@ -2476,7 +2596,17 @@ function Dock(props?: { sessionId?: string }): unknown {
   },
     h('div', { className: 'sw-rel' },
       dialog == null
-        ? h(Entry, { onOpen: openFromEntry, toast, openManagerReq, refreshSeq: homeRefreshSeq, themeMode, themePref, hostDark, onChangeThemePref })
+        ? h(Entry, {
+          onOpen: openFromEntry,
+          toast,
+          openManagerReq,
+          onConsumeOpenManagerReq: (seq) => setOpenManagerReq((cur) => (cur != null && cur.seq === seq ? null : cur)),
+          refreshSeq: homeRefreshSeq,
+          themeMode,
+          themePref,
+          hostDark,
+          onChangeThemePref,
+        })
         : h('div', { className: 'sw-proj' },
           // key = 项目目录：切页签必须整块重挂，否则 Work 的 state 还是上一个项目的
           h(Work, {
@@ -2545,6 +2675,8 @@ function Dock(props?: { sessionId?: string }): unknown {
               if (earliest.project === HOME_IM_SCOPE) {
                 if (dialog != null) {
                   writeCurrent('')
+                  setOpenManagerReq(null)
+                  setProjManagerReq(null)
                   setDialog(null)
                 }
                 openIm(earliest.threadId)
@@ -2617,6 +2749,8 @@ function Dock(props?: { sessionId?: string }): unknown {
             if (nextDir === HOME_IM_SCOPE) {
               if (dialog != null) {
                 writeCurrent('')
+                setOpenManagerReq(null)
+                setProjManagerReq(null)
                 setDialog(null)
               }
               return

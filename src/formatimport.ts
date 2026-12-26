@@ -24,7 +24,7 @@ const twipsToPt = (twips: number): number => round2(twips / 20)
 /**
  * 纯 TS + node:zlib 读取 ZIP 中央目录并解压指定条目，零外部二进制、零子进程。
  */
-export function readDocxZipEntries(buf: Buffer): Map<string, Buffer> {
+export function readDocxZipEntries(buf: Buffer, filter?: (entryName: string) => boolean): Map<string, Buffer> {
   const entries = new Map<string, Buffer>()
   // 查找 End of Central Directory (0x06054b50)
   let eocdOffset = -1
@@ -49,6 +49,7 @@ export function readDocxZipEntries(buf: Buffer): Map<string, Buffer> {
     const localHeaderOffset = buf.readUInt32LE(cdOffset + 42)
     const name = buf.subarray(cdOffset + 46, cdOffset + 46 + nameLen).toString('utf8')
     cdOffset += 46 + nameLen + extraLen + commentLen
+    if (filter != null && !filter(name)) continue
 
     if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue
     const lhNameLen = buf.readUInt16LE(localHeaderOffset + 26)
@@ -154,7 +155,11 @@ function parseStyleBlock(block: string): {
 }
 
 export function extractFormatFromDocxBuffer(buf: Buffer, sourceName = 'imported.docx'): DocFormatDraft {
-  const entries = readDocxZipEntries(buf)
+  const entries = readDocxZipEntries(buf, (name) => (
+    name === 'word/document.xml'
+    || name === 'word/styles.xml'
+    || /^word\/(?:header|footer)\d*\.xml$/.test(name)
+  ))
   const docXml = entries.get('word/document.xml')?.toString('utf8') ?? ''
   const stylesXml = entries.get('word/styles.xml')?.toString('utf8') ?? ''
 

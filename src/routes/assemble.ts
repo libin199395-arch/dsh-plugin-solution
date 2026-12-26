@@ -4,23 +4,37 @@
  * 包含：/assemble/files、/assemble/files/delete、/assemble/files/rename、/assemble/to-pdf、/assemble/to-pdf/status、
  * /assemble/to-pdf/cancel、/assemble/preview、/assemble。
  */
-import { existsSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { basename as baseName, isAbsolute, join, resolve as resolvePath } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import type { Board } from '../schema.js'
 import { appendEvent, boardFile } from '../store.js'
 import { outputAbs } from '../packet.js'
 import { projectKey, withinDialog } from '../artifact.js'
-import { buildDocPreviewSpec, parseBodyMarkdown, resolveBaseFormat, resolveEffectiveFormat, resolveHeaderForFormat } from '../docgen.js'
+import { buildDocVars } from '../cover.js'
+import { buildDocPreviewSpec, ensureCoverDefaults, parseBodyMarkdown, resolveBaseFormat, resolveEffectiveFormat, resolveHeaderForFormat } from '../docgen.js'
 import { hasEffectiveHeaderOverride, listProjectCustomSections, readProjectFormatOverrides } from '../formatlib.js'
 import { EMF_PREVIEW_DIR_NAME } from '../emfraster.js'
 import { resolveCoverForDoc } from '../coverlib.js'
-import { parsePreviewBodyCached, readPreviewImageMetaCached, readPreviewNodeFileCached } from './assemble-preview-cache.js'
+import {
+  acceptsGzip,
+  getCachedPreviewResponse,
+  getPreviewResponseGzip,
+  ifNoneMatchMatches,
+  parsePreviewBodyCached,
+  peekCachedPreviewResponse,
+  readDocxNormalBodySpacingCached,
+  readPreviewImageMetaCached,
+  readPreviewNodeFileCached,
+  setCachedPreviewResponse,
+  type CachedPreviewResponse,
+} from './assemble-preview-cache.js'
 import {
   assetRootOf, deleteOutputFiles, projectOf, readBody, renameOutputFile, sameOrigin, sendErr, sendJson, targetOf,
-  type AssembleState, type RouteDeps, type RouteHandler,
+  type AssembleState, type Req, type Res, type RouteDeps, type RouteHandler,
 } from './shared.js'
-import { coverPreviewLines, coverPreviewVarsOf } from './covers.js'
+import { coverPreviewLines } from './covers.js'
 import { effectiveFormOf } from './units-form-files.js'
 import {
   formatPdfTimingsLog,
@@ -158,6 +172,88 @@ export function readDocxNormalBodySpacing(docxPath: string): DocxNormalBodySpaci
     }
   }
   return Object.keys(out).length > 0 ? out : null
+}
+
+function statSigOf(absPath: string): string {
+  if (absPath === '') return 'missing'
+  try {
+    const st = statSync(absPath)
+    if (!st.isFile()) return 'missing'
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return 'missing'
+  }
+}
+
+function getReqHeader(req: Req, nameLower: string): unknown {
+  const direct = req.headers[nameLower]
+  if (direct !== undefined) return direct
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (k.toLowerCase() === nameLower) return v
+  }
+  return undefined
+}
+
+function previewModeKeyOf(u: URL): string {
+  const pairs: Array<[string, string]> = []
+  for (const [k, v] of u.searchParams.entries()) {
+    if (k === 'dialog' || k === 'project' || k === '_t') continue
+    pairs.push([k, v])
+  }
+  if (pairs.length === 0) return ''
+  pairs.sort((a, b) => (a[0] !== b[0] ? a[0].localeCompare(b[0]) : a[1].localeCompare(b[1])))
+  return pairs.map(([k, v]) => `${k}=${v}`).join('&')
+}
+
+function computeExtraDepsSig(depPaths: readonly string[] | undefined): string {
+  if (depPaths == null || depPaths.length === 0) return ''
+  const h = createHash('sha1')
+  for (const p of depPaths) {
+    h.update(p)
+    h.update('\0')
+    h.update(statSigOf(p))
+    h.update('\n')
+  }
+  return h.digest('hex')
+}
+
+function combinePreviewFingerprint(baseFp: string, extraDepsSig: string): string {
+  return extraDepsSig === '' ? baseFp : `${baseFp}|deps:${extraDepsSig}`
+}
+
+function writePreviewResponse(req: Req, res: Res, entry: CachedPreviewResponse): void {
+  const inm = getReqHeader(req, 'if-none-match')
+  if (ifNoneMatchMatches(inm, entry.etag)) {
+    res.writeHead(304, {
+      etag: entry.etag,
+      'cache-control': 'no-cache',
+      vary: 'accept-encoding',
+    })
+    res.end()
+    return
+  }
+  const acceptEnc = getReqHeader(req, 'accept-encoding')
+  if (acceptsGzip(acceptEnc)) {
+    const gzBuf = getPreviewResponseGzip(entry)
+    if (gzBuf != null) {
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-encoding': 'gzip',
+        etag: entry.etag,
+        'cache-control': 'no-cache',
+        vary: 'accept-encoding',
+      })
+      res.end(gzBuf)
+      return
+    }
+  }
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    etag: entry.etag,
+    'cache-control': 'no-cache',
+    vary: 'accept-encoding',
+  })
+  res.end(entry.jsonBuf)
 }
 
 export interface AssembleCtx {
@@ -430,7 +526,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
     },
     {
       match: (method, sub) => method === 'GET' && sub === '/assemble/preview',
-      run: async (_req, res, u) => {
+      run: async (req, res, u) => {
         const project = projectOf(u)
         if (project === '' || !existsSync(project)) return sendErr(res, 400, '需要 dialog（对话目录绝对路径）')
         if (!existsSync(boardFile(project))) return sendErr(res, 404, '这个目录里没有项目板')
@@ -438,7 +534,120 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
         if (!ctxRes.ok) return sendErr(res, ctxRes.code, ctxRes.error, ctxRes.extra)
         try {
           const assetRoot = assetRootOf(deps)
+          const baseFormat = resolveBaseFormat(assetRoot, project, ctxRes.effectiveScenario.docFormatId)
+          const effectiveFormat = resolveEffectiveFormat(assetRoot, project, ctxRes.effectiveScenario.docFormatId)
+          const formatOverrides = readProjectFormatOverrides(project)
+          const hasHeaderOverride = hasEffectiveHeaderOverride(formatOverrides?.header, baseFormat.header)
+          const hasCustomOverrides = listProjectCustomSections(formatOverrides, baseFormat).length > 0
+
+          const previewDocBase = ctxRes.effectiveScenario.docBase
+          const hasDocBase = previewDocBase != null && previewDocBase.trim() !== '' && existsSync(previewDocBase)
+          const previewDocBaseSig = hasDocBase ? `${previewDocBase}|${statSigOf(previewDocBase)}` : ''
+          const normalSpacing = hasDocBase
+            ? readDocxNormalBodySpacingCached(previewDocBase, readDocxNormalBodySpacing)
+            : null
+
+          const docVars = buildDocVars(project)
+          const coverVars: Record<string, unknown> = { ...docVars.cover }
+          ensureCoverDefaults(coverVars as never, ctxRes.board)
+          const coverEnabled = ctxRes.effectiveScenario.doc?.cover?.enabled === true
+          const resolvedCover = coverEnabled
+            ? resolveCoverForDoc(project, assetRoot, coverVars)
+            : null
+          const coverLinesForPreview = resolvedCover != null && resolvedCover.source !== 'none'
+            ? coverPreviewLines(
+              project,
+              resolvedCover.source,
+              resolvedCover.id ?? '',
+              resolvedCover.source === 'library'
+                ? resolvedCover.lines.map((l) => (
+                  l.kind === 'image' && l.image != null && !l.image.replace(/\\/g, '/').startsWith('assets/')
+                    ? { ...l, image: 'assets/' + baseName(l.image.replace(/\\/g, '/')) }
+                    : l
+                ))
+                : resolvedCover.lines,
+              assetRoot,
+            )
+            : []
+
+          const modeKey = previewModeKeyOf(u)
+          const normProj = resolvePath(project)
+          const cacheKey = `${process.platform === 'win32' ? normProj.toLowerCase() : normProj}|${modeKey}`
+
+          // 综合内容指纹：覆盖 board.json、场景/格式/覆盖、母版行距、封面源与变量、及全部参与预览的文本与图片节点文件
+          const baseFpHash = createHash('sha1')
+          baseFpHash.update(cacheKey)
+          baseFpHash.update('\nboardFile:')
+          baseFpHash.update(statSigOf(boardFile(project)))
+          baseFpHash.update('\nboard:')
+          baseFpHash.update(JSON.stringify(ctxRes.board))
+          baseFpHash.update('\nscenarioDoc:')
+          baseFpHash.update(JSON.stringify({
+            doc: ctxRes.effectiveScenario.doc ?? null,
+            docFormatId: ctxRes.effectiveScenario.docFormatId ?? null,
+            docBaseSig: previewDocBaseSig,
+            normalSpacing,
+          }))
+          baseFpHash.update('\nformat:')
+          baseFpHash.update(JSON.stringify({
+            effectiveFormat,
+            formatOverrides: formatOverrides ?? null,
+            hasHeaderOverride,
+            hasCustomOverrides,
+          }))
+          baseFpHash.update('\ncover:')
+          baseFpHash.update(JSON.stringify({
+            coverEnabled,
+            coverVars,
+            resolvedCover,
+            coverLinesForPreview,
+          }))
+          if (ctxRes.scenario != null) {
+            baseFpHash.update('\nforms:')
+            for (const node of ctxRes.board.nodes) {
+              const effForm = effectiveFormOf(ctxRes.scenario, node)
+              if (effForm != null) {
+                baseFpHash.update(node.id)
+                baseFpHash.update('=')
+                baseFpHash.update(JSON.stringify(effForm))
+                baseFpHash.update(';')
+              }
+            }
+          }
+          baseFpHash.update('\nnodes:')
+          for (const node of ctxRes.board.nodes) {
+            const rel = typeof node.output === 'string' ? node.output.trim() : ''
+            if (rel === '') continue
+            const abs = outputAbs(project, rel)
+            baseFpHash.update(node.id)
+            baseFpHash.update('|')
+            baseFpHash.update(rel)
+            baseFpHash.update('|')
+            baseFpHash.update(abs !== '' ? statSigOf(abs) : 'invalid')
+            baseFpHash.update('\n')
+          }
+          const baseFp = baseFpHash.digest('hex')
+
+          const prevCached = peekCachedPreviewResponse(cacheKey)
+          if (prevCached != null) {
+            const candidateFp = combinePreviewFingerprint(baseFp, computeExtraDepsSig(prevCached.extraDepPaths))
+            const cachedResp = getCachedPreviewResponse(cacheKey, candidateFp)
+            if (cachedResp != null) {
+              writePreviewResponse(req, res, cachedResp)
+              return
+            }
+          }
+
           const fileMetaByRel = new Map<string, { absPath: string; mtimeMs: number; size: number; sha1: string }>()
+          const existsFile = (rel: string): boolean => {
+            const abs = outputAbs(project, rel)
+            if (abs === '') return false
+            try {
+              return statSync(abs).isFile()
+            } catch {
+              return false
+            }
+          }
           const result = buildDocPreviewSpec(ctxRes.board, ctxRes.effectiveScenario.doc, (rel) => {
             const abs = outputAbs(project, rel)
             if (abs === '') return null
@@ -454,12 +663,15 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
           }, {
             project,
             dataRoot: assetRoot,
+            vars: docVars,
+            exists: existsFile,
+            resolvedCover,
             parseBody: (text, opts) => {
               const meta = opts.rel != null ? fileMetaByRel.get(opts.rel) : undefined
-              const cacheKey = meta != null
+              const bodyCacheKey = meta != null
                 ? `${meta.absPath}|${meta.mtimeMs}|${meta.size}|${meta.sha1}`
                 : ''
-              return parsePreviewBodyCached(cacheKey, text, opts.baseLevel ?? 1, parseBodyMarkdown)
+              return parsePreviewBodyCached(bodyCacheKey, text, opts.baseLevel ?? 1, parseBodyMarkdown)
             },
           })
           const nodeSha1s: Record<string, string> = {}
@@ -472,11 +684,6 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
               nodeSha1s[nid] = ''
             }
           }
-          const baseFormat = resolveBaseFormat(assetRoot, project, ctxRes.effectiveScenario.docFormatId)
-          const effectiveFormat = resolveEffectiveFormat(assetRoot, project, ctxRes.effectiveScenario.docFormatId)
-          const formatOverrides = readProjectFormatOverrides(project)
-          const hasHeaderOverride = hasEffectiveHeaderOverride(formatOverrides?.header, baseFormat.header)
-          const hasCustomOverrides = listProjectCustomSections(formatOverrides, baseFormat).length > 0
           result.spec.page = {
             size: effectiveFormat.page.size,
             orientation: effectiveFormat.page.orientation,
@@ -576,46 +783,25 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
             ? { resolveEffectiveForm: (_b: Board, unit: Parameters<typeof effectiveFormOf>[1]) => effectiveFormOf(ctxRes.scenario, unit) ?? unit.form ?? null }
             : undefined
           result.spec.header = resolveHeaderForFormat(effectiveFormat, project, ctxRes.board, result.spec.header, result.spec.warnings, previewHeaderOpts)
-          const previewDocBase = ctxRes.effectiveScenario.docBase
-          if (previewDocBase != null && previewDocBase.trim() !== '' && existsSync(previewDocBase)) {
-            const normalSpacing = readDocxNormalBodySpacing(previewDocBase)
-            if (normalSpacing != null) {
-              const body = result.spec.styles.body
-              if (normalSpacing.linePt != null) {
-                body.linePt = normalSpacing.linePt
-                body.lineRule = normalSpacing.lineRule
-              } else if (normalSpacing.line != null) {
-                body.line = normalSpacing.line
-                body.lineRule = 'auto'
-                delete body.linePt
-              }
-              if (normalSpacing.before != null) body.before = normalSpacing.before
-              if (normalSpacing.after != null) body.after = normalSpacing.after
+          if (normalSpacing != null) {
+            const body = result.spec.styles.body
+            if (normalSpacing.linePt != null) {
+              body.linePt = normalSpacing.linePt
+              body.lineRule = normalSpacing.lineRule
+            } else if (normalSpacing.line != null) {
+              body.line = normalSpacing.line
+              body.lineRule = 'auto'
+              delete body.linePt
             }
+            if (normalSpacing.before != null) body.before = normalSpacing.before
+            if (normalSpacing.after != null) body.after = normalSpacing.after
           }
-          const coverVars = coverPreviewVarsOf(project)
-          const resolvedCover = result.spec.cover.enabled
-            ? resolveCoverForDoc(project, assetRoot, coverVars)
-            : null
-          const coverLinesForPreview = resolvedCover != null && resolvedCover.source !== 'none'
-            ? coverPreviewLines(
-              project,
-              resolvedCover.source,
-              resolvedCover.id ?? '',
-              resolvedCover.source === 'library'
-                ? resolvedCover.lines.map((l) => (
-                  l.kind === 'image' && l.image != null && !l.image.replace(/\\/g, '/').startsWith('assets/')
-                    ? { ...l, image: 'assets/' + baseName(l.image.replace(/\\/g, '/')) }
-                    : l
-                ))
-                : resolvedCover.lines,
-              assetRoot,
-            )
-            : []
           const MAX_PREVIEW_IMG_BYTES = 20 * 1024 * 1024
-          const resolvePreviewImageAbs = (normRel: string): string | null => {
+          const extraDepPathSet = new Set<string>()
+          const collectImageCandidates = (normRel: string): string[] => {
+            const out: string[] = []
             const direct = isAbsolute(normRel) ? resolvePath(normRel) : resolvePath(project, normRel)
-            if (withinDialog(project, direct) && existsSync(direct)) return direct
+            if (withinDialog(project, direct)) out.push(direct)
             const base = baseName(normRel)
             if (base !== '' && base !== '.' && base !== '..') {
               for (const cand of [
@@ -624,12 +810,19 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
                 resolvePath(join(project, '素材库', '_im', base)),
                 resolvePath(join(project, '素材库', base)),
               ]) {
-                if (withinDialog(project, cand) && existsSync(cand)) return cand
+                if (withinDialog(project, cand)) out.push(cand)
               }
+            }
+            return out
+          }
+          const resolvePreviewImageAbs = (normRel: string): string | null => {
+            const cands = collectImageCandidates(normRel)
+            for (const cand of cands) {
+              if (existsSync(cand)) return cand
             }
             return null
           }
-          const imageMetaReqCache = new Map<string, { dims: { widthPx: number; heightPx: number } | null; svgText: string }>()
+          const imageMetaReqCache = new Map<string, { dims: { widthPx: number; heightPx: number } | null; svgText: string; emfCachePath?: string | null }>()
           const emfCacheDir = join(project, '_源', '媒体', EMF_PREVIEW_DIR_NAME)
           for (const blk of result.spec.blocks) {
             if (blk.kind !== 'image') continue
@@ -641,6 +834,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
               const imgAbs = resolvePreviewImageAbs(normRel)
               const svgDirectAbs = /\.svg$/i.test(blk.path) ? resolvePath(project, normRel) : ''
               if (imgAbs != null && withinDialog(project, imgAbs)) {
+                extraDepPathSet.add(imgAbs)
                 const includeSvgText = /\.svg$/i.test(blk.path) && imgAbs === svgDirectAbs
                 meta = readPreviewImageMetaCached(imgAbs, {
                   emfCacheDir,
@@ -648,15 +842,22 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
                   maxSvgBytes: 2 * 1024 * 1024,
                   includeSvgText,
                 })
-                if (/\.svg$/i.test(blk.path) && !includeSvgText && withinDialog(project, svgDirectAbs) && existsSync(svgDirectAbs)) {
-                  const svgMeta = readPreviewImageMetaCached(svgDirectAbs, {
-                    maxImageBytes: MAX_PREVIEW_IMG_BYTES,
-                    maxSvgBytes: 2 * 1024 * 1024,
-                    includeSvgText: true,
-                  })
-                  meta = { dims: meta.dims, svgText: svgMeta.svgText }
+                if (meta.emfCachePath != null && meta.emfCachePath !== '') {
+                  extraDepPathSet.add(meta.emfCachePath)
+                }
+                if (/\.svg$/i.test(blk.path) && !includeSvgText && withinDialog(project, svgDirectAbs)) {
+                  extraDepPathSet.add(svgDirectAbs)
+                  if (existsSync(svgDirectAbs)) {
+                    const svgMeta = readPreviewImageMetaCached(svgDirectAbs, {
+                      maxImageBytes: MAX_PREVIEW_IMG_BYTES,
+                      maxSvgBytes: 2 * 1024 * 1024,
+                      includeSvgText: true,
+                    })
+                    meta = { dims: meta.dims, svgText: svgMeta.svgText }
+                  }
                 }
               } else {
+                for (const cand of collectImageCandidates(normRel)) extraDepPathSet.add(cand)
                 meta = { dims: null, svgText: '' }
               }
               imageMetaReqCache.set(key, meta)
@@ -667,7 +868,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
             }
             if (meta.svgText !== '') blk.svgText = meta.svgText
           }
-          return sendJson(res, 200, {
+          const payload = {
             ok: true,
             spec: result.spec,
             coverPreviewLines: coverLinesForPreview,
@@ -681,7 +882,13 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
             resolvedHeaderText: result.spec.header?.text ?? '',
             hasHeaderOverride,
             hasCustomOverrides,
-          })
+          }
+          const jsonBuf = Buffer.from(JSON.stringify(payload), 'utf8')
+          const extraDepPaths = [...extraDepPathSet].sort()
+          const finalFp = combinePreviewFingerprint(baseFp, computeExtraDepsSig(extraDepPaths))
+          const entry = setCachedPreviewResponse(cacheKey, finalFp, jsonBuf, extraDepPaths)
+          writePreviewResponse(req, res, entry)
+          return
         } catch (e) {
           return sendErr(res, 500, '生成合稿预览失败：' + (e instanceof Error ? e.message : String(e)))
         }

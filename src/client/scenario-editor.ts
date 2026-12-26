@@ -11,7 +11,8 @@ import type {
   ScenarioStructureSaveResponse, ScenarioSyncProjectView, ScenarioSyncResponse,
   ScenarioSyncResultView, ScenarioSyncTargetsResponse, ScenarioView,
 } from '../api.js'
-import { InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
+import { InfoHelpButton, Sheet, UiIcon, useCompactMobile } from './ui-shared.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { UiSelectMenu, type UiSelectOption } from './ui-select-menu.js'
 import {
   SplitActionMenuButton, SplitAddMenuButton, SplitModalFrame, SplitModalSearchInput,
@@ -158,7 +159,7 @@ export function ScenarioEditor(props: {
     | { kind: 'switch'; scn: ScenarioView }
     | { kind: 'create' }
     | { kind: 'delete'; scn: ScenarioView }
-  const isMobile = useMobileNarrow(768)
+  const isMobile = useCompactMobile(768)
   const [fullscreen, setFullscreen] = useState<boolean>(() => {
     try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-scned-fullscreen') === '1' } catch { return false }
   })
@@ -167,6 +168,8 @@ export function ScenarioEditor(props: {
   }, [fullscreen])
   const isFullscreen = props.modal === true && !isMobile && fullscreen
   const [mobilePane, setMobilePane] = useState<'tree' | 'detail'>('tree')
+  const inMobileDetail = isMobile && mobilePane === 'detail'
+  useMobileBackHandler(inMobileDetail, () => setMobilePane('tree'), '返回场景目录', MOBILE_BACK_PRIORITY.MODAL_PANE)
   const [data, setData] = useState<ScenarioStructureResponse | null>(null)
   const [slots, setSlots] = useState<ScenarioSlotView[]>([])
   const [sel, setSel] = useState('')
@@ -200,11 +203,12 @@ export function ScenarioEditor(props: {
   const [treeQ, setTreeQ] = useState('')
   /** 左栏场景级「···」操作菜单与大纲行尾「···」菜单 */
   const [scnMenuOpen, setScnMenuOpen] = useState(false)
+  const [mobDetailMenuOpen, setMobDetailMenuOpen] = useState(false)
   const [rowMenuKey, setRowMenuKey] = useState('')
   const [delTargetKey, setDelTargetKey] = useState('')
   /** 未保存离开/切换/新建/删除确认条（固定在顶栏下方，不随内容滚动） */
   const [pendingAct, setPendingAct] = useState<PendingAction | null>(null)
-  const [sheet, setSheet] = useState<'' | 'addModule' | 'addTask' | 'del' | 'sync' | 'rename'>('')
+  const [sheet, setSheet] = useState<'' | 'addModule' | 'addTask' | 'del' | 'sync' | 'rename' | 'format' | 'help'>('')
   const [renameVal, setRenameVal] = useState('')
   const [renameBusy, setRenameBusy] = useState(false)
   const [renameErr, setRenameErr] = useState('')
@@ -364,6 +368,7 @@ export function ScenarioEditor(props: {
   /** 切换场景或打开子弹窗时收起菜单 */
   useEffect(() => {
     setScnMenuOpen(false)
+    setMobDetailMenuOpen(false)
     setRowMenuKey('')
   }, [props.scn.dir, sheet])
 
@@ -1529,6 +1534,63 @@ export function ScenarioEditor(props: {
     })),
   ]
 
+  const selectedFormatName = docFormatId === ''
+    ? defaultFormatName
+    : (formatList.find((f) => f.id === docFormatId)?.name ?? (docFormatId + '（已删除）'))
+  const formatTriggerLabel = '格式：' + selectedFormatName
+  const formatTriggerTitle = docFormatId === ''
+    ? '默认合稿格式：跟随全局默认（当前：' + defaultFormatName + '）'
+    : '默认合稿格式：' + selectedFormatName
+
+  const renderMobileExtraMenuItems = (closeMenu: () => void): unknown[] => [
+    h('button', {
+      key: 'mob-act-fmt',
+      type: 'button',
+      role: 'menuitem',
+      className: 'sw-split-more-item is-rich',
+      disabled: busy || loading || data == null,
+      title: formatTriggerTitle,
+      onClick: () => { closeMenu(); setSheet('format') },
+    },
+      h('span', { className: 'sw-split-more-item-t' }, '排版格式选择'),
+      h('span', { className: 'sw-split-more-item-sub' }, selectedFormatName),
+    ),
+    h('button', {
+      key: 'mob-act-kb',
+      type: 'button',
+      role: 'menuitem',
+      className: 'sw-split-more-item' + (kbBaseline.length > 0 ? ' is-rich' : ''),
+      disabled: busy || loading || data == null,
+      title: '配置场景通用知识（注入新建项目所有章节底座）',
+      onClick: () => { closeMenu(); setKbPicker({ kind: 'baseline' }) },
+    }, kbBaseline.length > 0
+      ? [
+        h('span', { key: 't', className: 'sw-split-more-item-t' }, '通用知识'),
+        h('span', { key: 's', className: 'sw-split-more-item-sub' }, '已关联 ' + String(kbBaseline.length) + ' 条'),
+      ]
+      : '通用知识'),
+    h('button', {
+      key: 'mob-act-sync',
+      type: 'button',
+      role: 'menuitem',
+      className: 'sw-split-more-item',
+      disabled: loading || data == null || dirty,
+      title: dirty
+        ? '先保存场景结构，再同步到项目（同步用的是已保存的框架）'
+        : '把这里的章/节结构同步给已有项目',
+      onClick: () => { closeMenu(); void openSync() },
+    }, '同步到项目'),
+    h('div', { key: 'mob-act-sep', className: 'sw-split-more-sep', role: 'separator' }),
+    h('button', {
+      key: 'mob-act-help',
+      type: 'button',
+      role: 'menuitem',
+      className: 'sw-split-more-item',
+      title: '查看场景结构与同步规则说明',
+      onClick: () => { closeMenu(); setSheet('help') },
+    }, '说明'),
+  ]
+
   const scnSideTitleEl = h('div', { className: 'sw-scned-sidehead sw-scned-headl' },
     scenarioList.length > 0 && props.onSelectScenario != null
       ? h(UiSelectMenu, {
@@ -1602,6 +1664,12 @@ export function ScenarioEditor(props: {
           onClick: () => { setScnMenuOpen(false); requestAction({ kind: 'delete', scn: props.scn }) },
         }, '删除当前场景')
         : null,
+      ...(isMobile
+        ? [
+          h('div', { key: 'scn-mob-sep', className: 'sw-split-more-sep', role: 'separator' }),
+          ...renderMobileExtraMenuItems(() => setScnMenuOpen(false)),
+        ]
+        : []),
     ),
   )
 
@@ -1628,15 +1696,17 @@ export function ScenarioEditor(props: {
     ],
   })
 
+  const scnHelpItems: Array<{ label: string; value: string } | string> = [
+    { label: '目录规模', value: String(moduleSlots.length) + ' 章 · ' + String(taskSlots.length) + ' 节' },
+    { label: '场景目录', value: props.scn.dir },
+    '章只维护标题、层级与可选开关；节标题、正文与提示词归「节点管理」维护，左侧大纲支持直接拖拽排序或跨章调整归属。',
+    '前置依赖只能选择本框架内已有的节，上游节先生成完成供本节读取产物；保存后影响后续新建项目，已有项目请点「同步到项目」。',
+    ...(warnSummary !== '' ? [warnSummary.trim()] : []),
+  ]
+
   const scnHelpBtn = h(InfoHelpButton, {
     title: '场景结构说明',
-    items: [
-      { label: '目录规模', value: String(moduleSlots.length) + ' 章 · ' + String(taskSlots.length) + ' 节' },
-      { label: '场景目录', value: props.scn.dir },
-      '章只维护标题、层级与可选开关；节标题、正文与提示词归「节点管理」维护，左侧大纲支持直接拖拽排序或跨章调整归属。',
-      '前置依赖只能选择本框架内已有的节，上游节先生成完成供本节读取产物；保存后影响后续新建项目，已有项目请点「同步到项目」。',
-      ...(warnSummary !== '' ? [warnSummary.trim()] : []),
-    ],
+    items: scnHelpItems,
   })
 
   const desktopWinControlsEl = props.modal === true
@@ -1647,14 +1717,6 @@ export function ScenarioEditor(props: {
       help: scnHelpBtn,
     })
     : scnHelpBtn
-
-  const selectedFormatName = docFormatId === ''
-    ? defaultFormatName
-    : (formatList.find((f) => f.id === docFormatId)?.name ?? (docFormatId + '（已删除）'))
-  const formatTriggerLabel = '格式：' + selectedFormatName
-  const formatTriggerTitle = docFormatId === ''
-    ? '默认合稿格式：跟随全局默认（当前：' + defaultFormatName + '）'
-    : '默认合稿格式：' + selectedFormatName
 
   const scnMainActsEl = [
     h(UiSelectMenu, {
@@ -1703,9 +1765,59 @@ export function ScenarioEditor(props: {
       : null,
   ]
 
-  const mobileHeadRightEl = h('div', { className: 'sw-scned-headr' },
-    ...scnMainActsEl,
-    scnHelpBtn,
+  const mobileDetailTitle = selSlot == null
+    ? '场景详情'
+    : (selSlot.type === 'module'
+      ? (selSlot.title || '（未命名章）')
+      : (selSlot.title === '' ? '（节点库缺失）' : selSlot.title))
+
+  const mobileTreeHeadRightEl = h('div', { className: 'sw-scned-mob-treeacts', 'data-sw-no-swipe-back': '1' },
+    dirty
+      ? h(UiButton, {
+        variant: 'primary',
+        size: 'sm',
+        disabled: busy || loading || data == null,
+        title: '保存场景结构到场景包（Ctrl+S）',
+        onClick: () => { void save() },
+      }, busy ? '保存中…' : '保存')
+      : null,
+    addOutlineMenuBtnEl,
+  )
+
+  const mobileDetailHeadLeftEl = h('div', { className: 'sw-scned-mob-headl', 'data-sw-no-swipe-back': '1' },
+    h('button', {
+      type: 'button',
+      className: 'sw-mob-backbtn',
+      onClick: () => { setMobDetailMenuOpen(false); setMobilePane('tree') },
+    }, '‹ 目录'),
+    selSlot != null
+      ? h(UiBadge, {
+        tone: selSlot.type === 'module' ? 'blue' : 'neutral',
+        size: 'xs',
+        className: 'sw-ed-tag' + (selSlot.type === 'task' ? ' task' : ''),
+      }, selSlot.type === 'module' ? '章' : '节')
+      : null,
+  )
+
+  const mobileDetailHeadRightEl = h('div', { className: 'sw-scned-mob-detacts', 'data-sw-no-swipe-back': '1' },
+    h(UiButton, {
+      variant: 'primary',
+      size: 'sm',
+      disabled: busy || loading || data == null || !dirty,
+      title: dirty ? '保存场景结构到场景包（Ctrl+S）' : '没有未保存的改动（Ctrl+S）',
+      onClick: () => { void save() },
+    }, h(UiIcon, { name: 'save' }), busy ? '保存中…' : '保存'),
+    h(SplitActionMenuButton, {
+      open: mobDetailMenuOpen,
+      onToggle: () => setMobDetailMenuOpen((v) => !v),
+      onClose: () => setMobDetailMenuOpen(false),
+      label: '···',
+      buttonClassName: 'sw-uip-btn is-soft is-sm sw-scned-more-btn',
+      ariaLabel: '场景更多操作',
+      title: '排版格式 / 通用知识 / 同步到项目 / 说明',
+      menuAriaLabel: '场景更多操作',
+      align: 'right',
+    }, ...renderMobileExtraMenuItems(() => setMobDetailMenuOpen(false))),
   )
 
   const pendingMsg = pendingAct == null
@@ -1801,7 +1913,6 @@ export function ScenarioEditor(props: {
         setCollapsed(next)
       },
     }, allExpanded ? '收起' : '展开'),
-    isMobile ? addOutlineMenuBtnEl : null,
   )
 
   const scnSideBodyEl = h('div', { className: 'sw-scned-tree' },
@@ -1830,28 +1941,66 @@ export function ScenarioEditor(props: {
       sideTop: scnSideTopEl,
       sideBody: scnSideBodyEl,
       mainEmpty: selSlot == null && !dirty,
-      mainHeaderLeft: mainHeaderLeftEl,
+      mainHeaderLeft: !isMobile ? mainHeaderLeftEl : undefined,
       mainHeaderLeftClassName: 'sw-scned-sticky-l',
       mainHeaderActions: !isMobile ? scnMainActsEl : undefined,
       winControls: desktopWinControlsEl,
       body: [
-        isMobile
-          ? h('div', { key: 'scn-mob-back', className: 'sw-mob-backbar' },
-            h('button', {
-              type: 'button',
-              className: 'sw-mob-backbtn',
-              onClick: () => setMobilePane('tree'),
-            }, '‹ 目录'),
-            h('span', {
-              className: 'sw-mob-backtitle',
-              title: selSlot != null ? (selSlot.title || selSlot.key || '详情') : '详情',
-            }, selSlot != null ? (selSlot.title || selSlot.key || '详情') : '详情'),
-          )
-          : null,
         !isMobile ? fixedBannersEl : null,
         rightCanvasEl,
       ],
     }),
+    sheet === 'format'
+      ? h(Sheet, {
+        key: 'ed-fmt',
+        title: '排版格式选择',
+        sub: '为当前场景指定默认合稿格式（保存场景后生效）',
+        onClose: () => setSheet(''),
+        footer: h('div', { className: 'sw-sheet-f' },
+          h('span', { className: 'sw-grow' }),
+          h(UiButton, { variant: 'primary', size: 'md', onClick: () => setSheet('') }, '完成'),
+        ),
+      },
+        h('div', { className: 'sw-form' },
+          h('div', { className: 'sw-field' },
+            h('label', null, '默认合稿格式'),
+            h(UiSelectMenu, {
+              block: true,
+              ariaLabel: '默认合稿格式',
+              value: docFormatId,
+              disabled: busy || loading || data == null,
+              searchable: formatOptions.length > 8,
+              options: formatOptions,
+              onChange: (next) => {
+                setDocFormatId(next)
+                setDirty(true)
+              },
+            }),
+          ),
+          h('div', { className: 'sw-form-hint' }, '当前选择：' + formatTriggerTitle + '。修改后请点击顶栏「保存」写入场景配置。'),
+        ),
+      )
+      : null,
+    sheet === 'help'
+      ? h(Sheet, {
+        key: 'ed-help',
+        title: '场景结构说明',
+        onClose: () => setSheet(''),
+        footer: h('div', { className: 'sw-sheet-f' },
+          h('span', { className: 'sw-grow' }),
+          h(UiButton, { variant: 'primary', size: 'md', onClick: () => setSheet('') }, '知道了'),
+        ),
+      },
+        h('div', { className: 'sw-form' },
+          ...scnHelpItems.map((it, idx) => typeof it === 'string'
+            ? h('div', { key: 'sh-' + String(idx), className: 'sw-form-hint' }, it)
+            : h('div', { key: 'sh-' + String(idx), className: 'sw-scned-helprow' },
+              h('span', { className: 'sw-scned-helplbl' }, it.label),
+              h('span', { className: 'sw-scned-helpval' }, it.value),
+            )),
+        ),
+      )
+      : null,
     sheet === 'rename'
       ? h(Sheet, {
         key: 'ed-rename',
@@ -2341,18 +2490,20 @@ export function ScenarioEditor(props: {
   if (props.modal !== true) return workbenchEl
   return h(Sheet, {
     bare: !isMobile,
-    title: '场景管理',
-    className: 'sw-scned-sheet' + (isFullscreen ? ' is-fullscreen' : '') + (!isMobile ? ' sw-split-sheet' : ''),
+    title: inMobileDetail ? mobileDetailTitle : '场景管理',
+    className: 'sw-scned-sheet' + (isFullscreen ? ' is-fullscreen' : '') + (inMobileDetail ? ' is-mob-detail' : '') + (!isMobile ? ' sw-split-sheet' : ''),
     wrapClassName: 'sw-mgr-fullwrap' + (isFullscreen ? ' is-fullscreen' : ''),
     subMeta: isMobile && dirty
-      ? h('span', { key: 'dirty', className: 'sw-badge sw-badge-warn sw-scned-dirty', title: '存在未保存改动（Ctrl+S 保存）' }, '未保存')
+      ? h(UiBadge, { key: 'dirty', tone: 'amber', size: 'xs', title: '存在未保存改动（Ctrl+S 保存）' }, '未保存')
       : undefined,
-    headLeft: isMobile ? scnSideTitleEl : undefined,
-    headAction: isMobile ? mobileHeadRightEl : undefined,
+    headLeft: isMobile ? (inMobileDetail ? mobileDetailHeadLeftEl : scnSideTitleEl) : undefined,
+    headAction: isMobile ? (inMobileDetail ? mobileDetailHeadRightEl : mobileTreeHeadRightEl) : undefined,
     onClose: back,
     onEscape: () => {
       if (rowMenuKey !== '') { setRowMenuKey(''); return }
+      if (mobDetailMenuOpen) { setMobDetailMenuOpen(false); return }
       if (scnMenuOpen) { setScnMenuOpen(false); return }
+      if (inMobileDetail && sheet === '') { setMobilePane('tree'); return }
       if (sheet === '' && isFullscreen) { setFullscreen(false); return }
       if (sheet === '') back()
     },

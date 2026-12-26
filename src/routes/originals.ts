@@ -21,16 +21,22 @@ import type {
   OriginalPreviewSheetRow,
   ProjectExportedFileItem,
 } from '../api.js'
+import { findDocxFrontMatterBoundary, importCoverDocx } from '../coverimport.js'
+import { parseCoverMd, type CoverMdLine } from '../covermd.js'
 import { DELIVERABLE_OUT_REL } from '../deliverable.js'
 import { parseDocx } from '../docimport.js'
 import { parseDocBuffer } from '../docparse.js'
 import { EMF_PREVIEW_CACHE_VERSION, EMF_PREVIEW_DIR_NAME, emfPreviewCachePath, isEmfOrWmfExt, preRasterizeEmfFiles, rasterizeEmfToPng } from '../emfraster.js'
+import { extractFormatFromDocxBuffer } from '../formatimport.js'
+import { normalizeDocFormat, type DocFormatRecord } from '../formatlib.js'
 import { writeFileSyncRetry } from '../fsretry.js'
 import {
   normalizeKnowledgeMarkdown,
   parseKnowledgeBufferSync,
   sanitizeFileName,
 } from '../knowledge.js'
+import { parsePptxBufferToDeck } from '../pptximport.js'
+import type { PptDeck } from '../pptschema.js'
 import { importKnowledgeBufferToLibrary } from './knowledge.js'
 import {
   MAX_ORIGINAL_BYTES,
@@ -76,13 +82,38 @@ import {
 import { invalidateStateSnapshot } from './state.js'
 
 const PREVIEW_MAX_CHARS = 80_000
-const SPREADSHEET_MAX_ROWS = 300
-const SPREADSHEET_MAX_COLS = 50
+const PREVIEW_DOCX_MAX_ELEMENTS = 10_000
+const FREE_LAYOUT_DELIVERABLE_MAX_BYTES = 8 * 1024 * 1024
+const FREE_LAYOUT_GENERAL_MAX_BYTES = 4 * 1024 * 1024
+const FREE_LAYOUT_MAX_ELEMENTS = 500
+const SPREADSHEET_MAX_ROWS = 1000
+const SPREADSHEET_MAX_COLS = 80
+const XLSX_PREVIEW_CACHE_MAX_ENTRIES = 16
 const MAX_UPLOAD_BODY_BYTES = 75 * 1024 * 1024
 const PREVIEW_CACHE_DIR_NAME = 'originals-preview-cache'
 const PREVIEW_CACHE_MAX_ENTRIES = 60
 const PREVIEW_CACHE_HASH_RE = /^[a-f0-9]{16,64}$/i
 const ASSEMBLE_OUT_REL = '成果'
+
+/**
+ * 判断 `.docx` 在线预览是否优先走高保真自由版式路线（`coverimport` + `CoverPreview`）：
+ * - 项目配套材料 Word 且 <= 8MB；
+ * - 或任意无真实 Word 标题样式的短文档（<= 4MB 且 <= 500 块）。
+ */
+export function shouldPreferFreeLayoutDocxPreview(opts: {
+  bytes: number
+  category?: ExportedOutputCategory
+  hasRealHeadings: boolean
+  elementCount: number
+}): boolean {
+  if (opts.category === 'deliverable' && opts.bytes <= FREE_LAYOUT_DELIVERABLE_MAX_BYTES) {
+    return true
+  }
+  if (opts.bytes <= FREE_LAYOUT_GENERAL_MAX_BYTES && !opts.hasRealHeadings && opts.elementCount <= FREE_LAYOUT_MAX_ELEMENTS) {
+    return true
+  }
+  return false
+}
 const ASSEMBLE_EXPORT_EXTS: ReadonlySet<string> = new Set(['.docx', '.pdf', '.xlsx'])
 const DELIVERABLE_EXPORT_EXTS: ReadonlySet<string> = new Set(['.docx', '.pdf', '.pptx'])
 
@@ -452,6 +483,8 @@ export async function convertOriginalToKnowledge(
       title: kbTitle,
       tags: kbTags,
       summary: typeof opts.summary === 'string' ? opts.summary : undefined,
+      archiveToOriginals: false,
+      sourceOriginalId: item.id,
       spawn: opts.spawn,
       platform: opts.platform,
       log: opts.log,
@@ -593,6 +626,7 @@ async function buildOriginalFilePreview(opts: {
   mime: string
   bytes: number
   fileUrl: string
+  category?: ExportedOutputCategory
   deps: Pick<RouteDeps, 'stateDir' | 'spawn' | 'platform' | 'log'>
 }): Promise<OriginalPreviewResponse> {
   const baseResp = {
@@ -614,16 +648,7 @@ async function buildOriginalFilePreview(opts: {
   if (opts.kind === 'doc') {
     const buf = readFileSync(opts.fileAbs)
     if (opts.ext === '.docx') {
-      const pr = await parseDocxToMarkdownPreview(buf, opts.fileName, opts.deps)
-      if (!pr.ok) {
-        return {
-          ...baseResp,
-          kind: 'unsupported',
-          note: 'Word (.docx) 在线预览解析失败（' + pr.error + '），请下载文件查看。',
-        }
-      }
-      const cut = truncatePreview(pr.markdown)
-      return { ...baseResp, kind: 'markdown', markdown: cut.text, ...(cut.truncated ? { truncated: true } : {}) }
+      return buildDocxPreviewResponse(buf, opts.fileName, opts.category, opts.deps, baseResp)
     }
     const docRes = parseDocBuffer(buf)
     if (!docRes.ok) {
@@ -634,27 +659,42 @@ async function buildOriginalFilePreview(opts: {
       }
     }
     if (docRes.isDocxZip) {
-      const pr = await parseDocxToMarkdownPreview(buf, opts.fileName, opts.deps)
-      if (!pr.ok) {
-        return {
-          ...baseResp,
-          kind: 'unsupported',
-          note: 'Word 文档在线预览解析失败（' + pr.error + '），请下载文件查看。',
-        }
-      }
-      const cut = truncatePreview(pr.markdown)
-      return { ...baseResp, kind: 'markdown', markdown: cut.text, ...(cut.truncated ? { truncated: true } : {}) }
+      return buildDocxPreviewResponse(buf, opts.fileName, opts.category, opts.deps, baseResp)
     }
     const cut = truncatePreview(normalizeKnowledgeMarkdown(docRes.text))
     return { ...baseResp, kind: 'markdown', markdown: cut.text, ...(cut.truncated ? { truncated: true } : {}) }
+  }
+  if (opts.kind === 'slide') {
+    const buf = readFileSync(opts.fileAbs)
+    if (opts.ext === '.pptx' || isZipMagicBuffer(buf)) {
+      const sr = parsePptxToSlidePreview(buf, opts.title, opts.deps)
+      if (sr.ok) {
+        return {
+          ...baseResp,
+          kind: 'slide',
+          slideDeck: sr.deck,
+          slideMediaHash: sr.mediaHash,
+          ...(sr.warnings.length > 0 ? { slideWarnings: sr.warnings } : {}),
+        }
+      }
+      return {
+        ...baseResp,
+        kind: 'unsupported',
+        note: '演示文稿（PPT）在线预览解析失败（' + sr.error + '），请下载原件后使用演示软件查看完整动画与版式。',
+      }
+    }
+    return {
+      ...baseResp,
+      kind: 'unsupported',
+      note: '暂不支持旧版二进制演示文稿（.ppt）在线分页预览，请下载原件或另存为 .pptx 后查看。',
+    }
   }
   if (opts.kind === 'sheet') {
     const buf = readFileSync(opts.fileAbs)
     const isZip = isZipMagicBuffer(buf)
     if (opts.ext === '.xlsx' || opts.ext === '.xlsm' || (opts.ext === '.xls' && isZip)) {
       try {
-        const wb = parseXlsxBuffer(buf)
-        const sheets = wb.sheets.map(xlsxSheetToPreviewSheet)
+        const sheets = getCachedXlsxPreviewSheets(buf)
         if (sheets.length === 0) {
           return {
             ...baseResp,
@@ -714,14 +754,43 @@ async function buildOriginalFilePreview(opts: {
   return {
     ...baseResp,
     kind: 'unsupported',
-    note: opts.kind === 'slide'
-      ? '演示文稿（PPT）暂不支持在线分页预览，请下载原件后使用演示软件查看完整动画与版式。'
-      : '该文件格式暂不支持在线正文预览，请下载原件或使用系统默认应用查看。',
+    note: '该文件格式暂不支持在线正文预览，请下载原件或使用系统默认应用查看。',
   }
 }
 
 function isZipMagicBuffer(buf: Buffer): boolean {
   return buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05 || buf[2] === 0x07)
+}
+
+const xlsxPreviewCache = new Map<string, OriginalPreviewSheet[]>()
+
+function clonePreviewSheetsShallow(sheets: readonly OriginalPreviewSheet[]): OriginalPreviewSheet[] {
+  return sheets.map((s) => ({
+    ...s,
+    rows: s.rows.map((row) => ({
+      ...row,
+      cells: row.cells.map((cell) => ({ ...cell })),
+    })),
+  }))
+}
+
+function getCachedXlsxPreviewSheets(buf: Buffer): OriginalPreviewSheet[] {
+  const sha1 = createHash('sha1').update(buf).digest('hex')
+  const hit = xlsxPreviewCache.get(sha1)
+  if (hit != null) {
+    xlsxPreviewCache.delete(sha1)
+    xlsxPreviewCache.set(sha1, hit)
+    return clonePreviewSheetsShallow(hit)
+  }
+  const wb = parseXlsxBuffer(buf)
+  const sheets = wb.sheets.map(xlsxSheetToPreviewSheet)
+  xlsxPreviewCache.set(sha1, sheets)
+  while (xlsxPreviewCache.size > XLSX_PREVIEW_CACHE_MAX_ENTRIES) {
+    const oldestKey = xlsxPreviewCache.keys().next().value
+    if (oldestKey == null) break
+    xlsxPreviewCache.delete(oldestKey)
+  }
+  return clonePreviewSheetsShallow(sheets)
 }
 
 function xlsxSheetToPreviewSheet(sheet: XlsxSheet): OriginalPreviewSheet {
@@ -730,15 +799,19 @@ function xlsxSheetToPreviewSheet(sheet: XlsxSheet): OriginalPreviewSheet {
   const rowMap = new Map<number, Map<number, XlsxCell>>()
   for (const row of sheet.rows) {
     for (const [c, cell] of row.cells) {
-      if (cell.text === '' && (cell.formula == null || cell.formula === '')) continue
+      const hasContent = cell.text !== '' || (cell.formula != null && cell.formula !== '')
+      const hasStyle = (cell.fill != null && cell.fill !== '') || (cell.fontColor != null && cell.fontColor !== '') || cell.bold === true
+      if (!hasContent && !hasStyle) continue
       let cm = rowMap.get(row.r)
       if (cm == null) {
         cm = new Map<number, XlsxCell>()
         rowMap.set(row.r, cm)
       }
       cm.set(c, cell)
-      if (row.r > maxR) maxR = row.r
-      if (c > maxC) maxC = c
+      if (hasContent) {
+        if (row.r > maxR) maxR = row.r
+        if (c > maxC) maxC = c
+      }
     }
   }
   for (const m of sheet.merges) {
@@ -801,6 +874,9 @@ function xlsxSheetToPreviewSheet(sheet: XlsxSheet): OriginalPreviewSheet {
         ...(cell?.formula ? { formula: cell.formula } : {}),
         ...(span != null && span.rowSpan > 1 ? { rowSpan: span.rowSpan } : {}),
         ...(span != null && span.colSpan > 1 ? { colSpan: span.colSpan } : {}),
+        ...(cell?.fill ? { fill: cell.fill } : {}),
+        ...(cell?.fontColor ? { fontColor: cell.fontColor } : {}),
+        ...(cell?.bold === true ? { bold: true } : {}),
       })
     }
     rows.push({ rowNum: r + 1, cells })
@@ -948,12 +1024,19 @@ function pruneDocxPreviewCache(cacheRoot: string, keepHash: string): void {
     const entries = readdirSync(cacheRoot, { withFileTypes: true })
       .filter((d) => d.isDirectory() && PREVIEW_CACHE_HASH_RE.test(d.name))
     if (entries.length <= PREVIEW_CACHE_MAX_ENTRIES) return
+    const probeFiles = ['preview-v3.md', 'preview-v2.md', 'preview-layout-v1.json', 'preview-deck-v1.json', 'preview.md']
     const ranked = entries.map((d) => {
       const dirAbs = join(cacheRoot, d.name)
-      const mdAbs = join(dirAbs, 'preview.md')
       let mtimeMs = 0
       try {
-        mtimeMs = existsSync(mdAbs) ? statSync(mdAbs).mtimeMs : statSync(dirAbs).mtimeMs
+        mtimeMs = statSync(dirAbs).mtimeMs
+        for (const pf of probeFiles) {
+          const pAbs = join(dirAbs, pf)
+          if (existsSync(pAbs)) {
+            const pm = statSync(pAbs).mtimeMs
+            if (pm > mtimeMs) mtimeMs = pm
+          }
+        }
       } catch { mtimeMs = 0 }
       return { name: d.name, dirAbs, mtimeMs }
     }).sort((a, b) => b.mtimeMs - a.mtimeMs)
@@ -968,24 +1051,233 @@ function pruneDocxPreviewCache(cacheRoot: string, keepHash: string): void {
   } catch { /* ignore */ }
 }
 
+async function preRasterizePreviewCacheEmfs(
+  cacheAssetsDir: string,
+  deps: Pick<RouteDeps, 'spawn' | 'platform' | 'log'>,
+): Promise<void> {
+  try {
+    if (!existsSync(cacheAssetsDir)) return
+    const extractedFiles = readdirSync(cacheAssetsDir).filter((f) => {
+      try { return !f.startsWith('.') && statSync(join(cacheAssetsDir, f)).isFile() } catch { return false }
+    })
+    const emfItems = extractedFiles
+      .filter((f) => isEmfOrWmfExt(f))
+      .map((f) => ({
+        inputPath: join(cacheAssetsDir, f),
+        cacheDir: join(cacheAssetsDir, EMF_PREVIEW_DIR_NAME),
+      }))
+    if (emfItems.length > 0) {
+      await preRasterizeEmfFiles(emfItems, {
+        spawn: deps.spawn,
+        platform: deps.platform,
+        log: deps.log,
+      })
+    }
+  } catch { /* 静默容错，按需访问时再兜底光栅化 */ }
+}
+
+function hasVisibleCoverDocLines(lines: ReadonlyArray<Record<string, unknown>>): boolean {
+  return lines.some((l) => {
+    const k = String(l.kind ?? '')
+    if (k === 'orientation' || k === 'section' || k === 'pagebreak' || k === 'blank') return false
+    if (k === 'text' || k === 'heading' || k === 'figureCaption' || k === 'tableCaption') {
+      return String(l.text ?? '').trim() !== ''
+    }
+    if (k === 'image') return String(l.imageUrl ?? l.image ?? '').trim() !== ''
+    if (k === 'table') return Array.isArray(l.rows) && l.rows.length > 0
+    return k === 'formTable'
+  })
+}
+
+function mapCoverMdLinesForPreview(
+  lines: readonly CoverMdLine[],
+  fileSha1: string,
+): Array<Record<string, unknown>> {
+  return lines.map((line) => {
+    if (line.kind !== 'image') return { ...line }
+    const rawImg = String(line.image ?? '').trim().replace(/\\/g, '/')
+    const cleanName = rawImg.replace(/^\.?\//, '').replace(/^assets\//i, '').split('/').pop() ?? ''
+    if (cleanName === '') return { ...line }
+    return {
+      ...line,
+      imageUrl: `${ROUTE_PREFIX}/originals/preview-media?hash=${fileSha1}&file=${encodeURIComponent(cleanName)}`,
+    }
+  })
+}
+
+async function probeDocxForFreeLayout(
+  buf: Buffer,
+  fileName: string,
+): Promise<{ hasRealHeadings: boolean; elementCount: number } | null> {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orig-probe-'))
+  try {
+    const tmpDocx = join(tmpDir, sanitizeOriginalFileName(fileName, 'probe.docx'))
+    writeFileSyncRetry(tmpDocx, buf)
+    const pr = await parseDocx({
+      docxPath: tmpDocx,
+      mediaRel: 'assets',
+      skipMedia: true,
+      maxElements: PREVIEW_DOCX_MAX_ELEMENTS,
+      truncateAtElements: true,
+      includeFrontMatter: true,
+      allowNoHeadings: true,
+      includeTextBoxes: true,
+    })
+    if (!pr.ok) return null
+    const hasRealHeadings = pr.parsed.inferredHeadings !== true
+      && pr.parsed.sections.some((s) => s.synthetic !== true)
+    const elementCount = pr.parsed.totalElements ?? pr.parsed.stats.elements
+    return { hasRealHeadings, elementCount }
+  } catch {
+    return null
+  } finally {
+    try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+}
+
+function extractSafeDocxFormat(buf: Buffer, fileName: string): DocFormatRecord | undefined {
+  try {
+    const draft = extractFormatFromDocxBuffer(buf, fileName)
+    return normalizeDocFormat(draft.format)
+  } catch {
+    return undefined
+  }
+}
+
+async function parseDocxToCoverDocPreview(
+  buf: Buffer,
+  fileName: string,
+  deps: Pick<RouteDeps, 'stateDir' | 'spawn' | 'platform' | 'log'>,
+  fileSha1: string,
+  freeLayoutQualified: boolean,
+): Promise<{ ok: true; coverLines: Array<Record<string, unknown>>; extractedFormat?: DocFormatRecord } | { ok: false; error: string }> {
+  const cacheRoot = originalsPreviewCacheRoot(deps.stateDir)
+  const cacheEntryDir = join(cacheRoot, fileSha1)
+  const cacheLayoutPath = join(cacheEntryDir, 'preview-layout-v1.json')
+  const cacheAssetsDir = join(cacheEntryDir, 'assets')
+
+  if (existsSync(cacheLayoutPath)) {
+    try {
+      const cached = JSON.parse(readFileSync(cacheLayoutPath, 'utf8')) as {
+        coverLines?: Array<Record<string, unknown>>
+        extractedFormat?: DocFormatRecord
+      }
+      if (Array.isArray(cached.coverLines) && hasVisibleCoverDocLines(cached.coverLines)) {
+        const now = new Date()
+        try { utimesSync(cacheEntryDir, now, now) } catch { /* ignore */ }
+        try { utimesSync(cacheLayoutPath, now, now) } catch { /* ignore */ }
+        return {
+          ok: true,
+          coverLines: cached.coverLines,
+          ...(cached.extractedFormat != null ? { extractedFormat: cached.extractedFormat } : {}),
+        }
+      }
+    } catch { /* 缓存损坏时回退重新解析 */ }
+  }
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-orig-cov-'))
+  try {
+    const tmpDocx = join(tmpDir, sanitizeOriginalFileName(fileName, 'preview.docx'))
+    mkdirSync(cacheAssetsDir, { recursive: true })
+    writeFileSyncRetry(tmpDocx, buf)
+    const imported = await importCoverDocx({
+      docxPath: tmpDocx,
+      assetsDir: cacheAssetsDir,
+    })
+    const parsed = parseCoverMd(imported.md)
+    await preRasterizePreviewCacheEmfs(cacheAssetsDir, deps)
+    const coverLines = mapCoverMdLinesForPreview(parsed.lines, fileSha1)
+    if (!hasVisibleCoverDocLines(coverLines)) {
+      return { ok: false, error: '未解析出可见高保真版式内容' }
+    }
+    const extractedFormat = extractSafeDocxFormat(buf, fileName)
+    try {
+      mkdirSync(cacheEntryDir, { recursive: true })
+      writeFileSyncRetry(
+        cacheLayoutPath,
+        JSON.stringify({
+          version: 1,
+          coverLines,
+          ...(extractedFormat != null ? { extractedFormat } : {}),
+          ...(freeLayoutQualified ? { freeLayoutQualified: true } : {}),
+        }),
+        'utf8',
+      )
+      pruneDocxPreviewCache(cacheRoot, fileSha1)
+    } catch { /* 缓存落盘失败不影响本次预览返回 */ }
+    return {
+      ok: true,
+      coverLines,
+      ...(extractedFormat != null ? { extractedFormat } : {}),
+    }
+  } catch (e) {
+    return { ok: false, error: errText(e) }
+  } finally {
+    try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+}
+
+interface DocxMarkdownPreviewMeta {
+  version?: number
+  truncated?: boolean
+  totalElements?: number
+  keptElements?: number
+  coverLines?: Array<Record<string, unknown>>
+  extractedFormat?: DocFormatRecord
+  coverOnly?: boolean
+}
+
 async function parseDocxToMarkdownPreview(
   buf: Buffer,
   fileName: string,
   deps: Pick<RouteDeps, 'stateDir' | 'spawn' | 'platform' | 'log'>,
-): Promise<{ ok: true; markdown: string } | { ok: false; error: string }> {
-  const fileSha1 = createHash('sha1').update(buf).digest('hex')
+  fileSha1Input?: string,
+): Promise<
+  | {
+    ok: true
+    markdown: string
+    coverLines?: Array<Record<string, unknown>>
+    extractedFormat?: DocFormatRecord
+    coverOnly?: boolean
+    truncated?: boolean
+    totalElements?: number
+    keptElements?: number
+  }
+  | { ok: false; error: string }
+> {
+  const fileSha1 = fileSha1Input ?? createHash('sha1').update(buf).digest('hex')
   const cacheRoot = originalsPreviewCacheRoot(deps.stateDir)
   const cacheEntryDir = join(cacheRoot, fileSha1)
-  const cacheMdPath = join(cacheEntryDir, 'preview.md')
+  const cacheMdPath = join(cacheEntryDir, 'preview-v3.md')
+  const cacheMetaPath = join(cacheEntryDir, 'preview-v3.meta.json')
   const cacheAssetsDir = join(cacheEntryDir, 'assets')
 
   if (existsSync(cacheMdPath)) {
     try {
       const cachedMd = readFileSync(cacheMdPath, 'utf8')
+      let meta: DocxMarkdownPreviewMeta = {}
+      if (existsSync(cacheMetaPath)) {
+        try {
+          meta = JSON.parse(readFileSync(cacheMetaPath, 'utf8')) as DocxMarkdownPreviewMeta
+        } catch { meta = {} }
+      }
       const now = new Date()
       try { utimesSync(cacheEntryDir, now, now) } catch { /* ignore */ }
       try { utimesSync(cacheMdPath, now, now) } catch { /* ignore */ }
-      return { ok: true, markdown: cachedMd }
+      try { if (existsSync(cacheMetaPath)) utimesSync(cacheMetaPath, now, now) } catch { /* ignore */ }
+      const cachedCoverLines = Array.isArray(meta.coverLines) && hasVisibleCoverDocLines(meta.coverLines)
+        ? meta.coverLines
+        : undefined
+      return {
+        ok: true,
+        markdown: cachedMd,
+        ...(cachedCoverLines != null ? { coverLines: cachedCoverLines } : {}),
+        ...(meta.extractedFormat != null ? { extractedFormat: meta.extractedFormat } : {}),
+        ...(meta.coverOnly === true ? { coverOnly: true } : {}),
+        ...(meta.truncated === true ? { truncated: true } : {}),
+        ...(typeof meta.totalElements === 'number' ? { totalElements: meta.totalElements } : {}),
+        ...(typeof meta.keptElements === 'number' ? { keptElements: meta.keptElements } : {}),
+      }
     } catch { /* 缓存读取失败时回退重新解析 */ }
   }
 
@@ -994,52 +1286,285 @@ async function parseDocxToMarkdownPreview(
     const tmpDocx = join(tmpDir, sanitizeOriginalFileName(fileName, 'preview.docx'))
     mkdirSync(cacheAssetsDir, { recursive: true })
     writeFileSyncRetry(tmpDocx, buf)
+
+    // 1. 探测并高保真提取首个正式章/目录之前的前置封面与扉页（失败静默降级，不阻断正文）
+    let frontCoverLines: Array<Record<string, unknown>> | undefined
+    let frontBoundaryStop = 0
+    try {
+      const boundary = findDocxFrontMatterBoundary(buf, 400)
+      if (boundary.hasFrontMatter && boundary.stopBeforeTopNodeIndex > 0) {
+        frontBoundaryStop = Math.min(boundary.stopBeforeTopNodeIndex, 350)
+        const imported = await importCoverDocx({
+          docxPath: tmpDocx,
+          assetsDir: cacheAssetsDir,
+          stopBeforeTopNodeIndex: frontBoundaryStop,
+        })
+        const parsedCover = parseCoverMd(imported.md)
+        await preRasterizePreviewCacheEmfs(cacheAssetsDir, deps)
+        const mappedCover = mapCoverMdLinesForPreview(parsedCover.lines, fileSha1)
+        if (hasVisibleCoverDocLines(mappedCover)) {
+          frontCoverLines = mappedCover
+        }
+      }
+    } catch {
+      frontCoverLines = undefined
+    }
+
+    // 2. 提取 .docx 自身真实排版格式（页边距/字体/字号/行距/标题/表格）
+    const extractedFormat = extractSafeDocxFormat(buf, fileName)
+
+    // 3. 解析正式章节正文（已提取前置封面时跳过前置页与静态旧目录，从第 1 章起渲染）
+    const hasFrontCover = frontCoverLines != null && frontCoverLines.length > 0
     const pr = await parseDocx({
       docxPath: tmpDocx,
       mediaDir: cacheAssetsDir,
       mediaRel: 'assets',
-      includeFrontMatter: true,
+      maxElements: PREVIEW_DOCX_MAX_ELEMENTS,
+      truncateAtElements: true,
+      includeFrontMatter: !hasFrontCover,
       allowNoHeadings: true,
       includeTextBoxes: true,
     })
-    if (!pr.ok) return { ok: false, error: pr.error }
-
-    try {
-      const extractedFiles = readdirSync(cacheAssetsDir).filter((f) => {
-        try { return !f.startsWith('.') && statSync(join(cacheAssetsDir, f)).isFile() } catch { return false }
-      })
-      const emfItems = extractedFiles
-        .filter((f) => isEmfOrWmfExt(f))
-        .map((f) => ({
-          inputPath: join(cacheAssetsDir, f),
-          cacheDir: join(cacheAssetsDir, EMF_PREVIEW_DIR_NAME),
-        }))
-      if (emfItems.length > 0) {
-        await preRasterizeEmfFiles(emfItems, {
-          spawn: deps.spawn,
-          platform: deps.platform,
-          log: deps.log,
-        })
+    if (!pr.ok) {
+      if (hasFrontCover && frontCoverLines != null) {
+        const coverOnlyMeta: DocxMarkdownPreviewMeta = {
+          version: 3,
+          truncated: false,
+          coverLines: frontCoverLines,
+          ...(extractedFormat != null ? { extractedFormat } : {}),
+          coverOnly: true,
+        }
+        try {
+          writeFileSyncRetry(cacheMdPath, '', 'utf8')
+          writeFileSyncRetry(cacheMetaPath, JSON.stringify(coverOnlyMeta), 'utf8')
+          pruneDocxPreviewCache(cacheRoot, fileSha1)
+        } catch { /* ignore */ }
+        return {
+          ok: true,
+          markdown: '',
+          coverLines: frontCoverLines,
+          ...(extractedFormat != null ? { extractedFormat } : {}),
+          coverOnly: true,
+        }
       }
-    } catch { /* 静默容错，按需访问时再兜底光栅化 */ }
+      return { ok: false, error: pr.error }
+    }
 
-    const blocks = pr.parsed.sections.map((s) => {
-      const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
-      const b = s.bodyMd.trim()
-      if (s.rawTitle.trim() === '') return b
-      return b !== '' ? `${hashes} ${s.rawTitle.trim()}\n\n${b}` : `${hashes} ${s.rawTitle.trim()}`
-    }).filter((x) => x !== '')
+    await preRasterizePreviewCacheEmfs(cacheAssetsDir, deps)
+
+    let effectiveCoverLines = frontCoverLines
+    let coverOnly = false
+    const allSynthetic = pr.parsed.sections.length > 0 && pr.parsed.sections.every((s) => s.synthetic === true)
+    if (hasFrontCover && allSynthetic) {
+      if (pr.parsed.stats.elements <= frontBoundaryStop + 5) {
+        coverOnly = true
+      } else {
+        effectiveCoverLines = undefined
+      }
+    }
+
+    const blocks = coverOnly
+      ? []
+      : pr.parsed.sections.map((s) => {
+        const b = s.bodyMd.trim()
+        if (s.synthetic === true || s.rawTitle.trim() === '') return b
+        const hashes = '#'.repeat(Math.max(1, Math.min(6, s.level)))
+        return b !== '' ? `${hashes} ${s.rawTitle.trim()}\n\n${b}` : `${hashes} ${s.rawTitle.trim()}`
+      }).filter((x) => x !== '')
     const normalized = normalizeKnowledgeMarkdown(blocks.join('\n\n'))
     const rewritten = rewriteDocxPreviewMediaUrls(normalized, fileSha1)
+    if (!coverOnly && effectiveCoverLines != null && effectiveCoverLines.length > 0 && rewritten.trim() === '') {
+      coverOnly = true
+    }
+
+    const meta: DocxMarkdownPreviewMeta = {
+      version: 3,
+      truncated: !coverOnly && pr.parsed.truncated === true,
+      ...(!coverOnly && pr.parsed.truncated === true && typeof pr.parsed.totalElements === 'number'
+        ? { totalElements: pr.parsed.totalElements }
+        : {}),
+      ...(!coverOnly && pr.parsed.truncated === true && typeof pr.parsed.keptElements === 'number'
+        ? { keptElements: pr.parsed.keptElements }
+        : {}),
+      ...(effectiveCoverLines != null && effectiveCoverLines.length > 0 ? { coverLines: effectiveCoverLines } : {}),
+      ...(extractedFormat != null ? { extractedFormat } : {}),
+      ...(coverOnly ? { coverOnly: true } : {}),
+    }
     try {
       writeFileSyncRetry(cacheMdPath, rewritten, 'utf8')
+      writeFileSyncRetry(cacheMetaPath, JSON.stringify(meta), 'utf8')
       pruneDocxPreviewCache(cacheRoot, fileSha1)
     } catch { /* 缓存落盘失败不影响本次预览返回 */ }
-    return { ok: true, markdown: rewritten }
+    return {
+      ok: true,
+      markdown: rewritten,
+      ...(effectiveCoverLines != null && effectiveCoverLines.length > 0 ? { coverLines: effectiveCoverLines } : {}),
+      ...(extractedFormat != null ? { extractedFormat } : {}),
+      ...(coverOnly ? { coverOnly: true } : {}),
+      ...(meta.truncated === true ? { truncated: true } : {}),
+      ...(typeof meta.totalElements === 'number' ? { totalElements: meta.totalElements } : {}),
+      ...(typeof meta.keptElements === 'number' ? { keptElements: meta.keptElements } : {}),
+    }
   } catch (e) {
     return { ok: false, error: errText(e) }
   } finally {
     try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
+  }
+}
+
+async function buildDocxPreviewResponse(
+  buf: Buffer,
+  fileName: string,
+  category: ExportedOutputCategory | undefined,
+  deps: Pick<RouteDeps, 'stateDir' | 'spawn' | 'platform' | 'log'>,
+  baseResp: Omit<OriginalPreviewResponse, 'kind'>,
+): Promise<OriginalPreviewResponse> {
+  const fileSha1 = createHash('sha1').update(buf).digest('hex')
+  const cacheRoot = originalsPreviewCacheRoot(deps.stateDir)
+  const cacheEntryDir = join(cacheRoot, fileSha1)
+  const cacheLayoutPath = join(cacheEntryDir, 'preview-layout-v1.json')
+  const cacheMdPath = join(cacheEntryDir, 'preview-v3.md')
+
+  let preferFreeLayout = false
+  let freeLayoutQualified = false
+  if (category === 'deliverable' && buf.byteLength <= FREE_LAYOUT_DELIVERABLE_MAX_BYTES) {
+    preferFreeLayout = true
+  } else if (buf.byteLength <= FREE_LAYOUT_GENERAL_MAX_BYTES) {
+    if (existsSync(cacheMdPath)) {
+      preferFreeLayout = false
+    } else {
+      let cachedQualified = false
+      if (existsSync(cacheLayoutPath)) {
+        try {
+          const cached = JSON.parse(readFileSync(cacheLayoutPath, 'utf8')) as { freeLayoutQualified?: boolean }
+          cachedQualified = cached.freeLayoutQualified === true
+        } catch { cachedQualified = false }
+      }
+      if (cachedQualified) {
+        preferFreeLayout = true
+        freeLayoutQualified = true
+      } else {
+        const probe = await probeDocxForFreeLayout(buf, fileName)
+        if (probe != null) {
+          freeLayoutQualified = !probe.hasRealHeadings && probe.elementCount <= FREE_LAYOUT_MAX_ELEMENTS
+          preferFreeLayout = shouldPreferFreeLayoutDocxPreview({
+            bytes: buf.byteLength,
+            category,
+            hasRealHeadings: probe.hasRealHeadings,
+            elementCount: probe.elementCount,
+          })
+        }
+      }
+    }
+  }
+
+  if (preferFreeLayout) {
+    const cr = await parseDocxToCoverDocPreview(buf, fileName, deps, fileSha1, freeLayoutQualified)
+    if (cr.ok) {
+      return {
+        ...baseResp,
+        kind: 'coverdoc',
+        coverLines: cr.coverLines,
+        ...(cr.extractedFormat != null ? { extractedFormat: cr.extractedFormat } : {}),
+      }
+    }
+  }
+
+  const pr = await parseDocxToMarkdownPreview(buf, fileName, deps, fileSha1)
+  if (!pr.ok) {
+    return {
+      ...baseResp,
+      kind: 'unsupported',
+      note: 'Word 文档在线预览解析失败（' + pr.error + '），请下载文件查看。',
+    }
+  }
+  if (pr.coverOnly === true && pr.coverLines != null && pr.coverLines.length > 0) {
+    return {
+      ...baseResp,
+      kind: 'coverdoc',
+      coverLines: pr.coverLines,
+      ...(pr.extractedFormat != null ? { extractedFormat: pr.extractedFormat } : {}),
+    }
+  }
+  const cut = truncatePreview(pr.markdown)
+  const isTruncated = pr.truncated === true || cut.truncated
+  const totalElements = pr.totalElements
+  const keptElements = pr.keptElements
+  const truncNote = pr.truncated === true && typeof totalElements === 'number'
+    ? `原文档共 ${totalElements.toLocaleString('en-US')} 个内容块，在线预览已展示前段内容，查看完整文档可点击打开或下载。`
+    : (cut.truncated ? '原文档内容较长，在线预览已展示前段内容，查看完整文档可点击打开或下载。' : undefined)
+  return {
+    ...baseResp,
+    kind: 'markdown',
+    markdown: cut.text,
+    ...(pr.coverLines != null && pr.coverLines.length > 0 ? { coverLines: pr.coverLines } : {}),
+    ...(pr.extractedFormat != null ? { extractedFormat: pr.extractedFormat } : {}),
+    ...(isTruncated ? { truncated: true } : {}),
+    ...(typeof totalElements === 'number' ? { totalElements } : {}),
+    ...(typeof keptElements === 'number' ? { keptElements } : {}),
+    ...(truncNote != null ? { note: truncNote } : {}),
+  }
+}
+
+function parsePptxToSlidePreview(
+  buf: Buffer,
+  title: string,
+  deps: Pick<RouteDeps, 'stateDir'>,
+): { ok: true; deck: PptDeck; mediaHash: string; warnings: string[] } | { ok: false; error: string } {
+  const fileSha1 = createHash('sha1').update(buf).digest('hex')
+  const cacheRoot = originalsPreviewCacheRoot(deps.stateDir)
+  const cacheEntryDir = join(cacheRoot, fileSha1)
+  const cacheDeckPath = join(cacheEntryDir, 'preview-deck-v1.json')
+  const cacheAssetsDir = join(cacheEntryDir, 'assets')
+
+  if (existsSync(cacheDeckPath)) {
+    try {
+      const cached = JSON.parse(readFileSync(cacheDeckPath, 'utf8')) as {
+        deck?: PptDeck
+        warnings?: string[]
+      }
+      if (cached.deck != null && Array.isArray(cached.deck.slides) && cached.deck.slides.length > 0) {
+        const now = new Date()
+        try { utimesSync(cacheEntryDir, now, now) } catch { /* ignore */ }
+        try { utimesSync(cacheDeckPath, now, now) } catch { /* ignore */ }
+        return {
+          ok: true,
+          deck: cached.deck,
+          mediaHash: fileSha1,
+          warnings: Array.isArray(cached.warnings) ? cached.warnings : [],
+        }
+      }
+    } catch { /* 缓存读取失败时回退重新解析 */ }
+  }
+
+  try {
+    const parsed = parsePptxBufferToDeck(buf, {
+      title,
+      assetsDir: cacheAssetsDir,
+      assetRelPrefix: 'assets',
+    })
+    if (!parsed.ok) return { ok: false, error: parsed.error }
+    try {
+      mkdirSync(cacheEntryDir, { recursive: true })
+      writeFileSyncRetry(
+        cacheDeckPath,
+        JSON.stringify({
+          version: 1,
+          deck: parsed.deck,
+          warnings: parsed.warnings,
+        }),
+        'utf8',
+      )
+      pruneDocxPreviewCache(cacheRoot, fileSha1)
+    } catch { /* 缓存落盘失败不影响本次预览返回 */ }
+    return {
+      ok: true,
+      deck: parsed.deck,
+      mediaHash: fileSha1,
+      warnings: parsed.warnings,
+    }
+  } catch (e) {
+    return { ok: false, error: errText(e) }
   }
 }
 
@@ -1429,6 +1954,7 @@ export function createOriginalsHandlers(deps: RouteDeps): RouteHandler[] {
           log: deps.log,
         })
         if (!converted.ok) return sendErr(res, converted.status, converted.error)
+        try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
         return sendJson(res, 200, {
           ok: true,
           kbItem: converted.kbItem,
@@ -1519,6 +2045,7 @@ export function createOriginalsHandlers(deps: RouteDeps): RouteHandler[] {
             mime: resolved.file.mime,
             bytes: resolved.file.bytes,
             fileUrl,
+            category: resolved.file.category,
             deps,
           })
           sendJson(res, 200, payload)

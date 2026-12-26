@@ -2186,6 +2186,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             reasoningEffort: reasoningEffort !== undefined ? reasoningEffort : idea.reasoningEffort,
             readSessionEvents: (s) => readEventsForSession(deps, s),
             dataRoot: assetRootOf(deps),
+            dshHome: resolveDshHomeForIm(deps),
             onAfterPersist: ({ isHome: h, project: p }) => {
               if (h) deps.cloudDaemon?.notifyLocalAssetsWrite()
               else deps.cloudDaemon?.notifyLocalProjectWrite(p)
@@ -2286,6 +2287,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           reasoningEffort: nextUnitEffort,
           readSessionEvents: (s) => readEventsForSession(deps, s),
           dataRoot: assetRootOf(deps),
+          dshHome: resolveDshHomeForIm(deps),
           onAfterPersist: ({ project: p }) => {
             deps.cloudDaemon?.notifyLocalProjectWrite(p)
           },

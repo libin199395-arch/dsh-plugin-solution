@@ -18,7 +18,7 @@ import {
   FormDesignerModal, FormModal, FormOverviewCard, InfoHelpButton, PROMPT_CATS,
   Sheet, TemplateEditor, UiIcon,
   acceptanceItems, buildDefaultGeneratedNodePrompt, formatAcceptance, parsePromptSections,
-  sameList, serializePromptParts, splitProductPath, useMobileNarrow,
+  sameList, serializePromptParts, splitProductPath, useCompactMobile,
   type LibRow, type Node as BoardNode, type PromptParts,
 } from './ui-shared.js'
 import {
@@ -138,7 +138,7 @@ export function NodeLibManager(props: {
   toast: (s: string) => void
 }): unknown {
   const startDir = props.initialDir !== '' ? props.initialDir : (props.scenarios[0]?.dir ?? '')
-  const isMobile = useMobileNarrow(768)
+  const isMobile = useCompactMobile(768)
   const [fullscreen, setFullscreen] = useState<boolean>(() => {
     try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-nlm-fullscreen') === '1' } catch { return false }
   })
@@ -147,7 +147,8 @@ export function NodeLibManager(props: {
   }, [fullscreen])
   const isFullscreen = !isMobile && fullscreen
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
-  useMobileBackHandler(isMobile && mobilePane === 'detail', () => setMobilePane('list'), '返回节点列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
+  const inMobileDetail = isMobile && mobilePane === 'detail'
+  useMobileBackHandler(inMobileDetail, () => setMobilePane('list'), '返回节点列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
   const [rows, setRows] = useState<LibRow[]>([])
   const [allTags, setAllTags] = useState<Array<{ name: string; count: number }>>([])
   const [tagFilter, setTagFilter] = useState('')
@@ -2179,9 +2180,17 @@ export function NodeLibManager(props: {
     key: 'node-lib',
     kind: 'config',
     bare: !isMobile,
-    className: 'sw-nlm-sheet' + (isFullscreen ? ' is-fullscreen' : '') + (!isMobile ? ' sw-split-sheet' : ''),
+    className: 'sw-nlm-sheet' + (isFullscreen ? ' is-fullscreen' : '') + (inMobileDetail ? ' is-mob-detail' : '') + (!isMobile ? ' sw-split-sheet' : ''),
     wrapClassName: 'sw-mgr-fullwrap' + (isFullscreen ? ' is-fullscreen' : ''),
-    title: '节点管理',
+    title: inMobileDetail ? (title.trim() || detail?.def.title || '节点详情') : '节点管理',
+    headLeft: inMobileDetail
+      ? h('button', {
+        type: 'button',
+        className: 'sw-mob-backbtn',
+        'data-sw-no-swipe-back': '1',
+        onClick: () => setMobilePane('list'),
+      }, '‹ 节点列表')
+      : undefined,
     onClose: requestClose,
     onEscape: () => {
       if (rowMenuKey !== '') { setRowMenuKey(''); setRowDeleteConfirmKey(''); setDelErr(''); return }
@@ -2189,38 +2198,59 @@ export function NodeLibManager(props: {
       requestClose()
     },
     headAction: isMobile
-      ? h('div', { className: 'sw-nlm-headacts' },
-        h('div', { className: 'sw-nlm-headtools', 'data-sw-no-swipe-back': '1' },
-          h(UiButton, {
-            variant: 'soft',
-            size: 'sm',
-            active: tagMgrOpen,
-            disabled: saving || listBusy,
-            title: '查看全库标签节点数、重命名/合并近义标签或移除标签',
-            onClick: () => {
-              setFilterPopOpen(false)
-              setTagMgrOpen(true)
-            },
-          }, '标签管理'),
-          h(UiButton, {
-            variant: 'soft',
-            size: 'sm',
-            disabled: saving || listBusy || curDirty || startDir === '',
-            title: startDir === ''
-              ? '尚未创建场景，新建场景与项目后可同步节点配置'
-              : (curDirty ? '先保存当前节点改动，再同步到项目' : '同步节点配置给已有项目'),
-            onClick: () => { void openSync('all') },
-          }, '同步到项目'),
-          h(UiButton, {
-            variant: 'primary',
-            size: 'sm',
-            disabled: saving || listBusy || curDirty,
-            title: '在节点管理中新建生成类 / 固定模板 / 表单类节点',
-            onClick: toggleNewFormBar,
-          }, '+ 新增节点'),
-        ),
-        nlmHelpBtn,
-      )
+      ? (inMobileDetail
+        ? (detail != null
+          ? h('div', { className: 'sw-nlm-mob-detacts', 'data-sw-no-swipe-back': '1' },
+            h(UiButton, {
+              variant: 'soft',
+              size: 'sm',
+              disabled: saving || curDirty || startDir === '',
+              title: startDir === ''
+                ? '尚未创建场景，新建场景与项目后可同步节点配置'
+                : (curDirty ? '先保存当前节点改动，再同步到项目' : '仅将当前节点同步到选中的已有项目'),
+              onClick: () => { void openSync('one') },
+            }, '同步'),
+            h(UiButton, {
+              variant: 'primary',
+              size: 'sm',
+              disabled: saving || !curDirty,
+              title: '保存当前节点修改到节点库（Ctrl+S）',
+              onClick: () => { void saveNode() },
+            }, h(UiIcon, { name: 'save' }), saving ? '保存中…' : '保存'),
+          )
+          : undefined)
+        : h('div', { className: 'sw-nlm-headacts' },
+          h('div', { className: 'sw-nlm-headtools', 'data-sw-no-swipe-back': '1' },
+            h(UiButton, {
+              variant: 'soft',
+              size: 'sm',
+              active: tagMgrOpen,
+              disabled: saving || listBusy,
+              title: '查看全库标签节点数、重命名/合并近义标签或移除标签',
+              onClick: () => {
+                setFilterPopOpen(false)
+                setTagMgrOpen(true)
+              },
+            }, '标签管理'),
+            h(UiButton, {
+              variant: 'soft',
+              size: 'sm',
+              disabled: saving || listBusy || curDirty || startDir === '',
+              title: startDir === ''
+                ? '尚未创建场景，新建场景与项目后可同步节点配置'
+                : (curDirty ? '先保存当前节点改动，再同步到项目' : '同步节点配置给已有项目'),
+              onClick: () => { void openSync('all') },
+            }, '同步到项目'),
+            h(UiButton, {
+              variant: 'primary',
+              size: 'sm',
+              disabled: saving || listBusy || curDirty,
+              title: '在节点管理中新建生成类 / 固定模板 / 表单类节点',
+              onClick: toggleNewFormBar,
+            }, '+ 新增节点'),
+          ),
+          nlmHelpBtn,
+        ))
       : undefined,
     footer: batchMode
       ? h('div', { className: 'sw-sheet-f sw-nlm-batchfoot' },
@@ -2266,23 +2296,10 @@ export function NodeLibManager(props: {
         mainEmpty: detail == null,
         mainHeaderLeft: mainHeaderLeftEl,
         mainHeaderLeftClassName: 'sw-hdr-titlewrap sw-nlm-sticky-l',
-        mainHeaderActions: mainHeaderActionsEl,
+        mainHeaderActions: !isMobile ? mainHeaderActionsEl : undefined,
         mainHeaderActionsClassName: 'sw-nlm-sticky-acts',
         winControls: desktopWinControlsEl,
         body: h('div', { className: 'sw-nlm-scroll' },
-          isMobile
-            ? h('div', { className: 'sw-mob-backbar' },
-              h('button', {
-                type: 'button',
-                className: 'sw-mob-backbtn',
-                onClick: () => setMobilePane('list'),
-              }, '‹ 节点列表'),
-              h('span', {
-                className: 'sw-mob-backtitle',
-                title: title.trim() || detail?.def.title || '节点详情',
-              }, title.trim() || detail?.def.title || '节点详情'),
-            )
-            : null,
           !isMobile ? newFormBarEl : null,
           !isMobile ? bannersEl : null,
           editorBody,

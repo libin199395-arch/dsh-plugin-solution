@@ -519,6 +519,49 @@ function normalizeFormatImage(img: DocFormatRecord['image']): DocFormatRecord['i
   }
 }
 
+/** 将提取/草稿形态的排版参数按默认内置基线补全为完整合法的 `DocFormatRecord`（纯函数、无落盘副作用） */
+export function normalizeDocFormat(
+  input: Partial<DocFormatRecord> | null | undefined,
+  base: DocFormatRecord = buildBuiltinFormats()[0],
+): DocFormatRecord {
+  const src = input ?? {}
+  const updatedAt = typeof src.updatedAt === 'string' && src.updatedAt.trim() !== '' ? src.updatedAt : base.updatedAt
+  const createdAt = typeof src.createdAt === 'string' && src.createdAt.trim() !== '' ? src.createdAt : updatedAt
+  const id = typeof src.id === 'string' && src.id.trim() !== '' ? src.id.trim() : 'extracted-docx-format'
+  const name = typeof src.name === 'string' && src.name.trim() !== '' ? src.name.trim() : base.name
+  const headings: DocFormatHeading[] = Array.isArray(src.headings) && src.headings.length > 0
+    ? src.headings.map((hd, idx) => ({
+      ...(base.headings[idx] ?? base.headings[base.headings.length - 1]),
+      ...hd,
+      level: typeof hd.level === 'number' && Number.isFinite(hd.level) ? hd.level : idx + 1,
+    }))
+    : base.headings.map((hd) => ({ ...hd }))
+  return {
+    ...base,
+    ...src,
+    id,
+    name,
+    builtin: false,
+    createdAt,
+    updatedAt,
+    page: {
+      ...base.page,
+      ...src.page,
+      margins: { ...base.page.margins, ...src.page?.margins },
+    },
+    header: { ...base.header, ...src.header },
+    footer: { ...base.footer, ...src.footer },
+    toc: { ...base.toc, ...src.toc },
+    body: { ...base.body, ...src.body },
+    headings,
+    headingNumbering: src.headingNumbering ?? base.headingNumbering,
+    table: { ...base.table, ...src.table },
+    image: normalizeFormatImage({ ...base.image, ...src.image }),
+    figureCaption: { ...base.figureCaption, ...src.figureCaption },
+    tableCaption: { ...base.tableCaption, ...src.tableCaption },
+  }
+}
+
 export function readFormat(dataRoot: string, id: string): DocFormatRecord | null {
   ensureFormatLibrary(dataRoot)
   if (!id || id.includes('/') || id.includes('\\') || id.includes('..')) return null

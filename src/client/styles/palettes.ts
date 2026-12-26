@@ -8,6 +8,7 @@ import {
   THEME_CANVAS_TOKENS,
   THEME_HAIRLINE_TOKENS,
   THEME_PANE_SHADOW_TOKENS,
+  THEME_PAPER_STAGE_TOKENS,
   THEME_SURFACE_TOKENS,
 } from '../theme-surfaces.js'
 
@@ -17,6 +18,9 @@ const CRISP_SLATE = THEME_SURFACE_TOKENS['crisp-slate']
 const SOFT_PRINT_CANVAS = THEME_CANVAS_TOKENS['soft-print']
 const WARM_PRINT_CANVAS = THEME_CANVAS_TOKENS['warm-print']
 const CRISP_SLATE_CANVAS = THEME_CANVAS_TOKENS['crisp-slate']
+const SOFT_PRINT_PAPER_STAGE = THEME_PAPER_STAGE_TOKENS['soft-print']
+const WARM_PRINT_PAPER_STAGE = THEME_PAPER_STAGE_TOKENS['warm-print']
+const CRISP_SLATE_PAPER_STAGE = THEME_PAPER_STAGE_TOKENS['crisp-slate']
 const SOFT_PRINT_HAIRLINE = THEME_HAIRLINE_TOKENS['soft-print']
 const WARM_PRINT_HAIRLINE = THEME_HAIRLINE_TOKENS['warm-print']
 const CRISP_SLATE_HAIRLINE = THEME_HAIRLINE_TOKENS['crisp-slate']
@@ -39,7 +43,7 @@ export const PALETTES_CSS = `
 [data-sw-palette="soft-print"]:not([data-sw-theme="dark"]) .sw-ppt-mask,
 [data-sw-palette="soft-print"]:not([data-sw-theme="dark"]) .sw-bill-mask{
   --sw-bg:#fcfcfd;--sw-surface:#fcfcfd;--sw-card:#ffffff;--sw-soft:#f6f7f9;
-  --sw-canvas:${SOFT_PRINT_CANVAS};--sw-pane-side:${SOFT_PRINT.paneSide};--sw-pane-main:${SOFT_PRINT.paneMain};
+  --sw-canvas:${SOFT_PRINT_CANVAS};--sw-paper-stage:${SOFT_PRINT_PAPER_STAGE};--sw-pane-side:${SOFT_PRINT.paneSide};--sw-pane-main:${SOFT_PRINT.paneMain};
   --sw-line:${SOFT_PRINT.line};--sw-hairline:${SOFT_PRINT_HAIRLINE};--sw-pane-shadow:${LIGHT_PANE_SHADOW};--sw-ink:#2b3037;--sw-ink2:#434a54;--sw-mut:#5e6673;
   --sw-seg-bg:#eaeef3;--sw-seg-fg:#5e6673;--sw-seg-on-bg:#ffffff;--sw-seg-on-fg:#2b3037;
   --sw-btn-bg:#ffffff;--sw-btn-bd:#dce1e8;--sw-btn-fg:#3b424c;
@@ -89,7 +93,7 @@ export const PALETTES_CSS = `
 [data-sw-palette="warm-print"]:not([data-sw-theme="dark"]) .sw-ppt-mask,
 [data-sw-palette="warm-print"]:not([data-sw-theme="dark"]) .sw-bill-mask{
   --sw-bg:#faf9f6;--sw-surface:#faf9f6;--sw-card:#ffffff;--sw-soft:#f4f3ef;
-  --sw-canvas:${WARM_PRINT_CANVAS};--sw-pane-side:${WARM_PRINT.paneSide};--sw-pane-main:${WARM_PRINT.paneMain};
+  --sw-canvas:${WARM_PRINT_CANVAS};--sw-paper-stage:${WARM_PRINT_PAPER_STAGE};--sw-pane-side:${WARM_PRINT.paneSide};--sw-pane-main:${WARM_PRINT.paneMain};
   --sw-line:${WARM_PRINT.line};--sw-hairline:${WARM_PRINT_HAIRLINE};--sw-pane-shadow:${LIGHT_PANE_SHADOW};--sw-ink:#2e2d2a;--sw-ink2:#4a4843;--sw-mut:#63605a;
   --sw-seg-bg:#e8e6df;--sw-seg-fg:#63605a;--sw-seg-on-bg:#ffffff;--sw-seg-on-fg:#2e2d2a;
   --sw-btn-bg:#ffffff;--sw-btn-bd:#dedad2;--sw-btn-fg:#464440;
@@ -152,7 +156,7 @@ export const PALETTES_CSS = `
 [data-sw-palette="crisp-slate"]:not([data-sw-theme="dark"]) .sw-ppt-mask,
 [data-sw-palette="crisp-slate"]:not([data-sw-theme="dark"]) .sw-bill-mask{
   --sw-bg:#f4f6f9;--sw-surface:#ebeef3;--sw-card:#ffffff;--sw-soft:#f1f4f8;
-  --sw-canvas:${CRISP_SLATE_CANVAS};--sw-pane-side:${CRISP_SLATE.paneSide};--sw-pane-main:${CRISP_SLATE.paneMain};
+  --sw-canvas:${CRISP_SLATE_CANVAS};--sw-paper-stage:${CRISP_SLATE_PAPER_STAGE};--sw-pane-side:${CRISP_SLATE.paneSide};--sw-pane-main:${CRISP_SLATE.paneMain};
   --sw-line:${CRISP_SLATE.line};--sw-hairline:${CRISP_SLATE_HAIRLINE};--sw-pane-shadow:${LIGHT_PANE_SHADOW};--sw-ink:#0f172a;--sw-ink2:#334155;--sw-mut:#3b4758;
   --sw-seg-bg:#e2e7ef;--sw-seg-fg:#3b4758;--sw-seg-on-bg:#ffffff;--sw-seg-on-fg:#0f172a;
   --sw-btn-bg:#ffffff;--sw-btn-bd:#cbd5e1;--sw-btn-fg:#1e293b;

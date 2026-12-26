@@ -95,7 +95,7 @@ export function VersionDiffModalHeader(props: VersionDiffModalHeaderProps): unkn
           className: 'sw-rl-h-nav-hs',
           innerClassName: 'sw-rl-h-nav-in',
           size: 'sub',
-          fadeBg: '#f8fafc',
+          fadeBg: 'var(--sw-modal-bg, #f8fafc)',
           'aria-label': '差异导航与筛选',
         },
           props.diffCount >= 1

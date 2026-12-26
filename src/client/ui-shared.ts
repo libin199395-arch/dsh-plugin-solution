@@ -82,6 +82,7 @@ export {
   notifyLibraryMutated,
   syncDocumentImDock,
   useHorizontalScrollEnhancer,
+  useCompactMobile,
   useMobileNarrow,
 } from './ui-shared-base.js'
 export type {

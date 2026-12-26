@@ -33,6 +33,7 @@ import {
   stripXmlBlocks,
 } from './docparse.js'
 import { setCellFont } from './tablemerge.js'
+import { parseZipSelected } from './zip.js'
 
 export interface CoverImportResult {
   md: string
@@ -49,6 +50,16 @@ export interface CoverImportOptions {
   assetsDir: string
   /** 单条超时（缺省 60s） */
   timeoutMs?: number
+  /** 可选：仅解析前 `stopBeforeTopNodeIndex` 个顶层节点（不含该下标），用于长篇 Word 仅提取前置封面/扉页 */
+  stopBeforeTopNodeIndex?: number
+  /** 可选：顶层节点安全上限（与 `stopBeforeTopNodeIndex` 取较小值） */
+  maxTopNodes?: number
+}
+
+export interface DocxFrontMatterBoundary {
+  stopBeforeTopNodeIndex: number
+  hasFrontMatter: boolean
+  hasRealHeadings: boolean
 }
 
 const MIME_EXT: Record<string, string> = {
@@ -468,6 +479,311 @@ function extractBlockNodes(containerXml: string, depth = 0): BlockTopNode[] {
 /** 提取 `<w:body>` 直接子级的 `<w:p>` / `<w:tbl>` / `<w:sectPr>`（按文档原始顺序，递归解包 `<w:sdt>` 内容控件） */
 function extractBodyTopNodes(bodyXml: string): BlockTopNode[] {
   return extractBlockNodes(bodyXml)
+}
+
+interface BoundedBlockNode extends BlockTopNode {
+  endOffset: number
+}
+
+/** 带节点数量上限与源码结束偏移追踪的顶层块提取器（供前段探测与截停导入复用，避免遍历超长正文） */
+function extractBlockNodesBounded(
+  containerXml: string,
+  maxNodes: number,
+  depth = 0,
+  baseOffset = 0,
+  out: BoundedBlockNode[] = [],
+): BoundedBlockNode[] {
+  if (depth > 12 || out.length >= maxNodes) return out
+  const tagRe = /<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g
+  let curDepth = 0
+  let inTag: 'w:p' | 'w:tbl' | 'w:sectPr' | 'w:sdt' | null = null
+  let inStart = -1
+  let innerDepth = 0
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(containerXml)) != null) {
+    if (out.length >= maxNodes) break
+    const slash = m[1]
+    const name = m[2]
+    const selfClose = m[3]
+    if (inTag != null) {
+      if (slash === '' && selfClose === '') innerDepth += 1
+      else if (slash === '/') {
+        innerDepth -= 1
+        if (innerDepth === 0) {
+          const endIdx = m.index + m[0].length
+          const fullXml = containerXml.slice(inStart, endIdx)
+          if (inTag === 'w:sdt') {
+            const sdtOpenEnd = fullXml.indexOf('>') + 1
+            const sdtInner = innerXmlOf(fullXml)
+            let searchFrom = 0
+            for (const sc of extractDirectXmlChildren(sdtInner, 'w:sdtContent')) {
+              if (out.length >= maxNodes) break
+              const scPos = sdtInner.indexOf(sc, searchFrom)
+              const scOpenEnd = sc.indexOf('>') + 1
+              const scBase = baseOffset + inStart + sdtOpenEnd + (scPos >= 0 ? scPos : 0) + scOpenEnd
+              if (scPos >= 0) searchFrom = scPos + sc.length
+              extractBlockNodesBounded(innerXmlOf(sc), maxNodes, depth + 1, scBase, out)
+            }
+          } else {
+            out.push({ tag: inTag, xml: fullXml, endOffset: baseOffset + endIdx })
+          }
+          inTag = null
+          inStart = -1
+        }
+      }
+      continue
+    }
+    if (curDepth === 0 && slash === '' && (name === 'w:p' || name === 'w:tbl' || name === 'w:sectPr' || name === 'w:sdt')) {
+      if (selfClose === '/') {
+        if (name !== 'w:sdt') out.push({ tag: name, xml: m[0], endOffset: baseOffset + m.index + m[0].length })
+      } else {
+        inTag = name
+        inStart = m.index
+        innerDepth = 1
+      }
+    } else if (slash === '' && selfClose === '') {
+      curDepth += 1
+    } else if (slash === '/' && curDepth > 0) {
+      curDepth -= 1
+    }
+  }
+  return out
+}
+
+/** 从指定偏移量起向后查找第一个有效 `<w:sectPr>`（跳过 `<w:sectPrChange>` / `<w:del>` / `<w:moveFrom>`，含文档末尾 `bodySectPr`） */
+function findFirstEffectiveSectPr(bodyInner: string, fromIndex: number): string | null {
+  const slice = fromIndex > 0 ? bodyInner.slice(fromIndex) : bodyInner
+  const tagRe = /<(\/?)(w:sectPr|w:sectPrChange|w:del|w:moveFrom)(?=[\s/>])(?:\s[^<>]*?)?(\/?)>/gi
+  let skipDepth = 0
+  let sectStart = -1
+  let sectDepth = 0
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(slice)) != null) {
+    const slash = m[1]
+    const name = m[2].toLowerCase()
+    const selfClose = m[3]
+    if (sectStart >= 0) {
+      if (name === 'w:sectpr') {
+        if (slash === '' && selfClose === '') sectDepth += 1
+        else if (slash === '/') {
+          sectDepth -= 1
+          if (sectDepth === 0) {
+            return stripOoxmlPrChanges(slice.slice(sectStart, m.index + m[0].length))
+          }
+        }
+      }
+      continue
+    }
+    if (name === 'w:sectprchange' || name === 'w:del' || name === 'w:movefrom') {
+      if (slash === '' && selfClose === '') skipDepth += 1
+      else if (slash === '/' && skipDepth > 0) skipDepth -= 1
+      continue
+    }
+    if (skipDepth > 0) continue
+    if (name === 'w:sectpr' && slash === '') {
+      if (selfClose === '/') return m[0]
+      sectStart = m.index
+      sectDepth = 1
+    }
+  }
+  return null
+}
+
+interface HeadingStyleMeta {
+  name: string
+  basedOn?: string
+  outlineLvl?: number
+}
+
+const FRONT_MATTER_CN_DIGITS: Record<string, number> = {
+  一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+}
+
+const FRONT_MATTER_SPLIT_TITLES: ReadonlySet<string> = new Set([
+  '目录',
+  '图目录',
+  '表目录',
+  '修订记录',
+  '版本记录',
+])
+
+function isExcludedFrontMatterHeadingStyle(nameOrId: string): boolean {
+  const s = nameOrId.trim()
+  if (s === '') return false
+  return /^toc|^目录|(?:图题|表题|题注)/i.test(s)
+}
+
+function headingLevelByStyleLabel(nameOrId: string): number {
+  const s = nameOrId.trim()
+  if (s === '' || isExcludedFrontMatterHeadingStyle(s)) return 0
+  const mStd = /^(?:heading|标题)\s*([1-9])$/i.exec(s)
+  if (mStd != null) return Number(mStd[1])
+  const mBare = /^([1-9])$/.exec(s)
+  if (mBare != null) return Number(mBare[1])
+  const mDigitLvl = /^([1-9])\s*级标题$/.exec(s)
+  if (mDigitLvl != null) return Number(mDigitLvl[1])
+  const mCnLvl = /^([一二三四五六七八九])\s*级标题$/.exec(s)
+  if (mCnLvl != null) return FRONT_MATTER_CN_DIGITS[mCnLvl[1]] ?? 0
+  const mTitleCn = /^标题\s*([一二三四五六七八九])$/.exec(s)
+  if (mTitleCn != null) return FRONT_MATTER_CN_DIGITS[mTitleCn[1]] ?? 0
+  const mH = /^H\s*([1-9])$/i.exec(s)
+  if (mH != null) return Number(mH[1])
+  if (s === '章标题') return 1
+  if (s === '节标题') return 2
+  return 0
+}
+
+function parseHeadingStyleMetaMap(stylesXml: string | null): Map<string, HeadingStyleMeta> {
+  const map = new Map<string, HeadingStyleMeta>()
+  if (stylesXml == null) return map
+  const cleanedStyles = stripOoxmlPrChanges(stylesXml.replace(/<!--[\s\S]*?-->/g, ''))
+  const styleRe = /<w:style\b([^>]*)>([\s\S]*?)<\/w:style>/gi
+  let m: RegExpExecArray | null
+  while ((m = styleRe.exec(cleanedStyles)) != null) {
+    const attrs = m[1]
+    const body = m[2]
+    const type = (/\bw:type\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1] ?? '').toLowerCase()
+    if (type !== '' && type !== 'paragraph') continue
+    const id = /\bw:styleId\s*=\s*["']([^"']+)["']/i.exec(attrs)?.[1]
+    if (id == null || id === '') continue
+    const name = /<w:name\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(body)?.[1] ?? id
+    const basedOn = /<w:basedOn\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(body)?.[1]
+    const pPr = extractEffectiveDirectPropFromInner(body, 'w:pPr')
+    const pPrScope = pPr !== '' ? pPr : body
+    const olRaw = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(pPrScope)?.[1]
+    const ol = olRaw != null ? Number(olRaw) : undefined
+    map.set(id, {
+      name,
+      ...(ol != null && Number.isInteger(ol) ? { outlineLvl: ol } : {}),
+      ...(basedOn != null ? { basedOn } : {}),
+    })
+  }
+  return map
+}
+
+function resolveParagraphHeadingLevel(pPr: string, styleMap: ReadonlyMap<string, HeadingStyleMeta>): number {
+  const effectivePPr = stripOoxmlPrChanges(pPr)
+  const directOl = /<w:outlineLvl\b[^>]*\bw:val\s*=\s*["'](\d+)["']/i.exec(effectivePPr)?.[1]
+  if (directOl != null) {
+    const n = Number(directOl)
+    if (Number.isInteger(n) && n >= 0 && n <= 8) return n + 1
+    if (Number.isInteger(n) && n >= 9) return 0
+  }
+  const styleId = /<w:pStyle\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(effectivePPr)?.[1] ?? ''
+  if (styleId === '') return 0
+  const styleName = styleMap.get(styleId)?.name ?? styleId
+  if (isExcludedFrontMatterHeadingStyle(styleId) || isExcludedFrontMatterHeadingStyle(styleName)) return 0
+  let cur: string | undefined = styleId
+  const visited = new Set<string>()
+  for (let hop = 0; hop < 10 && cur != null && !visited.has(cur); hop += 1) {
+    visited.add(cur)
+    const meta = styleMap.get(cur)
+    if (meta == null) break
+    if (meta.outlineLvl != null) {
+      return meta.outlineLvl >= 0 && meta.outlineLvl <= 8 ? meta.outlineLvl + 1 : 0
+    }
+    cur = meta.basedOn
+  }
+  return headingLevelByStyleLabel(styleId) || headingLevelByStyleLabel(styleName)
+}
+
+function isObviousChapterHeadingText(plainText: string, pXml: string): boolean {
+  const trimmed = plainText.replace(/\s+/g, ' ').trim()
+  if (trimmed === '' || trimmed.length > 50) return false
+  const pPr = extractEffectiveOoxmlProp(pXml, 'w:pPr')
+  const styleId = /<w:pStyle\b[^>]*\bw:val\s*=\s*["']([^"']+)["']/i.exec(pPr)?.[1] ?? ''
+  if (/^toc|^目录/i.test(styleId)) return false
+  if (/\bPAGEREF\b/i.test(pXml)) return false
+  if (/(?:\.{3,}|…{2,}|·{3,})\s*\d+\s*$/.test(trimmed)) return false
+  if (/[。；;！!？?，,：:]$/.test(trimmed)) return false
+  const m = /^第\s*(?:[1-9]\d?|[一二三四五六七八九十百]{1,4})\s*章(.*)$/.exec(trimmed)
+  if (m == null) return false
+  const rest = m[1].trim()
+  if (/^(?:至|到|和|与|及|、|的|中|内|前|后|共|全)/.test(rest)) return false
+  return true
+}
+
+/**
+ * 纯内存探测 `.docx` 前置封面/扉页边界（仅解压 `word/document.xml` 与 `word/styles.xml`，零图片解压、毫秒级完成）。
+ *
+ * 扫描前 `maxScanNodes` 个顶层节点，识别首个一级标题（`Heading1`/`1`/`标题 1`/`outlineLvl=0`）
+ * 或前置目录/版本记录/明显章标题（如 `目录`/`第 1 章`）的下标 `idx`：
+ * 若 `idx > 0` 且 `[0, idx)` 存在至少 1 个可见段落、表格或图片，则判定存在可高保真还原的前置页。
+ */
+export function findDocxFrontMatterBoundary(
+  buf: Buffer,
+  maxScanNodes = 400,
+): DocxFrontMatterBoundary {
+  const empty: DocxFrontMatterBoundary = { stopBeforeTopNodeIndex: 0, hasFrontMatter: false, hasRealHeadings: false }
+  if (!Buffer.isBuffer(buf) || buf.length < 22) return empty
+  let entries: Map<string, Buffer>
+  try {
+    entries = parseZipSelected(buf, (name) => {
+      const low = name.toLowerCase()
+      return low === 'word/document.xml' || low === 'word/styles.xml'
+    })
+  } catch {
+    return empty
+  }
+  let docXml: string | null = null
+  let stylesXml: string | null = null
+  for (const [k, v] of entries) {
+    const low = k.toLowerCase()
+    if (low === 'word/document.xml') docXml = v.toString('utf8')
+    else if (low === 'word/styles.xml') stylesXml = v.toString('utf8')
+  }
+  if (docXml == null) return empty
+  const bodyInner = bodyInnerXmlOf(docXml)
+  if (bodyInner == null || bodyInner === '') return empty
+
+  const scanCap = Number.isFinite(maxScanNodes) && maxScanNodes > 0 ? Math.floor(maxScanNodes) : 400
+  const styleMap = parseHeadingStyleMetaMap(stylesXml)
+  const nodes = extractBlockNodesBounded(bodyInner, scanCap)
+
+  let boundaryIdx = -1
+  let hasVisibleBefore = false
+  let hasRealHeadings = false
+
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]
+    if (node.tag === 'w:p') {
+      const pPr = extractEffectiveOoxmlProp(node.xml, 'w:pPr')
+      const hLevel = resolveParagraphHeadingLevel(pPr, styleMap)
+      const plainText = extractParaPlainText(node.xml).replace(/<br>/gi, ' ').trim()
+      const compact = plainText.replace(/[\s\u00a0\u3000]+/g, '')
+      if (hLevel >= 1 && hLevel <= 9 && compact !== '') {
+        hasRealHeadings = true
+      }
+      if (boundaryIdx < 0) {
+        const isBoundaryHeading = compact !== '' && (
+          hLevel === 1
+          || FRONT_MATTER_SPLIT_TITLES.has(compact)
+          || isObviousChapterHeadingText(plainText, node.xml)
+        )
+        if (isBoundaryHeading) {
+          boundaryIdx = i
+        } else if (compact !== '' || /<w:(?:drawing|pict)\b/i.test(node.xml)) {
+          hasVisibleBefore = true
+        }
+      }
+    } else if (node.tag === 'w:tbl') {
+      if (boundaryIdx < 0) hasVisibleBefore = true
+    }
+    if (boundaryIdx >= 0 && hasRealHeadings) break
+  }
+
+  if (boundaryIdx > 0 && hasVisibleBefore) {
+    return {
+      stopBeforeTopNodeIndex: boundaryIdx,
+      hasFrontMatter: true,
+      hasRealHeadings,
+    }
+  }
+  return {
+    stopBeforeTopNodeIndex: 0,
+    hasFrontMatter: false,
+    hasRealHeadings,
+  }
 }
 
 interface ExtractedStyleProps {
@@ -1232,15 +1548,38 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
   const docRels = parseRelsMap(zip.readText('word/_rels/document.xml.rels') ?? null, 'word')
   const stylePropsMap = parseStylePropsMap(zip.readText('word/styles.xml') ?? null)
   const bodyInner = bodyInnerXmlOf(docXml) ?? ''
-  const topNodes = flattenBlockNodes(extractBodyTopNodes(bodyInner))
-  const tblAndSect = extractBodyTableAndSectXmls(docXml)
+  const rawStop = typeof opts.stopBeforeTopNodeIndex === 'number' && Number.isFinite(opts.stopBeforeTopNodeIndex)
+    ? Math.max(0, Math.floor(opts.stopBeforeTopNodeIndex))
+    : undefined
+  const rawMax = typeof opts.maxTopNodes === 'number' && Number.isFinite(opts.maxTopNodes)
+    ? Math.max(0, Math.floor(opts.maxTopNodes))
+    : undefined
+  const stopLimit = rawStop != null && rawMax != null
+    ? Math.min(rawStop, rawMax)
+    : (rawStop ?? rawMax)
+
+  let rawTopNodes: BlockTopNode[]
+  let wasTruncated = false
+  let afterStopOffset = 0
+  let fallbackBodySectPr: string | null = null
+  if (stopLimit != null) {
+    const probed = extractBlockNodesBounded(bodyInner, stopLimit + 1)
+    wasTruncated = probed.length > stopLimit
+    const kept = wasTruncated ? probed.slice(0, stopLimit) : probed
+    rawTopNodes = kept
+    afterStopOffset = kept.length > 0 ? kept[kept.length - 1].endOffset : 0
+  } else {
+    rawTopNodes = extractBodyTopNodes(bodyInner)
+    fallbackBodySectPr = extractBodyTableAndSectXmls(docXml).bodySectPr
+  }
+  const topNodes = flattenBlockNodes(rawTopNodes)
   const xmlParas: string[] = []
   const xmlTables: string[] = []
 
   const children: Rec[] = []
   for (const node of topNodes) {
     if (node.tag === 'w:sectPr') {
-      children.push({ type: 'section', format: {} })
+      children.push({ type: 'section', sectXml: node.xml, format: {} })
     } else if (node.tag === 'w:tbl') {
       xmlTables.push(node.xml)
       children.push({ type: 'table', format: {} })
@@ -1307,8 +1646,9 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
     headerLines: string[]
     lines: string[]
     footerLines: string[]
+    sectFinalized: boolean
   }
-  const sections: ImportedSection[] = [{ orientation: 'portrait', margins: null, headerLines: [], lines: [], footerLines: [] }]
+  const sections: ImportedSection[] = [{ orientation: 'portrait', margins: null, headerLines: [], lines: [], footerLines: [], sectFinalized: false }]
   const curSection = (): ImportedSection => sections[sections.length - 1]
   let pendingBreak = false
   let imgNo = 0
@@ -1406,7 +1746,8 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
     curSection().orientation = orient
     curSection().margins = marginsFromSectXml(sectXml)
     collectSectionHeaderFooterImages(sectXml, orient)
-    sections.push({ orientation: 'portrait', margins: null, headerLines: [], lines: [], footerLines: [] })
+    curSection().sectFinalized = true
+    sections.push({ orientation: 'portrait', margins: null, headerLines: [], lines: [], footerLines: [], sectFinalized: false })
     pendingBreak = false
   }
 
@@ -1429,10 +1770,11 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
     if (type === 'section') {
       // OOXML 的 <w:sectPr> 定义其**之前**这一节的纸张方向与页眉/页脚
       const fmt = asRec(c.format)
-      const orient = tblAndSect.bodySectPr != null
-        ? orientationFromSectXml(tblAndSect.bodySectPr)
+      const sectXml = typeof c.sectXml === 'string' && c.sectXml !== '' ? c.sectXml : fallbackBodySectPr
+      const orient = sectXml != null
+        ? orientationFromSectXml(sectXml)
         : orientationFromFormat(fmt)
-      finishSection(orient, tblAndSect.bodySectPr)
+      finishSection(orient, sectXml)
       continue
     }
     if (type === 'table') {
@@ -1571,6 +1913,23 @@ export async function importCoverDocx(opts: CoverImportOptions): Promise<CoverIm
     }
 
     if (sectionBreakAfter) finishSection(sectionOrientation, sectionSectPrXml)
+  }
+
+  // 当因 stopBeforeTopNodeIndex / maxTopNodes 提前截停而最后一个可见节未触发段内 <w:sectPr> 时，
+  // 向后查找最近的节 <w:sectPr>（含文档末尾 bodySectPr）补齐该节方向、页边距与页眉/页脚/背景装饰图
+  if (wasTruncated) {
+    const lastSec = curSection()
+    const hasLastSecContent = lastSec.lines.length > 0 || lastSec.headerLines.length > 0 || lastSec.footerLines.length > 0
+    if (!lastSec.sectFinalized && hasLastSecContent) {
+      const lookaheadSect = findFirstEffectiveSectPr(bodyInner, afterStopOffset)
+      if (lookaheadSect != null) {
+        const orient = orientationFromSectXml(lookaheadSect)
+        lastSec.orientation = orient
+        if (lastSec.margins == null) lastSec.margins = marginsFromSectXml(lookaheadSect)
+        collectSectionHeaderFooterImages(lookaheadSect, orient)
+        lastSec.sectFinalized = true
+      }
+    }
   }
 
   const clampBodyImageWidth = (

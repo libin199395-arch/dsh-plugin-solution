@@ -2,6 +2,8 @@
  * 工作台大纲树、统计条、依赖视图、项目页签栏与持久化工具（从 src/client/index.ts 第二阶段拆出）。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { getWorkspaceHorizontalBounds } from './im-dock-state.js'
 import {
   STAGE_TEXT, elapsed, fmtCny, fmtMin, fmtNum, fmtTok, stageClass,
   type Mod, type Node, type Stage,
@@ -17,6 +19,8 @@ import {
   type HeadingTreeModuleLike,
 } from '../headingnum.js'
 import { resolveCoverTreePlacement, WORK_COVER_LABEL, WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
+import { SplitModalSearchInput } from './split-modal-shell.js'
+import { UiFilterPills } from './ui-primitives.js'
 export { clampCtxMenuPos } from './ctxmenu-pos.js'
 
 /** 项目筛选键：统计格点击与顶部下拉共用同一套（避免两处各写一份枚举） */
@@ -996,6 +1000,8 @@ export function OutlineDrawer(props: {
   onStepCollapse: () => void
   onPick: (id: string) => void
   onClose: () => void
+  /** 手机/窄屏单栏进入详情态时，返回项目总览（统计进度/按依赖视图）的显性入口 */
+  onBackToOverview?: () => void
   coverSummary?: ProjectCoverSummary | null
 }): unknown {
   const [query, setQuery] = useState('')
@@ -1068,6 +1074,18 @@ export function OutlineDrawer(props: {
       h('div', { className: 'sw-outline-hd' },
         h('span', { className: 'sw-outline-title' }, '目录'),
         h('span', { className: 'sw-outline-cnt' }, String(doneCount) + '/' + String(totalCount)),
+        props.onBackToOverview == null
+          ? null
+          : h('button', {
+            type: 'button',
+            className: 'sw-outline-overview',
+            title: '返回项目总览（查看统计进度与按依赖视图）',
+            'aria-label': '返回项目总览',
+            onClick: () => {
+              props.onClose()
+              props.onBackToOverview?.()
+            },
+          }, '‹ 总览'),
         h('span', { className: 'sw-grow' }),
         h('div', { className: 'sw-outline-fold-grp', role: 'group', 'aria-label': '目录逐级展开与收起' },
           h('button', {
@@ -1094,39 +1112,30 @@ export function OutlineDrawer(props: {
         }, '×'),
       ),
       h('div', { className: 'sw-outline-flt' },
-        h('div', { className: 'sw-outline-qwrap' },
-          h('input', {
-            type: 'text',
-            className: 'sw-input sw-outline-q',
-            value: query,
-            placeholder: '筛选节点标题或编号…',
-            'aria-label': '筛选目录节点',
-            onInput: (e: { target: { value: string } }) => setQuery(e.target.value),
-          }),
-          query !== ''
-            ? h('button', {
-              type: 'button',
-              className: 'sw-outline-qclr',
-              'aria-label': '清空筛选',
-              onClick: () => setQuery(''),
-            }, '×')
-            : null,
-        ),
-        h('div', { className: 'sw-outline-pills', role: 'group', 'aria-label': '按状态筛选' },
-          ([
-            ['', '全部'],
-            ['todo', '未完成'],
-            ['toSign', '待确认'],
-            ['signed', '已确认'],
-            ['blocked', '阻塞'],
-          ] as Array<[typeof statusFlt, string]>).map(([k, lbl]) => h('button', {
-            key: k || 'all',
-            type: 'button',
-            className: 'sw-outline-pill' + (statusFlt === k ? ' on' : ''),
-            'aria-pressed': statusFlt === k,
-            onClick: () => setStatusFlt((cur) => (cur === k && k !== '' ? '' : k)),
-          }, lbl)),
-        ),
+        h(SplitModalSearchInput, {
+          value: query,
+          onChange: setQuery,
+          placeholder: '筛选节点标题或编号…',
+          ariaLabel: '筛选目录节点',
+          className: 'sw-outline-search',
+          inputClassName: 'sw-outline-q',
+          clearLabel: '清空筛选',
+        }),
+        h(UiFilterPills<typeof statusFlt>, {
+          className: 'sw-outline-pills',
+          ariaLabel: '按状态筛选',
+          scrollable: true,
+          fadeBg: 'var(--sw-pane-main)',
+          value: statusFlt,
+          options: [
+            { value: '', label: '全部' },
+            { value: 'todo', label: '未完成' },
+            { value: 'toSign', label: '待确认' },
+            { value: 'signed', label: '已确认' },
+            { value: 'blocked', label: '阻塞' },
+          ],
+          onChange: (k) => setStatusFlt((cur) => (cur === k && k !== '' ? '' : k)),
+        }),
       ),
       h('div', { className: 'sw-outline-body', ref: bodyRef },
         shownMods.length === 0 && filtering
@@ -1335,13 +1344,52 @@ export function TabBar(props: {
   const listRef = useRef<HTMLDivElement | null>(null)
   const tabRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const allBtnRef = useRef<HTMLButtonElement | null>(null)
+  const dropRef = useRef<HTMLDivElement | null>(null)
   const searchInRef = useRef<HTMLInputElement | null>(null)
   const [allOpen, setAllOpen] = useState(false)
   const [dropPos, setDropPos] = useState<{ top: number; left: number }>({ top: 72, left: 16 })
   const [q, setQ] = useState('')
   const [dragDir, setDragDir] = useState('')
   const [dropHint, setDropHint] = useState<{ dir: string; place: 'before' | 'after' } | null>(null)
+  const [scrollEdge, setScrollEdge] = useState<{ left: boolean; right: boolean }>({ left: false, right: false })
   const justDraggedRef = useRef(false)
+
+  const syncScrollEdge = (): void => {
+    const el = listRef.current
+    if (el == null) {
+      setScrollEdge((cur) => (!cur.left && !cur.right ? cur : { left: false, right: false }))
+      return
+    }
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth)
+    const left = el.scrollLeft > 2
+    const right = maxScroll > 2 && el.scrollLeft < maxScroll - 2
+    setScrollEdge((cur) => (cur.left === left && cur.right === right ? cur : { left, right }))
+  }
+
+  // 监测多项目页签横向溢出边界（can-left / can-right），供 CSS 边缘透明渐隐引导，不干扰拖拽排序与点击
+  useEffect(() => {
+    const el = listRef.current
+    if (el == null) return
+    syncScrollEdge()
+    let rafId: number | null = null
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(syncScrollEdge)
+    }
+    el.addEventListener('scroll', syncScrollEdge, { passive: true })
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(syncScrollEdge)
+      ro.observe(el)
+    } else if (typeof window !== 'undefined') {
+      window.addEventListener('resize', syncScrollEdge)
+    }
+    return () => {
+      if (rafId != null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+      el.removeEventListener('scroll', syncScrollEdge)
+      if (ro != null) ro.disconnect()
+      else if (typeof window !== 'undefined') window.removeEventListener('resize', syncScrollEdge)
+    }
+  }, [props.tabs.length, props.onlyRunning, props.active])
 
   // 切换当前项目时，自动把激活页签平滑滚入可见区域
   useEffect(() => {
@@ -1349,29 +1397,34 @@ export function TabBar(props: {
     if (el != null && typeof el.scrollIntoView === 'function') {
       el.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' })
     }
+    syncScrollEdge()
   }, [props.active, props.tabs.length])
 
   const recalcDropPos = (): void => {
     const rect = allBtnRef.current?.getBoundingClientRect()
     if (rect != null) {
       const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-      const dropW = Math.min(330, Math.floor(vw * 0.9))
+      const hb = getWorkspaceHorizontalBounds(vw)
+      const dropW = Math.min(330, Math.max(220, Math.floor(hb.availW * 0.9)))
+      const minLeft = hb.minX + 10
+      const maxLeft = Math.max(minLeft, hb.maxX - dropW - 10)
       setDropPos({
         top: Math.round(rect.bottom + 6),
-        left: Math.max(10, Math.min(Math.round(rect.right - dropW), vw - dropW - 10)),
+        left: Math.max(minLeft, Math.min(Math.round(rect.right - dropW), maxLeft)),
       })
     }
   }
 
-  // 下拉菜单打开时自动聚焦搜索框，点击外部或按 Esc 关闭，窗口缩放同步定位
+  // 下拉菜单打开时自动聚焦搜索框，点击外部或按 Esc 关闭，窗口缩放/停靠变更同步定位
   useEffect(() => {
     if (!allOpen || typeof document === 'undefined') return
     if (typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => { searchInRef.current?.focus() })
     }
     const onDown = (e: MouseEvent): void => {
-      const target = e.target as HTMLElement | null
-      if (target?.closest('.sw-tabdrop') == null && target?.closest('.sw-taball-btn') == null) {
+      const target = e.target as (HTMLElement & globalThis.Node) | null
+      if (target != null && (dropRef.current?.contains(target) || allBtnRef.current?.contains(target))) return
+      if (target?.closest?.('.sw-tabdrop') == null && target?.closest?.('.sw-taball-btn') == null) {
         setAllOpen(false)
       }
     }
@@ -1385,11 +1438,17 @@ export function TabBar(props: {
     const onResize = (): void => recalcDropPos()
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey, true)
-    if (typeof window !== 'undefined') window.addEventListener('resize', onResize)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', onResize)
+      window.addEventListener('sw-im-dock-change', onResize)
+    }
     return () => {
       document.removeEventListener('mousedown', onDown)
       document.removeEventListener('keydown', onKey, true)
-      if (typeof window !== 'undefined') window.removeEventListener('resize', onResize)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', onResize)
+        window.removeEventListener('sw-im-dock-change', onResize)
+      }
     }
   }, [allOpen])
 
@@ -1410,6 +1469,7 @@ export function TabBar(props: {
     if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.deltaY !== 0) {
       e.preventDefault()
       el.scrollLeft += e.deltaY
+      syncScrollEdge()
     }
   }
 
@@ -1444,7 +1504,7 @@ export function TabBar(props: {
 
   return h('div', { className: 'sw-tabbar' },
     h('div', {
-      className: 'sw-tablist',
+      className: 'sw-tablist' + (scrollEdge.left ? ' can-left' : '') + (scrollEdge.right ? ' can-right' : ''),
       ref: listRef,
       onWheel: handleWheel,
     },
@@ -1591,8 +1651,10 @@ export function TabBar(props: {
         ),
       ),
     ),
-    allOpen
-      ? h('div', {
+    (() => {
+      if (!allOpen) return null
+      const dropEl = h('div', {
+        ref: dropRef,
         className: 'sw-tabdrop',
         style: { top: String(dropPos.top) + 'px', left: String(dropPos.left) + 'px' },
       },
@@ -1658,7 +1720,10 @@ export function TabBar(props: {
             }),
         ),
       )
-      : null,
+      return typeof document !== 'undefined' && document.body != null
+        ? createPortal(dropEl, document.body)
+        : dropEl
+    })(),
   )
 }
 

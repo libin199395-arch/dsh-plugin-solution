@@ -1943,6 +1943,11 @@ export function DeliverableModal(props: {
         })
         : null),
     replaceCanvasWithOverlay: createOpen || isPptSelected,
+    onCloseOverlay: createOpen
+      ? () => {
+        if (!creating) setCreateOpen(false)
+      }
+      : undefined,
     overlayFlush: isPptSelected,
     keepHeaderSaveInOverlay: isPptSelected,
     allowMaximize: true,

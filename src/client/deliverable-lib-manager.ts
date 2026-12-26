@@ -956,6 +956,15 @@ export function DeliverableLibraryModal(props: {
         })
         : null),
     replaceCanvasWithOverlay: panelOpen || isPptSelected,
+    onCloseOverlay: panelOpen
+      ? () => {
+        if (!actionBusy) {
+          setPanelOpen(false)
+          setActionErr('')
+          setActionWarnings([])
+        }
+      }
+      : undefined,
     overlayFlush: isPptSelected,
     keepHeaderSaveInOverlay: isPptSelected,
     allowMaximize: true,

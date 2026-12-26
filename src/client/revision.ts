@@ -14,7 +14,7 @@ import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { ArtPreview } from './mdview.js'
-import { HScrollBar, InfoHelpButton, UiIcon, useMobileNarrow } from './ui-shared.js'
+import { HScrollBar, InfoHelpButton, UiIcon, useCompactMobile } from './ui-shared.js'
 import { SplitModalWinControls, SplitRowMoreMenu } from './split-modal-shell.js'
 import { UiBadge, UiButton, UiEmptyState, UiFilterPills } from './ui-primitives.js'
 import { getWorkspaceAvailWidth } from './im-dock-state.js'
@@ -269,7 +269,7 @@ function extractSuggestedFromDiagnosis(diag: string): string {
 }
 
 export function RevisionCenterModal(props: RevisionModalProps): unknown {
-  const isMobile = useMobileNarrow(768)
+  const isMobile = useCompactMobile(768)
   const [revFullscreen, setRevFullscreen] = useState<boolean>(() => {
     try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-rev-fullscreen') === '1' } catch { return false }
   })
@@ -289,6 +289,7 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
   const [selId, setSelId] = useState<string>('')
   const [rowMenuId, setRowMenuId] = useState<string | null>(null)
   const [rowDelConfirmId, setRowDelConfirmId] = useState<string | null>(null)
+  const [detailMenuOpen, setDetailMenuOpen] = useState(false)
 
   // 导入新意见层
   const [importOpen, setImportOpen] = useState(false)
@@ -330,7 +331,7 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
   } | null>(null)
 
   useMobileBackHandler(true, () => props.onClose(), '关闭意见修订', MOBILE_BACK_PRIORITY.MODAL)
-  useMobileBackHandler(isMobile && mobilePane === 'detail', () => setMobilePane('list'), '返回意见列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
+  useMobileBackHandler(isMobile && mobilePane === 'detail', () => { setDetailMenuOpen(false); setRowDelConfirmId(null); setMobilePane('list') }, '返回意见列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
   useMobileBackHandler(importOpen, () => { if (!importing) setImportOpen(false) }, '关闭导入意见', MOBILE_BACK_PRIORITY.SUBMODAL)
   useMobileBackHandler(diffModal != null, () => setDiffModal(null), '关闭修订对比', MOBILE_BACK_PRIORITY.SUBMODAL)
 
@@ -1121,39 +1122,69 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
                             h('button', {
                               type: 'button',
                               className: 'sw-mob-backbtn',
-                              onClick: () => setMobilePane('list'),
+                              onClick: () => {
+                                setDetailMenuOpen(false)
+                                setRowDelConfirmId(null)
+                                setMobilePane('list')
+                              },
                             }, '‹ 意见列表'),
                             h('span', { className: 'sw-mob-backtitle', title: selItem?.title ?? '' },
                               selItem != null ? (selItem.code + (selItem.title ? ' · ' + selItem.title : '')) : '意见详情'),
                           ),
                           selItem != null
-                            ? h(HScrollBar, { className: 'sw-rev-mobacts', size: 'sub', fadeBg: 'var(--sw-card, #ffffff)', 'aria-label': '意见详情操作条' },
+                            ? h(HScrollBar, { className: 'sw-rev-mobacts', size: 'sub', fadeBg: 'var(--sw-pane-main, #ffffff)', 'aria-label': '意见详情操作条' },
                               selItem.status !== 'closed'
-                                ? h('button', {
-                                  type: 'button',
-                                  className: 'sw-btn',
+                                ? h(UiButton, {
+                                  variant: 'soft',
+                                  size: 'sm',
                                   onClick: () => { void updateItemApi(selItem.id, { status: 'closed' }) },
                                 }, '标记本条已闭环')
-                                : h('button', {
-                                  type: 'button',
-                                  className: 'sw-btn',
+                                : h(UiButton, {
+                                  variant: 'soft',
+                                  size: 'sm',
                                   onClick: () => { void updateItemApi(selItem.id, { status: 'open' }) },
                                 }, '重新打开'),
-                              rowDelConfirmId === selItem.id
-                                ? h('button', {
-                                  type: 'button',
-                                  className: 'sw-btn danger',
-                                  onClick: () => {
-                                    setRowDelConfirmId(null)
-                                    void updateItemApi(selItem.id, { delete: true })
-                                  },
-                                }, '确认删除')
-                                : h('button', {
-                                  type: 'button',
-                                  className: 'sw-btn danger',
-                                  title: '删除误拆项',
-                                  onClick: () => setRowDelConfirmId(selItem.id),
-                                }, h(UiIcon, { name: 'trash' }), '删除'),
+                              h(SplitRowMoreMenu, {
+                                open: detailMenuOpen,
+                                onToggle: () => {
+                                  setRowDelConfirmId(null)
+                                  setDetailMenuOpen((v) => !v)
+                                },
+                                onClose: () => {
+                                  setDetailMenuOpen(false)
+                                  setRowDelConfirmId(null)
+                                },
+                                ariaLabel: '更多意见操作',
+                                title: '更多操作',
+                              },
+                                rowDelConfirmId !== selItem.id
+                                  ? h('button', {
+                                    type: 'button',
+                                    role: 'menuitem',
+                                    className: 'sw-split-more-item danger',
+                                    title: '删除误拆项',
+                                    onClick: () => setRowDelConfirmId(selItem.id),
+                                  }, '删除意见')
+                                  : h('div', { className: 'sw-split-more-confirm', role: 'alert' },
+                                    h('div', { className: 'sw-split-more-confirm-t' }, '确认删除该评审意见？'),
+                                    h('div', { className: 'sw-split-more-confirm-acts' },
+                                      h('button', {
+                                        type: 'button',
+                                        className: 'sw-mini danger',
+                                        onClick: () => {
+                                          setDetailMenuOpen(false)
+                                          setRowDelConfirmId(null)
+                                          void updateItemApi(selItem.id, { delete: true })
+                                        },
+                                      }, '确认删除'),
+                                      h('button', {
+                                        type: 'button',
+                                        className: 'sw-mini',
+                                        onClick: () => setRowDelConfirmId(null),
+                                      }, '取消'),
+                                    ),
+                                  ),
+                              ),
                             )
                             : null,
                           selItem == null

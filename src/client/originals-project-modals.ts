@@ -4,11 +4,11 @@
  *  2. UnitOriginalRefsSection：章节「节点配置 → 本地文件」内参考原件关联区（与 UnitKnowledgeRefsSection 视觉完全对齐，
  *     支持彩色类型徽章 + 标题 + 原文件名 + 体积 + 点击预览/下载原件 + × 一键解绑 + 从全局原件库选择）。
  */
-import { createElement as h, useEffect, useMemo, useState } from 'react'
+import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import type { OriginalItemMeta, OriginalListResponse, OriginalPreviewResponse } from '../api.js'
 import { API, apiGet, apiPost } from './http.js'
 import { kbPinyinInitialsSequenceOf, splitKnowledgeSearchTerms } from './knowledge-logic.js'
-import { ArtPreview } from './mdview.js'
+import { OriginalCoverDocPreview, OriginalSlideDeckPreview } from './original-rich-preview.js'
 import { SpreadsheetPreview } from './spreadsheet-preview.js'
 import { compareTextByPinyin } from './node-manager-dialogs.js'
 import {
@@ -17,11 +17,15 @@ import {
   matchesOriginalKindFilter,
   originalKindBadgeMeta,
 } from './originals-logic.js'
+import { UiBadge } from './ui-primitives.js'
+import { UnifiedPaperZoomBar, clampPaperZoom, usePaperWheelZoom } from './unified-doc-shell.js'
+import { UnifiedPaperDocumentPreview, useEffectiveDocFormat } from './unified-paper-preview.js'
 import {
   ImageLightbox,
   InfoHelpButton,
   SW_LIBRARY_MUTATED_EVENT,
   Sheet,
+  useMobileNarrow,
   type MaterialCard,
 } from './ui-shared.js'
 
@@ -45,14 +49,25 @@ function compareOriginalsByPinyin(a: OriginalItemMeta, b: OriginalItemMeta): num
 
 /* ---------------- 轻量原件在线预览弹窗（从节点原件列表直达预览/下载） ---------------- */
 
-function QuickOriginalPreviewSheet(props: {
+export function QuickOriginalPreviewSheet(props: {
   item: OriginalItemMeta
+  projectDir?: string
   onClose: () => void
 }): unknown {
+  const isCompactMobile = useMobileNarrow(768)
   const [preview, setPreview] = useState<OriginalPreviewResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [lightboxUrl, setLightboxUrl] = useState('')
+  const [paperZoom, setPaperZoom] = useState<number>(1)
+  const mdPaperCanvasRef = useRef<HTMLDivElement | null>(null)
+  const { docFormat, padStyle } = useEffectiveDocFormat(props.projectDir ?? '')
+
+  usePaperWheelZoom(mdPaperCanvasRef, {
+    enabled: !isCompactMobile && preview?.kind === 'markdown',
+    onZoomDelta: (delta) => setPaperZoom((z) => clampPaperZoom(z + delta)),
+    deps: [props.item.id, preview?.kind, isCompactMobile],
+  })
 
   useEffect(() => {
     let alive = true
@@ -74,25 +89,41 @@ function QuickOriginalPreviewSheet(props: {
 
   const badge = originalKindBadgeMeta(props.item.kind)
   const downloadUrl = `${API}/originals/file?id=${encodeURIComponent(props.item.id)}&download=1`
+  const mdTruncBarEl = preview?.kind === 'markdown' && preview.truncated === true
+    ? h('div', {
+      className: 'sw-orig-trunc-bar' + (isCompactMobile ? '' : ' sw-orig-paper-trunc'),
+      role: 'status',
+    }, preview.note || '原文档内容较长，在线预览已展示前段内容，查看完整版可点击右上角「下载文件」。')
+    : null
 
   return h(Sheet, {
     title: props.item.title,
     sub: `${props.item.fileName} · ${formatOriginalBytes(props.item.bytes)}`,
+    wide: true,
     wrapClassName: 'sw-asm-over',
     onClose: props.onClose,
-    headAction: h('a', {
-      href: downloadUrl,
-      download: props.item.fileName,
-      className: 'sw-btn',
-      style: { textDecoration: 'none' },
-    }, '下载文件'),
+    headAction: h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '8px' } },
+      !isCompactMobile && preview?.kind === 'markdown'
+        ? h(UnifiedPaperZoomBar, {
+          zoom: paperZoom,
+          onChangeZoom: (next) => setPaperZoom(clampPaperZoom(next)),
+          ariaLabel: '纸面缩放控制',
+          selectAriaLabel: '纸面缩放比例',
+        })
+        : null,
+      h('a', {
+        href: downloadUrl,
+        download: props.item.fileName,
+        className: 'sw-uip-btn is-soft is-sm',
+      }, '下载文件'),
+    ),
   },
-    h('div', { style: { padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '72vh', overflow: 'auto' } },
+    h('div', { style: { padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '76vh', overflow: 'auto' } },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12.5px' } },
         h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
         h('span', { className: 'sw-dim' }, props.item.fileName),
         h('span', { className: 'sw-dim' }, formatOriginalBytes(props.item.bytes)),
-        ...(props.item.tags ?? []).map((tg) => h('span', { key: 'ptg-' + tg, className: 'sw-nlm-tag' }, tg)),
+        ...(props.item.tags ?? []).map((tg) => h(UiBadge, { key: 'ptg-' + tg, tone: 'blue', size: 'xs' }, tg)),
       ),
       loading
         ? h('div', { className: 'sw-dim', style: { padding: '24px', textAlign: 'center' } }, '正在加载文件预览…')
@@ -122,22 +153,41 @@ function QuickOriginalPreviewSheet(props: {
                     fileName: props.item.fileName,
                     downloadUrl,
                   })
-                  : preview.kind === 'markdown'
-                  ? h('div', { className: 'sw-orig-paper-canvas is-quick' },
-                    h('div', { className: 'sw-orig-paper-card sw-orig-md-paper' },
-                      h(ArtPreview, {
-                        text: preview.markdown ?? '',
-                        dir: '',
-                        onPreview: (src) => setLightboxUrl(src),
-                      }),
-                    ),
-                  )
-                  : preview.kind === 'text'
-                    ? h('pre', { className: 'sw-orig-text-pre' }, preview.text ?? '')
-                    : h('div', { className: 'sw-orig-unsup-card' },
-                      h('div', { className: 'sw-orig-unsup-title' }, props.item.fileName),
-                      h('div', { className: 'sw-orig-unsup-tip' }, preview.note ?? '该文件格式暂不支持在线预览，请点击右上角「下载文件」查看。'),
-                    ),
+                  : preview.kind === 'coverdoc'
+                    ? h(OriginalCoverDocPreview, {
+                      lines: preview.coverLines ?? [],
+                      docFormat: preview.extractedFormat ?? docFormat,
+                      isCompactMobile,
+                      className: 'is-quick',
+                    })
+                    : preview.kind === 'slide' && preview.slideDeck != null
+                      ? h(OriginalSlideDeckPreview, {
+                        deck: preview.slideDeck,
+                        mediaHash: preview.slideMediaHash,
+                        warnings: preview.slideWarnings,
+                        isCompactMobile,
+                        className: 'is-quick',
+                      })
+                      : preview.kind === 'markdown'
+                        ? h(UnifiedPaperDocumentPreview, {
+                          markdown: preview.markdown ?? '',
+                          onPreviewImage: (src) => setLightboxUrl(src),
+                          docFormat: preview.extractedFormat ?? docFormat,
+                          padStyle: preview.extractedFormat != null ? undefined : padStyle,
+                          frontCoverLines: preview.coverLines,
+                          isCompactMobile,
+                          zoom: paperZoom,
+                          dir: '',
+                          headerNode: mdTruncBarEl,
+                          canvasRef: mdPaperCanvasRef,
+                          className: 'is-quick',
+                        })
+                    : preview.kind === 'text'
+                      ? h('pre', { className: 'sw-orig-text-pre' }, preview.text ?? '')
+                      : h('div', { className: 'sw-orig-unsup-card' },
+                        h('div', { className: 'sw-orig-unsup-title' }, props.item.fileName),
+                        h('div', { className: 'sw-orig-unsup-tip' }, preview.note ?? '该文件格式暂不支持在线预览，请点击右上角「下载文件」查看。'),
+                      ),
     ),
     lightboxUrl !== ''
       ? h(ImageLightbox, {
@@ -482,6 +532,7 @@ export function UnitOriginalRefsSection(props: {
     previewItem != null
       ? h(QuickOriginalPreviewSheet, {
         item: previewItem,
+        projectDir: props.dir,
         onClose: () => setPreviewItem(null),
       })
       : null,

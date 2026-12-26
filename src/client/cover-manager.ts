@@ -12,6 +12,7 @@ import type { CoverChapterOptionLite, ProjectFormCatalogLite } from './coverbloc
 import { requestEditorAiBlockGenerate } from './ai-block-popover.js'
 import type { CoverPreviewLine } from './cover-render.js'
 import { fileDataUrl } from './ui-shared-base.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { TemplateDocWorkbench, type TemplateDocItem } from './template-workbench.js'
 
 export type CoverEntryView = { id: string; name: string; lineCount?: number; updatedAt?: string; sourceName?: string }
@@ -508,6 +509,15 @@ export function CoverLibraryModal(props: {
       '修改全局封面模板不影响已有项目保存过的封面副本。',
     ],
     overlayPanel: importPanel,
+    onCloseOverlay: importOpen
+      ? () => {
+        if (!importBusy) {
+          setImportOpen(false)
+          setImportErr('')
+          setImportWarnings([])
+        }
+      }
+      : undefined,
   })
 }
 
@@ -768,6 +778,10 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
     const timer = setTimeout(() => { void doPreview() }, delay)
     return () => clearTimeout(timer)
   }, [editMd, loading, loadErr, previewSource, coverId, renderMode])
+
+  useMobileBackHandler(saveLibOpen, () => {
+    if (!saveLibBusy) setSaveLibOpen(false)
+  }, '关闭存入模板库', MOBILE_BACK_PRIORITY.SUBMODAL)
 
   // 存入模板库小层打开时拦截 Esc 只关闭小层
   useEffect(() => {
@@ -1398,6 +1412,15 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       ],
       overlayPanel: pickerOpen ? renderPickerPanel() : null,
       replaceCanvasWithOverlay: pickerOpen,
+      onCloseOverlay: pickerOpen
+        ? () => {
+          if (!importBusy) {
+            setPickerOpen(false)
+            setImportErr('')
+            setImportWarnings([])
+          }
+        }
+        : undefined,
     }),
     renderSaveToLibraryDialog(),
   )

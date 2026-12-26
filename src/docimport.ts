@@ -103,6 +103,8 @@ export interface ImportedSection {
   comments: ImportedComment[]
   revisions: ImportedRevision[]
   warnings: string[]
+  /** 是否为无标题兜底或文首前导内容自动合成的占位节（如「全文」「文首内容」） */
+  synthetic?: boolean
 }
 
 export interface ParsedImport {
@@ -118,6 +120,12 @@ export interface ParsedImport {
   warnings: string[]
   /** 是否通过伪标题规则兜底识别目录（原文档未套用 Word 标题样式） */
   inferredHeadings?: boolean
+  /** 是否因超过 maxElements 在优雅截断模式下仅保留了前段内容 */
+  truncated?: boolean
+  /** 原文档总块数（优雅截断时回填） */
+  totalElements?: number
+  /** 实际保留的块数（优雅截断时回填） */
+  keptElements?: number
   stats: {
     headings: number
     elements: number
@@ -142,6 +150,8 @@ export interface ParseOptions {
   timeoutMs?: number
   /** 解析上限：块数（缺省 20000） */
   maxElements?: number
+  /** 为 true 时若块数超过 maxElements 不报错，而是优雅截断保留前 maxElements 块并标记 truncated（缺省 false） */
+  truncateAtElements?: boolean
   /** 为 true 时不跳过首个一级标题前的前置标题/正文/表格；首个标题前若有正文则自动合成「文首内容」节置于首位（缺省 false） */
   includeFrontMatter?: boolean
   /** 为 true 时若全篇无标题样式且无伪标题，不报错，将全篇段落与表格按原序汇总为单节「全文」（缺省 false） */
@@ -1713,10 +1723,12 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
   const includeFrontMatter = opts.includeFrontMatter === true
   const allowNoHeadings = opts.allowNoHeadings === true
   const includeTextBoxes = opts.includeTextBoxes === true
+  const truncateAtElements = opts.truncateAtElements === true
 
   let pCount = 0
   let tblCount = 0
   let txbxCount = 0
+  let totalElementCount = 0
   const appendTextBoxesFrom = (xml: string, hostPath: string): void => {
     if (!includeTextBoxes) return
     const items = extractTextBoxElements(xml)
@@ -1732,6 +1744,10 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
     }
   }
   for (const node of directNodes) {
+    if (truncateAtElements && elements.length >= maxElements) {
+      totalElementCount += 1 + (includeTextBoxes ? extractTextBoxElements(node.xml).length : 0)
+      continue
+    }
     const elemIdx = elements.length
     const anchorRe = /<w:(?:commentRangeStart|commentReference)\b[^>]*\bw:id\s*=\s*["']([^"']+)["']/gi
     let am: RegExpExecArray | null
@@ -1782,11 +1798,53 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
       if (pics.length > 0) rawPicsByTable.set(path, pics)
       appendTextBoxesFrom(node.xml, path)
     }
+    totalElementCount = elements.length
   }
 
   if (elements.length === 0) return { ok: false, error: '这份文档没有可读的正文块（可能是加密/损坏的 docx）' }
-  if (elements.length > maxElements) {
-    return { ok: false, error: '文档太大：' + String(elements.length) + ' 个块，超过 ' + String(maxElements) + ' 上限' }
+  const totalElements = Math.max(totalElementCount, elements.length)
+  let truncated = false
+  let keptElements = elements.length
+  if (totalElements > maxElements) {
+    if (!truncateAtElements) {
+      return { ok: false, error: '文档太大：' + String(totalElements) + ' 个块，超过 ' + String(maxElements) + ' 上限' }
+    }
+    truncated = true
+    if (elements.length > maxElements) elements.length = maxElements
+    keptElements = elements.length
+    const keptPaths = new Set<string>(elements.map((e) => e.path))
+    let paraWrite = 0
+    for (let i = 0; i < paraInfos.length; i += 1) {
+      if (paraInfos[i].elemIdx < keptElements) {
+        paraInfos[paraWrite] = paraInfos[i]
+        paraWrite += 1
+      }
+    }
+    paraInfos.length = paraWrite
+    for (const k of [...paraInfoByElemIdx.keys()]) {
+      if (k >= keptElements) paraInfoByElemIdx.delete(k)
+    }
+    for (const k of [...rawPicsByPara.keys()]) {
+      if (!keptPaths.has(k)) rawPicsByPara.delete(k)
+    }
+    for (const k of [...rawPicsByTable.keys()]) {
+      if (!keptPaths.has(k)) rawPicsByTable.delete(k)
+    }
+    for (const k of [...tableXmlByPath.keys()]) {
+      if (!keptPaths.has(k)) tableXmlByPath.delete(k)
+    }
+    for (const [cid, eIdx] of [...commentAnchorById.entries()]) {
+      if (eIdx >= keptElements) commentAnchorById.delete(cid)
+    }
+    let revWrite = 0
+    for (let i = 0; i < rawRevisions.length; i += 1) {
+      if (rawRevisions[i].elemIdx < keptElements) {
+        rawRevisions[revWrite] = rawRevisions[i]
+        revWrite += 1
+      }
+    }
+    rawRevisions.length = revWrite
+    warnings.push('原文档共 ' + String(totalElements) + ' 个内容块，已按预览上限截断保留前 ' + String(keptElements) + ' 块')
   }
 
   // 汇总主标题体系的 numId：优先确认 word/numbering.xml 中含多级占位（%1.%2...）的非项目符号列表
@@ -2342,6 +2400,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
       comments: [],
       revisions: [],
       warnings: warns,
+      ...(h.synthetic === true ? { synthetic: true } : {}),
     })
   }
 
@@ -2349,6 +2408,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
   const comments: ImportedComment[] = []
   for (const c of parseCommentsFromZip(zip)) {
     const idx = commentAnchorById.get(c.id) ?? -1
+    if (truncated && idx < 0) continue
     const s = idx >= 0 ? sectionOf(idx) : -1
     const anchorText = idx >= 0 ? elements[idx].text.trim().slice(0, 200) : ''
     const item: ImportedComment = { ...c, anchorText }
@@ -2430,6 +2490,7 @@ export async function parseDocx(opts: ParseOptions): Promise<ParseResult> {
       sections: keptSections,
       warnings,
       ...(inferredHeadings ? { inferredHeadings: true } : {}),
+      ...(truncated ? { truncated: true, totalElements, keptElements } : {}),
       stats,
     },
   }

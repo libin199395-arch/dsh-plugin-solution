@@ -47,12 +47,16 @@ export function ProjectKnowledgeModal(props: {
   projectName: string
   nodes: BoardNode[]
   chapters?: Array<{ id: string; title: string }>
+  initialKbId?: string
+  onOpenOriginal?: (origId: string) => void
   toast: (s: string) => void
   onRefreshState: () => void
   onJumpUnit: (unitId: string) => void
   onClose: () => void
 }): unknown {
   return h(KnowledgeBaseModal, {
+    initialKbId: props.initialKbId,
+    onOpenOriginal: props.onOpenOriginal,
     projectDir: props.dir,
     projectName: props.projectName,
     projectNodes: props.nodes,

@@ -16,6 +16,7 @@ import { findEmptyDraftTargets } from './preview-node-delete.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { TableCellSpec } from '../tablemerge.js'
 import type { DocPreviewResult } from '../docgen.js'
+import type { PreviewInitialOutlineItem } from './assemblepreview-cache.js'
 import { formatSectionDirectiveComment, type DocPageOrientation, type DocPaperSize } from '../doc-metrics.js'
 import { headingPrefixFor, type BodyPage, type PreviewFindHit, type SimPage } from './assemblepreview-paginate.js'
 import { computeSinglePageSetupEdits, resolvePageEditableAnchor, type NodeMdPatch } from './section-pagesetup.js'
@@ -71,6 +72,8 @@ export interface AssemblePreviewModalProps {
   onRevisionChanged?: () => void
   /** 将预览态未保存的章节草稿同步给外层（供「合稿 → 表格合集」导出时叠加最新改动） */
   onDraftsChange?: (drafts: Record<string, string>) => void
+  /** 工作台内存中已有的章节大纲（首次无缓存加载期间先行呈现真实目录结构，零额外请求） */
+  initialOutline?: readonly PreviewInitialOutlineItem[]
   onClose: () => void
   /** 复用主界面已有的可视化表格编辑器弹窗 */
   renderTableModal?: (opts: { initial: MdTable; isEdit: boolean; onApply: (t: MdTable) => void; onClose: () => void }) => unknown

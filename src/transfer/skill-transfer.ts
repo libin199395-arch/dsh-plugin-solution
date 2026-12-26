@@ -217,7 +217,7 @@ function extractFirstBodySentence(body: string): string {
   if (joined === '') return ''
   const sent = /^(.+?[。！？!?]|.+?\.(?:\s|$))/.exec(joined)
   const picked = (sent != null ? sent[1] : joined).trim()
-  return picked.length > 180 ? picked.slice(0, 179).trimEnd() + '…' : picked
+  return picked.length > 480 ? picked.slice(0, 479).trimEnd() + '…' : picked
 }
 
 function parseSkillMarkdownMeta(rawText: string): { title: string; description: string } {
@@ -245,7 +245,7 @@ function parseSkillMarkdownMeta(rawText: string): { title: string; description: 
   const description = descRaw.replace(/\s+/g, ' ').trim()
   return {
     title,
-    description: description.length > 240 ? description.slice(0, 239).trimEnd() + '…' : description,
+    description: description.length > 1200 ? description.slice(0, 1199).trimEnd() + '…' : description,
   }
 }
 

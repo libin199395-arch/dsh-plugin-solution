@@ -15,7 +15,7 @@ import { PolishPopover } from './polish-popover.js'
 import { clampCtxMenuPos } from './ctxmenu-pos.js'
 import { consumeSharedFormatPainter, useFormatPainter, type FormatPainterSample } from './editor-format-painter.js'
 import { UnifiedTableGrid, type UnifiedTableGridHandle } from './table-editor.js'
-import { RotatedImage } from './ui-shared-base.js'
+import { RotatedImage, getWorkspaceHorizontalBounds } from './ui-shared-base.js'
 import { ResizableImageFrame } from './resizable-image-frame.js'
 import { stepFontSizePt } from './editor-shortcuts.js'
 import { deleteCoverBlockSlice, findAdjacentCoverFigureCaptionIdx, findCoverTableCaptionAboveIdx, insertCoverBlockAfter, insertCoverBlockBefore, moveCoverBlock, parseCoverBlocks, removeCoverDirectiveBlockSmart, replaceCoverBlockSlice, resolveCoverFigureCaptionAction, resolveCoverTableCaptionAction, serializeAiSlotToken, serializeCoverBlock, type CoverAiBlock, type CoverBlankBlock, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverCaptionBlock, type CoverFormTableBlock, type CoverHeadingBlock, type CoverImageBlock, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverSplitOriginRecord, type CoverTableBlock, type CoverTableStyle, type CoverTextBlock } from './coverparse.js'
@@ -74,6 +74,7 @@ export function CoverInteractivePage(props: {
   const maxImgCm = contentWidthCm
 
   const pageRef = useRef<HTMLDivElement | null>(null)
+  const marginsBtnRef = useRef<HTMLButtonElement | null>(null)
   const marginsPopRef = useRef<HTMLDivElement | null>(null)
   const [rawSize, setRawSize] = useState<{ w: number; h: number }>({
     w: fallbackW,
@@ -93,6 +94,7 @@ export function CoverInteractivePage(props: {
     isPartial: boolean
   } | null>(null)
   const [marginsOpen, setMarginsOpen] = useState(false)
+  const [marginsPopPos, setMarginsPopPos] = useState<{ left: number; top: number; width: number } | null>(null)
   const [marginDraft, setMarginDraft] = useState<{ top: string; bottom: string; left: string; right: string }>(() => ({
     top: String(mTop),
     bottom: String(mBot),
@@ -153,21 +155,59 @@ export function CoverInteractivePage(props: {
     })
   }, [mTop, mBot, mLeft, mRight])
 
+  const computeMarginsPopPos = (): { left: number; top: number; width: number } => {
+    const winW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : 1280
+    const winH = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : 800
+    const bounds = getWorkspaceHorizontalBounds(winW)
+    const pad = 8
+    const popW = Math.min(258, Math.max(200, bounds.maxX - bounds.minX - pad * 2))
+    const popH = marginsPopRef.current != null && marginsPopRef.current.offsetHeight > 0 ? marginsPopRef.current.offsetHeight : 230
+    const r = marginsBtnRef.current?.getBoundingClientRect?.()
+    const rawLeft = r != null ? Math.round(r.right - popW) : Math.round(bounds.maxX - popW - pad)
+    const minLeft = bounds.minX + pad
+    const maxLeft = Math.max(minLeft, bounds.maxX - popW - pad)
+    const left = Math.max(minLeft, Math.min(rawLeft, maxLeft))
+    let top = r != null ? Math.round(r.bottom + 6) : 64
+    if (r != null && top + popH > winH - pad && r.top - popH - 6 >= pad) {
+      top = Math.round(r.top - popH - 6)
+    }
+    top = Math.max(pad, Math.min(top, Math.max(pad, winH - popH - pad)))
+    return { left, top, width: popW }
+  }
+
+  useLayoutEffect(() => {
+    if (!marginsOpen) return
+    setMarginsPopPos(computeMarginsPopPos())
+  }, [marginsOpen])
+
   useEffect(() => {
     if (!marginsOpen || typeof document === 'undefined') return
     const onDown = (e: MouseEvent): void => {
       const t = e.target as Node | null
-      if (t != null && marginsPopRef.current?.contains(t)) return
+      if (t != null && (marginsPopRef.current?.contains(t) || marginsBtnRef.current?.contains(t))) return
       setMarginsOpen(false)
     }
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setMarginsOpen(false)
     }
+    const onReposition = (e?: Event): void => {
+      const target = e?.target as Node | null | undefined
+      if (target != null && marginsPopRef.current?.contains(target)) return
+      setMarginsPopPos(computeMarginsPopPos())
+    }
     document.addEventListener('mousedown', onDown, true)
     document.addEventListener('keydown', onKey, true)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', onReposition)
+      window.addEventListener('scroll', onReposition, true)
+    }
     return () => {
       document.removeEventListener('mousedown', onDown, true)
       document.removeEventListener('keydown', onKey, true)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', onReposition)
+        window.removeEventListener('scroll', onReposition, true)
+      }
     }
   }, [marginsOpen])
 
@@ -1871,11 +1911,11 @@ export function CoverInteractivePage(props: {
           ? h('span', { className: 'sw-covbadge warn' }, '超出单页高度（约占 ' + String(estPages) + ' 页）')
           : null,
         h('div', {
-          ref: marginsPopRef,
           className: 'sw-covmar-wrap',
           onClick: (e: MouseEvent) => e.stopPropagation(),
         },
           h('button', {
+            ref: marginsBtnRef,
             type: 'button',
             className: 'sw-covbadge act' + (!marginsSame(props.page.margins, STD_PAGE_MARGINS) ? ' custom' : ''),
             title: !marginsSame(props.page.margins, STD_PAGE_MARGINS)
@@ -1891,85 +1931,102 @@ export function CoverInteractivePage(props: {
                     left: String(mLeft),
                     right: String(mRight),
                   })
+                  setMarginsPopPos(computeMarginsPopPos())
                 }
                 return !v
               })
             },
           }, '页边距'),
           marginsOpen
-            ? h('div', {
-              className: 'sw-covmar-pop',
-              role: 'dialog',
-              'aria-label': '页面页边距设置',
-              onClick: (e: MouseEvent) => e.stopPropagation(),
-              onMouseDown: (e: MouseEvent) => e.stopPropagation(),
-            },
-              h('div', { className: 'sw-covmar-head' },
-                h('span', null, '页边距 (cm)'),
-                h('span', { className: 'sw-covmar-cw' }, '版心宽 ' + contentWidthCm.toFixed(2) + 'cm'),
-              ),
-              h('div', { className: 'sw-covmar-presets' },
-                ...PAGE_MARGIN_PRESETS.map((preset) => {
-                  const activePreset = marginsSame(props.page.margins, preset.margins)
-                  return h('button', {
-                    key: preset.label,
+            ? (() => {
+              const usePortal = typeof document !== 'undefined' && document.body != null
+              const pos = marginsPopPos ?? computeMarginsPopPos()
+              const popNode = h('div', {
+                ref: marginsPopRef,
+                className: 'sw-covmar-pop',
+                role: 'dialog',
+                'aria-label': '页面页边距设置',
+                style: usePortal
+                  ? {
+                    position: 'fixed',
+                    left: String(pos.left) + 'px',
+                    top: String(pos.top) + 'px',
+                    right: 'auto',
+                    width: String(pos.width) + 'px',
+                    zIndex: 10075,
+                  }
+                  : undefined,
+                onClick: (e: MouseEvent) => e.stopPropagation(),
+                onMouseDown: (e: MouseEvent) => e.stopPropagation(),
+              },
+                h('div', { className: 'sw-covmar-head' },
+                  h('span', null, '页边距 (cm)'),
+                  h('span', { className: 'sw-covmar-cw' }, '版心宽 ' + contentWidthCm.toFixed(2) + 'cm'),
+                ),
+                h('div', { className: 'sw-covmar-presets' },
+                  ...PAGE_MARGIN_PRESETS.map((preset) => {
+                    const activePreset = marginsSame(props.page.margins, preset.margins)
+                    return h('button', {
+                      key: preset.label,
+                      type: 'button',
+                      className: 'sw-covmar-preset' + (activePreset ? ' on' : ''),
+                      onClick: () => applyPageMargins(preset.margins),
+                    }, preset.label)
+                  }),
+                ),
+                h('div', { className: 'sw-covmar-grid' },
+                  ...([
+                    ['top', '上'],
+                    ['bottom', '下'],
+                    ['left', '左'],
+                    ['right', '右'],
+                  ] as const).map(([key, label]) => h('label', { key, className: 'sw-covmar-field' },
+                    h('span', null, label),
+                    h('input', {
+                      type: 'number',
+                      min: 0.5,
+                      max: 8,
+                      step: 0.1,
+                      value: marginDraft[key],
+                      'aria-label': label + '边距 (cm)',
+                      onChange: (e: { target: { value: string } }) => setMarginDraft((prev) => ({ ...prev, [key]: e.target.value })),
+                      onKeyDown: (e: KeyboardEvent) => {
+                        e.stopPropagation()
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          applyPageMargins({
+                            top: Number(marginDraft.top),
+                            bottom: Number(marginDraft.bottom),
+                            left: Number(marginDraft.left),
+                            right: Number(marginDraft.right),
+                          })
+                        } else if (e.key === 'Escape') {
+                          setMarginsOpen(false)
+                        }
+                      },
+                    }),
+                  )),
+                ),
+                h('div', { className: 'sw-covmar-foot' },
+                  h('button', {
                     type: 'button',
-                    className: 'sw-covmar-preset' + (activePreset ? ' on' : ''),
-                    onClick: () => applyPageMargins(preset.margins),
-                  }, preset.label)
-                }),
-              ),
-              h('div', { className: 'sw-covmar-grid' },
-                ...([
-                  ['top', '上'],
-                  ['bottom', '下'],
-                  ['left', '左'],
-                  ['right', '右'],
-                ] as const).map(([key, label]) => h('label', { key, className: 'sw-covmar-field' },
-                  h('span', null, label),
-                  h('input', {
-                    type: 'number',
-                    min: 0.5,
-                    max: 8,
-                    step: 0.1,
-                    value: marginDraft[key],
-                    'aria-label': label + '边距 (cm)',
-                    onChange: (e: { target: { value: string } }) => setMarginDraft((prev) => ({ ...prev, [key]: e.target.value })),
-                    onKeyDown: (e: KeyboardEvent) => {
-                      e.stopPropagation()
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        applyPageMargins({
-                          top: Number(marginDraft.top),
-                          bottom: Number(marginDraft.bottom),
-                          left: Number(marginDraft.left),
-                          right: Number(marginDraft.right),
-                        })
-                      } else if (e.key === 'Escape') {
-                        setMarginsOpen(false)
-                      }
-                    },
-                  }),
-                )),
-              ),
-              h('div', { className: 'sw-covmar-foot' },
-                h('button', {
-                  type: 'button',
-                  className: 'sw-covmar-btn',
-                  onClick: resetPageMargins,
-                }, '恢复常规'),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-covmar-btn pri',
-                  onClick: () => applyPageMargins({
-                    top: Number(marginDraft.top),
-                    bottom: Number(marginDraft.bottom),
-                    left: Number(marginDraft.left),
-                    right: Number(marginDraft.right),
-                  }),
-                }, '应用'),
-              ),
-            )
+                    className: 'sw-covmar-btn',
+                    onClick: resetPageMargins,
+                  }, '恢复常规'),
+                  h('button', {
+                    type: 'button',
+                    className: 'sw-covmar-btn pri',
+                    onClick: () => applyPageMargins({
+                      top: Number(marginDraft.top),
+                      bottom: Number(marginDraft.bottom),
+                      left: Number(marginDraft.left),
+                      right: Number(marginDraft.right),
+                    }),
+                  }, '应用'),
+                ),
+              )
+              return usePortal ? createPortal(popNode, document.body) : popNode
+            })()
             : null,
         ),
         h('button', {

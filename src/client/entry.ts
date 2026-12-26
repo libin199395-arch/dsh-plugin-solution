@@ -79,6 +79,7 @@ export function Entry(props: {
   onOpen: (dir: string, name: string, opts?: OpenProjectOpts) => void
   toast: (s: string) => void
   openManagerReq?: EntryOpenManagerReq | null
+  onConsumeOpenManagerReq?: (seq: number) => void
   refreshSeq?: number
   themeMode?: 'light' | 'dark'
   themePref?: ThemePref
@@ -190,7 +191,9 @@ export function Entry(props: {
   /** v0.46.0：首页「节点库管理」弹层（场景维度，直接改库） */
   const [libMgr, setLibMgr] = useState(false)
   const [kbLibOpen, setKbLibOpen] = useState(false)
+  const [kbFocusId, setKbFocusId] = useState('')
   const [origLibOpen, setOrigLibOpen] = useState(false)
+  const [origFocusId, setOrigFocusId] = useState('')
   const [libMgrFocusKey, setLibMgrFocusKey] = useState('')
   /** 全局封面库管理弹层（跨所有项目共用） */
   const [coverLib, setCoverLib] = useState(false)
@@ -695,7 +698,7 @@ export function Entry(props: {
     }
   }, [props.refreshSeq])
 
-  // Prompt 202：响应来自顶层工作台助手的 open_manager 跳转请求，直达对应全局管理弹层
+  // Prompt 202 / Prompt 663：响应来自顶层工作台助手的 open_manager 跳转请求，直达对应全局管理弹层并立即消费清空请求
   useEffect(() => {
     const req = props.openManagerReq
     if (req == null || req.seq <= lastHandledMgrSeqRef.current) return
@@ -720,6 +723,7 @@ export function Entry(props: {
     } else if (req.manager === 'deliverables') {
       setDeliverableLib(true)
     }
+    props.onConsumeOpenManagerReq?.(req.seq)
   }, [props.openManagerReq, loading, scenarios])
 
   /**
@@ -943,11 +947,11 @@ export function Entry(props: {
   const topbarMoreItems: HomeTopbarMoreItem[] = [
     { id: 'scenarios', label: '场景管理', iconPath: 'M2.5 4.5h11M2.5 8h11M2.5 11.5h7', disabled: loading, title: '场景管理：编辑场景章节结构与前置依赖，或新建/删除场景', onClick: () => openScenarioManager() },
     { id: 'nodes', label: '节点管理', iconPath: 'M3 3h4v4H3V3Zm6 0h4v4H9V3ZM3 9h4v4H3V9Zm6 0h4v4H9V9Z', disabled: loading, title: '节点管理：浏览/编辑全局节点配置（影响所有项目）', onClick: () => setLibMgr(true) },
-    { id: 'kb', label: '知识库', iconPath: 'M3.5 2.5h8.5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3h5.5M5.5 8h5.5M5.5 10.5h3.5', title: '全局知识库：跨项目沉淀与管理政务云现状、业主概况、政策依据及台账表格（支持上传 Word/PDF/Excel 解析与云同步）', onClick: () => setKbLibOpen(true) },
+    { id: 'kb', label: '知识库', iconPath: 'M3.5 2.5h8.5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3h5.5M5.5 8h5.5M5.5 10.5h3.5', title: '全局知识库：跨项目沉淀与管理政务云现状、业主概况、政策依据及台账表格（支持上传 Word/PDF/Excel 解析与云同步）', onClick: () => { setKbFocusId(''); setKbLibOpen(true) } },
     { id: 'covers', label: '封面管理', iconPath: 'M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3.5h5M5.5 8.5h3.5', title: '封面管理：导入 Word 封面、渲染直编/分栏编辑模板与删除（跨所有项目共用）', onClick: () => setCoverLib(true) },
     { id: 'formats', label: '格式管理', iconPath: 'M3.5 3h9M8 3v10M5.5 13h5', title: '格式管理：配置全局合稿格式、从 Word 提取参数与实时预览（跨所有项目共用）', onClick: () => setFormatLib(true) },
     { id: 'deliverables', label: '配套材料', iconPath: 'M4 2.5h6l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5H13M5.5 8.5h5M5.5 11h3.5', title: '配套材料管理：跨项目模板库，支持导入 Word、可视化直编与复用', onClick: () => setDeliverableLib(true) },
-    { id: 'originals', label: '文件管理', iconPath: 'M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5h3.5M5.5 9h5', title: '文件管理：跨项目原样归档 PDF 红头文件、资质扫描件、高清拓扑图与各类原始文件（支持在线预览、一键转入知识库与云同步）', onClick: () => setOrigLibOpen(true) },
+    { id: 'originals', label: '文件管理', iconPath: 'M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5h3.5M5.5 9h5', title: '文件管理：跨项目原样归档 PDF 红头文件、资质扫描件、高清拓扑图与各类原始文件（支持在线预览、一键转入知识库与云同步）', onClick: () => { setOrigFocusId(''); setOrigLibOpen(true) } },
     { id: 'skills', label: '技能管理', iconPath: 'M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5L8 2.5Z', title: '技能管理：查看私有与全局技能、单个/批量 .skill.zip 导出导入分享、纳管与删除私有技能', onClick: () => setSkillLib(true) },
     { id: 'transfer', label: '迁移交接', iconPath: 'M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13', title: '场景包与项目交接包 .zip 导入导出（支持 dry-run 红字对比三选一）', onClick: () => setTransferOpen(true) },
     { id: 'billing', label: 'AI 账单', iconPath: 'M3 3.5h10v9H3v-9Zm2.5 3h5M5.5 9h3.5', title: 'AI 账单：查看全工作台章节生成、AI 审查、会话、润色与 PPT 折算费用及缓存节省', onClick: () => setBillingOpen(true) },
@@ -1597,15 +1601,29 @@ export function Entry(props: {
     // v0.46.0：首页节点管理（默认当前选中的场景，可切换）
     kbLibOpen
       ? h(KnowledgeBaseModal, {
-        key: 'home-kb-modal',
-        onClose: () => setKbLibOpen(false),
+        key: 'home-kb-modal:' + kbFocusId,
+        initialKbId: kbFocusId || undefined,
+        onOpenOriginal: (origId: string) => {
+          setKbLibOpen(false)
+          setKbFocusId('')
+          setOrigFocusId(origId)
+          setOrigLibOpen(true)
+        },
+        onClose: () => { setKbLibOpen(false); setKbFocusId('') },
         toast: props.toast,
       })
       : null,
     origLibOpen
       ? h(OriginalsManagerModal, {
-        key: 'home-orig-modal',
-        onClose: () => setOrigLibOpen(false),
+        key: 'home-orig-modal:' + origFocusId,
+        initialOriginalId: origFocusId || undefined,
+        onOpenKnowledge: (kbId: string) => {
+          setOrigLibOpen(false)
+          setOrigFocusId('')
+          setKbFocusId(kbId)
+          setKbLibOpen(true)
+        },
+        onClose: () => { setOrigLibOpen(false); setOrigFocusId('') },
         toast: props.toast,
       })
       : null,

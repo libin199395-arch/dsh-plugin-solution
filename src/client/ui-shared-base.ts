@@ -398,6 +398,49 @@ export function useMobileNarrow(maxWidth = 768): boolean {
   return narrow
 }
 
+const COMPACT_SHORT_LANDSCAPE_MQ = '(max-width: 960px) and (max-height: 520px)'
+
+export function useCompactMobile(maxWidth = 768): boolean {
+  const narrow = useMobileNarrow(maxWidth)
+  const evalShortLandscape = (): boolean => {
+    if (typeof window === 'undefined') return false
+    if (typeof window.matchMedia === 'function') {
+      try {
+        return window.matchMedia(COMPACT_SHORT_LANDSCAPE_MQ).matches
+      } catch {
+        // fallback below
+      }
+    }
+    const w = window.innerWidth
+    const hh = window.innerHeight
+    return typeof w === 'number' && typeof hh === 'number' && w > 0 && hh > 0 && w <= 960 && hh <= 520
+  }
+  const [shortLandscape, setShortLandscape] = useState<boolean>(evalShortLandscape)
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const sync = (): void => setShortLandscape(evalShortLandscape())
+    sync()
+    window.addEventListener('resize', sync)
+    let mq: MediaQueryList | null = null
+    if (typeof window.matchMedia === 'function') {
+      try { mq = window.matchMedia(COMPACT_SHORT_LANDSCAPE_MQ) } catch { mq = null }
+    }
+    const onChange = (): void => sync()
+    if (mq != null) {
+      if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onChange)
+      else (mq as unknown as { addListener?: (fn: () => void) => void }).addListener?.(onChange)
+    }
+    return () => {
+      window.removeEventListener('resize', sync)
+      if (mq != null) {
+        if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', onChange)
+        else (mq as unknown as { removeListener?: (fn: () => void) => void }).removeListener?.(onChange)
+      }
+    }
+  }, [])
+  return narrow || shortLandscape
+}
+
 export interface HScrollBarProps {
   className?: string
   innerClassName?: string

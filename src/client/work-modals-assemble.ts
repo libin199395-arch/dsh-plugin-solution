@@ -991,7 +991,7 @@ export function AssembleSheet(props: {
     wrapClassName: props.overPreview ? 'sw-asm-over' : undefined,
     headAction: isHistoryMode
       ? h('div', { className: 'sw-asm-headact' }, ...historyActionButtons)
-      : h('div', { className: 'sw-asm-headact sw-asm-mode-wrap' },
+      : h('div', { className: 'sw-asm-headact sw-asm-mode-wrap sw-asm-headseg' },
         h(UiSegmented<'doc' | 'xlsx'>, {
           size: 'sm',
           role: 'tablist',

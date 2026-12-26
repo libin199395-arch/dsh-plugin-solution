@@ -320,6 +320,14 @@ export function parseKnowledgeSections(markdown: string): KnowledgeHeadingSectio
 
 /* ---------------- 索引读写与自愈 ---------------- */
 
+const SAFE_SOURCE_ORIGINAL_ID_RE = /^[a-z0-9][a-z0-9_-]{1,62}$/
+
+function sanitizeSourceOriginalId(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const clean = raw.trim()
+  return SAFE_SOURCE_ORIGINAL_ID_RE.test(clean) ? clean : ''
+}
+
 function normalizeMetaRecord(raw: unknown): KnowledgeItemMeta | null {
   if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const r = raw as Record<string, unknown>
@@ -328,6 +336,7 @@ function normalizeMetaRecord(raw: unknown): KnowledgeItemMeta | null {
   const title = typeof r.title === 'string' && r.title.trim() !== '' ? r.title.trim().slice(0, 160) : id
   const sourceType: KnowledgeSourceType =
     r.sourceType === 'upload' || r.sourceType === 'deposit' ? r.sourceType : 'manual'
+  const sourceOriginalId = sanitizeSourceOriginalId(r.sourceOriginalId)
   const now = new Date().toISOString()
   return {
     id,
@@ -337,6 +346,7 @@ function normalizeMetaRecord(raw: unknown): KnowledgeItemMeta | null {
     sourceType,
     ...(typeof r.rawFileName === 'string' && r.rawFileName.trim() !== '' ? { rawFileName: r.rawFileName.trim() } : {}),
     ...(typeof r.rawBytes === 'number' && Number.isFinite(r.rawBytes) && r.rawBytes >= 0 ? { rawBytes: Math.floor(r.rawBytes) } : {}),
+    ...(sourceOriginalId !== '' ? { sourceOriginalId } : {}),
     ...(typeof r.sourceProjectName === 'string' && r.sourceProjectName.trim() !== '' ? { sourceProjectName: r.sourceProjectName.trim() } : {}),
     ...(typeof r.sourceUnitId === 'string' && r.sourceUnitId.trim() !== '' ? { sourceUnitId: r.sourceUnitId.trim() } : {}),
     ...(typeof r.sourceUnitTitle === 'string' && r.sourceUnitTitle.trim() !== '' ? { sourceUnitTitle: r.sourceUnitTitle.trim() } : {}),
@@ -535,6 +545,7 @@ export interface SaveKnowledgeInput {
   sourceType?: KnowledgeSourceType
   rawFileName?: string
   rawBytes?: number
+  sourceOriginalId?: string | null
   sourceProjectName?: string
   sourceUnitId?: string
   sourceUnitTitle?: string
@@ -562,6 +573,19 @@ export function saveKnowledgeItem(dataRoot: string, input: SaveKnowledgeInput): 
     const existing = idx.items.find((x) => x.id === id)
     const tags = input.tags !== undefined ? normalizeKnowledgeTags(input.tags) : (existing?.tags ?? [])
     const summary = summarizeKnowledgeContent(content, input.summary)
+    const nextRawBytes = typeof input.rawBytes === 'number' && Number.isFinite(input.rawBytes) && input.rawBytes >= 0
+      ? Math.floor(input.rawBytes)
+      : existing?.rawBytes
+    let nextSourceOriginalId: string | undefined
+    if (input.sourceOriginalId === undefined) {
+      const prev = sanitizeSourceOriginalId(existing?.sourceOriginalId)
+      nextSourceOriginalId = prev !== '' ? prev : undefined
+    } else if (input.sourceOriginalId === null) {
+      nextSourceOriginalId = undefined
+    } else {
+      const cleanOrigId = sanitizeSourceOriginalId(input.sourceOriginalId)
+      nextSourceOriginalId = cleanOrigId !== '' ? cleanOrigId : undefined
+    }
     const nextMeta: KnowledgeItemMeta = {
       id,
       title,
@@ -569,7 +593,8 @@ export function saveKnowledgeItem(dataRoot: string, input: SaveKnowledgeInput): 
       summary,
       sourceType: input.sourceType ?? existing?.sourceType ?? 'manual',
       ...(input.rawFileName ?? existing?.rawFileName ? { rawFileName: input.rawFileName ?? existing?.rawFileName } : {}),
-      ...(input.rawBytes ?? existing?.rawBytes ? { rawBytes: input.rawBytes ?? existing?.rawBytes } : {}),
+      ...(nextRawBytes !== undefined ? { rawBytes: nextRawBytes } : {}),
+      ...(nextSourceOriginalId !== undefined ? { sourceOriginalId: nextSourceOriginalId } : {}),
       ...(input.sourceProjectName ?? existing?.sourceProjectName ? { sourceProjectName: input.sourceProjectName ?? existing?.sourceProjectName } : {}),
       ...(input.sourceUnitId ?? existing?.sourceUnitId ? { sourceUnitId: input.sourceUnitId ?? existing?.sourceUnitId } : {}),
       ...(input.sourceUnitTitle ?? existing?.sourceUnitTitle ? { sourceUnitTitle: input.sourceUnitTitle ?? existing?.sourceUnitTitle } : {}),
@@ -823,11 +848,16 @@ export function archiveAndSaveUploadedKnowledge(
     summary?: string
     fileName: string
     rawBuffer?: Buffer
+    rawBytes?: number
+    sourceOriginalId?: string | null
     markdown: string
   },
 ): KnowledgeItemDetail {
   const id = opts.id && isSafeKnowledgeId(opts.id) ? opts.id : generateKnowledgeId('kb')
   const safeRawName = sanitizeFileName(opts.fileName, 'source.bin')
+  const rawBytes = typeof opts.rawBytes === 'number' && Number.isFinite(opts.rawBytes) && opts.rawBytes >= 0
+    ? Math.floor(opts.rawBytes)
+    : (opts.rawBuffer != null ? opts.rawBuffer.length : undefined)
 
   const defaultTitle = safeRawName.replace(/\.[^.]+$/, '').trim() || '导入知识文档'
   return saveKnowledgeItem(dataRoot, {
@@ -838,7 +868,8 @@ export function archiveAndSaveUploadedKnowledge(
     content: opts.markdown,
     sourceType: 'upload',
     rawFileName: safeRawName,
-    ...(opts.rawBuffer != null ? { rawBytes: opts.rawBuffer.length } : {}),
+    ...(rawBytes !== undefined ? { rawBytes } : {}),
+    ...(opts.sourceOriginalId !== undefined ? { sourceOriginalId: opts.sourceOriginalId } : {}),
   })
 }
 

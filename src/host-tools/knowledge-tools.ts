@@ -103,6 +103,7 @@ const knowledgeItemSummarySchema = {
     sha1: { type: 'string', required: true },
     updatedAt: { type: 'string', required: true },
     rawFileName: { type: 'string' },
+    sourceOriginalId: { type: 'string' },
     sourceProjectName: { type: 'string' },
     sourceUnitId: { type: 'string' },
     sourceUnitTitle: { type: 'string' },
@@ -210,6 +211,7 @@ function toKnowledgeSummary(meta: KnowledgeItemMeta) {
     sha1: meta.sha1,
     updatedAt: meta.updatedAt,
     ...(meta.rawFileName ? { rawFileName: meta.rawFileName } : {}),
+    ...(meta.sourceOriginalId ? { sourceOriginalId: meta.sourceOriginalId } : {}),
     ...(meta.sourceProjectName ? { sourceProjectName: meta.sourceProjectName } : {}),
     ...(meta.sourceUnitId ? { sourceUnitId: meta.sourceUnitId } : {}),
     ...(meta.sourceUnitTitle ? { sourceUnitTitle: meta.sourceUnitTitle } : {}),
@@ -471,6 +473,10 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
         type: 'string',
         description: '白名单附件文件名或相对路径（仅用于 import_file，支持 .docx/.doc/.pdf/.xlsx/.md/.txt/.csv）',
       },
+      archiveToOriginals: {
+        type: 'boolean',
+        description: '可选：import_file 时是否默认自动同步原件至全局「文件管理」并按 sha1 自动去重复用（默认 true）',
+      },
       unit: {
         type: 'string',
         description: '节点标识（unitId、章节编号或标题；用于 deposit_unit / set_unit_refs / replace_unit，及 diff / sync_ref / rewrite_with_knowledge 可选范围）',
@@ -568,6 +574,8 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           baselineTotalChars: { type: 'integer' },
           knowledgeId: { type: 'string' },
           kbTitle: { type: 'string' },
+          originalId: { type: 'string' },
+          originalDeduplicated: { type: 'boolean' },
           boundSha1: { type: 'string' },
           currentSha1: { type: 'string' },
           hasSnapshotBaseline: { type: 'boolean' },
@@ -957,17 +965,31 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
         const title = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : undefined
         const tags = Array.isArray(args.tags) ? args.tags.map(String) : undefined
         const summary = typeof args.summary === 'string' ? args.summary : undefined
+        const archiveToOriginals = args.archiveToOriginals !== false
 
         const guard = checkLibraryConfirmGuard(
           exec,
           'knowledge:import_file',
-          { dataRoot, abs: wl.file.abs, fileName: wl.file.fileName, title: title ?? null, tags: tags ?? null, summary: summary ?? null },
+          {
+            dataRoot,
+            abs: wl.file.abs,
+            fileName: wl.file.fileName,
+            title: title ?? null,
+            tags: tags ?? null,
+            summary: summary ?? null,
+            archiveToOriginals,
+          },
           args.confirmed === true,
           args.confirmToken,
         )
         if (!guard.ok) {
-          const confirmSummary = `解析附件「${wl.file.fileName}」入全局知识库`.slice(0, 80)
-          const preview = `将解析白名单附件「${wl.file.displayPath}」（${wl.file.bytes} B）并入库为全局知识条目${title != null ? `「${title}」` : ''}。${confirmBlockSuffix(guard)}`
+          const confirmSummary = (archiveToOriginals
+            ? `解析附件「${wl.file.fileName}」入全局知识库并同步归档原件`
+            : `解析附件「${wl.file.fileName}」入全局知识库`).slice(0, 80)
+          const origHint = archiveToOriginals
+            ? '，并同步归档原件至「文件管理」（按 sha1 自动去重复用）'
+            : '（本次跳过原件归档）'
+          const preview = `将解析白名单附件「${wl.file.displayPath}」（${wl.file.bytes} B）并入库为全局知识条目${title != null ? `「${title}」` : ''}${origHint}。${confirmBlockSuffix(guard)}`
           return {
             ok: true,
             action,
@@ -984,6 +1006,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
                 `文件大小：${wl.file.bytes} B`,
                 ...(title != null ? [`目标标题：${title}`] : []),
                 ...(tags != null && tags.length > 0 ? [`标签：${tags.join('、')}`] : []),
+                archiveToOriginals ? '原件归档：同时归档原件至「文件管理」（按 sha1 去重）' : '原件归档：跳过',
               ],
               confirmPreview: preview.slice(0, 160),
               confirmStatus: 'pending',
@@ -996,20 +1019,29 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           title,
           tags,
           summary,
+          archiveToOriginals,
           spawn: deps.spawn,
           platform: deps.platform,
           log: deps.log,
         })
         if (!imported.ok) return { ok: false, action, error: imported.error }
         notifyAssetsMutated(deps)
+        const origSuffix = imported.original != null
+          ? (imported.originalDeduplicated === true
+            ? `，已复用「文件管理」中相同原件 [${imported.original.id}]`
+            : `，同时已归档原件至「文件管理」 [${imported.original.id}]`)
+          : ''
         return {
           ok: true,
           action,
           knowledgeId: imported.item.meta.id,
           kbTitle: imported.item.meta.title,
           item: toKnowledgeSummary(imported.item.meta),
+          ...(imported.original != null
+            ? { originalId: imported.original.id, originalDeduplicated: imported.originalDeduplicated === true }
+            : {}),
           warnings: imported.warnings,
-          preview: `✓ 已将附件「${wl.file.fileName}」解析入库为 [${imported.item.meta.id}]「${imported.item.meta.title}」（${imported.item.meta.chars} 字）`,
+          preview: `✓ 已将附件「${wl.file.fileName}」解析入库为 [${imported.item.meta.id}]「${imported.item.meta.title}」（${imported.item.meta.chars} 字）${origSuffix}`,
         }
       }
 

@@ -52,7 +52,8 @@ import {
   type SplitAddMenuItem,
 } from './split-modal-shell.js'
 import { UiBadge, UiButton, UiEmptyState, UiSegmented } from './ui-primitives.js'
-import { HScrollBar, InfoHelpButton, Sheet, SideDrawer, UiIcon, useMobileNarrow, type InfoHelpItem } from './ui-shared-base.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
+import { HScrollBar, InfoHelpButton, Sheet, SideDrawer, UiIcon, useCompactMobile, useMobileNarrow, type InfoHelpItem } from './ui-shared-base.js'
 import {
   createTemplateHistory,
   pushTemplateHistory,
@@ -79,6 +80,16 @@ export interface TemplateDocItem {
 
 export type TemplateViewMode = 'view' | 'edit'
 export type TemplateFitMode = 'page' | 'width'
+
+/** 计算模板工作台画布容器类名，精准区分文档纸桌舞台、覆盖表单/嵌入工作台（is-overlay）与空态（is-empty） */
+export function templateCanvasClassName(opts: {
+  replaceCanvasWithOverlay?: boolean
+  selectedId: string
+}): string {
+  if (opts.replaceCanvasWithOverlay === true) return 'sw-covlib-canvas is-overlay'
+  if (opts.selectedId === '') return 'sw-covlib-canvas is-empty'
+  return 'sw-covlib-canvas'
+}
 
 export interface TemplateDocWorkbenchProps {
   title: string
@@ -178,6 +189,8 @@ export interface TemplateDocWorkbenchProps {
   emptyHeaderSlot?: unknown
   overlayPanel?: unknown
   replaceCanvasWithOverlay?: boolean
+  /** 搭配 overlayPanel / replaceCanvasWithOverlay 使用：移动端返回手势与 Esc 优先关闭该内联覆层 */
+  onCloseOverlay?: () => void
   /** 搭配 replaceCanvasWithOverlay 使用：去除画布内边距与外层滚动，供嵌入子工作台（如 PptEditor）铺满右侧 */
   overlayFlush?: boolean
   /** 搭配 overlayFlush 使用：嵌入子工作台仍复用最顶栏的「已保存/未保存」状态胶囊与主蓝「保存」按钮（支持 Ctrl+S） */
@@ -208,8 +221,10 @@ function readTwbMaximizedPref(fallback: boolean): boolean {
 }
 
 export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown {
-  const isMobile = useMobileNarrow(768)
+  const isMobile = useCompactMobile(768)
   const isCompact = useMobileNarrow(1199)
+  const hasCloseableOverlay = (props.replaceCanvasWithOverlay === true || props.overlayPanel != null) && props.onCloseOverlay != null
+  useMobileBackHandler(hasCloseableOverlay, () => props.onCloseOverlay?.(), '关闭弹层', MOBILE_BACK_PRIORITY.SUBMODAL)
   const isTablet = !isMobile && isCompact
   const desktopCollapseSide = !isMobile && props.collapsibleSidebar === true && props.overlayFlush === true
   const useDrawerSidebar = isMobile || desktopCollapseSide
@@ -844,7 +859,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
       className: 'sw-covlib-listtog',
       title: leftDrawerOpen ? ('收起' + sidebarListLabel) : ('展开' + sidebarListLabel),
       onClick: () => setLeftDrawerOpen((v) => !v),
-    }, '☰ ' + sidebarListLabel)
+    }, '☰ 列表')
     : undefined
 
   const startHeadRename = (): void => {
@@ -866,6 +881,9 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
     || props.toolbarPrefixSlot != null
     || props.onRenderModeChange != null
   )
+  const mobileHeaderOverflowSlot = isMobile && showHeaderActions ? (props.headerBeforeSaveSlot ?? null) : null
+  const hasMobileSubbarExtras = isMobile && (mobileHeaderOverflowSlot != null || helpBtnEl != null)
+  const showMobileSubbar = isMobile && (showEditorToolbar || hasMobileSubbarExtras)
 
   const desktopZoomPillEl = !isMobile
     && showEditorToolbar
@@ -933,156 +951,168 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
         slotAriaLabel: props.entityLabel + '格式按钮区',
         floatAriaLabel: props.entityLabel + '自由悬浮格式工具栏',
         render: (ribbon) => [
-          (isMobile ? showEditorToolbar : showDesktopSubbar)
+          (isMobile ? showMobileSubbar : showDesktopSubbar)
             ? h(HScrollBar, {
               key: 'subbar',
-              className: 'sw-covlib-subbar',
+              className: 'sw-covlib-subbar' + (isMobile && !showEditorToolbar ? ' is-compact' : ''),
               innerClassName: 'sw-covlib-subbar-in',
               size: 'sub',
-              fadeBg: isMobile ? '#ffffff' : 'var(--sw-split-body, var(--sw-card, #ffffff))',
+              fadeBg: 'var(--sw-split-body, var(--sw-pane-main, #ffffff))',
             },
-              h('div', { className: 'sw-covlib-subbar-l' },
-                props.toolbarPrefixSlot ?? null,
-                h(UiButton, {
-                  variant: 'ghost',
-                  size: 'sm',
-                  disabled: props.saving || mode === 'view' || undoHist.past.length === 0,
-                  title: '撤销（Ctrl+Z）',
-                  onClick: doUndo,
-                }, h(UiIcon, { name: 'undo' }), '撤销'),
-                h(UiButton, {
-                  variant: 'ghost',
-                  size: 'sm',
-                  disabled: props.saving || mode === 'view' || undoHist.future.length === 0,
-                  title: '重做（Ctrl+Y / Ctrl+Shift+Z）',
-                  onClick: doRedo,
-                }, h(UiIcon, { name: 'redo' }), '重做'),
-                h(DocInsertToolbar, {
-                  btnClassName: 'sw-mini',
-                  disabled: props.saving || mode === 'view',
-                  onInsertParagraph: () => {
-                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('paragraph')
-                    else insertCoverSnippet('【段落】')
-                  },
-                  onInsertHeading: () => {
-                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('heading')
-                    else insertCoverSnippet('【标题1】新标题')
-                  },
-                  onInsertTable: () => {
-                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('table')
-                    else insertCoverSnippet('【封面表格|全网格】\n| 列1 | 列2 |\n| :-- | :-- |\n|  |  |')
-                  },
-                  onInsertBlank: () => {
-                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('blank')
-                    else insertCoverSnippet('【封面空行】')
-                  },
-                  onInsertFigureCaption: () => {
-                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('figureCaption')
-                    else insertCoverSnippet('【图注】图 1 示例图注')
-                  },
-                  onInsertTableCaption: () => {
-                    if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('tableCaption')
-                    else insertCoverSnippet('【表注】表 1 示例表注')
-                  },
-                  formFields: props.formCatalog?.fields,
-                  onInsertFormField: (props.formCatalog?.fields.length ?? 0) > 0
-                    ? (k, lbl) => {
-                      if (editorCmdRef.current != null) editorCmdRef.current.insertFormField(k, lbl)
-                      else insertCoverSnippet('【段落】' + lbl + '：{{' + k + '}}')
-                    }
-                    : undefined,
-                  formTables: props.formCatalog?.tables,
-                  onInsertFormTable: (props.formCatalog?.tables.length ?? 0) > 0
-                    ? (k) => {
-                      if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('formTable', k)
-                      else insertCoverSnippet('【动态表格|全网格】' + k)
-                    }
-                    : undefined,
-                  onInsertAiBlock: props.enableAiBlock !== false
-                    ? () => {
-                      const tok = serializeAiSlotToken(nextAiBlockKey(), '请结合项目资料与依赖章节，撰写本块正文内容。', [])
-                      if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('ai', tok)
-                      else insertCoverSnippet(tok)
-                    }
-                    : undefined,
-                  onInsertPageBreak: () => {
-                    if (editorCmdRef.current != null) editorCmdRef.current.insertPageDirective('【封面分页】')
-                    else insertCoverSnippet('【封面分页】')
-                  },
-                  onInsertLandscape: () => {
-                    if (editorCmdRef.current != null) editorCmdRef.current.insertPageDirective('【封面分页|横向】')
-                    else insertCoverSnippet('【封面分页|横向】')
-                  },
-                  onInsertPortrait: () => {
-                    if (editorCmdRef.current != null) editorCmdRef.current.insertPageDirective('【封面分页|纵向】')
-                    else insertCoverSnippet('【封面分页|纵向】')
-                  },
-                }),
-              ),
-              h('div', { className: 'sw-covlib-subbar-r' },
-                isMobile
-                  ? h(UiSegmented<TemplateViewMode>, {
-                    size: 'sm',
-                    value: mode,
-                    ariaLabel: '视图模式切换',
-                    options: [
-                      { value: 'view', label: '浏览', disabled: props.saving },
-                      { value: 'edit', label: '编辑', disabled: props.saving },
-                    ],
-                    onChange: (next) => {
-                      setMode(next)
-                      props.onRequestPreview?.(props.md)
-                    },
-                  })
-                  : null,
-                isMobile
-                  ? h(UiSegmented<TemplateFitMode>, {
-                    size: 'sm',
-                    role: 'group',
-                    value: fitMode,
-                    ariaLabel: '缩放模式',
-                    options: [
-                      { value: 'page', label: '单页' },
-                      { value: 'width', label: '适宽' },
-                    ],
-                    onChange: (next) => { setFitMode(next); setZoomFitActive(true); setPaperZoom(1) },
-                  })
-                  : null,
-                (mode === 'edit' && hasProjectLiveValues) || (mode === 'view' && props.onRenderModeChange != null)
-                  ? h(UiSegmented<'values' | 'placeholder'>, {
-                    size: 'sm',
-                    role: 'group',
-                    value: activeRenderMode,
-                    ariaLabel: '变量显示模式',
-                    options: [
-                      {
-                        value: 'values',
-                        label: mode === 'edit' ? '实值调版' : '实值态',
-                        title: mode === 'edit'
-                          ? '实值调版：所见即所得真实项目文字排版，支持真光标直编、Shift+Enter 换行与 Enter 拆段，变量自动受保护'
-                          : '实值态：使用当前项目表单字段实时渲染内容',
+              isMobile && !showEditorToolbar
+                ? [
+                  h('div', { key: 'mob-sub-l', className: 'sw-covlib-subbar-l' }, mobileHeaderOverflowSlot),
+                  h('div', { key: 'mob-sub-r', className: 'sw-covlib-subbar-r' }, helpBtnEl),
+                ]
+                : [
+                  h('div', { key: 'sub-l', className: 'sw-covlib-subbar-l' },
+                    mobileHeaderOverflowSlot,
+                    props.toolbarPrefixSlot ?? null,
+                    h(UiButton, {
+                      variant: 'ghost',
+                      size: 'sm',
+                      disabled: props.saving || mode === 'view' || undoHist.past.length === 0,
+                      title: '撤销（Ctrl+Z）',
+                      onClick: doUndo,
+                    }, h(UiIcon, { name: 'undo' }), '撤销'),
+                    h(UiButton, {
+                      variant: 'ghost',
+                      size: 'sm',
+                      disabled: props.saving || mode === 'view' || undoHist.future.length === 0,
+                      title: '重做（Ctrl+Y / Ctrl+Shift+Z）',
+                      onClick: doRedo,
+                    }, h(UiIcon, { name: 'redo' }), '重做'),
+                    h(DocInsertToolbar, {
+                      btnClassName: 'sw-mini',
+                      disabled: props.saving || mode === 'view',
+                      onInsertParagraph: () => {
+                        if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('paragraph')
+                        else insertCoverSnippet('【段落】')
                       },
-                      {
-                        value: 'placeholder',
-                        label: mode === 'edit' ? '编辑占位符' : '占位态',
-                        title: mode === 'edit'
-                          ? '编辑占位符：点选即直接展开原始文案与 {{...}} 变量占位符'
-                          : '占位态：直接展示 {{...}} 变量占位符，便于直观核对模板字段',
+                      onInsertHeading: () => {
+                        if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('heading')
+                        else insertCoverSnippet('【标题1】新标题')
                       },
-                    ],
-                    onChange: setActiveRenderMode,
-                  })
-                  : null,
-                mode === 'edit' ? ribbon.switcherEl : null,
-                isMobile ? rightSubbarExtra : null,
-              ),
+                      onInsertTable: () => {
+                        if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('table')
+                        else insertCoverSnippet('【封面表格|全网格】\n| 列1 | 列2 |\n| :-- | :-- |\n|  |  |')
+                      },
+                      onInsertBlank: () => {
+                        if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('blank')
+                        else insertCoverSnippet('【封面空行】')
+                      },
+                      onInsertFigureCaption: () => {
+                        if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('figureCaption')
+                        else insertCoverSnippet('【图注】图 1 示例图注')
+                      },
+                      onInsertTableCaption: () => {
+                        if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('tableCaption')
+                        else insertCoverSnippet('【表注】表 1 示例表注')
+                      },
+                      formFields: props.formCatalog?.fields,
+                      onInsertFormField: (props.formCatalog?.fields.length ?? 0) > 0
+                        ? (k, lbl) => {
+                          if (editorCmdRef.current != null) editorCmdRef.current.insertFormField(k, lbl)
+                          else insertCoverSnippet('【段落】' + lbl + '：{{' + k + '}}')
+                        }
+                        : undefined,
+                      formTables: props.formCatalog?.tables,
+                      onInsertFormTable: (props.formCatalog?.tables.length ?? 0) > 0
+                        ? (k) => {
+                          if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('formTable', k)
+                          else insertCoverSnippet('【动态表格|全网格】' + k)
+                        }
+                        : undefined,
+                      onInsertAiBlock: props.enableAiBlock !== false
+                        ? () => {
+                          const tok = serializeAiSlotToken(nextAiBlockKey(), '请结合项目资料与依赖章节，撰写本块正文内容。', [])
+                          if (editorCmdRef.current != null) editorCmdRef.current.insertBlock('ai', tok)
+                          else insertCoverSnippet(tok)
+                        }
+                        : undefined,
+                      onInsertPageBreak: () => {
+                        if (editorCmdRef.current != null) editorCmdRef.current.insertPageDirective('【封面分页】')
+                        else insertCoverSnippet('【封面分页】')
+                      },
+                      onInsertLandscape: () => {
+                        if (editorCmdRef.current != null) editorCmdRef.current.insertPageDirective('【封面分页|横向】')
+                        else insertCoverSnippet('【封面分页|横向】')
+                      },
+                      onInsertPortrait: () => {
+                        if (editorCmdRef.current != null) editorCmdRef.current.insertPageDirective('【封面分页|纵向】')
+                        else insertCoverSnippet('【封面分页|纵向】')
+                      },
+                    }),
+                  ),
+                  h('div', { key: 'sub-r', className: 'sw-covlib-subbar-r' },
+                    isMobile
+                      ? h(UiSegmented<TemplateViewMode>, {
+                        size: 'sm',
+                        value: mode,
+                        ariaLabel: '视图模式切换',
+                        options: [
+                          { value: 'view', label: '浏览', disabled: props.saving },
+                          { value: 'edit', label: '编辑', disabled: props.saving },
+                        ],
+                        onChange: (next) => {
+                          setMode(next)
+                          props.onRequestPreview?.(props.md)
+                        },
+                      })
+                      : null,
+                    isMobile
+                      ? h(UiSegmented<TemplateFitMode>, {
+                        size: 'sm',
+                        role: 'group',
+                        value: fitMode,
+                        ariaLabel: '缩放模式',
+                        options: [
+                          { value: 'page', label: '单页' },
+                          { value: 'width', label: '适宽' },
+                        ],
+                        onChange: (next) => { setFitMode(next); setZoomFitActive(true); setPaperZoom(1) },
+                      })
+                      : null,
+                    (mode === 'edit' && hasProjectLiveValues) || (mode === 'view' && props.onRenderModeChange != null)
+                      ? h(UiSegmented<'values' | 'placeholder'>, {
+                        size: 'sm',
+                        role: 'group',
+                        value: activeRenderMode,
+                        ariaLabel: '变量显示模式',
+                        options: [
+                          {
+                            value: 'values',
+                            label: mode === 'edit' ? '实值调版' : '实值态',
+                            title: mode === 'edit'
+                              ? '实值调版：所见即所得真实项目文字排版，支持真光标直编、Shift+Enter 换行与 Enter 拆段，变量自动受保护'
+                              : '实值态：使用当前项目表单字段实时渲染内容',
+                          },
+                          {
+                            value: 'placeholder',
+                            label: mode === 'edit' ? '编辑占位符' : '占位态',
+                            title: mode === 'edit'
+                              ? '编辑占位符：点选即直接展开原始文案与 {{...}} 变量占位符'
+                              : '占位态：直接展示 {{...}} 变量占位符，便于直观核对模板字段',
+                          },
+                        ],
+                        onChange: setActiveRenderMode,
+                      })
+                      : null,
+                    mode === 'edit' ? ribbon.switcherEl : null,
+                    isMobile ? rightSubbarExtra : null,
+                    isMobile ? helpBtnEl : null,
+                  ),
+                ],
             )
             : null,
           ribbon.topRibbonEl,
           h('div', {
             key: 'canvas',
             ref: canvasRef,
-            className: 'sw-covlib-canvas',
+            className: templateCanvasClassName({
+              replaceCanvasWithOverlay: props.replaceCanvasWithOverlay,
+              selectedId: props.selectedId,
+            }),
             style: props.replaceCanvasWithOverlay === true && props.overlayFlush === true
               ? { flex: 1, minWidth: 0, minHeight: 0, overflow: 'hidden', padding: 0, display: 'flex', flexDirection: 'column' }
               : (props.rightDrawerSlot != null ? { flex: 1, minWidth: 0, overflow: 'auto', padding: '14px 14px 56px' } : undefined),
@@ -1331,6 +1361,7 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
     onEscape: () => {
       if (tblEdit != null || delTarget != null || pendingNav != null) return
       if (headRenaming) { setHeadRenaming(false); return }
+      if (hasCloseableOverlay) { props.onCloseOverlay?.(); return }
       if (leftDrawerOpen) { setLeftDrawerOpen(false); return }
       if (isFullscreen) { setFullscreen(false); return }
       requestClose()
@@ -1350,7 +1381,6 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
     headAction: isMobile
       ? (showHeaderActions
         ? h('div', { className: 'sw-covlib-hacts' },
-          props.headerBeforeSaveSlot ?? null,
           h(UiButton, {
             variant: 'primary',
             size: 'sm',
@@ -1358,10 +1388,9 @@ export function TemplateDocWorkbench(props: TemplateDocWorkbenchProps): unknown 
             title: saveBtnText + '（Ctrl+S）',
             onClick: () => { void props.onSave() },
           }, h(UiIcon, { name: 'save' }), props.saving ? '保存中…' : saveBtnText),
-          helpBtnEl,
         )
-        : (props.emptyHeaderSlot != null || helpBtnEl != null
-          ? h('div', { className: 'sw-covlib-hacts' }, props.emptyHeaderSlot ?? null, helpBtnEl)
+        : (props.emptyHeaderSlot != null
+          ? h('div', { className: 'sw-covlib-hacts' }, props.emptyHeaderSlot)
           : undefined))
       : undefined,
   },

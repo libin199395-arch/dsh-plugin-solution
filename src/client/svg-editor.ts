@@ -11,6 +11,7 @@
  *  - 多选与对齐分布：支持 `Shift+点击` 与空白处拖拽框选，≥2 个图元支持六向对齐，≥3 个图元支持横/纵向等距分布。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { API, apiPost } from './http.js'
 import { contentMediaUrl } from './mdview.js'
 import {
@@ -23,7 +24,7 @@ import {
 } from './unified-toolbar.js'
 import { ImageLightbox, Sheet } from './ui-shared.js'
 import { UiSelectMenu } from './ui-select-menu.js'
-import { getWorkspaceAvailWidth } from './im-dock-state.js'
+import { getWorkspaceAvailWidth, getWorkspaceHorizontalBounds } from './im-dock-state.js'
 import { cssFontFamily, suggestMediaDownloadFilename, triggerFileDownload } from './doc-render.js'
 import { isModKey, shortcutKeyOf, WORD_ALL_FONT_OPTIONS } from './editor-shortcuts.js'
 import {
@@ -242,8 +243,8 @@ const TOOL_ICONS = {
   'distribute-v': [{ tag: 'path', d: 'M2.5 2.5h11M2.5 13.5h11' }, { tag: 'rect', x: 4.5, y: 6.2, width: 7, height: 3.6, rx: 0.5 }],
 } as const
 
-/** 带「本图配色」快捷色板的紧凑颜色选择器（自动避开视口底部与横向滚动裁剪） */
-function SvgColorDropdown(props: {
+/** 带「本图配色」快捷色板的紧凑颜色选择器（Portal 挂载至 document.body，自动避开底部条裁剪与视口边界） */
+export function SvgColorDropdown(props: {
   label: string
   value: string
   allowNone?: boolean
@@ -254,6 +255,7 @@ function SvgColorDropdown(props: {
   const [popStyle, setPopStyle] = useState<Record<string, string | number>>({})
   const wrapRef = useRef<HTMLDivElement | null>(null)
   const btnRef = useRef<HTMLButtonElement | null>(null)
+  const popRef = useRef<HTMLDivElement | null>(null)
   const prevOpenRef = useRef(false)
   const dirtyCustomHexRef = useRef<string | null>(null)
   const recentColors = useRecentColors()
@@ -275,6 +277,35 @@ function SvgColorDropdown(props: {
     setOpen(false)
   }
 
+  const computePopStyle = (
+    anchorEl?: { getBoundingClientRect?: () => { top: number; bottom: number; left: number; right: number; width?: number; height?: number } } | null,
+  ): Record<string, string | number> => {
+    const zIndex = 10075
+    const popW = 224
+    const estH = 310
+    if (typeof window === 'undefined') {
+      return { position: 'fixed', left: '8px', top: '48px', zIndex }
+    }
+    const el = anchorEl ?? btnRef.current
+    if (el == null || typeof el.getBoundingClientRect !== 'function') {
+      return { position: 'fixed', left: '8px', top: '48px', zIndex }
+    }
+    const rect = el.getBoundingClientRect()
+    const hb = getWorkspaceHorizontalBounds(window.innerWidth)
+    const minLeft = hb.minX + 8
+    const maxLeft = Math.max(minLeft, hb.maxX - popW - 8)
+    const left = Math.max(minLeft, Math.min(rect.left, maxLeft))
+    const spaceBelow = window.innerHeight - rect.bottom - 8
+    const spaceAbove = rect.top - 8
+    const openUp = spaceBelow < estH && spaceAbove > spaceBelow
+    if (openUp) {
+      const bottom = Math.max(8, Math.round(window.innerHeight - rect.top + 6))
+      return { position: 'fixed', left: String(Math.round(left)) + 'px', bottom: String(bottom) + 'px', zIndex }
+    }
+    const top = Math.max(8, Math.min(Math.round(rect.bottom + 4), Math.max(8, window.innerHeight - estH - 8)))
+    return { position: 'fixed', left: String(Math.round(left)) + 'px', top: String(top) + 'px', zIndex }
+  }
+
   useEffect(() => {
     if (open && !prevOpenRef.current) {
       const initHex = norm !== '' ? norm : '#2563EB'
@@ -293,7 +324,7 @@ function SvgColorDropdown(props: {
     if (!open || typeof document === 'undefined') return
     const onDown = (e: PointerEvent): void => {
       const t = e.target as Node | null
-      if (t != null && wrapRef.current?.contains(t)) return
+      if (t != null && (wrapRef.current?.contains(t) || popRef.current?.contains(t))) return
       closePopover()
     }
     const onKey = (e: KeyboardEvent): void => {
@@ -303,11 +334,22 @@ function SvgColorDropdown(props: {
         closePopover()
       }
     }
+    const onReposition = (): void => {
+      if (btnRef.current != null) setPopStyle(computePopStyle(btnRef.current))
+    }
     document.addEventListener('pointerdown', onDown, true)
     document.addEventListener('keydown', onKey, true)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', onReposition)
+      window.addEventListener('scroll', onReposition, true)
+    }
     return () => {
       document.removeEventListener('pointerdown', onDown, true)
       document.removeEventListener('keydown', onKey, true)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', onReposition)
+        window.removeEventListener('scroll', onReposition, true)
+      }
     }
   }, [open])
 
@@ -344,7 +386,7 @@ function SvgColorDropdown(props: {
     setOpen(false)
   }
 
-  const toggleOpen = (): void => {
+  const toggleOpen = (e?: { currentTarget?: HTMLButtonElement | null }): void => {
     if (open) {
       closePopover()
       return
@@ -353,17 +395,13 @@ function SvgColorDropdown(props: {
     setDraftHex(initHex)
     setTextVal(initHex)
     dirtyCustomHexRef.current = null
-    if (typeof window !== 'undefined' && btnRef.current != null) {
-      const rect = btnRef.current.getBoundingClientRect()
-      const popW = 228
-      const left = Math.max(8, Math.min(rect.left, getWorkspaceAvailWidth() - popW - 8))
-      const openUp = rect.bottom + 310 > window.innerHeight && rect.top > 220
-      setPopStyle(openUp
-        ? { position: 'fixed', left: String(Math.round(left)) + 'px', bottom: String(Math.round(window.innerHeight - rect.top + 6)) + 'px', zIndex: 95 }
-        : { position: 'fixed', left: String(Math.round(left)) + 'px', top: String(Math.round(rect.bottom + 4)) + 'px', zIndex: 95 })
-    }
+    const clickEl = e?.currentTarget ?? null
+    if (clickEl != null && btnRef.current == null) btnRef.current = clickEl
+    setPopStyle(computePopStyle(btnRef.current ?? clickEl))
     setOpen(true)
   }
+
+  const hasPortalTarget = typeof document !== 'undefined' && document.body != null
 
   return h('div', {
     ref: wrapRef,
@@ -392,12 +430,13 @@ function SvgColorDropdown(props: {
       props.label + '▾',
     ),
     open
-      ? h('div', {
+      ? ((popEl) => (hasPortalTarget ? createPortal(popEl, document.body) : popEl))(h('div', {
+        ref: popRef,
         className: 'sw-flt-color-pop sw-svg-color-pop',
         style: {
           position: 'fixed',
           transform: 'none',
-          zIndex: 95,
+          zIndex: 10075,
           ...popStyle,
           width: '224px',
         },
@@ -502,7 +541,7 @@ function SvgColorDropdown(props: {
               onClick: closePopover,
             }, '关闭'),
         ),
-      )
+      ))
       : null,
   )
 }

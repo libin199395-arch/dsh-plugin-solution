@@ -1143,7 +1143,7 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
       className: 'sw-edhead-acts-hs',
       innerClassName: 'sw-edhead-acts is-mobile',
       size: 'sub',
-      fadeBg: isDark ? '#1b1b1e' : '#ffffff',
+      fadeBg: 'var(--sw-modal-bg, var(--sw-pane-main, #ffffff))',
     },
       viewModeSegEl,
       refreshBtnEl,
@@ -1199,7 +1199,7 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
     },
       h('button', { type: 'button', className: btnCls, disabled: toolDisabled, onMouseDown: preventBlur, onClick: () => handleInsertRow(selRect.r0 + 1) }, '↑ 上方插行'),
       h('button', { type: 'button', className: btnCls, disabled: toolDisabled, onMouseDown: preventBlur, onClick: () => handleInsertRow(selRect.r1 + 2) }, '↓ 下方插行'),
-      h('div', { style: { height: '1px', background: '#e2e8f0', margin: '3px 0' } }),
+      h('div', { style: { height: '1px', background: 'var(--sw-hairline, #e2e8f0)', margin: '3px 0' } }),
       h('button', {
         type: 'button',
         className: btnCls + ' danger',

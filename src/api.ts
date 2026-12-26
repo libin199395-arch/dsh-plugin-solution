@@ -17,7 +17,9 @@
 
 // 只导类型，不导值：`gatelogic.ts` 零依赖、也不 import 本文件，所以不构成环；
 // 编译后这行消失，api.ts 运行时仍是零依赖（客户端可以放心 import）。
+import type { DocFormatRecord } from './formatlib.js'
 import type { NodeHandler } from './gatelogic.js'
+import type { PptDeck } from './pptschema.js'
 
 /**
  * 材料入口的固定文案（v0.14.0）。
@@ -1541,6 +1543,8 @@ export interface KnowledgeItemMeta {
   /** 上传解析时的原始文件名（归档于 items/<id>/raw/<rawFileName>） */
   rawFileName?: string
   rawBytes?: number
+  /** 对应全局「文件管理」中的原始归档条目 ID（导入文档自动同步或从文件管理转入时写入） */
+  sourceOriginalId?: string
   /** 项目章节沉淀来源记录 */
   sourceProjectName?: string
   sourceUnitId?: string
@@ -1658,6 +1662,12 @@ export interface OriginalPreviewSheetCell {
   formula?: string
   rowSpan?: number
   colSpan?: number
+  /** 显式单元格底纹色（`#RRGGBB`） */
+  fill?: string
+  /** 显式单元格字体色（`#RRGGBB`） */
+  fontColor?: string
+  /** 是否加粗 */
+  bold?: boolean
 }
 
 /** 电子表格在线预览单行 */
@@ -1680,7 +1690,7 @@ export interface OriginalPreviewSheet {
 /** GET /originals/preview 响应 */
 export interface OriginalPreviewResponse {
   ok: true
-  kind: 'image' | 'pdf' | 'markdown' | 'spreadsheet' | 'text' | 'unsupported'
+  kind: 'image' | 'pdf' | 'markdown' | 'coverdoc' | 'slide' | 'spreadsheet' | 'text' | 'unsupported'
   title: string
   fileName: string
   mime: string
@@ -1688,9 +1698,17 @@ export interface OriginalPreviewResponse {
   fileUrl: string
   previewImageUrl?: string
   markdown?: string
+  coverLines?: Array<Record<string, unknown>>
+  /** 从 .docx 自身提取并补全的真实排版格式（供长篇 Word 预览正文章节优先使用） */
+  extractedFormat?: DocFormatRecord
+  slideDeck?: PptDeck
+  slideMediaHash?: string
+  slideWarnings?: string[]
   sheets?: OriginalPreviewSheet[]
   text?: string
   truncated?: boolean
+  totalElements?: number
+  keptElements?: number
   note?: string
 }
 

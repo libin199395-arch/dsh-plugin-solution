@@ -339,6 +339,8 @@ export interface SendImSessionOptions {
   seedsDir?: string
   /** 可选全局数据根目录（首页域用于写入 `<dataRoot>/shared/im-home/history/` 与镜像清单） */
   dataRoot?: string
+  /** 可选覆盖 DSH 会话日志根目录（缺省回退 deps.dshHome / DSH_HOME / ~/.dsh） */
+  dshHome?: string
   /** 可选落盘后回调（用于触发防抖自动云同步） */
   onAfterPersist?: (info: { isHome: boolean; project: string; threadId: string; sessionId: string }) => void
 }
@@ -1776,6 +1778,7 @@ export async function sendImSessionMessage(
             sessionId: sid,
             memoryEvents: readAgentEvents(),
             log: deps.log,
+            ...((opts.dshHome ?? deps.dshHome) != null ? { dshHome: opts.dshHome ?? deps.dshHome } : {}),
           })
         } catch { /* 种子落盘失败不阻断对话 */ }
       }

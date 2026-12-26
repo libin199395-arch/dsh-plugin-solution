@@ -22,7 +22,7 @@ import {
   undoTemplateHistory,
   type TemplateUndoHistory,
 } from './workbench-history.js'
-import { ConfirmDialog, Sheet, getActiveImDockWidth, useMobileNarrow } from './ui-shared-base.js'
+import { ConfirmDialog, Sheet, getActiveImDockWidth, useCompactMobile } from './ui-shared-base.js'
 import {
   analyzeFixedTplUsage,
   createDefaultHeadingBlock,
@@ -66,7 +66,7 @@ export function FixedTemplateWorkbenchModal(props: FixedTemplateEditorProps & {
   const [mode, setMode] = useState<'view' | 'edit'>('edit')
   const [valueView, setValueView] = useState<'live' | 'placeholder'>('live')
   const [fitMode, setFitMode] = useState<'width' | 'page'>('width')
-  const isMobile = useMobileNarrow(600)
+  const isMobile = useCompactMobile(768)
   const [fullscreen, setFullscreen] = useState(false)
   const isFullscreen = !isMobile && fullscreen
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false)

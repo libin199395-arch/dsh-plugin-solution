@@ -227,10 +227,13 @@ export const PLUGIN_CONFIG_CSS = `
 [data-sw-theme="dark"] .sw-pcfg-model-badge.is-inherit{background:rgba(255,255,255,.07);border-color:transparent;color:#d4d4d8}
 [data-sw-theme="dark"] .sw-pcfg-model-badge.is-custom{background:rgba(59,130,246,.20);border-color:transparent;color:#93c5fd}
 
-/* ---- 中/小屏响应式 ---- */
-@media (max-width:680px){
+/* ---- 中/小屏响应式（断点统一对齐 768px，手机端满屏铺开无外边框留白） ---- */
+@media (max-width:768px){
+  .sw-sheet.sw-pcfg-sheet{width:100vw;max-width:100vw;height:100vh;height:100dvh;max-height:100vh;max-height:100dvh;border-radius:0;border:none}
+  .sw-sheet.sw-pcfg-sheet>.sw-sheet-h{padding-top:calc(8px + env(safe-area-inset-top, 0px))}
+  .sw-sheet.sw-pcfg-sheet>.sw-sheet-b{padding-bottom:env(safe-area-inset-bottom, 0px)}
   .sw-pcfg-tabbar{padding:10px 12px 8px}
-  .sw-pcfg-body{padding:12px 12px 24px}
+  .sw-pcfg-body{padding:12px 12px calc(24px + env(safe-area-inset-bottom, 0px))}
   .sw-pcfg-stats{grid-template-columns:repeat(2,minmax(0,1fr))}
   .sw-pcfg-stat:nth-child(3){border-left:none}
   .sw-pcfg-stat:nth-child(n+3){border-top:1px solid var(--sw-line,#eef2f7)}

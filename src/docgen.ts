@@ -13,7 +13,7 @@ import { dirname, isAbsolute, relative, resolve } from 'node:path'
 
 import { outputAbs } from './artifact.js'
 import { buildDocVars, cnDate, sanitizeOutputRel, shortDate, type DocVars } from './cover.js'
-import { readCoverJson, readProjectCoverMd, resolveCoverForDoc } from './coverlib.js'
+import { readCoverJson, readProjectCoverMd, resolveCoverForDoc, type ResolvedCoverForDoc } from './coverlib.js'
 import { resolveCoverTextStyle } from './covermd.js'
 import { parseSectionDirectiveComment } from './doc-metrics.js'
 import { advanceHeadingCounters, resolveEffectiveHeadingLevel } from './headingnum.js'
@@ -397,6 +397,10 @@ export interface DocGenCtx {
   revisionMeta?: OoxmlRevisionMeta
   /** 可选单节点 Markdown 解析缓存包装（未提供时默认直调 parseBodyMarkdown） */
   parseBody?: (text: string, opts: { baseLevel?: number; rel?: string; nodeId?: string }) => ParsedBody
+  /** 可选轻量存在性校验回调（用于图节点校验，避免把二进制图片整块读入文本缓存） */
+  exists?: (rel: string) => boolean
+  /** 可选预解析的封面结果（显式传入时直接复用，避免同一请求内重复调用 resolveCoverForDoc） */
+  resolvedCover?: ResolvedCoverForDoc | null
 }
 
 /**
@@ -615,7 +619,7 @@ function buildDocSpecCore(
         const safeRel = resolveBodyImage(ctx.project, rel)
         if (safeRel == null) {
           warn(`图「${it.title}」的产物路径越界（${rel}），已跳过`)
-        } else if (read(safeRel) == null) {
+        } else if (!(ctx.exists != null ? ctx.exists(safeRel) : read(safeRel) != null)) {
           warn(`图「${it.title}」的产物不存在（${safeRel}），已跳过`)
         } else {
           hasOutput = true
@@ -852,9 +856,11 @@ function buildDocSpecCore(
    * doc.json 旧行仍按老口径"跳过这一行 + warning"。
    */
   const assetRoot = ctx.dataRoot ?? ctx.stateDir ?? ''
-  const resolved = coverEnabled && ctx.project != null && ctx.project.trim() !== ''
-    ? resolveCoverForDoc(ctx.project, assetRoot, coverVars)
-    : null
+  const resolved = ctx.resolvedCover !== undefined
+    ? (coverEnabled ? ctx.resolvedCover : null)
+    : (coverEnabled && ctx.project != null && ctx.project.trim() !== ''
+      ? resolveCoverForDoc(ctx.project, assetRoot, coverVars)
+      : null)
   if (resolved != null) {
     for (const w of resolved.warnings) warn(w)
   }

@@ -81,6 +81,8 @@ export interface CloudSyncDaemonOpts {
   onAssetsPulled?: () => void
   log?: (msg: string) => void
   fetchFn?: FetchFn
+  /** 可选：云同步网络重试基础退避毫秒数（缺省 undefined 保持生产 300/800/1600ms 退避阶梯；单测可传 0 消除空等） */
+  retryBaseDelayMs?: number
   autoStart?: boolean
   intervals?: CloudSyncDaemonIntervals
 }
@@ -559,6 +561,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
         dataRoot: opts.dataRoot,
         projectRoot: opts.projectRoot,
         fetchFn: opts.fetchFn,
+        retryBaseDelayMs: opts.retryBaseDelayMs,
       })
 
       // 1. 全局资产库自动同步
@@ -581,6 +584,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               dataRoot: opts.dataRoot,
               force: false,
               fetchFn: opts.fetchFn,
+              retryBaseDelayMs: opts.retryBaseDelayMs,
             })
             if (!res.ok) {
               nextConflicts.push({
@@ -608,6 +612,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
                 dataRoot: opts.dataRoot,
                 force: false,
                 fetchFn: opts.fetchFn,
+                retryBaseDelayMs: opts.retryBaseDelayMs,
               })
               if (!res.ok) {
                 nextConflicts.push({
@@ -678,6 +683,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               projectName: item.projectName,
               force: false,
               fetchFn: opts.fetchFn,
+              retryBaseDelayMs: opts.retryBaseDelayMs,
             })
             resetBreaker()
             if (!res.ok) {
@@ -712,6 +718,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               projectName: item.projectName,
               force: false,
               fetchFn: opts.fetchFn,
+              retryBaseDelayMs: opts.retryBaseDelayMs,
             })
             resetBreaker()
             if (!res.ok) {
@@ -745,6 +752,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
               projectName: item.projectName,
               force: false,
               fetchFn: opts.fetchFn,
+              retryBaseDelayMs: opts.retryBaseDelayMs,
             })
             resetBreaker()
             if (!res.ok) {
@@ -911,6 +919,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
             projectName: item.name,
             force: false,
             fetchFn: opts.fetchFn,
+            retryBaseDelayMs: opts.retryBaseDelayMs,
           })
           if (!res.ok) {
             pendingProjects.delete(item.key)
@@ -942,6 +951,7 @@ export function createCloudSyncDaemon(opts: CloudSyncDaemonOpts): CloudSyncDaemo
             dataRoot: opts.dataRoot,
             force: false,
             fetchFn: opts.fetchFn,
+            retryBaseDelayMs: opts.retryBaseDelayMs,
           })
           if (!res.ok) {
             pendingAssets = false

@@ -8,6 +8,14 @@
  */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
+import {
+  fetchAssemblePreviewConditional,
+  getAssemblePreviewSnapshot,
+  invalidateAssemblePreviewCache,
+  type AssemblePreviewPayload,
+  type AssemblePreviewSnapshot,
+  type PreviewInitialOutlineItem,
+} from './assemblepreview-cache.js'
 import { commentSourceKey, fetchProjectComments, type CommentSourceFilter, type ProjectCommentView } from './comments-shared.js'
 import { clampCtxMenuPos, type CachedTextSelection } from './ctxmenu-pos.js'
 import { PREVIEW_ZOOM_MAX, PREVIEW_ZOOM_MIN, calcPinchZoomState, clampPreviewZoom, touchPairMetrics } from './touch-gestures.js'
@@ -22,7 +30,7 @@ import { stripLeadingHeadingNumber } from '../headingnum.js'
 import type { AssembleWarningKind } from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { CoverPreviewLineLite } from './cover-render.js'
-import { useMobileNarrow } from './ui-shared.js'
+import { useCompactMobile } from './ui-shared.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { applyHistoryRedo, applyHistoryUndo, pushBatchHistory, pushFigureLayoutHistory, pushSingleHistory, pushTitleHistory, sameFigureLayoutState, type FigureLayoutState, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
 import { isImeComposing, isModKey, shortcutKeyOf } from './editor-shortcuts.js'
@@ -100,11 +108,43 @@ export type {
   AssemblePreviewModalProps,
   ReconcileDraftsResult,
 } from './assemblepreview-actions.js'
+export type {
+  PreviewInitialOutlineItem,
+} from './assemblepreview-cache.js'
+
+type PreviewViewData = DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }
+
+function previewDataFromPayload(payload: AssemblePreviewPayload | null | undefined): PreviewViewData | null {
+  if (payload == null || payload.spec == null) return null
+  return {
+    spec: payload.spec,
+    coverPreviewLines: Array.isArray(payload.coverPreviewLines) ? payload.coverPreviewLines : [],
+    tocItems: payload.tocItems ?? [],
+    nodeStates: payload.nodeStates ?? {},
+    nodeSources: payload.nodeSources ?? {},
+    nodeSha1s: payload.nodeSha1s ?? {},
+    unconfirmedCount: payload.unconfirmedCount ?? 0,
+    warnings: payload.warnings ?? [],
+  }
+}
 
 export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown {
-  const [loading, setLoading] = useState(true)
+  const initialSnapRef = useRef<AssemblePreviewSnapshot | null | undefined>(undefined)
+  if (initialSnapRef.current === undefined) {
+    initialSnapRef.current = getAssemblePreviewSnapshot(props.dir)
+  }
+  const initSnap = initialSnapRef.current
+  const [loading, setLoading] = useState<boolean>(() => initSnap == null)
+  const [revalidating, setRevalidating] = useState<boolean>(false)
   const [err, setErr] = useState('')
-  const [data, setData] = useState<(DocPreviewResult & { coverPreviewLines: CoverPreviewLineLite[] }) | null>(null)
+  const [data, setData] = useState<PreviewViewData | null>(() => previewDataFromPayload(initSnap?.payload))
+  const dataDirRef = useRef<string>(initSnap != null ? props.dir : '')
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+  const previewLoadSeqRef = useRef(0)
   const initViewportW = typeof window !== 'undefined' ? window.innerWidth : 1280
   const calcMobileFitZoom = (viewportW: number): number =>
     Math.max(45, Math.min(90, Math.floor(((viewportW - 32) / 810) * 100))) / 100
@@ -123,7 +163,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const pendingPinchScrollRef = useRef<{ scrollLeft: number; scrollTop: number } | null>(null)
   const fitWidthModeRef = useRef(initViewportW > 0 && initViewportW < 820)
   const dialogRef = useRef<HTMLDivElement | null>(null)
-  const isMobile = useMobileNarrow(768)
+  const isMobile = useCompactMobile(768)
   const [fullscreen, setFullscreen] = useState(false)
   const isFullscreen = isMobile || fullscreen
   // 手机竖屏（<=768px）隐藏「多页」并排切换并自动锁定单页模式
@@ -199,8 +239,8 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const [editCoverOpen, setEditCoverOpen] = useState(false)
   const [signingId, setSigningId] = useState('')
   /** 当前生效格式：表格边框/表头底纹/标题编号都按它渲染；取不到时回落原有样式（老服务端兼容） */
-  const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(null)
-  const docFormatSigRef = useRef('')
+  const [docFormat, setDocFormat] = useState<DocFormatRecord | null>(() => initSnap?.payload.effectiveFormat ?? null)
+  const docFormatSigRef = useRef(initSnap?.payload.effectiveFormat != null ? JSON.stringify(initSnap.payload.effectiveFormat) : '')
   const applyDocFormatIfChanged = (nextFmt: DocFormatRecord | null | undefined): void => {
     if (nextFmt == null) return
     const sig = JSON.stringify(nextFmt)
@@ -233,7 +273,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   }
   const [formatList, setFormatList] = useState<Array<{ id: string; name: string }>>([])
   const [formatBusy, setFormatBusy] = useState(false)
-  const [hasCustomFormat, setHasCustomFormat] = useState(false)
+  const [hasCustomFormat, setHasCustomFormat] = useState<boolean>(() => initSnap?.payload.hasCustomOverrides === true)
   const [formatModalOpen, setFormatModalOpen] = useState(false)
   /** 顶栏「浏览 / 直接编辑」模式 + 多节点草稿池与全局撤销/重做栈（复用 blockeditor.ts / coverblock.ts / svg-editor.ts） */
   
@@ -344,8 +384,10 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const [inlineHeaderEdit, setInlineHeaderEdit] = useState<{ pageNum: number; text: string } | null>(null)
   const inlineHdrInputRef = useRef<HTMLInputElement | null>(null)
   const [hfSaving, setHfSaving] = useState(false)
-  const [resolvedHeaderText, setResolvedHeaderText] = useState<string | null>(null)
-  const [hasHeaderOverride, setHasHeaderOverride] = useState(false)
+  const [resolvedHeaderText, setResolvedHeaderText] = useState<string | null>(() => (
+    typeof initSnap?.payload.resolvedHeaderText === 'string' ? initSnap.payload.resolvedHeaderText : null
+  ))
+  const [hasHeaderOverride, setHasHeaderOverride] = useState<boolean>(() => initSnap?.payload.hasHeaderOverride === true)
   const [headerFormFields, setHeaderFormFields] = useState<FormVarMenuField[]>([])
   const headerFormLoadedRef = useRef(false)
   const headerFormInflightRef = useRef(false)
@@ -760,24 +802,32 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const hlTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const maskDownRef = useRef(false)
 
-  const loadPreview = async (preserveScroll = false): Promise<void> => {
-    const savedScroll = preserveScroll ? (canvasRef.current?.scrollTop ?? 0) : 0
-    if (!preserveScroll) setLoading(true)
-    setErr('')
+  const loadPreview = async (
+    preserveScroll = false,
+    opts?: { forceFresh?: boolean; background?: boolean },
+  ): Promise<void> => {
+    const seq = ++previewLoadSeqRef.current
+    const reqDir = props.dir
+    const hasCurrentData = dataRef.current != null && dataDirRef.current === reqDir
+    const isBackground = opts?.background === true || (!preserveScroll && hasCurrentData)
+    const shouldPreserveScroll = preserveScroll || isBackground
+    const forceFresh = opts?.forceFresh === true || (preserveScroll && opts?.background !== true)
+    const savedScroll = shouldPreserveScroll ? (canvasRef.current?.scrollTop ?? 0) : 0
+    if (forceFresh) {
+      invalidateAssemblePreviewCache(reqDir)
+    }
+    if (!shouldPreserveScroll && !hasCurrentData) {
+      setLoading(true)
+    } else {
+      setRevalidating(true)
+    }
+    if (!isBackground) setErr('')
     try {
-      const j = await apiGet<DocPreviewResult & {
-        ok?: boolean
-        error?: string
-        coverPreviewLines?: CoverPreviewLineLite[]
-        effectiveFormat?: DocFormatRecord
-        resolvedHeaderText?: string
-        hasHeaderOverride?: boolean
-        hasCustomOverrides?: boolean
-      }>(
-        API + '/assemble/preview?dialog=' + encodeURIComponent(props.dir) + '&_t=' + String(Date.now()),
-      )
-      if (j.ok !== true || j.spec == null) {
-        setErr(String(j.error ?? '无法加载合稿全文预览'))
+      const res = await fetchAssemblePreviewConditional(reqDir, { forceFresh })
+      if (!mountedRef.current || seq !== previewLoadSeqRef.current) return
+      const j = res.snapshot.payload
+      if (res.status === 'not-modified' && dataRef.current != null && dataDirRef.current === reqDir) {
+        // 304 Not Modified：内容未变，零 setData、零重排、零滚动抖动
         return
       }
       if (j.effectiveFormat != null) {
@@ -798,7 +848,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       )
       projectionCacheRef.current.clear()
       lastEffectiveSpecRef.current = null
-      if (!preserveScroll || reconciled.activeBlockSynced || activeEditBlockRef.current == null) {
+      if (!shouldPreserveScroll || reconciled.activeBlockSynced || activeEditBlockRef.current == null) {
         frozenDraftRef.current = null
       }
       if (reconciled.changed) {
@@ -843,6 +893,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
           setPendingTitles(nextPendingTitles)
         }
       }
+      dataDirRef.current = reqDir
       setData({
         spec: j.spec,
         coverPreviewLines: Array.isArray(j.coverPreviewLines) ? j.coverPreviewLines : [],
@@ -853,20 +904,53 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         unconfirmedCount: j.unconfirmedCount ?? 0,
         warnings: j.warnings ?? [],
       })
-      if (preserveScroll && typeof requestAnimationFrame === 'function') {
+      setErr('')
+      if (shouldPreserveScroll && savedScroll > 0 && typeof requestAnimationFrame === 'function') {
         requestAnimationFrame(() => {
           if (canvasRef.current != null) canvasRef.current.scrollTop = savedScroll
         })
       }
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e))
+      if (!mountedRef.current || seq !== previewLoadSeqRef.current) return
+      const msg = e instanceof Error ? e.message : String(e)
+      if (dataRef.current != null && dataDirRef.current === reqDir && isBackground) {
+        props.toast('同步最新预览失败：' + msg)
+      } else {
+        setErr(msg)
+      }
     } finally {
-      setLoading(false)
+      if (mountedRef.current && seq === previewLoadSeqRef.current) {
+        setLoading(false)
+        setRevalidating(false)
+      }
     }
   }
 
+  const prevPreviewDirRef = useRef(props.dir)
   useEffect(() => {
-    void loadPreview(false)
+    const dirChanged = prevPreviewDirRef.current !== props.dir
+    prevPreviewDirRef.current = props.dir
+    if (dirChanged) {
+      const snap = getAssemblePreviewSnapshot(props.dir)
+      if (snap != null) {
+        dataDirRef.current = props.dir
+        setData(previewDataFromPayload(snap.payload))
+        if (snap.payload.effectiveFormat != null) applyDocFormatIfChanged(snap.payload.effectiveFormat)
+        if (typeof snap.payload.resolvedHeaderText === 'string') setResolvedHeaderText(snap.payload.resolvedHeaderText)
+        setHasHeaderOverride(snap.payload.hasHeaderOverride === true)
+        setHasCustomFormat(snap.payload.hasCustomOverrides === true)
+        setLoading(false)
+        void loadPreview(false, { background: true })
+      } else {
+        dataDirRef.current = ''
+        setData(null)
+        setLoading(true)
+        void loadPreview(false)
+      }
+      return
+    }
+    const hasInit = dataRef.current != null && dataDirRef.current === props.dir
+    void loadPreview(false, { background: hasInit })
   }, [props.dir])
 
   const reloadFormatRef = useRef<((force?: boolean) => void) | null>(null)
@@ -876,14 +960,20 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     if (nextRev === prevExternalRevRef.current) return
     prevExternalRevRef.current = nextRev
     setMediaRev((r) => Math.max(r + 1, Date.now()))
+    invalidateAssemblePreviewCache(props.dir)
     reloadFormatRef.current?.(true)
-    void loadPreview(true)
+    void loadPreview(true, { forceFresh: true })
   }, [props.externalRev])
 
   // 生效格式与格式列表随项目和格式变更广播即时刷新（首开复用 /assemble/preview 首包格式，消除双次分页）
+  const prevFormatEffectDirRef = useRef(props.dir)
   useEffect(() => {
     let alive = true
-    docFormatSigRef.current = ''
+    if (prevFormatEffectDirRef.current !== props.dir) {
+      prevFormatEffectDirRef.current = props.dir
+      const cachedFmt = getAssemblePreviewSnapshot(props.dir)?.payload.effectiveFormat
+      docFormatSigRef.current = cachedFmt != null ? JSON.stringify(cachedFmt) : ''
+    }
     headerFormLoadedRef.current = false
     headerFormInflightRef.current = false
     setHeaderFormFields([])
@@ -925,9 +1015,10 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     loadFormats()
     const onChanged = (): void => {
       clearLayoutMeasureCaches()
+      invalidateAssemblePreviewCache(props.dir)
       loadFormats()
       loadFormatMeta(true)
-      void loadPreview(true)
+      void loadPreview(true, { forceFresh: true })
     }
     if (typeof window !== 'undefined') window.addEventListener(FORMAT_CHANGED_EVENT, onChanged)
     return () => {
@@ -961,6 +1052,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       if (typeof j.resolvedHeaderText === 'string') setResolvedHeaderText(j.resolvedHeaderText)
       setHasHeaderOverride(j.hasHeaderOverride === true)
       setHasCustomFormat(j.hasCustomOverrides === true)
+      invalidateAssemblePreviewCache(props.dir)
       notifyFormatChanged(props.dir)
       props.toast('已切换项目合稿格式：' + String(j.effectiveFormatName ?? nextFormatId))
     } catch (e) {
@@ -2337,8 +2429,10 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       if (closeGuardOpen) { setCloseGuardOpen(false); return }
       if (polishPanel != null) { setPolishPanel(null); return }
       if (ctxMenu != null) { setCtxMenu(null); return }
+      if (hfEdit != null) { if (!hfSaving) setHfEdit(null); return }
       if (warnOpen) { setWarnOpen(false); return }
       if (findOpen) { setFindOpen(false); setFindReplaceOpen(false); return }
+      if (commentsDrawerMode && commentsOpen) { setCommentsOpen(false); return }
       if (tocDrawerMode && tocOpen) { setTocOpen(false); return }
       if (activeEditBlock != null) { exitActiveBlockEdit(); return }
       if (selectedFigureId !== '') { setSelectedFigureId(''); return }
@@ -2349,10 +2443,15 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     }
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
-  }, [ctxMenu, warnOpen, polishPanel, commentPanel, closeGuardOpen, saveDeleteGuard, saveNoteModal, editingTitle, findOpen, tocDrawerMode, tocOpen, findReplaceConfirm, findReplaceBusy, editCoverOpen, formatModalOpen, svgEditTarget, activeEditBlock, selectedFigureId, activeDraftKey, activeStaticNodeId, isMobile, fullscreen, dirtyCount, savingAll, props.suspended, props.onClose])
+  }, [ctxMenu, hfEdit, hfSaving, warnOpen, polishPanel, commentPanel, closeGuardOpen, saveDeleteGuard, saveNoteModal, editingTitle, findOpen, commentsDrawerMode, commentsOpen, tocDrawerMode, tocOpen, findReplaceConfirm, findReplaceBusy, editCoverOpen, formatModalOpen, svgEditTarget, activeEditBlock, selectedFigureId, activeDraftKey, activeStaticNodeId, isMobile, fullscreen, dirtyCount, savingAll, props.suspended, props.onClose])
 
-  useMobileBackHandler(props.suspended !== true && !formatModalOpen, () => requestClosePreview(), '关闭合稿预览', MOBILE_BACK_PRIORITY.MODAL)
-  useMobileBackHandler(props.suspended !== true && !formatModalOpen && tocDrawerMode && tocOpen, () => setTocOpen(false), '关闭目录', MOBILE_BACK_PRIORITY.MODAL_PANE)
+  const previewBackEnabled = props.suspended !== true && !formatModalOpen
+  useMobileBackHandler(previewBackEnabled, () => requestClosePreview(), '关闭合稿预览', MOBILE_BACK_PRIORITY.MODAL)
+  useMobileBackHandler(previewBackEnabled && tocDrawerMode && tocOpen, () => setTocOpen(false), '关闭目录', MOBILE_BACK_PRIORITY.MODAL_PANE)
+  useMobileBackHandler(previewBackEnabled && commentsDrawerMode && commentsOpen, () => setCommentsOpen(false), '关闭批注抽屉', MOBILE_BACK_PRIORITY.MODAL_PANE)
+  useMobileBackHandler(previewBackEnabled && findOpen, () => { setFindOpen(false); setFindReplaceOpen(false) }, '关闭查找', MOBILE_BACK_PRIORITY.MODAL_PANE)
+  useMobileBackHandler(previewBackEnabled && hfEdit != null, () => { if (!hfSaving) setHfEdit(null) }, '关闭页脚编辑', MOBILE_BACK_PRIORITY.SUBMODAL)
+  useMobileBackHandler(previewBackEnabled && warnOpen, () => setWarnOpen(false), '关闭提醒', MOBILE_BACK_PRIORITY.SUBMODAL)
 
   // 点击空白处收起右键菜单 / 提醒下拉，并对右键菜单按真实渲染尺寸做视口安全区夹紧
   useEffect(() => {
@@ -3192,5 +3291,5 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     return null
   })()
 
-  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, captureViewportAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveSpec, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, getOrigFigureLayout, handleContextMenu, handleTocScroll, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting: formatPainter.mode !== 'off', isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, jumpFromWarning, jumpToNode, jumpToPage, lastEffectiveSpecRef, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, multiVirtualWindow, nodeTblModalDraft, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingFigureLayouts, pendingTitles, performRedo, performUndo, polishPanel, prepareForPreviewFind, projectComments, projectionCacheRef, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, resolveBodyItemBlockIdx, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, scrollCurrentMarkIntoView, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen: setFullscreenAnchored, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSelectedFigureId, setSvgEditTarget, setTocOpen: setTocOpenAnchored, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom: setZoomAnchored, signNodeInPlace, signingId, singleVirtualWindow, stageFigureLayoutEdit, strippedPageIndices, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocBodyRef, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, tocVirtualWindow, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, visibleTocItems, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
+  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, captureViewportAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveSpec, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, getOrigFigureLayout, handleContextMenu, handleTocScroll, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting: formatPainter.mode !== 'off', isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isSingleBlockActive, jumpFromWarning, jumpToNode, jumpToPage, lastEffectiveSpecRef, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, multiVirtualWindow, nodeTblModalDraft, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingFigureLayouts, pendingTitles, performRedo, performUndo, polishPanel, prepareForPreviewFind, projectComments, projectionCacheRef, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, resolveBodyItemBlockIdx, revalidating, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, scrollCurrentMarkIntoView, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen: setFullscreenAnchored, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSelectedFigureId, setSvgEditTarget, setTocOpen: setTocOpenAnchored, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom: setZoomAnchored, signNodeInPlace, signingId, singleVirtualWindow, stageFigureLayoutEdit, strippedPageIndices, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocBodyRef, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, tocVirtualWindow, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, visibleTocItems, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
 }

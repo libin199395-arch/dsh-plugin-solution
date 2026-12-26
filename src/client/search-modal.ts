@@ -432,7 +432,7 @@ export function ProjectSearchModal(props: {
         className: 'sw-search-opts-scroll',
         innerClassName: 'sw-search-opts',
         size: 'none',
-        fadeBg: '#ffffff',
+        fadeBg: 'var(--sw-pane-main, #ffffff)',
       },
         h('div', { className: 'sw-search-opts-l' },
           h('label', { className: 'sw-search-opt', title: '开启后按字母大小写精确匹配' },

@@ -145,7 +145,7 @@ export const KNOWLEDGE_CSS = `
 .sw-kb-pickcard-sum{font-size:12px;color:var(--sw-mut,#64748b);line-height:1.45;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .sw-kb-pickcard-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:var(--sw-mut,#64748b)}
 
-.sw-kb-diff-sheet .sw-sheet{width:min(960px,95vw);max-height:88vh}
+.sw-sheet.sw-kb-diff-sheet{width:min(960px,95vw);max-height:88vh}
 .sw-kb-diff-wrap{display:flex;flex-direction:column;gap:10px;padding:14px 16px;overflow:auto;max-height:68vh}
 .sw-kb-diff-hunk{border:1px solid var(--sw-line,#e2e8f0);border-radius:8px;overflow:hidden;font-size:12.5px;font-family:var(--sw-font-mono)}
 .sw-kb-diff-hh{padding:5px 10px;background:var(--sw-bg,#f1f5f9);color:var(--sw-mut,#64748b);font-size:12px;border-bottom:1px solid var(--sw-line,#e2e8f0)}
@@ -154,7 +154,8 @@ export const KNOWLEDGE_CSS = `
 .sw-kb-diff-ln.del{background:rgba(220,38,38,.10);color:#b91c1c;text-decoration:line-through}
 .sw-kb-diff-ln.ctx{color:var(--sw-ink2,#475569)}
 
-.sw-kb-ins-sheet .sw-sheet{width:min(1080px,95vw);max-height:88vh}
+.sw-sheet.sw-kb-ins-sheet{width:min(1080px,95vw);max-height:88vh}
+.sw-sheet.sw-kb-ins-sheet>.sw-sheet-b{display:flex;flex-direction:column;min-height:0;padding:0;overflow:hidden}
 .sw-kb-ins-grid{display:grid;grid-template-columns:280px minmax(0,1fr);min-height:480px;max-height:72vh;overflow:hidden}
 .sw-kb-ins-left{border-right:1px solid var(--sw-line,#e2e8f0);display:flex;flex-direction:column;min-height:0;background:var(--sw-bg,#f8fafc)}
 .sw-kb-ins-list{flex:1 1 auto;overflow:auto;padding:6px;display:flex;flex-direction:column;gap:3px}
@@ -213,6 +214,8 @@ export const KNOWLEDGE_CSS = `
 [data-sw-theme="dark"] .sw-kb-rep-target,
 [data-sw-theme="dark"] .sw-kb-rep-empty,
 [data-sw-theme="dark"] .sw-kb-ins-prev{background:var(--sw-modal-card,#353538);border-color:var(--sw-hairline);color:#ececf1}
+[data-sw-theme="dark"] .sw-kb-pickcard:hover{border-color:#60a5fa}
+[data-sw-theme="dark"] .sw-kb-pickcard.on{border-color:#60a5fa;background:rgba(59,130,246,.18)}
 [data-sw-theme="dark"] .sw-kb-onboard-card{background:var(--sw-modal-side,#252527);border-color:var(--sw-hairline);color:#a1a1aa}
 [data-sw-theme="dark"] .sw-kb-ins-left{background:var(--sw-modal-side,#252527);border-right-color:var(--sw-hairline)}
 [data-sw-theme="dark"] .sw-kb-ins-right{background:var(--sw-modal-stage,#222224)}
@@ -297,11 +300,18 @@ export const KNOWLEDGE_CSS = `
 }
 
 @media (max-width:860px){
-  .sw-kb-ins-grid{grid-template-columns:1fr}
+  .sw-kb-ins-grid{grid-template-columns:1fr;min-height:0;max-height:none;flex:1 1 auto;overflow-y:auto}
+  .sw-kb-ins-left{max-height:36vh;border-right:none;border-bottom:1px solid var(--sw-hairline,var(--sw-line,#e2e8f0))}
+  .sw-kb-ins-right{overflow:visible;flex:0 0 auto}
 }
 @media (max-width:768px),(max-width:960px) and (max-height:520px){
-  .sw-sheetwrap:has(>.sw-sheet.sw-kb-sheet){padding:0;align-items:stretch;justify-content:stretch}
-  .sw-sheet.sw-kb-sheet,.sw-sheet.sw-kb-sheet.is-fullscreen{width:100vw;max-width:100vw;height:100dvh;max-height:100dvh;border-radius:0;border:none}
+  .sw-sheetwrap:has(>.sw-sheet.sw-kb-sheet),
+  .sw-sheetwrap:has(>.sw-sheet.sw-kb-diff-sheet),
+  .sw-sheetwrap:has(>.sw-sheet.sw-kb-ins-sheet){padding:0;align-items:stretch;justify-content:stretch}
+  .sw-sheet.sw-kb-sheet,.sw-sheet.sw-kb-sheet.is-fullscreen,
+  .sw-sheet.sw-kb-diff-sheet,.sw-sheet.sw-kb-ins-sheet{width:100vw;max-width:100vw;height:100dvh;max-height:100dvh;border-radius:0;border:none}
+  .sw-kb-ins-grid{min-height:0;max-height:none;flex:1 1 auto;overflow-y:auto}
+  .sw-kb-diff-wrap{max-height:none;flex:1 1 auto}
   .sw-sheet.sw-kb-sheet>.sw-sheet-h{flex-wrap:wrap;align-items:center;gap:5px 6px;padding:calc(6px + env(safe-area-inset-top, 0px)) 12px 6px}
   .sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-sheet-t{order:1;flex:0 0 auto;white-space:nowrap;font-size:15px;line-height:1.3}
   .sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-grow{display:none}
@@ -309,8 +319,9 @@ export const KNOWLEDGE_CSS = `
   .sw-sheet.sw-kb-sheet>.sw-sheet-h .sw-info-help{order:2;flex:none;margin-left:auto}
   .sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-x{order:3;flex:none}
   .sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-sheet-s,.sw-sheet.sw-kb-sheet>.sw-sheet-h>.sw-sheet-sub{order:4;flex:1 0 100%;width:100%;margin:0;font-size:12px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .sw-sheet.sw-kb-sheet>.sw-sheet-h .sw-kb-headtools{order:5;flex:1 0 100%;width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;padding-top:0;box-sizing:border-box}
-  .sw-kb-headtools>.sw-btn{width:100%;min-width:0;height:32px;min-height:32px;padding:0 6px;justify-content:center;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .sw-sheet.sw-kb-sheet>.sw-sheet-h .sw-kb-headtools{order:5;flex:1 0 100%;width:100%;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:6px;padding-top:0;box-sizing:border-box}
+  .sw-kb-headtools>.sw-split-more-wrap{width:100%;min-width:0;display:flex}
+  .sw-kb-headtools>.sw-btn,.sw-kb-headtools>.sw-uip-btn,.sw-kb-headtools>.sw-split-more-wrap>.sw-btn{width:100%;min-width:0;height:32px;min-height:32px;padding:0 6px;justify-content:center;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .sw-sheet.sw-kb-sheet.is-mob-detail>.sw-sheet-h{flex-wrap:nowrap;gap:8px;padding:calc(6px + env(safe-area-inset-top, 0px)) 10px 6px;min-height:40px}
   .sw-sheet.sw-kb-sheet.is-mob-detail>.sw-sheet-h>.sw-kb-mob-back{order:0;flex:none;height:28px;min-height:28px;padding:0 9px;font-size:12.5px;font-weight:500;white-space:nowrap}
   .sw-sheet.sw-kb-sheet.is-mob-detail>.sw-sheet-h>.sw-sheet-t{order:1;flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14.5px;font-weight:600}
@@ -330,6 +341,7 @@ export const KNOWLEDGE_CSS = `
   .sw-kb-sheet .sw-kb-det-acts{width:100%;justify-content:flex-start;flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-webkit-overflow-scrolling:touch;gap:6px}
   .sw-kb-sheet .sw-kb-det-acts::-webkit-scrollbar{display:none}
   .sw-kb-sheet .sw-kb-det-acts>*{flex:none}
+  .sw-kb-sheet .sw-kb-det-acts .sw-split-row-hoveracts{opacity:1;pointer-events:auto}
 }
 @media (min-width:600px) and (max-width:960px) and (max-height:520px){
   .sw-sheet.sw-kb-sheet.is-mob-detail>.sw-sheet-h{padding:calc(4px + env(safe-area-inset-top, 0px)) 10px 4px;min-height:36px}

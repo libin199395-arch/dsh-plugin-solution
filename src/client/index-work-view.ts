@@ -155,8 +155,8 @@ export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearc
   ]
 }
 
-export function renderWorkOutlineDrawerNode(ctx: { collapsed: Record<string, boolean>; coverSummary?: ProjectCoverSummary | null; mods: Mod[]; outlineOpen: boolean; pickSel: (id: string | null) => void; sel: string | null; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; state: RState | null }): any {
-  const { collapsed, coverSummary, mods, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state } = ctx
+export function renderWorkOutlineDrawerNode(ctx: { collapsed: Record<string, boolean>; coverSummary?: ProjectCoverSummary | null; mods: Mod[]; onBackToTree?: () => void; outlineOpen: boolean; pickSel: (id: string | null) => void; sel: string | null; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; state: RState | null }): any {
+  const { collapsed, coverSummary, mods, onBackToTree, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state } = ctx
   return [
 outlineOpen && showOutlineDrawerBtn
         ? h(OutlineDrawer, {
@@ -170,6 +170,7 @@ outlineOpen && showOutlineDrawerBtn
           onStepCollapse: () => setCollapsed((cur) => stepCollapseModTree(mods, cur)),
           onPick: pickSel,
           onClose: () => setOutlineOpen(false),
+          onBackToOverview: onBackToTree,
         })
         : null
   ]

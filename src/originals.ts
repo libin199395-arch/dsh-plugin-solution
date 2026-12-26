@@ -15,12 +15,15 @@ import { readFileSyncRetry, writeFileAtomic } from './fsretry.js'
 export const ORIG_INPUT_PREFIX = 'orig:'
 export const MAX_ORIGINAL_BYTES = 50 * 1024 * 1024
 
+export const KNOWLEDGE_ORIGINAL_TAG = '知识库原件'
+
 export const DEFAULT_ORIGINAL_PRESET_TAGS: readonly string[] = [
   '资质证明',
   '政策文件',
   '拓扑架构图',
   '历史方案',
   '台账测算',
+  KNOWLEDGE_ORIGINAL_TAG,
   '其他原件',
 ]
 

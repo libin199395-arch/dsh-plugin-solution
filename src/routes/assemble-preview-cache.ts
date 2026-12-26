@@ -1,13 +1,16 @@
 /**
- * 合稿全文预览服务端文件级增量缓存模块（纯 TypeScript + Node 内置库，零第三方依赖）。
+ * 合稿全文预览服务端文件级与整包快照增量缓存模块（纯 TypeScript + Node 内置库，零第三方依赖）。
  *
  * 职责：
  *  1. 节点文件读取与 SHA-1 缓存（`readPreviewNodeFileCached`，按 mtimeMs + size 指纹校验）；
  *  2. 单节点 Markdown 解析缓存（`parsePreviewBodyCached`，读写双侧浅克隆，杜绝调用方回填污染缓存）；
- *  3. 图片像素尺寸与 SVG 文本缓存（`readPreviewImageMetaCached`，含 EMF 预览图缓存指纹校验）。
+ *  3. 图片像素尺寸与 SVG 文本缓存（`readPreviewImageMetaCached`，含 EMF 预览图缓存指纹校验）；
+ *  4. 套壳母版 `.docx` 正文行距缓存（`readDocxNormalBodySpacingCached`，按 mtimeMs + size 校验）；
+ *  5. 整包预览响应 LRU 快照缓存（`ETag` 稳定标签 + 惰性 `gzip` 压缩缓冲复用）。
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import { gzipSync } from 'node:zlib'
 import type { DocBlock, ParsedBody } from '../docgen.js'
 import { emfPreviewCachePath, isEmfOrWmfExt } from '../emfraster.js'
 import { parseImageInfo } from '../ooxml.js'
@@ -16,6 +19,9 @@ import { extractSvgTextNodes } from '../search.js'
 export const NODE_FILE_CACHE_MAX = 4000
 export const PARSED_BODY_CACHE_MAX = 4000
 export const IMAGE_META_CACHE_MAX = 3000
+export const DOCX_SPACING_CACHE_MAX = 64
+export const PREVIEW_RESPONSE_CACHE_MAX = 24
+export const PREVIEW_GZIP_MIN_BYTES = 2048
 
 const DEFAULT_MAX_IMAGE_BYTES = 20 * 1024 * 1024
 const DEFAULT_MAX_SVG_BYTES = 2 * 1024 * 1024
@@ -40,6 +46,21 @@ export interface PreviewImageMetaOpts {
 export interface CachedPreviewImageMeta {
   dims: { widthPx: number; heightPx: number } | null
   svgText: string
+  emfCachePath?: string | null
+}
+
+export interface CachedPreviewResponse {
+  fingerprint: string
+  etag: string
+  jsonBuf: Buffer
+  gzipBuf: Buffer | null
+  extraDepPaths?: readonly string[]
+}
+
+interface DocxSpacingCacheEntry {
+  mtimeMs: number
+  size: number
+  value: unknown
 }
 
 interface ImageMetaCacheEntry {
@@ -57,6 +78,8 @@ interface ImageMetaCacheEntry {
 const NODE_FILE_CACHE = new Map<string, NodeFileCacheEntry>()
 const PARSED_BODY_CACHE = new Map<string, ParsedBody>()
 const IMAGE_META_CACHE = new Map<string, ImageMetaCacheEntry>()
+const DOCX_SPACING_CACHE = new Map<string, DocxSpacingCacheEntry>()
+const PREVIEW_RESPONSE_CACHE = new Map<string, CachedPreviewResponse>()
 
 function normalizeCachePath(absPath: string): string {
   return process.platform === 'win32' ? absPath.toLowerCase() : absPath
@@ -213,6 +236,7 @@ export function readPreviewImageMetaCached(
       return {
         dims: cached.dims != null ? { widthPx: cached.dims.widthPx, heightPx: cached.dims.heightPx } : null,
         svgText: wantSvgText ? cached.svgText : '',
+        ...(cached.emfCachePath != null ? { emfCachePath: cached.emfCachePath } : {}),
       }
     }
   }
@@ -284,7 +308,144 @@ export function readPreviewImageMetaCached(
   return {
     dims: dims != null ? { widthPx: dims.widthPx, heightPx: dims.heightPx } : null,
     svgText: wantSvgText ? svgText : '',
+    ...(emfCachePath != null ? { emfCachePath } : {}),
   }
+}
+
+function cloneShallowIfObject<T>(val: T): T {
+  if (val != null && typeof val === 'object' && !Array.isArray(val)) {
+    return { ...(val as Record<string, unknown>) } as T
+  }
+  return val
+}
+
+/**
+ * 带 `mtimeMs + size` 指纹校验的套壳母版 `.docx` 行距解析缓存。
+ * 命中时零 ZIP 解压与 XML 正则解析，返回浅拷贝防调用方污染。
+ */
+export function readDocxNormalBodySpacingCached<T>(
+  docxPath: string,
+  parser: (path: string) => T,
+): T {
+  if (docxPath === '') return parser(docxPath)
+  const key = normalizeCachePath(docxPath)
+  const st = statFileOrMissing(docxPath)
+  if (st == null) {
+    DOCX_SPACING_CACHE.delete(key)
+    return parser(docxPath)
+  }
+  const cached = lruGet(DOCX_SPACING_CACHE, key)
+  if (cached != null && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cloneShallowIfObject(cached.value as T)
+  }
+  const parsed = parser(docxPath)
+  lruSet(
+    DOCX_SPACING_CACHE,
+    key,
+    { mtimeMs: st.mtimeMs, size: st.size, value: cloneShallowIfObject(parsed) },
+    DOCX_SPACING_CACHE_MAX,
+  )
+  return cloneShallowIfObject(parsed)
+}
+
+/** 根据内容综合指纹生成稳定 ETag（强引用格式 `"ap-<sha1前16位>"`） */
+export function computePreviewEtag(fingerprint: string): string {
+  return '"ap-' + createHash('sha1').update(fingerprint).digest('hex').slice(0, 16) + '"'
+}
+
+/** 非淘汰探测当前键已缓存的整包响应（用于读取上次记录的关联媒体依赖路径集合） */
+export function peekCachedPreviewResponse(cacheKey: string): CachedPreviewResponse | null {
+  if (cacheKey === '') return null
+  return PREVIEW_RESPONSE_CACHE.get(cacheKey) ?? null
+}
+
+/** 按 `cacheKey + fingerprint` 读取整包响应快照缓存；指纹不一致即视作未命中 */
+export function getCachedPreviewResponse(
+  cacheKey: string,
+  fingerprint: string,
+): CachedPreviewResponse | null {
+  if (cacheKey === '' || fingerprint === '') return null
+  const cached = lruGet(PREVIEW_RESPONSE_CACHE, cacheKey)
+  if (cached != null && cached.fingerprint === fingerprint) {
+    return cached
+  }
+  return null
+}
+
+/** 写入整包响应快照 LRU 缓存（惰性延后 gzip 压缩至首次支持 gzip 的请求） */
+export function setCachedPreviewResponse(
+  cacheKey: string,
+  fingerprint: string,
+  jsonBuf: Buffer,
+  extraDepPaths?: readonly string[],
+): CachedPreviewResponse {
+  const etag = computePreviewEtag(fingerprint)
+  const entry: CachedPreviewResponse = {
+    fingerprint,
+    etag,
+    jsonBuf,
+    gzipBuf: null,
+    ...(extraDepPaths != null && extraDepPaths.length > 0 ? { extraDepPaths: extraDepPaths.slice() } : {}),
+  }
+  if (cacheKey !== '' && fingerprint !== '') {
+    lruSet(PREVIEW_RESPONSE_CACHE, cacheKey, entry, PREVIEW_RESPONSE_CACHE_MAX)
+  }
+  return entry
+}
+
+/** 惰性获取并缓存整包响应的 gzip 压缩缓冲（小于 2KB 时返回 null 避免压缩膨胀） */
+export function getPreviewResponseGzip(entry: CachedPreviewResponse): Buffer | null {
+  if (entry.jsonBuf.length < PREVIEW_GZIP_MIN_BYTES) return null
+  if (entry.gzipBuf == null) {
+    entry.gzipBuf = gzipSync(entry.jsonBuf, { level: 6 })
+  }
+  return entry.gzipBuf
+}
+
+/** 校验请求头 `If-None-Match` 是否命中目标 ETag（兼容强/弱引号、`*` 与逗号分隔多标签） */
+export function ifNoneMatchMatches(headerVal: unknown, etag: string): boolean {
+  if (etag === '') return false
+  const raw = Array.isArray(headerVal)
+    ? headerVal.join(',')
+    : (typeof headerVal === 'string' ? headerVal : '')
+  if (raw.trim() === '') return false
+  const normalizeTag = (token: string): string => {
+    let s = token.trim()
+    if (s.startsWith('W/') || s.startsWith('w/')) s = s.slice(2).trim()
+    if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) s = s.slice(1, -1)
+    return s
+  }
+  const target = normalizeTag(etag)
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim()
+    if (trimmed === '') continue
+    if (trimmed === '*') return true
+    if (normalizeTag(trimmed) === target) return true
+  }
+  return false
+}
+
+/** 校验请求头 `Accept-Encoding` 是否允许 `gzip` 响应编码（显式 `q=0` 视为拒绝） */
+export function acceptsGzip(headerVal: unknown): boolean {
+  const raw = Array.isArray(headerVal)
+    ? headerVal.join(',')
+    : (typeof headerVal === 'string' ? headerVal : '')
+  if (raw.trim() === '') return false
+  for (const part of raw.split(',')) {
+    const segs = part.split(';').map((s) => s.trim().toLowerCase())
+    const enc = segs[0]
+    if (enc !== 'gzip' && enc !== 'x-gzip') continue
+    let rejected = false
+    for (let i = 1; i < segs.length; i += 1) {
+      const m = /^q\s*=\s*([0-9.]+)$/.exec(segs[i])
+      if (m != null && Number(m[1]) === 0) {
+        rejected = true
+        break
+      }
+    }
+    if (!rejected) return true
+  }
+  return false
 }
 
 /** 清空合稿全文预览服务端增量缓存（供测试或主动刷新使用） */
@@ -292,6 +453,8 @@ export function clearAssemblePreviewCache(): void {
   NODE_FILE_CACHE.clear()
   PARSED_BODY_CACHE.clear()
   IMAGE_META_CACHE.clear()
+  DOCX_SPACING_CACHE.clear()
+  PREVIEW_RESPONSE_CACHE.clear()
 }
 
 /** 返回当前缓存条目数快照（用于诊断与测试断言） */
@@ -299,10 +462,14 @@ export function getAssemblePreviewCacheStats(): {
   nodeFiles: number
   parsedBodies: number
   imageMetas: number
+  docxSpacings: number
+  responses: number
 } {
   return {
     nodeFiles: NODE_FILE_CACHE.size,
     parsedBodies: PARSED_BODY_CACHE.size,
     imageMetas: IMAGE_META_CACHE.size,
+    docxSpacings: DOCX_SPACING_CACHE.size,
+    responses: PREVIEW_RESPONSE_CACHE.size,
   }
 }

@@ -969,7 +969,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           }, '‹ 返回列表'),
           h('span', { className: 'sw-mob-backtitle' }, '合稿 v' + String(msel || '')),
         ),
-        h(HScrollBar, { className: 'sw-vc-mobbar', size: 'sub', fadeBg: '#f8fafc', 'aria-label': '合稿版本操作条' },
+        h(HScrollBar, { className: 'sw-vc-mobbar', size: 'sub', fadeBg: 'var(--sw-modal-side, #f8fafc)', 'aria-label': '合稿版本操作条' },
           merge != null && merge.length > 0
             ? h(UiSelectMenu, {
               className: 'sw-vc-selbtn',
@@ -983,21 +983,21 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               },
             })
             : null,
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
+          h(UiButton, {
+            variant: 'soft',
+            size: 'sm',
             disabled: mBusy || activeMergePrev < 1,
             onClick: () => { if (activeMergePrev >= 1) void compareMerge(msel, activeMergePrev) },
           }, '对比上一版'),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
+          h(UiButton, {
+            variant: 'soft',
+            size: 'sm',
             disabled: mBusy || msel < 1,
             onClick: () => { if (msel >= 1) void rebuildMerge(msel) },
           }, '重出 docx'),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini danger',
+          h(UiButton, {
+            variant: 'danger',
+            size: 'sm',
             disabled: mBusy || msel < 1,
             onClick: () => { if (msel >= 1) void previewRestore(msel) },
           }, '整册回退'),
@@ -1386,7 +1386,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           ),
         ),
         versions.length > 0
-          ? h(HScrollBar, { className: 'sw-vc-mobbar', size: 'sub', fadeBg: '#f8fafc', 'aria-label': '版本选择与操作条' },
+          ? h(HScrollBar, { className: 'sw-vc-mobbar', size: 'sub', fadeBg: 'var(--sw-modal-side, #f8fafc)', 'aria-label': '版本选择与操作条' },
             h(UiSelectMenu, {
               className: 'sw-vc-selbtn',
               ariaLabel: '选择节点版本',
@@ -1403,35 +1403,51 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                 if (nextN > 0) void selectVersion(nextN)
               },
             }),
+            isCoverNode
+              ? h(UiSegmented<CoverVersionPreviewMode>, {
+                size: 'sm',
+                role: 'group',
+                ariaLabel: '封面变量预览模式',
+                value: coverRenderMode,
+                options: [
+                  { value: 'values', label: '实值预览' },
+                  { value: 'placeholder', label: '占位符' },
+                ],
+                onChange: setCoverRenderMode,
+              })
+              : null,
+            isCoverNode
+              ? h(CoverWarningsButton, { warnings: coverWarnings })
+              : null,
             selectedRow != null
-              ? h('button', {
-                type: 'button',
-                className: 'sw-mini',
+              ? h(UiButton, {
+                variant: 'soft',
+                size: 'sm',
                 disabled: noteEditBusy,
                 onClick: () => toggleNoteEditor(selectedRow),
               }, selectedRow.note != null && selectedRow.note !== '' ? '改备注' : '加备注')
               : null,
             selectedRow != null && selectedRow.n !== currentVerN
-              ? h('button', {
-                type: 'button',
-                className: 'sw-mini',
+              ? h(UiButton, {
+                variant: 'soft',
+                size: 'sm',
                 disabled: busy,
                 onClick: () => toggleRestoreConfirm(selectedRow),
               }, '回滚到此版')
               : null,
             detail?.isFile === true
-              ? h('button', {
-                type: 'button',
-                className: 'sw-mini pri',
+              ? h(UiButton, {
+                variant: 'primary',
+                size: 'sm',
                 disabled: openingVer != null || selectedVerN <= 0,
                 onClick: () => { if (selectedVerN > 0) void openVersionFile(selectedVerN) },
               }, openingVer === selectedVerN ? '打开中…' : '打开文件')
               : null,
             (!isNonPreviewFile && prevVerN > 0)
-              ? h('button', {
+              ? h(UiButton, {
                 key: 'cmp',
-                type: 'button',
-                className: 'sw-mini',
+                variant: 'soft',
+                size: 'sm',
                 disabled: cmpBusy,
                 onClick: () => { void runCompare({ a: prevVerN, b: selectedVerN }) },
               }, cmpBusy ? '对比中…' : '对比上一版')
@@ -1461,6 +1477,11 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                   isCurrent: selectedRow.n === currentVerN,
                   busy,
                   compact: true,
+                  hideHeader: true,
+                  hideRestoreInHeader: true,
+                  renderMode: coverRenderMode,
+                  onRenderModeChange: setCoverRenderMode,
+                  onWarningsChange: setCoverWarnings,
                 })
                 : detail?.isFile === true
                 ? (isPreviewableImageOutput(detail.output)

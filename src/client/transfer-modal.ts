@@ -818,10 +818,10 @@ export function TransferModal(props: {
                               ...inspectRedline.blocks.map((blk, bi) => h('div', { key: bi },
                                 ...(blk.segments ?? []).map((seg, si) => {
                                   if (seg.kind === 'del') {
-                                    return h('span', { key: si, style: { background: '#fee2e2', color: '#b91c1c', textDecoration: 'line-through' } }, seg.text)
+                                    return h('span', { key: si, className: 'sw-tr-del' }, seg.text)
                                   }
                                   if (seg.kind === 'ins') {
-                                    return h('span', { key: si, style: { background: '#dcfce7', color: '#15803d' } }, seg.text)
+                                    return h('span', { key: si, className: 'sw-tr-ins' }, seg.text)
                                   }
                                   return h('span', { key: si }, seg.text)
                                 }),

@@ -28,6 +28,7 @@ import { countLiteralOccurrences, type FigureLayoutState } from './preview-find-
 import type { DocHeadingStyle, DocPreviewBlock, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
 import { CM_PX, effectiveBodyStyleOf, headingPrefixFor, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, resolvePreviewCaptionMetrics, resolvePreviewImageMaxHeightPx, type BodyRenderItem, type PreviewFindHit, type SimPage } from './assemblepreview-paginate.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, type InlineDraft, renderCoverSimTable } from './assemblepreview-actions.js'
+import { invalidateAssemblePreviewCache } from './assemblepreview-cache.js'
 
 export function buildAssemblePreviewPageRenderers(ctx: { activeDraftKey: string; activeEditBlock: ActiveEditBlockState | null; activeEditorFlushRef: { current: (() => void) | null }; activeStaticNodeId: string; canvasRef: { current: HTMLDivElement | null }; cmtBusyKey: string; cmtCardRefs: { current: Map<string, HTMLElement> }; cmtPulseTimerRef: any; cmtQuery: string; cmtSourceFilter: CommentSourceFilter; cmtStatusFilter: 'open' | 'closed' | 'all'; commentsDrawerMode: boolean; ctxMenu: {
     x: number
@@ -376,6 +377,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
         }
       })
       props.toast('已确认：' + st.title)
+      invalidateAssemblePreviewCache(props.dir)
       props.onRefresh()
     } catch (e) {
       props.toast('确认失败：' + (e instanceof Error ? e.message : String(e)))

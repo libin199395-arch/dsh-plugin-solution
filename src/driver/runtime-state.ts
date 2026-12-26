@@ -77,6 +77,10 @@ export interface DriverDeps {
   registerImSessionTools?: (agentCtx: unknown) => void
   /** Prompt 460：可选真公式 .xlsx 生成器（由 bootstrap 层注入，供脚本直出沙箱 ctx.kit.buildXlsxBuffer 使用，避免 schedule 反向依赖 docout） */
   buildXlsxBuffer?: BuildXlsxBufferFn
+  /** 可选：单次子代理 dispose 兜底超时毫秒数（默认 5000，便于单测缩短等待） */
+  disposeTimeoutMs?: number
+  /** 可选：覆盖 DSH 会话日志根目录（缺省回退 DSH_HOME / ~/.dsh，便于单测隔离不扫描本机真实会话目录） */
+  dshHome?: string
 }
 
 export interface UnitResult {

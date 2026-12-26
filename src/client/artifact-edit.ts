@@ -1275,7 +1275,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     : null
 
   const headControls = isMobile
-    ? h(HScrollBar, { className: 'sw-edhead-acts-hs', innerClassName: 'sw-edhead-acts is-mobile', size: 'sub', fadeBg: '#ffffff' },
+    ? h(HScrollBar, { className: 'sw-edhead-acts-hs', innerClassName: 'sw-edhead-acts is-mobile', size: 'sub', fadeBg: 'var(--sw-pane-main, #ffffff)' },
       viewModeSeg,
       h('button', {
         type: 'button',

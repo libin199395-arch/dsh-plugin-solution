@@ -18,7 +18,7 @@ import {
 } from './project-cover-panel-state.js'
 import { UiSegmented } from './ui-primitives.js'
 import { UiSelectMenu } from './ui-select-menu.js'
-import { HScrollBar, SW_LIBRARY_MUTATED_EVENT, type Mod } from './ui-shared.js'
+import { HScrollBar, SW_LIBRARY_MUTATED_EVENT, useMobileNarrow, type Mod } from './ui-shared.js'
 import { getWorkspaceAvailWidth } from './im-dock-state.js'
 
 export {
@@ -119,6 +119,7 @@ function sourceBadgeLabel(source: 'project' | 'library' | 'preset' | 'none'): st
 }
 
 export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
+  const isMobile = useMobileNarrow(768)
   const [loading, setLoading] = useState(true)
   const [loadErr, setLoadErr] = useState('')
   const [covers, setCovers] = useState<CoverEntryView[]>([])
@@ -473,6 +474,90 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
     )
     : null
 
+  const hasProjectRunActs = props.projectRunActions != null
+    && (!Array.isArray(props.projectRunActions) || props.projectRunActions.length > 0)
+  const hasCloseBtn = props.onClose != null && props.onBackToTree == null
+
+  const presetGroupEl = covers.length > 0
+    ? h('div', { className: 'sw-covpanel-presetgrp' },
+      h(UiSelectMenu, {
+        className: 'sw-covpanel-sel' + (staged != null ? ' is-staged' : ''),
+        ariaLabel: '快捷切换全局封面预设',
+        title: selectedDropdownLabel !== ''
+          ? ('切换全局封面预设：' + selectedDropdownLabel)
+          : '选择全局封面库模板进行预览并应用到本项目',
+        value: selectedDropdownVal,
+        triggerLabel: selectedDropdownVal === '' ? selectedDropdownLabel : undefined,
+        placeholder: selectedDropdownLabel,
+        disabled: loading || applying || previewBusy,
+        menuMinWidth: 220,
+        searchable: covers.length > 8,
+        searchPlaceholder: '搜索封面预设…',
+        options: covers.map((c) => ({ value: c.id, label: c.name })),
+        onChange: (nextId: string) => {
+          setWarnPopOpen(false)
+          void pickPreset(nextId)
+        },
+      }),
+      ctrlState.showInlineApplyCancel
+        ? h('button', {
+          type: 'button',
+          className: 'sw-btn pri sw-covpanel-apply',
+          disabled: ctrlState.applyDisabled,
+          title: '将所选封面模板应用到本项目（原封面自动归档至历史版本）',
+          onClick: () => { void executeApplyStaged() },
+        }, ctrlState.applyLabel)
+        : null,
+      ctrlState.showInlineApplyCancel
+        ? h('button', {
+          type: 'button',
+          className: 'sw-mini sw-covpanel-cancel',
+          disabled: ctrlState.cancelDisabled,
+          title: '取消预览并恢复显示当前项目封面',
+          onClick: () => {
+            presetSeqRef.current += 1
+            setSwitchingPreset(false)
+            setPreviewBusy(false)
+            setStaged(null)
+          },
+        }, '取消')
+        : null,
+    )
+    : null
+
+  const editCoverBtnEl = h('button', {
+    type: 'button',
+    className: 'sw-btn pri',
+    disabled: applying,
+    title: '打开封面编辑器：支持块级可视化编辑、增删图片/表格、导入 Word 封面及存入全局模板库',
+    onClick: () => setEditorOpen(true),
+  }, '编辑封面')
+
+  const versionsBtnEl = props.onOpenVersions == null
+    ? null
+    : h('button', {
+      type: 'button',
+      className: 'sw-btn sw-act-sec',
+      disabled: applying,
+      title: currentVersion > 0 && versionCount > 0
+        ? ('打开版本管理查看封面历史（当前 v' + String(currentVersion) + ' · 共 ' + String(versionCount) + ' 版）')
+        : '打开版本管理查看封面历史、对比与回滚',
+      onClick: () => props.onOpenVersions?.(),
+    }, '版本管理')
+
+  const modeSegEl = h(UiSegmented<'values' | 'placeholder'>, {
+    size: 'sm',
+    role: 'group',
+    ariaLabel: '封面变量预览模式',
+    className: 'sw-covpanel-mode-seg',
+    value: renderMode,
+    options: [
+      { value: 'values', label: '实值预览', title: '按「关键信息确认」实值替换封面占位符预览', disabled: previewBusy },
+      { value: 'placeholder', label: '占位符', title: '显示原始 {{变量}} 占位符与结构标记', disabled: previewBusy },
+    ],
+    onChange: (next) => { void toggleRenderMode(next) },
+  })
+
   const box = h('div', {
     className: 'sw-panel sw-covpanel',
     onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
@@ -488,14 +573,14 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
           'aria-expanded': props.outlineOpen === true,
           onClick: () => props.onOpenOutline?.(),
         }, '☰ 目录'),
-      props.onBackToTree == null
+      props.onBackToTree == null || props.onOpenOutline != null
         ? null
         : h('button', {
           type: 'button',
           title: '返回大纲目录',
           className: 'sw-mini sw-panel-back',
           onClick: () => props.onBackToTree?.(),
-        }, props.onOpenOutline != null ? '‹ 返回' : '‹ 目录'),
+        }, '‹ 目录'),
       props.tabletExpandBtn?.expanded === true
         ? h('button', {
           type: 'button',
@@ -539,94 +624,44 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
             : null,
         ),
       ),
-      h(HScrollBar, { className: 'sw-panel-h-acts', innerClassName: 'sw-panel-h-acts-in', size: 'sub', fadeBg: 'var(--sw-card, #ffffff)' },
-        covers.length > 0
-          ? h('div', { className: 'sw-covpanel-presetgrp' },
-            h(UiSelectMenu, {
-              className: 'sw-covpanel-sel' + (staged != null ? ' is-staged' : ''),
-              ariaLabel: '快捷切换全局封面预设',
-              title: selectedDropdownLabel !== ''
-                ? ('切换全局封面预设：' + selectedDropdownLabel)
-                : '选择全局封面库模板进行预览并应用到本项目',
-              value: selectedDropdownVal,
-              triggerLabel: selectedDropdownVal === '' ? selectedDropdownLabel : undefined,
-              placeholder: selectedDropdownLabel,
-              disabled: loading || applying || previewBusy,
-              menuMinWidth: 220,
-              searchable: covers.length > 8,
-              searchPlaceholder: '搜索封面预设…',
-              options: covers.map((c) => ({ value: c.id, label: c.name })),
-              onChange: (nextId: string) => {
-                setWarnPopOpen(false)
-                void pickPreset(nextId)
-              },
-            }),
-            ctrlState.showInlineApplyCancel
-              ? h('button', {
-                type: 'button',
-                className: 'sw-btn pri sw-covpanel-apply',
-                disabled: ctrlState.applyDisabled,
-                title: '将所选封面模板应用到本项目（原封面自动归档至历史版本）',
-                onClick: () => { void executeApplyStaged() },
-              }, ctrlState.applyLabel)
-              : null,
-            ctrlState.showInlineApplyCancel
-              ? h('button', {
-                type: 'button',
-                className: 'sw-mini sw-covpanel-cancel',
-                disabled: ctrlState.cancelDisabled,
-                title: '取消预览并恢复显示当前项目封面',
-                onClick: () => {
-                  presetSeqRef.current += 1
-                  setSwitchingPreset(false)
-                  setPreviewBusy(false)
-                  setStaged(null)
-                },
-              }, '取消')
-              : null,
-          )
-          : null,
-        h('button', {
-          type: 'button',
-          className: 'sw-btn pri',
-          disabled: applying,
-          title: '打开封面编辑器：支持块级可视化编辑、增删图片/表格、导入 Word 封面及存入全局模板库',
-          onClick: () => setEditorOpen(true),
-        }, '编辑封面'),
-        props.onOpenVersions == null
-          ? null
-          : h('button', {
-            type: 'button',
-            className: 'sw-btn sw-act-sec',
-            disabled: applying,
-            title: currentVersion > 0 && versionCount > 0
-              ? ('打开版本管理查看封面历史（当前 v' + String(currentVersion) + ' · 共 ' + String(versionCount) + ' 版）')
-              : '打开版本管理查看封面历史、对比与回滚',
-            onClick: () => props.onOpenVersions?.(),
-          }, '版本管理'),
-        h(UiSegmented<'values' | 'placeholder'>, {
-          size: 'sm',
-          role: 'group',
-          ariaLabel: '封面变量预览模式',
-          className: 'sw-covpanel-mode-seg',
-          value: renderMode,
-          options: [
-            { value: 'values', label: '实值预览', title: '按「关键信息确认」实值替换封面占位符预览', disabled: previewBusy },
-            { value: 'placeholder', label: '占位符', title: '显示原始 {{变量}} 占位符与结构标记', disabled: previewBusy },
-          ],
-          onChange: (next) => { void toggleRenderMode(next) },
-        }),
-        props.projectRunActions != null && (!Array.isArray(props.projectRunActions) || props.projectRunActions.length > 0)
-          ? [
-            h('span', { key: 'run-sep', className: 'sw-panel-h-sep', 'aria-hidden': 'true' }),
-            props.projectRunActions,
-          ]
-          : null,
-        props.onClose == null || props.onBackToTree != null
-          ? null
-          : h('button', { type: 'button', className: 'sw-x', onClick: props.onClose, title: '关闭' }, '×'),
-      ),
+      isMobile
+        ? h(HScrollBar, { className: 'sw-panel-h-acts', innerClassName: 'sw-panel-h-acts-in', size: 'sub', fadeBg: 'var(--sw-pane-main)' },
+          hasProjectRunActs ? props.projectRunActions : editCoverBtnEl,
+          hasCloseBtn
+            ? h('button', { type: 'button', className: 'sw-x', onClick: props.onClose, title: '关闭' }, '×')
+            : null,
+        )
+        : h(HScrollBar, { className: 'sw-panel-h-acts', innerClassName: 'sw-panel-h-acts-in', size: 'sub', fadeBg: 'var(--sw-card, #ffffff)' },
+          presetGroupEl,
+          editCoverBtnEl,
+          versionsBtnEl,
+          modeSegEl,
+          hasProjectRunActs
+            ? [
+              h('span', { key: 'run-sep', className: 'sw-panel-h-sep', 'aria-hidden': 'true' }),
+              props.projectRunActions,
+            ]
+            : null,
+          hasCloseBtn
+            ? h('button', { type: 'button', className: 'sw-x', onClick: props.onClose, title: '关闭' }, '×')
+            : null,
+        ),
     ),
+    isMobile
+      ? h('div', { className: 'sw-covpanel-mobbar' },
+        h(HScrollBar, {
+          className: 'sw-covpanel-mobbar-hs',
+          innerClassName: 'sw-covpanel-mobbar-in',
+          size: 'sub',
+          fadeBg: 'var(--sw-pane-main)',
+        },
+          hasProjectRunActs ? editCoverBtnEl : null,
+          presetGroupEl,
+          modeSegEl,
+          versionsBtnEl,
+        ),
+      )
+      : null,
     h('div', { className: 'sw-panel-b sw-covpanel-body' },
       loadErr === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, loadErr),
       switchingPreset

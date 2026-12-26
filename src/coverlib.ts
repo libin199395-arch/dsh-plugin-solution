@@ -639,6 +639,9 @@ export interface ResolvedCoverLines {
   warnings: string[]
 }
 
+/** `resolveCoverForDoc` 返回类型别名（供合稿规格构建器与路由层复用封面解析结果） */
+export type ResolvedCoverForDoc = ResolvedCoverLines
+
 function trimBlank(lines: CoverMdLine[]): CoverMdLine[] {
   let start = 0
   let end = lines.length

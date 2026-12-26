@@ -9,7 +9,7 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet } from './http.js'
 import { reorderXlsxTableOrder, stepReorderXlsxTableOrder, type XlsxDropPlacement } from './assemble-xlsx-order.js'
-import { SplitAddMenuButton, SplitModalSearchInput } from './split-modal-shell.js'
+import { SplitAddMenuButton, SplitModalSearchInput, SplitRowMoreMenu } from './split-modal-shell.js'
 import { UiBadge, UiButton, UiEmptyState, UiSectionCard, UiSegmented } from './ui-primitives.js'
 import { InfoHelpButton } from './ui-shared.js'
 
@@ -138,6 +138,7 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
   const [lastSaved, setLastSaved] = useState<{ rel: string; name: string } | null>(null)
   const [dragTableId, setDragTableId] = useState('')
   const [dropTarget, setDropTarget] = useState<{ tableId: string; placement: XlsxDropPlacement } | null>(null)
+  const [openOrderMenuId, setOpenOrderMenuId] = useState('')
 
   const dirBase = useMemo(() => {
     const seg = props.dir.replace(/[\\/]+$/, '').replace(/^.*[\\/]/, '').trim()
@@ -185,6 +186,7 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
     dragIdRef.current = ''
     setDragTableId('')
     setDropTarget(null)
+    setOpenOrderMenuId('')
     void loadTableList()
   }, [props.dir])
 
@@ -257,7 +259,10 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
     if (disableOrderDrag && (dragIdRef.current !== '' || dragTableId !== '' || dropTarget != null)) {
       clearDragState()
     }
-  }, [disableOrderDrag, dragTableId, dropTarget])
+    if (disableOrderDrag && openOrderMenuId !== '') {
+      setOpenOrderMenuId('')
+    }
+  }, [disableOrderDrag, dragTableId, dropTarget, openOrderMenuId])
 
   const handleRowDragStart = (e: RowDragEvt, tableId: string): void => {
     if (disableOrderDrag || isInteractiveDragTarget(e.target)) {
@@ -586,11 +591,15 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
                 description: '请尝试清空或调整搜索关键词。',
               })
               : h('div', { className: 'sw-ax-list sw-ax-list-in', role: 'list', 'aria-label': '可导出表格清单' },
-                ...visibleTables.map((t) => {
+                ...visibleTables.map((t, rowIdx) => {
                   const checked = selectedSet.has(t.tableId)
                   const curSheet = sheetNames[t.tableId] ?? t.defaultSheetName
                   const isDragging = dragTableId === t.tableId
                   const dropCls = dropTarget?.tableId === t.tableId ? ' is-drop-' + dropTarget.placement : ''
+                  const showOrderMenu = !disableOrderDrag && visibleTables.length > 1
+                  const isFirstRow = rowIdx === 0
+                  const isLastRow = rowIdx === visibleTables.length - 1
+                  const orderMenuOpen = showOrderMenu && openOrderMenuId === t.tableId
                   return h('div', {
                     key: t.tableId,
                     role: 'listitem',
@@ -671,6 +680,42 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
                         }),
                       )
                       : null,
+                    showOrderMenu
+                      ? h(SplitRowMoreMenu, {
+                        open: orderMenuOpen,
+                        onToggle: () => setOpenOrderMenuId((cur) => (cur === t.tableId ? '' : t.tableId)),
+                        onClose: () => setOpenOrderMenuId(''),
+                        ariaLabel: '调整顺序：' + t.caption,
+                        title: '调整表格导出顺序',
+                      },
+                        h('button', {
+                          key: 'move-up',
+                          type: 'button',
+                          role: 'menuitem',
+                          className: 'sw-split-more-item',
+                          disabled: isFirstRow,
+                          onClick: () => {
+                            setOpenOrderMenuId('')
+                            if (!isFirstRow) {
+                              setOrderIds((prev) => stepReorderXlsxTableOrder(prev, t.tableId, -1))
+                            }
+                          },
+                        }, '上移一位'),
+                        h('button', {
+                          key: 'move-down',
+                          type: 'button',
+                          role: 'menuitem',
+                          className: 'sw-split-more-item',
+                          disabled: isLastRow,
+                          onClick: () => {
+                            setOpenOrderMenuId('')
+                            if (!isLastRow) {
+                              setOrderIds((prev) => stepReorderXlsxTableOrder(prev, t.tableId, 1))
+                            }
+                          },
+                        }, '下移一位'),
+                      )
+                      : null,
                   )
                 }),
               ),
@@ -701,24 +746,26 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
               : '拖拽行可调整工作表顺序'),
         ),
       h('span', { className: 'sw-grow' }),
-      h(UiButton, {
-        variant: 'soft',
-        size: 'md',
-        disabled: exporting || props.busy || selectedOrdered.length === 0,
-        title: '直接下载 .xlsx 到浏览器默认下载目录，不写入项目成品目录',
-        onClick: () => { void runExport(false) },
-      }, '仅下载 (.xlsx)'),
-      h(UiButton, {
-        variant: 'primary',
-        size: 'md',
-        disabled: exporting || props.busy || selectedOrdered.length === 0,
-        title: saveToOutput
-          ? '导出选中的表格为 .xlsx 并同步保存到项目「成果/」目录'
-          : '导出选中的表格为 .xlsx',
-        onClick: () => { void runExport(saveToOutput) },
-      }, exporting
-        ? '导出中…'
-        : ('导出 Excel（' + String(selectedOrdered.length) + ' 张表）')),
+      h('div', { className: 'sw-ax-foot-acts' },
+        h(UiButton, {
+          variant: 'soft',
+          size: 'md',
+          disabled: exporting || props.busy || selectedOrdered.length === 0,
+          title: '直接下载 .xlsx 到浏览器默认下载目录，不写入项目成品目录',
+          onClick: () => { void runExport(false) },
+        }, '仅下载 (.xlsx)'),
+        h(UiButton, {
+          variant: 'primary',
+          size: 'md',
+          disabled: exporting || props.busy || selectedOrdered.length === 0,
+          title: saveToOutput
+            ? '导出选中的表格为 .xlsx 并同步保存到项目「成果/」目录'
+            : '导出选中的表格为 .xlsx',
+          onClick: () => { void runExport(saveToOutput) },
+        }, exporting
+          ? '导出中…'
+          : ('导出 Excel（' + String(selectedOrdered.length) + ' 张表）')),
+      ),
     ),
   )
 }

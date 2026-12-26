@@ -37,8 +37,9 @@ import {
   SW_LIBRARY_MUTATED_EVENT,
   Sheet,
   notifyLibraryMutated,
-  useMobileNarrow,
+  useCompactMobile,
 } from './ui-shared.js'
+import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 
 const SKM_FS_KEY = 'sw-skm-fullscreen'
 
@@ -129,8 +130,9 @@ export function SkillManagerModal(props: {
   toast: (s: string) => void
   onChanged?: () => void
 }): unknown {
-  const isMobile = useMobileNarrow(768)
+  const isMobile = useCompactMobile(768)
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>('list')
+  const inMobileDetail = isMobile && mobilePane === 'detail'
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() => {
     try { return typeof localStorage !== 'undefined' && localStorage.getItem(SKM_FS_KEY) === '1' } catch { return false }
   })
@@ -149,6 +151,13 @@ export function SkillManagerModal(props: {
   const [deletingName, setDeletingName] = useState('')
   const [rowMenuName, setRowMenuName] = useState('')
   const [rowDelConfirmName, setRowDelConfirmName] = useState('')
+  const [detailMenuOpen, setDetailMenuOpen] = useState(false)
+  const [detailDelConfirmName, setDetailDelConfirmName] = useState('')
+  useMobileBackHandler(inMobileDetail, () => {
+    setDetailMenuOpen(false)
+    setDetailDelConfirmName('')
+    setMobilePane('list')
+  }, '返回技能列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
   const [activeAzLetter, setActiveAzLetter] = useState('')
   const [azHudLetter, setAzHudLetter] = useState('')
 
@@ -269,6 +278,7 @@ export function SkillManagerModal(props: {
   }
 
   useEffect(() => {
+    setDetailDelConfirmName('')
     if (activeItem == null) return
     const cached = filesCache[activeItem.name]
     if (cached == null) {
@@ -430,13 +440,16 @@ export function SkillManagerModal(props: {
         setErr(String(j.error ?? '删除私有技能失败'))
         return
       }
+      const wasAssetOnly = items.find((s) => s.name === name)?.source === 'asset'
       setRowMenuName('')
       setRowDelConfirmName('')
+      setDetailDelConfirmName('')
       setFilesCache((prev) => {
         const next = { ...prev }
         delete next[name]
         return next
       })
+      if (isMobile && wasAssetOnly) setMobilePane('list')
       props.toast(`已删除私有技能「${name}」`)
       await loadSkills(true)
       notifyLibraryMutated()
@@ -711,6 +724,9 @@ export function SkillManagerModal(props: {
 
   const activeBadge = activeItem != null ? sourceBadgeMeta(activeItem.source) : null
   const activeFilesState = activeItem != null ? filesCache[activeItem.name] : undefined
+  const activeIsPrivate = activeItem != null && (activeItem.source === 'asset' || activeItem.source === 'both')
+  const detailConfirmDel = activeItem != null && detailDelConfirmName === activeItem.name
+  const detailDeleting = activeItem != null && deletingName === activeItem.name
 
   const mainHeaderLeftEl = activeItem != null && activeBadge != null
     ? h('div', { className: 'sw-skm-head-hl' },
@@ -765,6 +781,86 @@ export function SkillManagerModal(props: {
             : undefined,
         })
         : [
+          inMobileDetail
+            ? h('div', { key: 'mob-detail-bar', className: 'sw-skm-mobbar' },
+              h('div', { className: 'sw-skm-mobbar-meta' },
+                h('code', { className: 'sw-skm-id', title: activeItem.name }, activeItem.name),
+                h(UiBadge, { tone: activeBadge.tone, size: 'sm', title: activeBadge.tip }, activeBadge.label),
+                h('span', { className: 'sw-skm-head-meta' },
+                  h('span', null, `${String(activeItem.filesCount ?? 0)} 个文件`),
+                  h('span', { className: 'sw-skm-dot' }, '·'),
+                  h('span', null, formatSkillBytes(activeItem.totalBytes ?? 0)),
+                ),
+              ),
+              h('div', { className: 'sw-skm-mobbar-acts' },
+                h(UiButton, {
+                  variant: 'soft',
+                  size: 'sm',
+                  disabled: exportingKey !== '',
+                  title: `导出 ${activeItem.name}.skill.zip 用于分享或跨设备备份`,
+                  onClick: () => { void downloadSkills([activeItem.name], activeItem.name, `${activeItem.name}.skill.zip`) },
+                }, exportingKey === activeItem.name ? '导出中…' : '导出分享'),
+                activeItem.source === 'host'
+                  ? h(UiButton, {
+                    variant: 'primary',
+                    size: 'sm',
+                    disabled: adoptingName !== '',
+                    title: '复制到工作台私有技能目录，纳入云同步',
+                    onClick: () => { void adoptSkill(activeItem.name) },
+                  }, adoptingName === activeItem.name ? '纳入中…' : '纳入私有库')
+                  : null,
+                activeIsPrivate
+                  ? h(SplitRowMoreMenu, {
+                    open: detailMenuOpen,
+                    onToggle: () => {
+                      setDetailDelConfirmName('')
+                      setDetailMenuOpen((v) => !v)
+                    },
+                    onClose: () => {
+                      setDetailMenuOpen(false)
+                      setDetailDelConfirmName('')
+                    },
+                    ariaLabel: '更多技能操作',
+                    title: '更多操作',
+                  },
+                    !detailConfirmDel
+                      ? h('button', {
+                        type: 'button',
+                        role: 'menuitem',
+                        className: 'sw-split-more-item danger',
+                        disabled: detailDeleting,
+                        title: activeItem.source === 'both' ? '删除私有副本（保留全局目录）' : '删除此私有技能',
+                        onClick: () => setDetailDelConfirmName(activeItem.name),
+                      }, activeItem.source === 'both' ? '删除私有副本' : '删除技能')
+                      : h('div', { className: 'sw-split-more-confirm', role: 'alert' },
+                        h('div', { className: 'sw-split-more-confirm-t' },
+                          activeItem.source === 'both'
+                            ? `确认删除私有副本「${activeItem.name}」？（不影响全局目录）`
+                            : `确认永久删除私有技能「${activeItem.name}」？`,
+                        ),
+                        h('div', { className: 'sw-split-more-confirm-acts' },
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini danger',
+                            disabled: detailDeleting,
+                            onClick: () => {
+                              setDetailMenuOpen(false)
+                              void deleteSkill(activeItem.name)
+                            },
+                          }, detailDeleting ? '删除中…' : '确认删除'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini',
+                            disabled: detailDeleting,
+                            onClick: () => setDetailDelConfirmName(''),
+                          }, '取消'),
+                        ),
+                      ),
+                  )
+                  : null,
+              ),
+            )
+            : null,
           h(UiSectionCard, {
             key: 'desc-card',
             title: '技能简介',
@@ -810,8 +906,6 @@ export function SkillManagerModal(props: {
         ],
   )
 
-  const inMobileDetail = isMobile && mobilePane === 'detail'
-
   return h(Sheet, {
     title: inMobileDetail ? (activeItem?.title || activeItem?.name || '技能详情') : '技能管理',
     bare: !isMobile,
@@ -819,8 +913,13 @@ export function SkillManagerModal(props: {
     headLeft: inMobileDetail
       ? h('button', {
         type: 'button',
-        className: 'sw-mini sw-mob-backbtn',
-        onClick: () => setMobilePane('list'),
+        className: 'sw-mob-backbtn',
+        'data-sw-no-swipe-back': '1',
+        onClick: () => {
+          setDetailMenuOpen(false)
+          setDetailDelConfirmName('')
+          setMobilePane('list')
+        },
       }, '‹ 技能列表')
       : undefined,
     headAction: isMobile && !inMobileDetail
@@ -828,11 +927,15 @@ export function SkillManagerModal(props: {
       : undefined,
     className: 'sw-nlm-sheet sw-skm-sheet sw-skm-split'
       + (isFullscreen ? ' is-fullscreen' : '')
+      + (inMobileDetail ? ' is-mob-detail' : '')
       + (!isMobile ? ' sw-split-sheet' : ''),
     wrapClassName: 'sw-mgr-fullwrap' + (isFullscreen ? ' is-fullscreen' : ''),
     onClose: props.onClose,
     onEscape: () => {
+      if (detailMenuOpen) { setDetailMenuOpen(false); setDetailDelConfirmName(''); return }
+      if (detailDelConfirmName !== '') { setDetailDelConfirmName(''); return }
       if (rowMenuName !== '') { setRowMenuName(''); setRowDelConfirmName(''); return }
+      if (inMobileDetail) { setMobilePane('list'); return }
       if (isFullscreen) { setIsFullscreen(false); return }
       props.onClose()
     },
@@ -856,8 +959,8 @@ export function SkillManagerModal(props: {
         sideTop: sideTopEl,
         sideBody: sideBodyEl,
         mainEmpty: activeItem == null,
-        mainHeaderLeft: mainHeaderLeftEl,
-        mainHeaderActions: mainHeaderActionsEl,
+        mainHeaderLeft: !isMobile ? mainHeaderLeftEl : undefined,
+        mainHeaderActions: !isMobile ? mainHeaderActionsEl : undefined,
         winControls: winControlsEl,
         body: detailBodyEl,
       }),

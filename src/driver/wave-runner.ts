@@ -527,7 +527,7 @@ async function startReview(
       await disposeChildFailClosed({
         act,
         childId: rcid,
-        timeoutMs: 5000,
+        timeoutMs: deps.disposeTimeoutMs ?? 5000,
         onTimeout: () => {
           deps.log('act.dispose timeout', { id: u.id, childId: rcid, phase: 'review' })
         },
@@ -601,6 +601,7 @@ async function startReview(
             projectDir: project,
             memoryEvents: memReviewEvents,
             replace: true,
+            ...(deps.dshHome != null ? { dshHome: deps.dshHome } : {}),
           })
           try {
             persistImSessionSeed(projectImSeedsDir(project), {
@@ -608,6 +609,7 @@ async function startReview(
               sessionId: rcid,
               memoryEvents: memReviewEvents,
               log: deps.log,
+              ...(deps.dshHome != null ? { dshHome: deps.dshHome } : {}),
             })
           } catch { /* 种子落盘失败不影响审稿主流程 */ }
           deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
@@ -1558,7 +1560,7 @@ async function wave(
       await disposeChildFailClosed({
         act: job.act,
         childId: job.childId,
-        timeoutMs: 5000,
+        timeoutMs: deps.disposeTimeoutMs ?? 5000,
         onTimeout: () => {
           deps.log('act.dispose timeout', { id: job.u.id, childId: job.childId, phase: 'write' })
         },
@@ -1771,6 +1773,7 @@ async function wave(
             projectDir: project,
             memoryEvents: memJobEvents,
             replace: job.freshSession,
+            ...(deps.dshHome != null ? { dshHome: deps.dshHome } : {}),
           })
           try {
             persistImSessionSeed(projectImSeedsDir(project), {
@@ -1778,6 +1781,7 @@ async function wave(
               sessionId: job.childId,
               memoryEvents: memJobEvents,
               log: deps.log,
+              ...(deps.dshHome != null ? { dshHome: deps.dshHome } : {}),
             })
           } catch { /* 种子落盘失败不影响结算主流程 */ }
           deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
@@ -1818,7 +1822,7 @@ async function wave(
       await disposeChildFailClosed({
         act: job.act,
         childId: job.childId,
-        timeoutMs: 5000,
+        timeoutMs: deps.disposeTimeoutMs ?? 5000,
         onTimeout: () => {
           deps.log('act.dispose timeout', { id: job.u.id, childId: job.childId, phase: 'wave-error' })
         },
@@ -2093,7 +2097,7 @@ export async function runScopedSubagent(
     await disposeChildFailClosed({
       act,
       childId,
-      timeoutMs: 5000,
+      timeoutMs: deps.disposeTimeoutMs ?? 5000,
       onTimeout: () => {
         deps.log('act.dispose timeout', { label: opts.label, childId, phase: 'scoped' })
       },

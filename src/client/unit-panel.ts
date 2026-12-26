@@ -459,14 +459,14 @@ export function unitHeaderNodes(p: UnitHeaderProps): unknown[] {
           'aria-expanded': p.outlineOpen === true,
           onClick: () => p.onOpenOutline?.(),
         }, '☰ 目录'),
-      p.onBackToTree == null
+      p.onBackToTree == null || p.onOpenOutline != null
         ? null
         : h('button', {
           type: 'button',
           title: '返回大纲目录',
           className: 'sw-mini sw-panel-back',
           onClick: () => p.onBackToTree?.(),
-        }, p.onOpenOutline != null ? '‹ 返回' : '‹ 目录'),
+        }, '‹ 目录'),
       p.tabletExpandBtn?.expanded === true
         ? h('button', {
           type: 'button',

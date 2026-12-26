@@ -140,7 +140,7 @@ export const PPT_CSS = `
 .sw-ppt-nav.is-mobile{width:100%;flex:1;min-width:0;border-right:none}
 .sw-ppt-nav.is-mobile>div:last-child{padding-bottom:72px}
 .sw-ppt-inspector.is-mobile{width:100%;flex:1;min-width:0;border-left:none;padding:12px 14px 72px}
-.sw-ppt-stage-col{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--sw-modal-stage,#f1f5f9);overflow:hidden}
+.sw-ppt-stage-col{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--sw-paper-stage,#ebeef3);overflow:hidden}
 .sw-ppt-notes{background:var(--sw-modal-bg,#ffffff);border-top:1px solid var(--sw-hairline,#e2e8f0);flex-shrink:0;display:flex;flex-direction:column;box-sizing:border-box;overflow:hidden}
 .sw-ppt-dialog{background:var(--sw-modal-bg,#ffffff);border-radius:12px;border:1px solid var(--sw-hairline,#e2e8f0);box-shadow:0 20px 50px rgba(15,23,42,.18);display:flex;flex-direction:column;overflow:hidden;color:var(--sw-ink,#0f172a)}
 .sw-ppt-dialog-hd{border-bottom:1px solid var(--sw-hairline,#e2e8f0);display:flex;align-items:center;justify-content:space-between;flex-shrink:0}

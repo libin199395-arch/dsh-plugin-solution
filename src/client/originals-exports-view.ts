@@ -16,17 +16,19 @@ import {
 } from './dshm-file.js'
 import { API, apiGet, apiPost } from './http.js'
 import { kbPinyinInitialsSequenceOf, splitKnowledgeSearchTerms } from './knowledge-logic.js'
-import { ArtPreview } from './mdview.js'
 import {
   formatOriginalBytes,
   originalKindBadgeMeta,
   originalKindLabel,
 } from './originals-logic.js'
 import { fmtLocalFull } from './ui-shared.js'
-import { SplitModalAzRail, SplitModalFrame, SplitModalSearchInput, SplitRowMoreMenu, groupItemsByInitial } from './split-modal-shell.js'
+import { FloatingHoverPill, SplitModalAzRail, SplitModalFrame, SplitModalSearchInput, SplitRowMoreMenu, groupItemsByInitial } from './split-modal-shell.js'
+import { OriginalCoverDocPreview, OriginalSlideDeckPreview } from './original-rich-preview.js'
 import { SpreadsheetPreview } from './spreadsheet-preview.js'
-import { UiEmptyState, UiFilterPills } from './ui-primitives.js'
+import { UiButton, UiEmptyState, UiFilterPills } from './ui-primitives.js'
 import { UiSelectMenu } from './ui-select-menu.js'
+import { UnifiedPaperZoomBar, clampPaperZoom, usePaperWheelZoom } from './unified-doc-shell.js'
+import { UnifiedPaperDocumentPreview, useEffectiveDocFormat } from './unified-paper-preview.js'
 
 type ExportFilterKey = 'all' | 'assemble' | 'deliverable' | 'doc' | 'pdf' | 'sheet' | 'slide'
 
@@ -84,12 +86,15 @@ export function OriginalsExportsView(props: {
   const [previewErr, setPreviewErr] = useState('')
   const [archiving, setArchiving] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [detailMenuOpen, setDetailMenuOpen] = useState(false)
   const [confirmDel, setConfirmDel] = useState(false)
   const [rowMenuKey, setRowMenuKey] = useState('')
   const [rowDeleteConfirmKey, setRowDeleteConfirmKey] = useState('')
   const [activeLetter, setActiveLetter] = useState('')
   const [azHudLetter, setAzHudLetter] = useState('')
   const [openingSystem, setOpeningSystem] = useState(false)
+  const [paperZoom, setPaperZoom] = useState<number>(1)
+  const mdPaperCanvasRef = useRef<HTMLDivElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
   const azHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const openCoolTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -129,6 +134,11 @@ export function OriginalsExportsView(props: {
   }
 
   useEffect(() => {
+    setDetailMenuOpen(false)
+    setConfirmDel(false)
+  }, [activeKey, props.mobilePane])
+
+  useEffect(() => {
     if (filteredItems.length === 0) {
       if (activeKey !== '') setActiveKey('')
       return
@@ -142,6 +152,14 @@ export function OriginalsExportsView(props: {
     () => filteredItems.find((x) => x.key === activeKey) ?? null,
     [filteredItems, activeKey],
   )
+
+  const { docFormat, padStyle } = useEffectiveDocFormat(activeItem?.projectDir ?? '')
+
+  usePaperWheelZoom(mdPaperCanvasRef, {
+    enabled: !props.isCompactMobile && preview?.kind === 'markdown',
+    onZoomDelta: (delta) => setPaperZoom((z) => clampPaperZoom(z + delta)),
+    deps: [activeItem?.key, preview?.kind, props.isCompactMobile],
+  })
 
   useEffect(() => {
     setConfirmDel(false)
@@ -342,7 +360,7 @@ export function OriginalsExportsView(props: {
           h('div', { className: 'sw-orig-prev-bar' },
             h('span', null, '如浏览器内无法直接显示 PDF，可点右侧新标签打开或下载查看'),
             h('a', {
-              className: 'sw-mini',
+              className: 'sw-uip-btn is-soft is-sm',
               href: inlineUrl,
               target: '_blank',
               rel: 'noopener',
@@ -367,23 +385,55 @@ export function OriginalsExportsView(props: {
       )
     }
 
+    if (preview.kind === 'coverdoc') {
+      return h(OriginalCoverDocPreview, {
+        lines: preview.coverLines ?? [],
+        docFormat: preview.extractedFormat ?? docFormat,
+        isCompactMobile: props.isCompactMobile,
+      })
+    }
+
+    if (preview.kind === 'slide' && preview.slideDeck != null) {
+      return h(OriginalSlideDeckPreview, {
+        deck: preview.slideDeck,
+        mediaHash: preview.slideMediaHash,
+        warnings: preview.slideWarnings,
+        isCompactMobile: props.isCompactMobile,
+      })
+    }
+
     if (preview.kind === 'markdown') {
-      return h('div', { className: 'sw-orig-prev-wrap sw-orig-paper-canvas' },
-        h('div', { className: 'sw-orig-paper-card sw-orig-md-paper' },
-          h(ArtPreview, {
-            text: preview.markdown ?? '',
-            dir: '',
-            onPreview: props.onPreviewImage == null ? undefined : (src) => props.onPreviewImage?.(src),
-          }),
-          preview.truncated === true
-            ? h('div', { className: 'sw-orig-trunc-foot' },
-              hasAnyBridge
-                ? '— 已展示前段内容，点击顶部「预览 / 分享」查看完整版 —'
-                : '— 已展示前段内容，点击顶部「打开」或「下载」查看完整版 —',
-            )
-            : null,
-        ),
-      )
+      const truncBarEl = preview.truncated === true
+        ? h('div', {
+          className: 'sw-orig-trunc-bar' + (props.isCompactMobile ? '' : ' sw-orig-paper-trunc'),
+          role: 'status',
+        },
+          preview.note || (hasAnyBridge
+            ? '成稿内容较长，在线预览已展示前段内容，查看完整版可点击顶部「预览 / 分享」或「下载」。'
+            : '成稿内容较长，在线预览已展示前段内容，查看完整版可点击顶部「打开」或「下载」。'),
+        )
+        : null
+      const truncFootEl = preview.truncated === true
+        ? h('div', { className: 'sw-orig-trunc-foot' },
+          hasAnyBridge
+            ? '— 已展示前段内容，点击顶部「预览 / 分享」查看完整版 —'
+            : '— 已展示前段内容，点击顶部「打开」或「下载」查看完整版 —',
+        )
+        : null
+      const effectiveDocFormat = preview.extractedFormat ?? docFormat
+      return h(UnifiedPaperDocumentPreview, {
+        markdown: preview.markdown ?? '',
+        onPreviewImage: props.onPreviewImage == null ? undefined : (src) => props.onPreviewImage?.(src),
+        docFormat: effectiveDocFormat,
+        padStyle: preview.extractedFormat != null ? undefined : padStyle,
+        frontCoverLines: preview.coverLines,
+        isCompactMobile: props.isCompactMobile,
+        zoom: paperZoom,
+        dir: '',
+        headerNode: truncBarEl,
+        footerNode: truncFootEl,
+        canvasRef: mdPaperCanvasRef,
+      })
     }
 
     const badge = originalKindBadgeMeta(activeItem.kind)
@@ -395,22 +445,22 @@ export function OriginalsExportsView(props: {
         h('div', { className: 'sw-orig-unsup-tip' }, preview.note || '该成稿格式暂不支持在线正文预览，请下载后使用系统默认应用查看完整效果。'),
         h('div', { className: 'sw-orig-unsup-acts' },
           hasAnyBridge
-            ? h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
+            ? h(UiButton, {
+              variant: 'primary',
+              size: 'sm',
               disabled: openingSystem,
               onClick: () => { void openExportWithSystem('share') },
             }, openingSystem ? '正在打开…' : '系统预览 / 分享')
             : (!isMobileShareEnv
-              ? h('button', {
-                type: 'button',
-                className: 'sw-btn pri',
+              ? h(UiButton, {
+                variant: 'primary',
+                size: 'sm',
                 disabled: openingSystem,
                 onClick: () => { void openExportWithSystem('preview') },
               }, openingSystem ? '正在打开…' : '用本机程序打开')
               : null),
           h('a', {
-            className: hasAnyBridge || !isMobileShareEnv ? 'sw-btn' : 'sw-btn pri',
+            className: hasAnyBridge || !isMobileShareEnv ? 'sw-uip-btn is-soft is-sm' : 'sw-uip-btn is-primary is-sm',
             href: downloadUrl,
             download: activeItem.fileName,
           }, '下载成稿查看'),
@@ -442,37 +492,37 @@ export function OriginalsExportsView(props: {
     : [
       hasDirectShare && hasPreviewBridge
         ? [
-          h('button', {
+          h(UiButton, {
             key: 'exp-sys-share',
-            type: 'button',
-            className: 'sw-btn pri',
+            variant: 'primary',
+            size: 'sm',
             disabled: openingSystem,
             title: '通过系统分享面板转发该成稿',
             onClick: () => { void openExportWithSystem('share') },
           }, '分享'),
-          h('button', {
+          h(UiButton, {
             key: 'exp-sys-preview',
-            type: 'button',
-            className: 'sw-btn',
+            variant: 'soft',
+            size: 'sm',
             disabled: openingSystem,
             title: '使用系统文档预览打开完整成稿',
             onClick: () => { void openExportWithSystem('preview') },
           }, openingSystem ? '打开中…' : '系统预览'),
         ]
         : (hasAnyBridge
-          ? h('button', {
+          ? h(UiButton, {
             key: 'exp-sys-any',
-            type: 'button',
-            className: 'sw-btn pri',
+            variant: 'primary',
+            size: 'sm',
             disabled: openingSystem,
             title: '使用系统文档预览查看完整成稿，并可在预览窗左下角直接分享',
             onClick: () => { void openExportWithSystem('share') },
           }, openingSystem ? '打开中…' : '预览 / 分享')
           : (!isMobileShareEnv
-            ? h('button', {
+            ? h(UiButton, {
               key: 'exp-sys-open',
-              type: 'button',
-              className: 'sw-btn',
+              variant: 'soft',
+              size: 'sm',
               disabled: openingSystem,
               title: '使用本机默认程序打开成稿',
               onClick: () => { void openExportWithSystem('preview') },
@@ -480,14 +530,14 @@ export function OriginalsExportsView(props: {
             : null)),
       h('a', {
         key: 'exp-dl',
-        className: 'sw-btn',
+        className: 'sw-uip-btn is-soft is-sm',
         href: downloadUrl,
         download: activeItem.fileName,
       }, '下载'),
-      h('button', {
+      h(UiButton, {
         key: 'exp-archive',
-        type: 'button',
-        className: 'sw-btn',
+        variant: 'soft',
+        size: 'sm',
         disabled: archiving,
         title: '将该导出成稿复制一份归档到文件库，便于跨项目节点挂载与工作台助手引用',
         onClick: () => { void handleArchive() },
@@ -654,6 +704,16 @@ export function OriginalsExportsView(props: {
         mainHeaderActionsClassName: 'sw-orig-det-acts',
         winControls: props.desktopWinControls,
         body: renderPreviewArea(),
+        bodyOverlay: activeItem != null && preview?.kind === 'markdown'
+          ? h(FloatingHoverPill, { key: 'exp-zoom-pill', ariaLabel: '纸面缩放控制' },
+            h(UnifiedPaperZoomBar, {
+              zoom: paperZoom,
+              onChangeZoom: (next) => setPaperZoom(clampPaperZoom(next)),
+              ariaLabel: '纸面缩放控制',
+              selectAriaLabel: '纸面缩放比例',
+            }),
+          )
+          : undefined,
       })
       : h('div', { className: 'sw-nlm-body' + (props.isCompactMobile ? ' sw-mob-single' : '') },
         props.mobilePane === 'list'
@@ -664,27 +724,48 @@ export function OriginalsExportsView(props: {
                 h('div', { className: 'sw-nlm-sticky-l' }, renderExportTitleMetaContent()),
                 h('div', { className: 'sw-orig-det-acts' },
                   renderExportPrimaryActs(),
-                  confirmDel
-                    ? h('span', { className: 'sw-inline-confirm' },
-                      h('button', {
+                  h(SplitRowMoreMenu, {
+                    open: detailMenuOpen,
+                    onToggle: () => {
+                      setConfirmDel(false)
+                      setDetailMenuOpen((v) => !v)
+                    },
+                    onClose: () => {
+                      setDetailMenuOpen(false)
+                      setConfirmDel(false)
+                    },
+                    ariaLabel: '更多成稿操作',
+                    title: '更多操作',
+                  },
+                    !confirmDel
+                      ? h('button', {
                         type: 'button',
-                        className: 'sw-mini danger',
+                        role: 'menuitem',
+                        className: 'sw-split-more-item danger',
                         disabled: deleting,
-                        onClick: () => { void handleDelete() },
-                      }, deleting ? '删除中…' : '确认'),
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        disabled: deleting,
-                        onClick: () => setConfirmDel(false),
-                      }, '取消'),
-                    )
-                    : h('button', {
-                      type: 'button',
-                      className: 'sw-btn',
-                      disabled: deleting,
-                      onClick: () => setConfirmDel(true),
-                    }, '删除'),
+                        onClick: () => setConfirmDel(true),
+                      }, '删除成稿')
+                      : h('div', { className: 'sw-split-more-confirm', role: 'alert' },
+                        h('div', { className: 'sw-split-more-confirm-t' }, '确认删除该导出成稿？'),
+                        h('div', { className: 'sw-split-more-confirm-acts' },
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini danger',
+                            disabled: deleting,
+                            onClick: () => {
+                              setDetailMenuOpen(false)
+                              void handleDelete()
+                            },
+                          }, deleting ? '删除中…' : '确认删除'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-mini',
+                            disabled: deleting,
+                            onClick: () => setConfirmDel(false),
+                          }, '取消'),
+                        ),
+                      ),
+                  ),
                 ),
               )
               : null,

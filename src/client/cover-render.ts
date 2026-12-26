@@ -270,6 +270,8 @@ export function CoverPageCard(props: {
   fitMode?: 'page' | 'width'
   format?: DocFormatRecord | null
   margins?: CoverPageMargins
+  /** 只读文件预览态：隐藏编辑校对用的红色分页底线与「超出单页高度」告警徽标（缺省 false，保持编辑器原行为） */
+  readOnlyPreview?: boolean
 }): unknown {
   const paperSize = normalizeDocPaperSize(props.paperSize)
   const landscape = props.orientation === 'landscape'
@@ -322,18 +324,24 @@ export function CoverPageCard(props: {
   const scale = Math.max(0.2, Math.min(1, scaleByW, scaleByH))
   const slotW = Math.round(paperW * scale)
   const slotH = Math.ceil(paperH * scale)
+  const readOnlyPreview = props.readOnlyPreview === true
   const overflow = paperH > a4H + COVER_OVERFLOW_TOL_PX
+  const showOverflowDecor = overflow && !readOnlyPreview
   const estPages = overflow ? Math.max(2, Math.ceil((paperH - COVER_OVERFLOW_TOL_PX) / a4H)) : 1
   const rulers: number[] = []
-  if (overflow) {
+  if (showOverflowDecor) {
     for (let k = 1; k < estPages; k += 1) {
       if (Math.round(k * a4H * scale) < slotH - 2) rulers.push(k)
     }
   }
   const orientTag = formatPageBadgeSuffix(paperSize, props.orientation)
-  const pageBadge = props.totalPages === 1
-    ? '第 1 页' + orientTag + ' · 未插【封面分页】'
-    : '第 ' + String(props.pageIndex + 1) + ' 页 / 共 ' + String(props.totalPages) + ' 页' + orientTag
+  const pageBadge = readOnlyPreview
+    ? (props.totalPages === 1
+      ? '第 1 页' + orientTag
+      : '第 ' + String(props.pageIndex + 1) + ' 页 / 共 ' + String(props.totalPages) + ' 页' + orientTag)
+    : (props.totalPages === 1
+      ? '第 1 页' + orientTag + ' · 未插【封面分页】'
+      : '第 ' + String(props.pageIndex + 1) + ' 页 / 共 ' + String(props.totalPages) + ' 页' + orientTag)
 
   const bgImages = props.lines.filter((l) => l.kind === 'image' && l.role === 'background')
   const hdrImages = props.lines.filter((l) => l.kind === 'image' && l.role === 'header')
@@ -341,7 +349,7 @@ export function CoverPageCard(props: {
   const bodyLines = props.lines.filter((l) => !(l.kind === 'image' && (l.role === 'background' || l.role === 'header' || l.role === 'footer')))
 
   return h('div', {
-    className: a4PaperClassName('sw-covslot' + (overflow ? ' over' : '')),
+    className: a4PaperClassName('sw-covslot' + (showOverflowDecor ? ' over' : '')),
     style: { width: String(slotW) + 'px', height: String(slotH) + 'px' },
   },
     h('div', {
@@ -547,7 +555,7 @@ export function CoverPageCard(props: {
         'A4 第 ' + String(k) + ' 页底线（以下落 Word 将自动溢到下一页）'),
     )),
     h('div', { className: 'sw-covbadges' },
-      overflow
+      showOverflowDecor
         ? h('span', { className: 'sw-covbadge warn' }, '超出单页高度（约占 ' + String(estPages) + ' 页）')
         : null,
       h('span', { className: 'sw-covbadge' }, pageBadge),
@@ -560,6 +568,8 @@ export function CoverPreview(props: {
   fitMode?: 'page' | 'width'
   format?: DocFormatRecord | null
   margins?: CoverPageMargins
+  /** 只读文件预览态：隐藏编辑校对用的分页底线与溢出告警徽标（缺省 false） */
+  readOnlyPreview?: boolean
 }): unknown {
   const deskRef = useRef<HTMLDivElement | null>(null)
   const [deskSize, setDeskSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 })
@@ -605,6 +615,7 @@ export function CoverPreview(props: {
       fitMode: props.fitMode,
       format: props.format,
       margins: page.margins ?? props.margins,
+      readOnlyPreview: props.readOnlyPreview,
     })),
   )
 }
