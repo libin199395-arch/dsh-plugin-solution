@@ -44,7 +44,7 @@ import { matchStandalonePageRule } from '../imagepagerule.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { TableStylePreset } from '../ooxml.js'
 import {
-  coverWordLineHeight, splitCoverPages,
+  splitCoverPages,
   type CoverPageMargins, type CoverPreviewCellLite, type CoverPreviewLineLite,
 } from './cover-render.js'
 import type {

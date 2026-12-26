@@ -7,6 +7,7 @@ import { createElement as h, useEffect, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { compareTexts } from './redline.js'
 import { InfoHelpButton, Sheet, fileDataUrl } from './ui-shared.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 
 type ConflictStrategy = 'keep' | 'overwrite' | 'rename'
 type ConflictKind = 'same-key' | 'same-id-diff-key'
@@ -469,21 +470,25 @@ export function TransferModal(props: {
       }),
     ),
   },
-    h('div', { style: { padding: '16px', display: 'flex', flexDirection: 'column', gap: '14px', overflow: 'auto', flex: 1 } },
+    h('div', { className: 'sw-tr-body' },
       err !== '' ? h('div', { className: 'sw-ferr', role: 'alert' }, err) : null,
       tab === 'scenario'
         ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
           // 导出场景包
-          h('div', { style: { background: '#fff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' } },
+          h('div', { className: 'sw-tr-card' },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
               h('strong', { style: { fontSize: '13px' } }, '导出场景包：'),
-              h('select', {
-                className: 'sw-input sw-tr-sel',
+              h(UiSelectMenu, {
+                className: 'sw-tr-sel',
+                ariaLabel: '选择要导出的场景',
                 value: exportScId,
-                onChange: (e: { target: { value: string } }) => setExportScId(e.target.value),
-              },
-                (props.scenarios ?? []).map((sc) => h('option', { key: sc.dir, value: sc.dir }, sc.name)),
-              ),
+                disabled: (props.scenarios?.length ?? 0) === 0,
+                placeholder: '暂无可导出场景',
+                menuMinWidth: 240,
+                searchable: (props.scenarios?.length ?? 0) > 8,
+                options: (props.scenarios ?? []).map((sc) => ({ value: sc.dir, label: sc.name })),
+                onChange: (v: string) => setExportScId(v),
+              }),
               h('button', {
                 type: 'button',
                 className: 'sw-btn pri',
@@ -497,7 +502,7 @@ export function TransferModal(props: {
             h('div', { className: 'sw-dim', style: { fontSize: '12px' } }, '含场景骨架、关联节点与依赖技能（样式/封面/配套材料请至「模板资产」独立导出）。'),
           ),
           // 导入场景包
-          h('div', { style: { background: '#fff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' } },
+          h('div', { className: 'sw-tr-card', style: { gap: '10px' } },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
               h('strong', { style: { fontSize: '13px' } }, '导入场景包（含场景骨架、关联节点与依赖技能；导入前预演差异对比）：'),
               h('label', { className: 'sw-btn', style: { display: 'inline-flex', alignItems: 'center' } },
@@ -520,23 +525,13 @@ export function TransferModal(props: {
               ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
                 dryRun.scenarioExists === true
                   ? h('div', {
-                    style: {
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '8px',
-                      padding: '10px 12px',
-                      borderRadius: '6px',
-                      background: '#fffbeb',
-                      border: '1px solid #f59e0b',
-                      fontSize: '12.5px',
-                      color: '#92400e',
-                    },
+                    className: 'sw-tr-warnbox',
                   },
                     h('div', { style: { fontWeight: 600 } },
                       '本地已存在同名场景「' + String(dryRun.manifest?.scenarioName || dryRun.targetScenarioId || '')
                       + '」（ID：' + String(dryRun.manifest?.scenarioId || dryRun.targetScenarioId || '') + '）'),
                     h('div', { style: { display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' } },
-                      h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: '#0f172a' } },
+                      h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: 'var(--sw-ink, #0f172a)' } },
                         h('input', {
                           type: 'radio',
                           name: 'sc-import-mode',
@@ -549,7 +544,7 @@ export function TransferModal(props: {
                         }),
                         h('span', null, '另存为新场景（推荐）'),
                       ),
-                      h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: '#991b1b' } },
+                      h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: 'var(--sw-blocked, #991b1b)' } },
                         h('input', {
                           type: 'radio',
                           name: 'sc-import-mode',
@@ -564,7 +559,7 @@ export function TransferModal(props: {
                       ),
                     ),
                     scImportMode === 'overwrite'
-                      ? h('div', { style: { fontSize: '12px', color: '#b91c1c' } },
+                      ? h('div', { style: { fontSize: '12px', color: 'var(--sw-blocked, #b91c1c)' } },
                         '注意：将直接覆盖原场景目录 scenarios/'
                         + String(dryRun.manifest?.scenarioId || dryRun.targetScenarioId || '')
                         + '，原目录内同名文件会被替换。')
@@ -617,12 +612,12 @@ export function TransferModal(props: {
                       gap: '6px',
                       padding: '8px 10px',
                       borderRadius: '6px',
-                      background: '#f8fafc',
-                      border: '1px solid #e2e8f0',
+                      background: 'var(--sw-modal-side, #f8fafc)',
+                      border: '1px solid var(--sw-hairline, #e2e8f0)',
                       fontSize: '12px',
                     },
                   },
-                    h('div', { style: { fontWeight: 600, color: '#0f172a' } },
+                    h('div', { style: { fontWeight: 600, color: 'var(--sw-ink, #0f172a)' } },
                       '随包技能（' + String(dryRun.skills?.length ?? 0) + ' 个）'),
                     h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
                       ...(dryRun.skills ?? []).map((sk) => {
@@ -667,7 +662,7 @@ export function TransferModal(props: {
                 conflictNodes.length > 0
                   ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
                     h('div', { className: 'sw-tr-cfhead' },
-                      h('div', { style: { fontSize: '12px', fontWeight: 600, color: '#b45309' } },
+                      h('div', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-rework, #b45309)' } },
                         '冲突节点（' + String(conflictNodes.length) + ' 个，可单选或批量设置策略）：'),
                       h('div', { className: 'sw-tr-bulk', role: 'group', 'aria-label': '批量设置冲突策略' },
                         h('button', {
@@ -689,7 +684,7 @@ export function TransferModal(props: {
                     ),
                     hasAnyRename
                       ? h('div', { className: 'sw-tr-tagbar' },
-                        h('span', { style: { fontWeight: 600, color: '#0f172a' } }, '另存新节点自动标签：'),
+                        h('span', { style: { fontWeight: 600, color: 'var(--sw-ink, #0f172a)' } }, '另存新节点自动标签：'),
                         h('input', {
                           className: 'sw-input',
                           style: { width: '220px', fontSize: '12px' },
@@ -742,20 +737,25 @@ export function TransferModal(props: {
                               setInspectKey(n.key)
                             },
                           }, '查看差异'),
-                          h('select', {
-                            className: 'sw-input',
-                            style: { width: '192px', fontSize: '12px', flex: 'none' },
-                            'aria-label': '冲突策略：' + displayName,
-                            value: resolutions[n.key] ?? 'keep',
+                          h('div', {
+                            style: { flex: 'none' },
                             onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-                            onChange: (e: { target: { value: string } }) => {
-                              const v = e.target.value as ConflictStrategy
-                              setResolutions((prev) => ({ ...prev, [n.key]: v }))
-                            },
                           },
-                            h('option', { value: 'keep' }, '保留本地'),
-                            h('option', { value: 'overwrite' }, '覆盖本地'),
-                            h('option', { value: 'rename' }, '另存新节点并重写场景引用'),
+                            h(UiSelectMenu, {
+                              className: 'sw-tr-cf-sel',
+                              ariaLabel: '冲突策略：' + displayName,
+                              align: 'right',
+                              menuMinWidth: 210,
+                              value: resolutions[n.key] ?? 'keep',
+                              options: [
+                                { value: 'keep', label: '保留本地' },
+                                { value: 'overwrite', label: '覆盖本地' },
+                                { value: 'rename', label: '另存新节点并重写场景引用' },
+                              ],
+                              onChange: (v: string) => {
+                                setResolutions((prev) => ({ ...prev, [n.key]: v as ConflictStrategy }))
+                              },
+                            }),
                           ),
                         )
                       }),
@@ -839,20 +839,22 @@ export function TransferModal(props: {
         : tab === 'project'
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px' } },
             props.projectDir || (props.projects?.length ?? 0) > 0
-              ? h('div', { style: { background: '#fff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '8px' } },
+              ? h('div', { className: 'sw-tr-card' },
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
                   h('strong', { style: { fontSize: '13px' } }, props.projectDir ? '导出当前项目交接包：' : '导出项目交接包：'),
                   props.projectDir
                     ? h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, (props.projectName || props.projectDir))
-                    : h('select', {
-                      className: 'sw-input',
-                      style: { width: '260px', minWidth: 0, maxWidth: '100%' },
-                      'aria-label': '选择要导出的项目',
+                    : h(UiSelectMenu, {
+                      className: 'sw-tr-sel',
+                      ariaLabel: '选择要导出的项目',
                       value: exportProjDir,
-                      onChange: (e: { target: { value: string } }) => setExportProjDir(e.target.value),
-                    },
-                      (props.projects ?? []).map((p) => h('option', { key: p.dir, value: p.dir }, p.name)),
-                    ),
+                      disabled: (props.projects?.length ?? 0) === 0,
+                      placeholder: '暂无可导出项目',
+                      menuMinWidth: 260,
+                      searchable: (props.projects?.length ?? 0) > 8,
+                      options: (props.projects ?? []).map((p) => ({ value: p.dir, label: p.name })),
+                      onChange: (v: string) => setExportProjDir(v),
+                    }),
                   h('span', { className: 'sw-grow' }),
                   h('button', {
                     type: 'button',
@@ -871,7 +873,7 @@ export function TransferModal(props: {
                 h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px' } },
                   h('span', { className: 'sw-dim' }, '自包含项目快照（固化版式、封面与运行时技能兜底），导入不影响本机全局库。'),
                   h('div', { style: { display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' } },
-                    h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: '#334155' } },
+                    h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: 'var(--sw-ink, #334155)' } },
                       h('input', {
                         type: 'checkbox',
                         checked: includeDeliverables,
@@ -879,7 +881,7 @@ export function TransferModal(props: {
                       }),
                       h('span', null, '包含项目配套材料'),
                     ),
-                    h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: '#334155' } },
+                    h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: 'var(--sw-ink, #334155)' } },
                       h('input', {
                         type: 'checkbox',
                         checked: includeHistory,
@@ -891,7 +893,7 @@ export function TransferModal(props: {
                 ),
               )
               : null,
-            h('div', { style: { background: '#fff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' } },
+            h('div', { className: 'sw-tr-card', style: { gap: '10px' } },
               h('strong', { style: { fontSize: '13px' } }, '导入项目交接包（自包含项目快照，导入不影响本机全局库）：'),
               h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
                 h('label', { className: 'sw-btn', style: { display: 'inline-flex', alignItems: 'center' } },
@@ -922,7 +924,7 @@ export function TransferModal(props: {
                   onClick: () => { void doImportProject() },
                 }, busy ? '导入中…' : '导入并打开项目'),
               ),
-              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', color: '#334155' } },
+              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px', color: 'var(--sw-ink, #334155)' } },
                 h('input', {
                   type: 'checkbox',
                   checked: projOverwriteSkills,
@@ -967,32 +969,32 @@ export function TransferModal(props: {
               },
             ]).map((card) => h('div', {
               key: card.kind,
-              style: {
-                background: '#fff',
-                border: '1px solid #e2e8f0',
-                borderRadius: '8px',
-                padding: '12px 14px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-              },
+              className: 'sw-tr-card',
+              style: { padding: '12px 14px' },
             },
               h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
-                h('strong', { style: { fontSize: '13px', color: '#0f172a' } }, card.title),
+                h('strong', { style: { fontSize: '13px' } }, card.title),
                 h('span', { className: 'sw-badge' }, String(card.items.length) + ' 份'),
               ),
               h('div', { className: 'sw-dim', style: { fontSize: '12px' } }, card.desc),
               h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-                h('select', {
-                  className: 'sw-input sw-tr-sel',
-                  style: { fontSize: '12.5px' },
+                h(UiSelectMenu, {
+                  className: 'sw-tr-sel',
+                  ariaLabel: '选择要导出的' + card.title,
                   value: card.selId,
                   disabled: card.items.length === 0,
-                  onChange: (e: { target: { value: string } }) => card.setSelId(e.target.value),
-                },
-                  h('option', { value: '' }, card.items.length > 0 ? card.allLabel : '（库内暂无条目）'),
-                  ...card.items.map((it) => h('option', { key: it.id, value: it.id }, it.name + (it.builtin ? '（内置）' : ''))),
-                ),
+                  menuMinWidth: 240,
+                  searchable: card.items.length > 8,
+                  options: [
+                    { value: '', label: card.items.length > 0 ? card.allLabel : '（库内暂无条目）' },
+                    ...card.items.map((it) => ({
+                      value: it.id,
+                      label: it.name,
+                      badge: it.builtin ? '内置' : undefined,
+                    })),
+                  ],
+                  onChange: (v: string) => card.setSelId(v),
+                }),
                 h('button', {
                   type: 'button',
                   className: 'sw-btn pri',

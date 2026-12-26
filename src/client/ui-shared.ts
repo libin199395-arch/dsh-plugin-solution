@@ -9,6 +9,7 @@ import { blockedLine, mergeValues, parseBlocked, parseGate, type BlockedUnit, ty
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import type { FixedTemplateEditorProps } from './template-visual-editor.js'
 import { FixedTemplateVisualEditor } from './template-workbench-modal.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import { fileDataUrl, fmtLocal, type Node, Sheet, uploadFormMaterial } from './ui-shared-base.js';
 import { UnitLibraryPresetActions, UnitLibraryPresetComparePanel } from './unit-library-preset.js'
 
@@ -746,12 +747,16 @@ export function FormDesignerModal(props: {
       h('div', { className: 'sw-fdm-prop' },
         h('div', { className: 'sw-fdm-plab' },
           h('span', null, '控件类型' + (isReserved ? '（已锁定）' : ''))),
-        h('select', {
-          className: 'sw-input',
+        h(UiSelectMenu, {
+          block: true,
+          ariaLabel: '控件类型',
           value: f.type,
           disabled: isReserved,
-          onChange: (e: { target: { value: string } }) => {
-            const nt = e.target.value as FormFieldType
+          options: FORM_FIELD_TYPE_LABELS.map(([k, lbl]) => ({ value: k, label: lbl })),
+          searchable: FORM_FIELD_TYPE_LABELS.length > 8,
+          searchPlaceholder: '搜索控件类型…',
+          onChange: (v: string) => {
+            const nt = v as FormFieldType
             const patch: Partial<FormField> = { type: nt }
             if ((nt === 'select' || nt === 'multiselect') && (f.options == null || f.options.length === 0)) {
               patch.options = ['选项1', '选项2']
@@ -766,7 +771,7 @@ export function FormDesignerModal(props: {
             if (nt !== 'table') patch.columns = undefined
             updateField(idx, patch)
           },
-        }, ...FORM_FIELD_TYPE_LABELS.map(([k, lbl]) => h('option', { key: k, value: k }, lbl)))),
+        })),
       // 4. 所属分组
       h('div', { className: 'sw-fdm-prop' },
         h('div', { className: 'sw-fdm-plab' }, h('span', null, '所属分组')),
@@ -915,18 +920,20 @@ export function FormDesignerModal(props: {
                   style: { fontFamily: 'var(--sw-font-mono)' },
                   onInput: (e: { target: { value: string } }) => patchCol({ key: e.target.value }),
                 }),
-                h('select', {
-                  className: 'sw-input',
+                h(UiSelectMenu, {
+                  block: true,
+                  ariaLabel: '列类型',
                   value: col.type,
-                  onChange: (e: { target: { value: string } }) => {
-                    const ct = e.target.value as FormTableColumn['type']
+                  options: [
+                    { value: 'text', label: '文本' },
+                    { value: 'number', label: '数字' },
+                    { value: 'select', label: '下拉' },
+                  ],
+                  onChange: (v: string) => {
+                    const ct = v as FormTableColumn['type']
                     patchCol({ type: ct, options: ct === 'select' ? (col.options ?? ['是', '否']) : undefined })
                   },
-                },
-                  h('option', { value: 'text' }, '文本'),
-                  h('option', { value: 'number' }, '数字'),
-                  h('option', { value: 'select' }, '下拉'),
-                ),
+                }),
                 col.type === 'select'
                   ? h('input', {
                     className: 'sw-input',
@@ -1009,19 +1016,23 @@ export function FormDesignerModal(props: {
                   : null),
               showIfCandidates.length === 0
                 ? h('div', { className: 'sw-dim', style: { fontSize: '12px' } }, '本表单暂无其他单选/多选字段可作为联动条件')
-                : h('select', {
-                  className: 'sw-input',
+                : h(UiSelectMenu, {
+                  block: true,
+                  ariaLabel: '条件显隐联动字段',
                   value: f.showIf?.key ?? '',
-                  onChange: (e: { target: { value: string } }) => {
-                    const k = e.target.value
+                  options: [
+                    { value: '', label: '（无联动，始终显示）' },
+                    ...showIfCandidates.map((c) => ({ value: c.key, label: c.label + '（' + c.key + '）' })),
+                  ],
+                  searchable: showIfCandidates.length + 1 > 8,
+                  searchPlaceholder: '搜索字段…',
+                  onChange: (k: string) => {
                     if (k === '') { updateField(idx, { showIf: undefined }); return }
                     const target = showIfCandidates.find((x) => x.key === k)
                     const firstOpt = target?.options?.[0]
                     updateField(idx, { showIf: { key: k, in: firstOpt != null ? [firstOpt] : [] } })
                   },
-                },
-                  h('option', { value: '' }, '（无联动，始终显示）'),
-                  ...showIfCandidates.map((c) => h('option', { key: c.key, value: c.key }, c.label + '（' + c.key + '）'))),
+                }),
               showIfTarget != null && f.showIf != null
                 ? h('div', { className: 'sw-ms' },
                   ...(showIfTarget.options ?? []).map((opt) => {
@@ -1870,14 +1881,19 @@ export function FormModal(props: {
                 : rows.map((r, ri) => h('tr', { key: String(ri) },
                   ...cols.map((c) => h('td', { key: c.key },
                     c.type === 'select'
-                      ? h('select', {
-                        className: 'sw-input',
+                      ? h(UiSelectMenu, {
+                        block: true,
+                        className: 'sw-ftbl-sel',
+                        ariaLabel: c.label,
                         value: r[c.key] ?? '',
-                        onChange: (e: { target: { value: string } }) => updateCell(ri, c.key, e.target.value),
-                      },
-                        h('option', { key: '', value: '' }, '请选择'),
-                        ...(c.options ?? []).map((o) => h('option', { key: o, value: o }, o)),
-                      )
+                        options: [
+                          { value: '', label: '请选择' },
+                          ...(c.options ?? []).map((o) => ({ value: o, label: o })),
+                        ],
+                        searchable: (c.options?.length ?? 0) + 1 > 8,
+                        searchPlaceholder: '搜索选项…',
+                        onChange: (val: string) => updateCell(ri, c.key, val),
+                      })
                       : h('input', {
                         className: 'sw-input',
                         type: c.type === 'number' ? 'number' : 'text',
@@ -1903,13 +1919,20 @@ export function FormModal(props: {
     }
     if (f.type === 'select') {
       const opts = selectOptionsOf(f)
-      return h('select', {
-        className: 'sw-input', value: v, ref, onBlur,
-        onChange: (e: { target: { value: string } }) => setV(f.key, e.target.value),
-      },
-        h('option', { key: '__none', value: '' }, '（请选择）'),
-        ...opts.map((o) => h('option', { key: o, value: o }, o)),
-      )
+      return h(UiSelectMenu, {
+        block: true,
+        ariaLabel: f.label,
+        value: v,
+        buttonRef: ref,
+        onBlur,
+        options: [
+          { value: '', label: '（请选择）' },
+          ...opts.map((o) => ({ value: o, label: o })),
+        ],
+        searchable: opts.length + 1 > 8,
+        searchPlaceholder: '搜索选项…',
+        onChange: (val: string) => setV(f.key, val),
+      })
     }
     return h('input', {
       className: 'sw-input',

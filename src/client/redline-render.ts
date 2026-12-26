@@ -21,6 +21,7 @@ import {
 import { contentMediaUrl } from './mdview.js'
 import { cssFontFamily, parseInlineRichRuns } from './doc-render.js'
 import { ArtifactEditModal } from './artifact-edit.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import { AlertBanner, RotatedImage, UiIcon } from './ui-shared.js'
 import { VersionDiffModalHeader } from './version-diff-header.js'
 import { hasAdjacentFigureCaption } from './version-media-logic.js'
@@ -89,7 +90,7 @@ export interface RedlineViewProps {
   /** 命令式防呆拦截句柄：供外层弹窗的遮罩点击 / Esc / 版本切换统一走未保存确认 */
   guardRef?: { current: { requestClose: () => void; requestSwitch: (run: () => void) => void; isDirty: () => boolean } | null }
   /** 紧凑单行弹窗标题栏：传入后将标题、差异统计与操作按钮合一，省去独立顶栏 */
-  modalHeader?: { title: unknown; sub?: unknown; onClose: () => void; fullscreen?: boolean; onToggleFullscreen?: () => void }
+  modalHeader?: { title: unknown; sub?: unknown; onClose: () => void; fullscreen?: boolean; onToggleFullscreen?: () => void; extraAction?: unknown }
   /** 嵌入左列列头的自定义控件（如版本选择下拉 + 互换按钮） */
   leftHeadExtra?: unknown
   /** 嵌入右列列头的自定义控件（如版本选择下拉） */
@@ -803,6 +804,7 @@ export function RedlineView(props: RedlineViewProps): unknown {
         canToggleShowSame: stats.same > 0 && stats.changed > 0,
         onToggleShowSame: () => setShowSame((v) => !v),
         editButton: openEditBtn,
+        extraAction: props.modalHeader.extraAction,
         fullscreen: props.modalHeader.fullscreen,
         onToggleFullscreen: props.modalHeader.onToggleFullscreen,
         onClose: props.modalHeader.onClose,
@@ -827,19 +829,27 @@ export function RedlineView(props: RedlineViewProps): unknown {
       (() => {
         const hasPickers = props.versionOptions != null && props.versionOptions.length > 0
           && props.leftVersion != null && props.rightVersion != null
+        const versionSelectOptions = hasPickers
+          ? props.versionOptions!.map((opt) => ({ value: String(opt.n), label: opt.label }))
+          : []
+        const searchableVersions = versionSelectOptions.length > 8
         const resolvedLeftHead = props.leftHeadExtra ?? (hasPickers
           ? h('div', { className: 'sw-rl-head-pick' },
             h('span', { className: 'sw-rl-head-lbl' }, '基准'),
-            h('select', {
+            h(UiSelectMenu, {
               className: 'sw-cmp-sel',
-              'aria-label': '基准版（左列）',
+              ariaLabel: '基准版（左列）',
               disabled: props.compareBusy === true,
               value: String(props.leftVersion),
-              onChange: (e: { target: { value: string } }) => {
-                const n = Number(e.target.value)
+              options: versionSelectOptions,
+              searchable: searchableVersions,
+              searchPlaceholder: '搜索版本…',
+              menuMinWidth: 180,
+              onChange: (v: string) => {
+                const n = Number(v)
                 if (Number.isFinite(n) && n > 0 && props.onChangeLeft != null) props.onChangeLeft(n)
               },
-            }, props.versionOptions!.map((opt) => h('option', { key: 'l-' + String(opt.n), value: String(opt.n) }, opt.label))),
+            }),
             props.onSwap != null
               ? h('button', {
                 type: 'button',
@@ -854,16 +864,20 @@ export function RedlineView(props: RedlineViewProps): unknown {
         const resolvedRightHead = props.rightHeadExtra ?? (hasPickers
           ? h('div', { className: 'sw-rl-head-pick' },
             h('span', { className: 'sw-rl-head-lbl' }, '对比'),
-            h('select', {
+            h(UiSelectMenu, {
               className: 'sw-cmp-sel',
-              'aria-label': '对比版（右列）',
+              ariaLabel: '对比版（右列）',
               disabled: props.compareBusy === true,
               value: String(props.rightVersion),
-              onChange: (e: { target: { value: string } }) => {
-                const n = Number(e.target.value)
+              options: versionSelectOptions,
+              searchable: searchableVersions,
+              searchPlaceholder: '搜索版本…',
+              menuMinWidth: 180,
+              onChange: (v: string) => {
+                const n = Number(v)
                 if (Number.isFinite(n) && n > 0 && props.onChangeRight != null) props.onChangeRight(n)
               },
-            }, props.versionOptions!.map((opt) => h('option', { key: 'r-' + String(opt.n), value: String(opt.n) }, opt.label))),
+            }),
           )
           : null)
         return h('div', { className: 'sw-rl-grid' },

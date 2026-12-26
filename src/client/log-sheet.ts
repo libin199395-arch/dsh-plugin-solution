@@ -44,6 +44,15 @@ export function fmtDur(ms?: number | null): string {
   return n >= 60000 ? (n / 60000).toFixed(1) + ' m' : (n / 1000).toFixed(1) + 's'
 }
 
+const LOG_REVIEW_ORDINAL_RE = /^(?:[（(]\s*\d{1,3}\s*[）)]|\d{1,3}(?:[.．](?!\d)|[、)）]))\s*/
+
+function stripLeadingLogReviewOrdinal(raw: string): string {
+  const trimmed = String(raw ?? '').trim()
+  if (trimmed === '') return ''
+  const stripped = trimmed.replace(LOG_REVIEW_ORDINAL_RE, '').trim()
+  return stripped === '' ? trimmed : stripped
+}
+
 /** 理由截断（默认 60 字；日志行头/展开区放宽） */
 export function cutReason(s?: string, max = 60): string {
   const t = String(s ?? '')
@@ -396,6 +405,8 @@ export function LogSheet(props: {
   dir: string
   warnings?: string[]
   nodes?: LogNode[]
+  /** 章节编号映射（如 detail 编号），用于「受上游影响」行前缀展示 */
+  headingNums?: Record<string, string>
   focusWarn?: boolean
   /** /audit 的 units（受影响记录的唯一来源；本页签不再打 /log） */
   audit?: Record<string, AuditUnit>
@@ -562,8 +573,10 @@ export function LogSheet(props: {
     const key = unitId + ':' + String(i)
     const opened = revOpen[key] === true
     const long = reviewIsLong(it)
-    const where = String(it.where ?? '').trim()
-    const issue = String(it.issue ?? '').trim()
+    const rawWhere = String(it.where ?? '').trim()
+    const where = rawWhere !== '' ? stripLeadingLogReviewOrdinal(rawWhere) : ''
+    const rawIssue = String(it.issue ?? '').trim()
+    const issue = where === '' && rawIssue !== '' ? stripLeadingLogReviewOrdinal(rawIssue) : rawIssue
     const parts = fixParts(it.fix)
     return h('div', { className: 'sw-lrev-i' + (long && !opened ? ' clip' : ''), key },
       h('div', { className: 'sw-lrev-top' },
@@ -802,17 +815,33 @@ export function LogSheet(props: {
     else void jumpTo(id)
   }
 
-  const affRowEl = (r: AffRow): unknown => h('div', {
-    className: 'sw-laff-r click',
-    key: r.id + ':' + r.a.upstream,
-    title: '点击跳转到「' + r.title + '」（' + r.id + '）',
-    onClick: () => openAffectedNode(r.id),
-  },
-    h('span', { className: 'sw-laff-ti', title: r.title + '（' + r.id + '）' }, r.title),
-    h('span', { className: 'sw-laff-up', title: r.upTitle + '（' + r.a.upstream + '）' }, r.upTitle),
-    h('span', { className: 'sw-laff-v' }, verText(r.a.recorded) + ' → ' + verText(r.a.current)),
-    h('span', { className: 'sw-laff-d sw-laff-k-' + r.a.kind }, r.a.disposition),
-  )
+  const affDispTitle = (kind: AuditAffected['kind']): string => {
+    if (kind === 'content') return '上游版本已更新（不挡合稿，可按需重生成）'
+    if (kind === 'missing') return '上游章节不存在或已取消（建议检查依赖）'
+    return '生成时上游尚未登记版本，重生成后自动补登基线'
+  }
+
+  const affRowEl = (r: AffRow): unknown => {
+    const rawNum = props.headingNums?.[r.id]
+    const num = typeof rawNum === 'string' ? rawNum.trim() : ''
+    const showNum = num !== '' && !r.title.startsWith(num)
+    const fullTitle = (showNum ? num + ' ' : '') + r.title
+    return h('div', {
+      className: 'sw-laff-r click',
+      key: r.id + ':' + r.a.upstream,
+      title: '点击跳转到「' + fullTitle + '」（' + r.id + '）',
+      onClick: () => openAffectedNode(r.id),
+    },
+      h('span', { className: 'sw-laff-ti', title: fullTitle + '（' + r.id + '）' },
+        showNum ? h('span', { className: 'sw-laff-num' }, num) : null,
+        r.title,
+      ),
+      h('span', { className: 'sw-laff-up', title: r.upTitle + '（' + r.a.upstream + '）' }, r.upTitle),
+      h('span', { className: 'sw-laff-v' }, verText(r.a.recorded) + ' → ' + verText(r.a.current)),
+      h('span', { className: 'sw-laff-d sw-laff-k-' + r.a.kind, title: affDispTitle(r.a.kind) }, r.a.disposition),
+      h('span', { className: 'sw-laff-go', 'aria-hidden': 'true' }, '›'),
+    )
+  }
 
   return h('div', { className: 'sw-log', ref: rootRef },
     h('div', { className: 'sw-logh' },
@@ -838,14 +867,14 @@ export function LogSheet(props: {
           '含保存类事件')
         : null,
       h('span', { className: 'sw-grow' }),
+      tab === 'affected' && affTotalCount > 0
+        ? h('span', { className: 'sw-logh-tip' }, '点击任意行定位章节')
+        : null,
     ),
-    h('div', { className: 'sw-logsum', title: sum.title },
-      tab === 'affected'
-        ? (affChangedRows.length === 0
-          ? '当前没有上游实质变更' + (affUnregRows.length > 0 ? ' · 历史未登记基线 ' + String(affUnregRows.length) + ' 条（已收起）' : '')
-          : '上游有更新 ' + String(affBlocking) + ' 个节（不挡合稿，可按需重生成） · 共 ' + String(affChangedRows.length) + ' 条变更'
-            + (affUnregRows.length > 0 ? ' · 另有历史未登记基线 ' + String(affUnregRows.length) + ' 条' : ''))
-        : (data == null ? '…' : (sum.text === '' ? '暂无摘要' : sum.text))),
+    tab === 'affected'
+      ? null
+      : h('div', { className: 'sw-logsum', title: sum.title },
+        data == null ? '…' : (sum.text === '' ? '暂无摘要' : sum.text)),
     // 校验警告：0 条时完全不占空间；有警告时采用统一 AlertBanner(tone="warning") 简洁呈现
     warns.length === 0
       ? null
@@ -878,42 +907,31 @@ export function LogSheet(props: {
           ? h('div', { className: 'sw-empty' }, '没有受影响记录：每节生成时记下的上游版本都还对得上')
           : h('div', null,
             affChangedRows.length === 0
-              ? h('div', { className: 'sw-empty' }, '当前没有上游发生实质变更的节')
+              ? (unregOpen && affUnregRows.length > 0
+                ? null
+                : h('div', { className: 'sw-empty' }, '当前没有上游发生实质变更的节'))
               : h('div', null,
                 h('div', { className: 'sw-laff-h' },
                   h('span', { key: 'a1' }, '受影响章节'),
                   h('span', { key: 'a2' }, '上游章节'),
                   h('span', { key: 'a3', title: '生成这一节时记下的上游版本 → 上游现在的版本' }, '记录 → 现在'),
                   h('span', { key: 'a4', style: { textAlign: 'center' } }, '处置'),
+                  h('span', { key: 'a5', 'aria-hidden': 'true' }),
                 ),
                 ...affChangedRows.map(affRowEl),
               ),
-            affUnregRows.length === 0
-              ? null
-              : h('div', { className: 'sw-laff-unreg' },
-                h('button', {
-                  type: 'button',
-                  className: 'sw-laff-unreg-btn',
-                  onClick: () => setUnregOpen((v) => !v),
-                },
-                  h('span', { className: 'sw-caret' }, unregOpen ? '▾' : '▸'),
-                  '历史未登记基线（' + String(affUnregRows.length) + '）',
+            unregOpen && affUnregRows.length > 0
+              ? h('div', { className: 'sw-laff-unreg-list' },
+                h('div', { className: 'sw-laff-h' },
+                  h('span', { key: 'u1' }, '历史基线章节'),
+                  h('span', { key: 'u2' }, '上游章节'),
+                  h('span', { key: 'u3', title: '生成这一节时尚未登记上游版本 → 上游现在的版本' }, '记录 → 现在'),
+                  h('span', { key: 'u4', style: { textAlign: 'center' } }, '处置'),
+                  h('span', { key: 'u5', 'aria-hidden': 'true' }),
                 ),
-                unregOpen
-                  ? h('div', { className: 'sw-laff-unreg-list' },
-                    h('div', { className: 'sw-laff-h' },
-                      h('span', { key: 'u1' }, '章节'),
-                      h('span', { key: 'u2' }, '上游章节'),
-                      h('span', { key: 'u3' }, '记录 → 现在'),
-                      h('span', { key: 'u4', style: { textAlign: 'center' } }, '处置'),
-                    ),
-                    ...affUnregRows.map(affRowEl),
-                  )
-                  : null,
-              ),
-            h('div', { className: 'sw-laff-legend' },
-              '「重新生成」= 上游版本已更新（不挡合稿，可按需重生成）；「修依赖」= 上游节不存在或已取消（不挡合稿，建议修正依赖）；',
-              '「人确认」= 生成时上游还没有登记版本，不挡合稿，重生成一次就自动登记成当前版本。点击任意行可直达对应章节。'),
+                ...affUnregRows.map(affRowEl),
+              )
+              : null,
           ))
         : err !== ''
           ? h('div', { className: 'sw-lerr' }, '读取运行日志失败：' + err)
@@ -954,11 +972,20 @@ export function LogSheet(props: {
         ? '共 ' + String(total) + ' 个节'
         : tab === 'events'
           ? '共 ' + String(total) + ' 条事件'
-          : '共 ' + String(affChangedRows.length) + ' 条变更受影响记录'
-            + (affUnregRows.length > 0 ? '（另有 ' + String(affUnregRows.length) + ' 条历史未登记基线）' : '')),
+          : (affChangedRows.length === 0
+            ? '暂无上游变更影响'
+            : '共 ' + String(affChangedRows.length) + ' 条变更受影响记录')),
       h('span', { className: 'sw-grow' }),
       tab === 'affected'
-        ? h('span', { className: 'sw-pager-n' }, '这一页只读：不改状态，处置按「处置」列的提示走')
+        ? (affUnregRows.length > 0
+          ? h('button', {
+            type: 'button',
+            className: 'sw-laff-unreg-toggle' + (unregOpen ? ' is-open' : ''),
+            'aria-expanded': unregOpen,
+            title: '查看生成时上游尚未登记版本的历史基线记录',
+            onClick: () => setUnregOpen((v) => !v),
+          }, unregOpen ? '收起历史基线 ▴' : '历史基线 (' + String(affUnregRows.length) + ') ▾')
+          : null)
         : (truncated
           ? h('span', { className: 'sw-pager-n', title: '服务端一次最多返回 ' + String(LOG_FETCH_LIMIT) + ' 条' },
             '只列出前 ' + String(rows.length) + ' 条，用上面的筛选/页签再缩小范围')

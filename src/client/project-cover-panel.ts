@@ -16,6 +16,8 @@ import {
   type CoverPanelControlsInput,
   type CoverPanelControlsState,
 } from './project-cover-panel-state.js'
+import { UiSegmented } from './ui-primitives.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import { HScrollBar, SW_LIBRARY_MUTATED_EVENT, type Mod } from './ui-shared.js'
 import { getWorkspaceAvailWidth } from './im-dock-state.js'
 
@@ -106,6 +108,8 @@ export interface ProjectCoverPanelProps {
   /** 窄屏抽屉遮罩模式 */
   overlay?: boolean
   onClose?: () => void
+  /** Prompt 605：上提至右侧顶栏的核心项目运行按钮（开工 / 暂停 / 中止等） */
+  projectRunActions?: unknown
 }
 
 function sourceBadgeLabel(source: 'project' | 'library' | 'preset' | 'none'): string {
@@ -134,16 +138,12 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
   const [versionCount, setVersionCount] = useState(0)
   const [warnPopOpen, setWarnPopOpen] = useState(false)
   const [warnPopPos, setWarnPopPos] = useState<{ top: number; left: number } | null>(null)
-  const [presetMenuOpen, setPresetMenuOpen] = useState(false)
-  const [presetMenuPos, setPresetMenuPos] = useState<{ top: number; left: number; minWidth: number; maxWidth: number } | null>(null)
 
   const drawerDown = useRef(false)
   const reqSeqRef = useRef(0)
   const presetSeqRef = useRef(0)
   const warnBtnRef = useRef<HTMLButtonElement | null>(null)
   const warnPopRef = useRef<HTMLDivElement | null>(null)
-  const presetBtnRef = useRef<HTMLButtonElement | null>(null)
-  const presetMenuRef = useRef<HTMLDivElement | null>(null)
   const renderModeRef = useRef<'values' | 'placeholder'>(renderMode)
   renderModeRef.current = renderMode
   const onCoverChangedRef = useRef(props.onCoverChanged)
@@ -232,7 +232,6 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
   useEffect(() => {
     setStaged(null)
     setWarnPopOpen(false)
-    setPresetMenuOpen(false)
     void loadCoverState({ silent: false, clearStaged: true })
   }, [props.dir])
 
@@ -247,7 +246,6 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
     presetSeqRef.current += 1
     setStaged(null)
     setWarnPopOpen(false)
-    setPresetMenuOpen(false)
     void loadCoverState({ silent: true, clearStaged: true })
   }, [props.refreshSeq])
 
@@ -381,55 +379,6 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
   }, [currentId, staged?.id])
 
   useEffect(() => {
-    if (loading || applying || previewBusy || covers.length === 0) {
-      setPresetMenuOpen(false)
-    }
-  }, [loading, applying, previewBusy, covers.length])
-
-  useEffect(() => {
-    if (!presetMenuOpen || typeof window === 'undefined') return
-    const updatePos = (): void => {
-      const btn = presetBtnRef.current
-      if (btn == null) return
-      const rect = btn.getBoundingClientRect()
-      const availW = getWorkspaceAvailWidth()
-      const minWidth = Math.max(Math.round(rect.width), 200)
-      const maxWidth = Math.min(320, Math.max(minWidth, availW - 24))
-      const left = Math.max(12, Math.min(rect.left, availW - minWidth - 12))
-      const approxH = Math.min(320, covers.length * 34 + 16)
-      const belowTop = rect.bottom + 5
-      const top = belowTop + approxH > window.innerHeight - 12 && rect.top > approxH + 12
-        ? Math.max(12, rect.top - approxH - 5)
-        : Math.max(12, Math.min(belowTop, window.innerHeight - 120))
-      setPresetMenuPos({ top: Math.round(top), left: Math.round(left), minWidth, maxWidth })
-    }
-    updatePos()
-    const onDown = (ev: MouseEvent): void => {
-      const t = ev.target as Node | null
-      if (t != null && (presetBtnRef.current?.contains(t) || presetMenuRef.current?.contains(t))) return
-      setPresetMenuOpen(false)
-    }
-    const onKey = (ev: KeyboardEvent): void => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault()
-        ev.stopPropagation()
-        setPresetMenuOpen(false)
-        presetBtnRef.current?.focus()
-      }
-    }
-    window.addEventListener('mousedown', onDown, true)
-    window.addEventListener('keydown', onKey, true)
-    window.addEventListener('resize', updatePos)
-    window.addEventListener('scroll', updatePos, true)
-    return () => {
-      window.removeEventListener('mousedown', onDown, true)
-      window.removeEventListener('keydown', onKey, true)
-      window.removeEventListener('resize', updatePos)
-      window.removeEventListener('scroll', updatePos, true)
-    }
-  }, [presetMenuOpen, covers.length])
-
-  useEffect(() => {
     if (!warnPopOpen || typeof window === 'undefined') return
     const updatePos = (): void => {
       const btn = warnBtnRef.current
@@ -493,54 +442,6 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
     ? currentName
     : (source === 'project' ? '已自定义封面' : '未配置封面')
 
-  const presetMenuPortal = presetMenuOpen
-    && covers.length > 0
-    && presetMenuPos != null
-    && typeof document !== 'undefined'
-    && document.body != null
-    ? createPortal(
-      h('div', {
-        ref: presetMenuRef,
-        className: 'sw-covpanel-selmenu',
-        role: 'listbox',
-        'aria-label': '全局封面预设列表',
-        style: {
-          top: String(presetMenuPos.top) + 'px',
-          left: String(presetMenuPos.left) + 'px',
-          minWidth: String(presetMenuPos.minWidth) + 'px',
-          maxWidth: String(presetMenuPos.maxWidth) + 'px',
-        },
-        onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-      },
-        ...covers.map((c) => {
-          const isSel = c.id === selectedDropdownVal
-          return h('button', {
-            key: c.id,
-            type: 'button',
-            role: 'option',
-            'aria-selected': isSel,
-            className: 'sw-covpanel-selopt' + (isSel ? ' on' : ''),
-            title: c.name,
-            onClick: () => {
-              setPresetMenuOpen(false)
-              void pickPreset(c.id)
-            },
-          },
-            h('span', { className: 'sw-covpanel-selopt-name' }, c.name),
-            isSel
-              ? h('span', { className: 'sw-covpanel-selopt-chk', 'aria-hidden': 'true' },
-                h('svg', { width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
-                  h('path', { d: 'M3.5 8.5L6.5 11.5L12.5 5' }),
-                ),
-              )
-              : null,
-          )
-        }),
-      ) as any,
-      document.body,
-    )
-    : null
-
   const warnPopoverPortal = warnPopOpen
     && ctrlState.showWarnPill
     && warnPopPos != null
@@ -595,6 +496,19 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
           className: 'sw-mini sw-panel-back',
           onClick: () => props.onBackToTree?.(),
         }, props.onOpenOutline != null ? '‹ 返回' : '‹ 目录'),
+      props.tabletExpandBtn?.expanded === true
+        ? h('button', {
+          type: 'button',
+          className: 'sw-mini sw-panel-expand on',
+          title: '展开目录（恢复双栏视图）',
+          'aria-label': '展开目录',
+          'aria-pressed': true,
+          onClick: () => props.tabletExpandBtn?.onToggle(),
+        },
+          panelIcon(['M2.5 3h11a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z', 'M5.5 3v10', 'M8.2 6l2 2-2 2']),
+          h('span', { className: 'sw-panel-h-lbl' }, '展开目录'),
+        )
+        : null,
       h('div', { className: 'sw-hdr-titlewrap sw-panel-h-titlewrap' },
         h('div', { className: 'sw-panel-h-top' },
           h('span', { className: 'sw-panel-title sw-hdr-title', title: WORK_COVER_LABEL }, WORK_COVER_LABEL),
@@ -628,30 +542,25 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
       h(HScrollBar, { className: 'sw-panel-h-acts', innerClassName: 'sw-panel-h-acts-in', size: 'sub', fadeBg: 'var(--sw-card, #ffffff)' },
         covers.length > 0
           ? h('div', { className: 'sw-covpanel-presetgrp' },
-            h('button', {
-              ref: presetBtnRef,
-              type: 'button',
-              className: 'sw-covpanel-sel'
-                + (presetMenuOpen ? ' is-open' : '')
-                + (staged != null ? ' is-staged' : ''),
-              'aria-haspopup': 'listbox',
-              'aria-expanded': presetMenuOpen,
-              'aria-label': '快捷切换全局封面预设',
-              title: selectedDropdownLabel !== '' ? ('切换全局封面预设：' + selectedDropdownLabel) : '选择全局封面库模板进行预览并应用到本项目',
+            h(UiSelectMenu, {
+              className: 'sw-covpanel-sel' + (staged != null ? ' is-staged' : ''),
+              ariaLabel: '快捷切换全局封面预设',
+              title: selectedDropdownLabel !== ''
+                ? ('切换全局封面预设：' + selectedDropdownLabel)
+                : '选择全局封面库模板进行预览并应用到本项目',
+              value: selectedDropdownVal,
+              triggerLabel: selectedDropdownVal === '' ? selectedDropdownLabel : undefined,
+              placeholder: selectedDropdownLabel,
               disabled: loading || applying || previewBusy,
-              onClick: (e: { stopPropagation(): void }) => {
-                e.stopPropagation()
+              menuMinWidth: 220,
+              searchable: covers.length > 8,
+              searchPlaceholder: '搜索封面预设…',
+              options: covers.map((c) => ({ value: c.id, label: c.name })),
+              onChange: (nextId: string) => {
                 setWarnPopOpen(false)
-                setPresetMenuOpen((v) => !v)
+                void pickPreset(nextId)
               },
-            },
-              h('span', { className: 'sw-covpanel-sel-lbl' }, selectedDropdownLabel),
-              h('span', { className: 'sw-covpanel-sel-caret', 'aria-hidden': 'true' },
-                h('svg', { width: 11, height: 11, viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round' },
-                  h('path', { d: 'M2.75 4.5L6 7.75 9.25 4.5' }),
-                ),
-              ),
-            ),
+            }),
             ctrlState.showInlineApplyCancel
               ? h('button', {
                 type: 'button',
@@ -695,36 +604,24 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
               : '打开版本管理查看封面历史、对比与回滚',
             onClick: () => props.onOpenVersions?.(),
           }, '版本管理'),
-        h('div', { className: 'sw-cov-seg', role: 'group', 'aria-label': '封面变量预览模式' },
-          h('button', {
-            type: 'button',
-            className: 'sw-mini' + (renderMode === 'values' ? ' on' : ''),
-            disabled: previewBusy,
-            title: '按「关键信息确认」实值替换封面占位符预览',
-            'aria-pressed': renderMode === 'values',
-            onClick: () => { void toggleRenderMode('values') },
-          }, '实值预览'),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini' + (renderMode === 'placeholder' ? ' on' : ''),
-            disabled: previewBusy,
-            title: '显示原始 {{变量}} 占位符与结构标记',
-            'aria-pressed': renderMode === 'placeholder',
-            onClick: () => { void toggleRenderMode('placeholder') },
-          }, '占位符'),
-        ),
-        props.tabletExpandBtn == null
-          ? null
-          : h('button', {
-            type: 'button',
-            className: 'sw-mini sw-panel-util sw-panel-expand' + (props.tabletExpandBtn.expanded ? ' on' : ''),
-            title: props.tabletExpandBtn.expanded ? '展开目录（恢复双栏视图）' : '收起目录（全宽阅读）',
-            'aria-label': props.tabletExpandBtn.expanded ? '展开目录' : '收起目录',
-            'aria-pressed': props.tabletExpandBtn.expanded,
-            onClick: () => props.tabletExpandBtn?.onToggle(),
-          }, panelIcon(props.tabletExpandBtn.expanded
-            ? ['M2.5 3h11a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z', 'M10.5 3v10', 'M7.8 6L5.8 8l2 2']
-            : ['M2.5 3h11a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z', 'M10.5 3v10', 'M5.8 6l2 2-2 2'])),
+        h(UiSegmented<'values' | 'placeholder'>, {
+          size: 'sm',
+          role: 'group',
+          ariaLabel: '封面变量预览模式',
+          className: 'sw-covpanel-mode-seg',
+          value: renderMode,
+          options: [
+            { value: 'values', label: '实值预览', title: '按「关键信息确认」实值替换封面占位符预览', disabled: previewBusy },
+            { value: 'placeholder', label: '占位符', title: '显示原始 {{变量}} 占位符与结构标记', disabled: previewBusy },
+          ],
+          onChange: (next) => { void toggleRenderMode(next) },
+        }),
+        props.projectRunActions != null && (!Array.isArray(props.projectRunActions) || props.projectRunActions.length > 0)
+          ? [
+            h('span', { key: 'run-sep', className: 'sw-panel-h-sep', 'aria-hidden': 'true' }),
+            props.projectRunActions,
+          ]
+          : null,
         props.onClose == null || props.onBackToTree != null
           ? null
           : h('button', { type: 'button', className: 'sw-x', onClick: props.onClose, title: '关闭' }, '×'),
@@ -755,7 +652,6 @@ export function ProjectCoverPanel(props: ProjectCoverPanelProps): unknown {
               }),
             ),
     ),
-    presetMenuPortal,
     warnPopoverPortal,
     editorOpen
       ? h(ProjectCoverModal, {

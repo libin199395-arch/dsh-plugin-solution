@@ -9,6 +9,8 @@ import type { OriginalExportsListResponse, OriginalItemMeta, OriginalListRespons
 import type { DocFormatRecord } from '../formatlib.js'
 import { FORMAT_CHANGED_EVENT, loadEffectiveFormat } from './doc-render.js'
 import { UnifiedPaperZoomBar, a4PaperClassName, clampPaperZoom, usePaperWheelZoom } from './unified-doc-shell.js'
+import { FloatingHoverPill, SplitModalAzRail, SplitModalFrame, SplitModalSearchInput, SplitModalWinControls, SplitRowMoreMenu, groupItemsByInitial } from './split-modal-shell.js'
+import { UiBadge, UiButton, UiEmptyState, UiFilterPills, UiSegmented } from './ui-primitives.js'
 import {
   DSHM_SHARE_SUCCESS_TOAST,
   hasDshmDirectFileShareBridge,
@@ -35,7 +37,6 @@ import {
   validateOriginalUploadFile,
 } from './originals-logic.js'
 import {
-  HScrollBar,
   ImageLightbox,
   InfoHelpButton,
   SW_LIBRARY_MUTATED_EVENT,
@@ -145,7 +146,7 @@ function OriginalTagManagerModal(props: {
       if (action === 'add-preset') props.toast(`已添加快捷分类「${clean}」`)
       else if (action === 'remove-preset') props.toast(`已移出快捷分类「${clean}」`)
       else if (action === 'rename') props.toast(`已将标签「${clean}」重命名为「${String(toTag ?? '').trim()}」`)
-      else props.toast(`已彻底移除标签「${clean}」（更新 ${String(j.affected ?? 0)} 份原件）`)
+      else props.toast(`已彻底移除标签「${clean}」（更新 ${String(j.affected ?? 0)} 份文件）`)
       await props.onReload({
         ...(action === 'delete' ? { deletedTag: clean } : {}),
         ...(action === 'rename' ? { renamedFrom: clean, renamedTo: String(toTag ?? '').trim() } : {}),
@@ -158,29 +159,25 @@ function OriginalTagManagerModal(props: {
   }
 
   return h(Sheet, {
-    title: props.currentItem != null ? '原件标签与分类管理' : '原件分类标签管理',
+    title: props.currentItem != null ? '文件标签与分类管理' : '文件分类标签管理',
     wrapClassName: 'sw-asm-over',
     onClose: props.onClose,
     headAction: h(InfoHelpButton, {
-      title: '原件标签与分类管理说明',
+      title: '文件标签与分类管理说明',
       align: 'right',
       items: [
         { label: '标签统计', value: `共 ${String(rows.length)} 个标签（含 ${String(props.presetTags.length)} 个快捷分类）` },
-        ...(props.currentItem != null ? ['上半区可直接为当前选中原件增删或点选标签，改动立即保存。'] : []),
-        '下半区可增删快捷分类、重命名合并或从全部原件中彻底移除标签。',
+        ...(props.currentItem != null ? ['上半区可直接为当前选中文件增删或点选标签，改动立即保存。'] : []),
+        '下半区可增删快捷分类、重命名合并或从全部文件中彻底移除标签。',
       ],
     }),
-    footer: h('div', { className: 'sw-sheet-f' },
-      h('span', { className: 'sw-grow' }),
-      h('button', { type: 'button', className: 'sw-btn pri', onClick: props.onClose }, '完成'),
-    ),
   },
     h('div', { className: 'sw-kb-tmgr-body' },
       err !== '' ? h('div', { className: 'sw-err', role: 'alert' }, err) : null,
       props.currentItem != null
         ? h('div', { className: 'sw-kb-tmgr-sec is-current' },
           h('div', { className: 'sw-kb-tmgr-sech' },
-            h('span', { className: 'sw-kb-tmgr-sect' }, '当前原件'),
+            h('span', { className: 'sw-kb-tmgr-sect' }, '当前文件'),
             h('span', { className: 'sw-kb-tmgr-cur', title: props.currentItem.title }, props.currentItem.title),
             h('span', { className: 'sw-grow' }),
             h('span', { className: 'sw-kb-tmgr-hint' }, '修改后自动保存'),
@@ -219,7 +216,7 @@ function OriginalTagManagerModal(props: {
             value: newPresetVal,
             disabled: busy,
             placeholder: '输入新快捷分类名，如：合同协议、安全测评…',
-            'aria-label': '新增原件快捷分类',
+            'aria-label': '新增文件快捷分类',
             onChange: (e: { target: { value: string } }) => setNewPresetVal(e.target.value),
             onKeyDown: (e: { key: string }) => {
               if (e.key === 'Enter' && newPresetVal.trim() !== '') void runManage('add-preset', newPresetVal)
@@ -233,7 +230,7 @@ function OriginalTagManagerModal(props: {
           }, '+ 新增快捷分类'),
         ),
         rows.length === 0
-          ? h('div', { className: 'sw-dim', style: { padding: '14px 0', textAlign: 'center' } }, '尚未设置任何原件标签或快捷分类')
+          ? h('div', { className: 'sw-dim', style: { padding: '14px 0', textAlign: 'center' } }, '尚未设置任何文件标签或快捷分类')
           : h('div', { className: 'sw-kb-tmgr-list' },
             ...rows.map(([tag, cnt]) => {
               const isPreset = presetSet.has(tag)
@@ -270,7 +267,7 @@ function OriginalTagManagerModal(props: {
                     ? [
                       h('div', { key: 'cf-info', className: 'sw-kb-tmgr-info' },
                         h('span', { className: 'sw-kb-tmgr-ask' },
-                          `确定移除标签「${tag}」？（从 ${String(cnt)} 份原件${isPreset ? '及快捷分类' : ''}中移除，原件保留）`),
+                          `确定移除标签「${tag}」？（从 ${String(cnt)} 份文件${isPreset ? '及快捷分类' : ''}中移除，文件保留）`),
                       ),
                       h('div', { key: 'cf-acts', className: 'sw-kb-tmgr-acts' },
                         h('button', {
@@ -404,22 +401,32 @@ export function OriginalsManagerModal(props: {
   const [uploadProgressText, setUploadProgressText] = useState('')
   const [converting, setConverting] = useState(false)
   const [confirmDel, setConfirmDel] = useState(false)
+  const [rowMenuId, setRowMenuId] = useState('')
+  const [rowDeleteConfirmId, setRowDeleteConfirmId] = useState('')
+  const [activeLetter, setActiveLetter] = useState('')
+  const [azHudLetter, setAzHudLetter] = useState('')
   const [deleting, setDeleting] = useState(false)
   const [openingSystem, setOpeningSystem] = useState(false)
   const [tagMgrOpen, setTagMgrOpen] = useState(false)
   const [dragOver, setDragOver] = useState(false)
 
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const azHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const openCoolTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const dragDepthRef = useRef(0)
   const inMobileDetail = isCompactMobile && mobilePane === 'detail'
 
   useEffect(() => () => {
     if (openCoolTimerRef.current != null) clearTimeout(openCoolTimerRef.current)
+    if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
   }, [])
 
   useEffect(() => {
     setMobilePane('list')
+    setRowMenuId('')
+    setRowDeleteConfirmId('')
+    setConfirmDel(false)
   }, [viewMode])
 
   useEffect(() => {
@@ -432,7 +439,7 @@ export function OriginalsManagerModal(props: {
   useMobileBackHandler(
     inMobileDetail,
     () => setMobilePane('list'),
-    viewMode === 'exports' ? '返回项目成稿列表' : '返回原件列表',
+    viewMode === 'exports' ? '返回项目成稿列表' : '返回文件列表',
     MOBILE_BACK_PRIORITY.MODAL_PANE,
   )
 
@@ -442,7 +449,7 @@ export function OriginalsManagerModal(props: {
     try {
       const j = await apiGet<OriginalListResponse & { error?: string }>(API + '/originals/list')
       if (j.ok !== true) {
-        setListErr(String(j.error ?? '读取全局原件列表失败'))
+        setListErr(String(j.error ?? '读取文件列表失败'))
         return []
       }
       const nextItems = Array.isArray(j.items) ? j.items : []
@@ -517,7 +524,7 @@ export function OriginalsManagerModal(props: {
       if (!alive) return
       if (j.ok !== true) {
         setPreview(null)
-        setPreviewErr(String(j.error ?? '加载原件预览失败'))
+        setPreviewErr(String(j.error ?? '加载文件预览失败'))
         return
       }
       setPreview(j)
@@ -545,6 +552,26 @@ export function OriginalsManagerModal(props: {
       return true
     })
   }, [items, kindFilter, tagFilter, terms])
+
+  const letterBuckets = useMemo(
+    () => groupItemsByInitial(filteredItems, (it) => it.title || it.fileName),
+    [filteredItems],
+  )
+  const availableLetterSet = useMemo(() => new Set(letterBuckets.map((b) => b.letter)), [letterBuckets])
+
+  const jumpToLetter = (letter: string, showHud = false): void => {
+    if (!availableLetterSet.has(letter)) return
+    setActiveLetter(letter)
+    if (showHud) {
+      setAzHudLetter(letter)
+      if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
+      azHudTimerRef.current = setTimeout(() => setAzHudLetter(''), 520)
+    }
+    const container = listRef.current
+    if (container == null) return
+    const sec = container.querySelector(`[data-orig-az="${letter}"]`) as HTMLElement | null
+    if (sec != null) container.scrollTop = sec.offsetTop
+  }
 
   const uploadFiles = async (rawList: FileList | File[] | null): Promise<void> => {
     const arr = rawList == null ? [] : Array.from(rawList)
@@ -595,11 +622,11 @@ export function OriginalsManagerModal(props: {
         broadcastAssetsMutated()
         await loadList(lastId)
         if (isCompactMobile) setMobilePane('detail')
-        const dupHint = duplicateCount > 0 ? `（其中 ${String(duplicateCount)} 份与已有原件内容一致）` : ''
-        props.toast(`已上传 ${String(uploadedCount)} 份原件${dupHint}`)
+        const dupHint = duplicateCount > 0 ? `（其中 ${String(duplicateCount)} 份与已有文件内容一致）` : ''
+        props.toast(`已上传 ${String(uploadedCount)} 份文件${dupHint}`)
       }
     } catch (e) {
-      props.toast('上传原件失败：' + (e instanceof Error ? e.message : String(e)))
+      props.toast('上传文件失败：' + (e instanceof Error ? e.message : String(e)))
     } finally {
       setUploading(false)
       setUploadProgressText('')
@@ -618,7 +645,7 @@ export function OriginalsManagerModal(props: {
         { id, ...patch },
       )
       if (j.ok !== true || j.item == null) {
-        props.toast(String(j.error ?? '更新原件信息失败'))
+        props.toast(String(j.error ?? '更新文件信息失败'))
         return
       }
       const updated = j.item
@@ -640,7 +667,7 @@ export function OriginalsManagerModal(props: {
       setTitleDraft(activeItem.title)
       return
     }
-    await saveMetaPatch(activeItem.id, { title: next }, '已更新原件标题')
+    await saveMetaPatch(activeItem.id, { title: next }, '已更新文件标题')
   }
 
   const commitNoteEdit = async (): Promise<void> => {
@@ -648,7 +675,7 @@ export function OriginalsManagerModal(props: {
     if (activeItem == null) return
     const next = noteDraft.trim()
     if (next === activeItem.note.trim()) return
-    await saveMetaPatch(activeItem.id, { note: next }, next === '' ? '已清空原件备注' : '已保存原件备注')
+    await saveMetaPatch(activeItem.id, { note: next }, next === '' ? '已清空文件备注' : '已保存文件备注')
   }
 
   const handleConvertToKnowledge = async (): Promise<void> => {
@@ -676,26 +703,41 @@ export function OriginalsManagerModal(props: {
     }
   }
 
-  const handleDeleteCurrent = async (): Promise<void> => {
-    if (activeItem == null || deleting) return
+  const handleDeleteItem = async (victim: OriginalItemMeta): Promise<void> => {
+    if (deleting) return
     setDeleting(true)
     try {
-      const victim = activeItem
+      const deletingSelected = victim.id === activeId
+      let nextKeepId = deletingSelected ? '' : activeId
+      if (deletingSelected) {
+        const idx = filteredItems.findIndex((x) => x.id === victim.id)
+        if (idx >= 0) {
+          const adjacent = filteredItems[idx + 1] ?? filteredItems[idx - 1]
+          if (adjacent != null) nextKeepId = adjacent.id
+        }
+      }
       const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/originals/delete', { id: victim.id })
       if (j.ok !== true) {
-        props.toast(String(j.error ?? '删除原件失败'))
+        props.toast(String(j.error ?? '删除文件失败'))
         return
       }
       setConfirmDel(false)
+      setRowMenuId('')
+      setRowDeleteConfirmId('')
       broadcastAssetsMutated()
-      const nextList = await loadList('')
+      const nextList = await loadList(nextKeepId)
       if (isCompactMobile && nextList.length === 0) setMobilePane('list')
-      props.toast(`已删除原件「${victim.title}」`)
+      props.toast(`已删除文件「${victim.title}」`)
     } catch (e) {
-      props.toast('删除原件失败：' + (e instanceof Error ? e.message : String(e)))
+      props.toast('删除文件失败：' + (e instanceof Error ? e.message : String(e)))
     } finally {
       setDeleting(false)
     }
+  }
+
+  const handleDeleteCurrent = async (): Promise<void> => {
+    if (activeItem == null) return
+    await handleDeleteItem(activeItem)
   }
 
   const copyPreviewText = async (): Promise<void> => {
@@ -704,7 +746,7 @@ export function OriginalsManagerModal(props: {
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(txt)
-        props.toast('已复制原件文本内容')
+        props.toast('已复制文件文本内容')
         return
       }
     } catch { /* fallback */ }
@@ -739,7 +781,7 @@ export function OriginalsManagerModal(props: {
         ...(mode === 'share' ? { share: true } : {}),
       })
       if (j.ok !== true) {
-        props.toast(String(j.error ?? (mode === 'share' ? '系统预览/分享失败' : '打开原件失败')))
+        props.toast(String(j.error ?? (mode === 'share' ? '系统预览/分享失败' : '打开文件失败')))
         return
       }
       if (j.via === 'dshm-bridge' && typeof j.path === 'string' && j.path !== '') {
@@ -838,10 +880,13 @@ export function OriginalsManagerModal(props: {
 
   const renderPreviewArea = (): unknown => {
     if (activeItem == null) {
-      return h('div', { className: 'sw-nlm-empty' }, '从左侧选择一份原件即可在线预览，或将本地文件直接拖入本窗口批量上传')
+      return h(UiEmptyState, {
+        title: '未选择文件',
+        description: '从左侧选择一份文件即可在线预览，或将本地文件直接拖入本窗口批量上传',
+      })
     }
     if (previewLoading) {
-      return h('div', { className: 'sw-nlm-empty' }, '正在加载原件预览…')
+      return h(UiEmptyState, { title: '正在加载文件预览…' })
     }
     if (previewErr !== '') {
       return h('div', { className: 'sw-orig-prev-wrap' },
@@ -857,18 +902,17 @@ export function OriginalsManagerModal(props: {
         h('div', { className: 'sw-orig-img-box' },
           h('div', { className: 'sw-orig-prev-bar' },
             h('span', null, '点击图片可全屏缩放查看原图'),
-            h('div', { className: 'sw-edseg' },
-              h('button', {
-                type: 'button',
-                className: 'sw-edseg-b' + (imgBg === 'checker' ? ' on' : ''),
-                onClick: () => setImgBg('checker'),
-              }, '棋盘格底'),
-              h('button', {
-                type: 'button',
-                className: 'sw-edseg-b' + (imgBg === 'white' ? ' on' : ''),
-                onClick: () => setImgBg('white'),
-              }, '纯白底'),
-            ),
+            h(UiSegmented<'checker' | 'white'>, {
+              value: imgBg,
+              size: 'sm',
+              role: 'group',
+              ariaLabel: '图片背景切换',
+              options: [
+                { value: 'checker', label: '棋盘格底' },
+                { value: 'white', label: '纯白底' },
+              ],
+              onChange: setImgBg,
+            }),
           ),
           h('div', {
             className: 'sw-orig-img-stage ' + (imgBg === 'white' ? 'is-white' : 'is-checker'),
@@ -885,7 +929,7 @@ export function OriginalsManagerModal(props: {
       return h('div', { className: 'sw-orig-prev-wrap' },
         h('div', { className: 'sw-orig-pdf-wrap' },
           h('div', { className: 'sw-orig-prev-bar' },
-            h('span', null, '如浏览器内无法直接显示 PDF，可点右侧新标签打开或下载原件查看'),
+            h('span', null, '如浏览器内无法直接显示 PDF，可点右侧新标签打开或下载查看'),
             h('a', {
               className: 'sw-mini',
               href: inlineUrl,
@@ -989,7 +1033,7 @@ export function OriginalsManagerModal(props: {
         h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
         h('div', { className: 'sw-orig-unsup-title' }, activeItem.fileName),
         h('div', { className: 'sw-orig-unsup-meta' }, `${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)}`),
-        h('div', { className: 'sw-orig-unsup-tip' }, preview.note || '该原件格式暂不支持在线正文预览，请下载原件查看完整内容。'),
+        h('div', { className: 'sw-orig-unsup-tip' }, preview.note || '该文件格式暂不支持在线正文预览，请下载文件查看完整内容。'),
         h('div', { className: 'sw-orig-unsup-acts' },
           hasAnyBridge
             ? h('button', {
@@ -1010,126 +1054,341 @@ export function OriginalsManagerModal(props: {
             className: hasAnyBridge || !isMobileShareEnv ? 'sw-btn' : 'sw-btn pri',
             href: downloadUrl,
             download: activeItem.fileName,
-          }, '下载原件查看'),
+          }, '下载文件查看'),
         ),
       ),
     )
   }
 
-  return h('div', null,
-    h(Sheet, {
-      title: inMobileDetail ? (viewMode === 'exports' ? '成稿详情' : '原件详情') : '全局原件管理',
-      headLeft: inMobileDetail
+  const origHelpButton = h(InfoHelpButton, {
+    title: viewMode === 'exports' ? '项目成稿聚合视图说明' : '文件管理说明',
+    align: 'right',
+    items: viewMode === 'exports'
+      ? [
+        { label: '跨项目只读聚合', value: '实时汇总所有已知项目的方案合稿（成果/）与配套材料成品（成果/配套材料/），零文件复制、零额外云同步流量。' },
+        { label: '归档到文件库', value: '可将任意项目成稿一键归档复制至文件库，便于跨项目节点挂载或工作台助手引用。' },
+        { label: '安全删除旧稿', value: '删除操作仅清理对应项目成果目录下的单个导出成品，不影响项目正文源码与历史版本。' },
+      ]
+      : [
+        { label: '与知识库的分工', value: '文件管理按原始二进制字节无损留存 PDF 红头文件、资质扫描件、高清拓扑图、Excel/PPT 等原始文件；全局知识库则承载可编辑纸面与 AI 改写知识。' },
+        { label: '格式与上限', value: '支持拖拽或点击批量上传各类文档、表格、图片与矢量图（单文件上限 50MB，自动拦截可执行危险后缀）。' },
+        { label: '一键转入知识库与云同步', value: '对 Word / PDF / Excel / CSV / 文本文件可一键解析转入全局知识库并保留双向溯源；全部文件自动随 OneDrive 资产库双向云同步。' },
+      ],
+  })
+
+  const desktopWinControlsEl = !isCompactMobile
+    ? h(SplitModalWinControls, {
+      help: origHelpButton,
+      fullscreen: isFullscreen,
+      onToggleFullscreen: () => setFullscreen((v) => !v),
+      onClose: props.onClose,
+    })
+    : null
+
+  const desktopSideActionsEl = !isCompactMobile
+    ? (viewMode === 'originals'
+      ? [
+        h(UiButton, {
+          key: 'orig-side-tag',
+          variant: 'soft',
+          size: 'sm',
+          active: tagMgrOpen,
+          title: '管理文件分类标签',
+          onClick: () => setTagMgrOpen(true),
+        }, '标签管理'),
+        h(UiButton, {
+          key: 'orig-side-upload',
+          variant: 'primary',
+          size: 'sm',
+          disabled: uploading,
+          title: '上传任意文件（PDF、资质扫描件、Word/Excel/PPT、高清架构图/SVG/EMF 等，单文件上限 50MB）',
+          onClick: () => fileInputRef.current?.click(),
+        }, uploading ? (uploadProgressText || '上传中…') : '+ 上传'),
+      ]
+      : h(UiButton, {
+        variant: 'soft',
+        size: 'sm',
+        disabled: exportsLoading,
+        title: '重新扫描所有项目的导出成稿',
+        onClick: () => { void loadExports() },
+      }, exportsLoading ? '刷新…' : '刷新'))
+    : undefined
+
+  const desktopSideSegEl = !isCompactMobile
+    ? h('div', { key: 'orig-side-seg', className: 'sw-orig-side-segwrap' },
+      h(UiSegmented<'originals' | 'exports'>, {
+        value: viewMode,
+        size: 'md',
+        block: true,
+        role: 'tablist',
+        ariaLabel: '文件管理视图切换',
+        className: 'sw-orig-side-seg',
+        options: [
+          { value: 'originals', label: `上传文件 (${String(items.length)})` },
+          { value: 'exports', label: `项目成稿 (${String(exportItems.length)})` },
+        ],
+        onChange: (next) => { setViewMode(next); setMobilePane('list') },
+      }),
+    )
+    : undefined
+
+  const renderDetailTitleMetaContent = (): unknown => activeItem == null
+    ? null
+    : [
+      h('div', { key: 'orig-tline', className: 'sw-orig-title-line' },
+        h('span', { className: 'sw-orig-badge ' + originalKindBadgeMeta(activeItem.kind).cls }, originalKindBadgeMeta(activeItem.kind).label),
+        renamingTitle
+          ? h('input', {
+            className: 'sw-input sw-orig-title-in',
+            value: titleDraft,
+            autoFocus: true,
+            onChange: (e: { target: { value: string } }) => setTitleDraft(e.target.value),
+            onBlur: () => { void commitTitleRename() },
+            onKeyDown: (e: { key: string }) => {
+              if (e.key === 'Enter') void commitTitleRename()
+              if (e.key === 'Escape') { setRenamingTitle(false); setTitleDraft(activeItem.title) }
+            },
+          })
+          : h('button', {
+            type: 'button',
+            className: 'sw-orig-title-btn',
+            title: `${activeItem.fileName}（点击重命名文件标题）`,
+            onClick: () => { setTitleDraft(activeItem.title); setRenamingTitle(true) },
+          }, h('span', { className: 'sw-orig-title-clamp' }, activeItem.title)),
+      ),
+      h('div', { key: 'orig-tmeta', className: 'sw-orig-tags-meta' },
+        ...(activeItem.tags ?? []).map((tg) => h(UiBadge, {
+          key: 'det-tg-' + tg,
+          tone: 'blue',
+          size: 'xs',
+          title: '点击管理当前文件标签',
+          onClick: () => setTagMgrOpen(true),
+        }, tg)),
+        (activeItem.tags ?? []).length === 0
+          ? h(UiBadge, {
+            tone: 'neutral',
+            size: 'xs',
+            title: '点击为当前文件添加标签',
+            onClick: () => setTagMgrOpen(true),
+          }, '+ 标签')
+          : null,
+        activeItem.convertedKbId
+          ? h(UiBadge, {
+            tone: 'green',
+            size: 'xs',
+            title: activeItem.convertedKbTitle ? '知识库条目：' + activeItem.convertedKbTitle : '已转入全局知识库',
+          }, '已入知识库')
+          : null,
+        h('span', {
+          className: 'sw-orig-meta-txt',
+          title: `${activeItem.fileName} · ${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)} · 更新于 ${fmtLocalFull(activeItem.updatedAt)}`,
+        }, origMetaBrief),
+        !hasNote && !editingNote
+          ? h('button', {
+            type: 'button',
+            className: 'sw-orig-note-add-btn',
+            title: '为当前文件添加备注（可记录文号、资质有效期或用途说明）',
+            onClick: () => { setNoteDraft(activeItem.note); setEditingNote(true) },
+          }, '+ 备注')
+          : (inMobileDetail && hasNote && !editingNote && !mobileNoteInScroll
+            ? h('button', {
+              type: 'button',
+              className: 'sw-orig-note-add-btn is-has-note',
+              title: activeItem.note,
+              onClick: () => { setNoteDraft(activeItem.note); setEditingNote(true) },
+            }, '备注')
+            : null),
+      ),
+    ]
+
+  const renderPrimaryDetActs = (): unknown => activeItem == null
+    ? null
+    : [
+      hasDirectShare && hasPreviewBridge
+        ? [
+          h('button', {
+            key: 'orig-sys-share',
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: openingSystem,
+            title: '通过系统分享面板转发该文件',
+            onClick: () => { void openOriginalWithSystem('share') },
+          }, '分享'),
+          h('button', {
+            key: 'orig-sys-preview',
+            type: 'button',
+            className: 'sw-btn',
+            disabled: openingSystem,
+            title: '使用系统文档预览打开完整文件',
+            onClick: () => { void openOriginalWithSystem('preview') },
+          }, openingSystem ? '打开中…' : '系统预览'),
+        ]
+        : (hasAnyBridge
+          ? h('button', {
+            key: 'orig-sys-any',
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: openingSystem,
+            title: '使用系统文档预览查看完整版，并可在预览窗左下角直接分享',
+            onClick: () => { void openOriginalWithSystem('share') },
+          }, openingSystem ? '打开中…' : '预览 / 分享')
+          : (!isMobileShareEnv
+            ? h('button', {
+              key: 'orig-sys-open',
+              type: 'button',
+              className: 'sw-btn',
+              disabled: openingSystem,
+              title: '使用本机默认程序打开文件',
+              onClick: () => { void openOriginalWithSystem('preview') },
+            }, openingSystem ? '打开中…' : '打开')
+            : null)),
+      h('a', {
+        key: 'orig-dl',
+        className: 'sw-btn',
+        href: downloadUrl,
+        download: activeItem.fileName,
+      }, '下载'),
+      convertible
         ? h('button', {
+          key: 'orig-to-kb',
           type: 'button',
-          className: 'sw-mini sw-orig-mob-back',
-          'data-sw-no-swipe-back': '1',
-          onClick: () => setMobilePane('list'),
-        }, viewMode === 'exports' ? '‹ 成稿列表' : '‹ 原件列表')
-        : h('div', {
-          className: 'sw-nlm-vseg sw-orig-viewseg',
-          role: 'tablist',
-          'aria-label': '全局原件管理视图切换',
-          'data-sw-no-swipe-back': '1',
-        },
+          className: 'sw-btn',
+          disabled: converting,
+          title: '解析文件正文与表格并生成全局知识库条目，同时保留原始文件与双向溯源',
+          onClick: () => { void handleConvertToKnowledge() },
+        }, converting ? '转入中…' : (isCompactMobile ? '转知识库' : (activeItem.convertedKbId ? '再次转入知识库' : '转入知识库')))
+        : null,
+    ]
+
+  const noteBarEl = activeItem != null && (!inMobileDetail || editingNote) && (hasNote || editingNote)
+    ? h('div', { key: 'notebar', className: 'sw-orig-note-bar' },
+      h('span', { className: 'sw-orig-note-lbl' }, '备注说明'),
+      editingNote
+        ? [
+          h('input', {
+            key: 'note-in',
+            className: 'sw-input sw-orig-note-in',
+            value: noteDraft,
+            autoFocus: true,
+            placeholder: '记录文件来源文号、资质有效期或使用说明…',
+            onChange: (e: { target: { value: string } }) => setNoteDraft(e.target.value),
+            onKeyDown: (e: { key: string }) => {
+              if (e.key === 'Enter') void commitNoteEdit()
+              if (e.key === 'Escape') { setEditingNote(false); setNoteDraft(activeItem.note) }
+            },
+          }),
           h('button', {
+            key: 'note-ok',
             type: 'button',
-            role: 'tab',
-            'aria-selected': viewMode === 'originals',
-            className: viewMode === 'originals' ? 'on' : '',
-            onClick: () => { setViewMode('originals'); setMobilePane('list') },
-          }, `上传原件 (${String(items.length)})`),
+            className: 'sw-mini pri',
+            onClick: () => { void commitNoteEdit() },
+          }, '保存'),
           h('button', {
+            key: 'note-cancel',
             type: 'button',
-            role: 'tab',
-            'aria-selected': viewMode === 'exports',
-            className: viewMode === 'exports' ? 'on' : '',
-            onClick: () => { setViewMode('exports'); setMobilePane('list') },
-          }, `项目成稿 (${String(exportItems.length)})`),
-        ),
+            className: 'sw-mini',
+            onClick: () => { setEditingNote(false); setNoteDraft(activeItem.note) },
+          }, '取消'),
+        ]
+        : [
+          h('span', {
+            key: 'note-txt',
+            className: 'sw-orig-note-txt',
+            title: activeItem.note,
+          }, activeItem.note),
+          h('button', {
+            key: 'note-edit',
+            type: 'button',
+            className: 'sw-mini',
+            onClick: () => { setNoteDraft(activeItem.note); setEditingNote(true) },
+          }, '编辑备注'),
+        ],
+    )
+    : null
+
+  return h('div', null,
+    h('input', {
+      ref: fileInputRef,
+      type: 'file',
+      multiple: true,
+      style: { display: 'none' },
+      onChange: (e: { target: { files: FileList | null } }) => { void uploadFiles(e.target.files) },
+    }),
+    h(Sheet, {
+      title: inMobileDetail ? (viewMode === 'exports' ? '成稿详情' : '文件详情') : '文件管理',
+      bare: !isCompactMobile,
+      headLeft: isCompactMobile
+        ? (inMobileDetail
+          ? h('button', {
+            type: 'button',
+            className: 'sw-mini sw-orig-mob-back',
+            'data-sw-no-swipe-back': '1',
+            onClick: () => setMobilePane('list'),
+          }, viewMode === 'exports' ? '‹ 成稿列表' : '‹ 文件列表')
+          : h(UiSegmented<'originals' | 'exports'>, {
+            value: viewMode,
+            size: 'md',
+            block: true,
+            role: 'tablist',
+            ariaLabel: '文件管理视图切换',
+            className: 'sw-orig-viewseg',
+            options: [
+              { value: 'originals', label: `上传文件 (${String(items.length)})` },
+              { value: 'exports', label: `项目成稿 (${String(exportItems.length)})` },
+            ],
+            onChange: (next) => { setViewMode(next); setMobilePane('list') },
+          }))
+        : undefined,
       wide: true,
       className: 'sw-nlm-sheet sw-orig-sheet'
         + (isFullscreen ? ' is-fullscreen' : '')
-        + (inMobileDetail ? ' is-mob-detail' : ''),
+        + (inMobileDetail ? ' is-mob-detail' : '')
+        + (!isCompactMobile ? ' sw-split-sheet' : ''),
       wrapClassName: 'sw-mgr-fullwrap'
         + (props.overSheet === true ? ' sw-asm-over' : '')
         + (isFullscreen ? ' is-fullscreen' : ''),
       onClose: props.onClose,
       onEscape: () => {
         if (zoomSrc !== '' || tagMgrOpen) return
+        if (rowMenuId !== '') { setRowMenuId(''); setRowDeleteConfirmId(''); return }
         if (renamingTitle) { setRenamingTitle(false); return }
         if (editingNote) { setEditingNote(false); return }
         if (isFullscreen) { setFullscreen(false); return }
         props.onClose()
       },
-      headAction: h('div', { className: 'sw-nlm-hacts sw-kb-headacts' },
-        inMobileDetail
-          ? null
-          : (viewMode === 'originals'
-            ? h('div', { className: 'sw-kb-headtools', 'data-sw-no-swipe-back': '1' },
-              h('input', {
-                ref: fileInputRef,
-                type: 'file',
-                multiple: true,
-                style: { display: 'none' },
-                onChange: (e: { target: { files: FileList | null } }) => { void uploadFiles(e.target.files) },
-              }),
-              h('button', {
-                type: 'button',
-                className: 'sw-btn',
-                onClick: () => setTagMgrOpen(true),
-              }, '标签管理'),
-              h('button', {
-                type: 'button',
-                className: 'sw-btn pri',
-                disabled: uploading,
-                title: '上传任意原件（PDF、资质扫描件、Word/Excel/PPT、高清架构图/SVG/EMF 等，单文件上限 50MB）',
-                onClick: () => fileInputRef.current?.click(),
-              }, uploading ? (uploadProgressText || '上传中…') : '+ 上传原件'),
-            )
-            : h('div', { className: 'sw-kb-headtools is-single', 'data-sw-no-swipe-back': '1' },
-              h('button', {
-                type: 'button',
-                className: 'sw-btn',
-                disabled: exportsLoading,
-                title: '重新扫描所有项目的导出成稿',
-                onClick: () => { void loadExports() },
-              }, isCompactMobile
-                ? (exportsLoading ? '刷新…' : '刷新')
-                : (exportsLoading ? '刷新中…' : '刷新列表')),
-            )),
-        h(InfoHelpButton, {
-          title: viewMode === 'exports' ? '项目成稿聚合视图说明' : '全局原件管理说明',
-          align: 'right',
-          items: viewMode === 'exports'
-            ? [
-              { label: '跨项目只读聚合', value: '实时汇总所有已知项目的方案合稿（成果/）与配套材料成品（成果/配套材料/），零文件复制、零额外云同步流量。' },
-              { label: '归档到原件库', value: '可将任意项目成稿一键归档复制至全局原件库，便于跨项目节点挂载或工作台助手引用。' },
-              { label: '安全删除旧稿', value: '删除操作仅清理对应项目成果目录下的单个导出成品，不影响项目正文源码与历史版本。' },
-            ]
-            : [
-              { label: '与知识库的分工', value: '原件管理按原始二进制字节无损留存 PDF 红头文件、资质扫描件、高清拓扑图、Excel/PPT 原件等；全局知识库则承载可编辑纸面与 AI 改写知识。' },
-              { label: '格式与上限', value: '支持拖拽或点击批量上传各类文档、表格、图片与矢量图（单文件上限 50MB，自动拦截可执行危险后缀）。' },
-              { label: '一键转入知识库与云同步', value: '对 Word / PDF / Excel / CSV / 文本原件可一键解析转入全局知识库并保留双向溯源；全部原件自动随 OneDrive 资产库双向云同步。' },
-            ],
-        }),
-        !isCompactMobile
-          ? h('button', {
-            type: 'button',
-            className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
-            title: isFullscreen ? '退出全屏' : '全屏展开',
-            'aria-label': isFullscreen ? '退出全屏' : '全屏展开',
-            'aria-pressed': isFullscreen,
-            onClick: () => setFullscreen((v) => !v),
-          },
-            isFullscreen
-              ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
-                h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }))
-              : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
-                h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' })),
-          )
-          : null,
-      ),
+      headAction: isCompactMobile
+        ? h('div', { className: 'sw-nlm-hacts sw-kb-headacts' },
+          inMobileDetail
+            ? null
+            : (viewMode === 'originals'
+              ? h('div', { className: 'sw-kb-headtools', 'data-sw-no-swipe-back': '1' },
+                h('button', {
+                  type: 'button',
+                  className: 'sw-btn',
+                  onClick: () => setTagMgrOpen(true),
+                }, '标签管理'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-btn pri',
+                  disabled: uploading,
+                  title: '上传任意文件（PDF、资质扫描件、Word/Excel/PPT、高清架构图/SVG/EMF 等，单文件上限 50MB）',
+                  onClick: () => fileInputRef.current?.click(),
+                }, uploading ? (uploadProgressText || '上传中…') : '+ 上传文件'),
+              )
+              : h('div', { className: 'sw-kb-headtools is-single', 'data-sw-no-swipe-back': '1' },
+                h('button', {
+                  type: 'button',
+                  className: 'sw-btn',
+                  disabled: exportsLoading,
+                  title: '重新扫描所有项目的导出成稿',
+                  onClick: () => { void loadExports() },
+                }, isCompactMobile
+                  ? (exportsLoading ? '刷新…' : '刷新')
+                  : (exportsLoading ? '刷新中…' : '刷新列表')),
+              )),
+          origHelpButton,
+        )
+        : undefined,
     },
       viewMode === 'exports'
         ? h(OriginalsExportsView, {
@@ -1140,6 +1399,10 @@ export function OriginalsManagerModal(props: {
           isCompactMobile,
           mobilePane,
           onMobilePaneChange: setMobilePane,
+          desktopSideTitle: '文件管理',
+          desktopSideActions: desktopSideActionsEl,
+          desktopSideSeg: desktopSideSegEl,
+          desktopWinControls: desktopWinControlsEl,
           toast: props.toast,
           onReloadExports: loadExports,
           onArchivedToOriginals: (archivedItem) => {
@@ -1157,338 +1420,217 @@ export function OriginalsManagerModal(props: {
         },
         dragOver
           ? h('div', { className: 'sw-orig-dropmask' },
-            h('div', { className: 'sw-orig-dropmask-box' }, '松手即可批量上传原件（单文件上限 50MB）'),
+            h('div', { className: 'sw-orig-dropmask-box' }, '松手即可批量上传文件（单文件上限 50MB）'),
           )
           : null,
-        listErr !== '' ? h('div', { className: 'sw-err', style: { margin: '8px 14px' } }, listErr) : null,
+        listErr !== '' ? h('div', { className: 'sw-err', style: { margin: isCompactMobile ? '8px 14px' : '0' } }, listErr) : null,
 
-        h('div', { className: 'sw-nlm-body' + (isCompactMobile ? ' sw-mob-single' : '') },
-          (!isCompactMobile || mobilePane === 'list')
-            ? h('div', { className: 'sw-nlm-left' },
-              h('div', { className: 'sw-orig-ltop' },
-                h('div', { className: 'sw-orig-search-box' },
-                  h('svg', {
-                    className: 'sw-orig-search-ico',
-                    width: 14,
-                    height: 14,
-                    viewBox: '0 0 16 16',
-                    fill: 'none',
-                    stroke: 'currentColor',
-                    strokeWidth: 1.6,
-                    strokeLinecap: 'round',
-                    strokeLinejoin: 'round',
-                    'aria-hidden': 'true',
-                  },
-                    h('circle', { cx: 7, cy: 7, r: 4.75 }),
-                    h('path', { d: 'M10.6 10.6L14 14' }),
-                  ),
-                  h('input', {
-                    className: 'sw-orig-search-in',
-                    value: q,
-                    placeholder: '搜索标题、文件名或标签…',
-                    'aria-label': '搜索原件',
-                    onChange: (e: { target: { value: string } }) => setQ(e.target.value),
-                  }),
-                  q !== ''
-                    ? h('button', {
-                      type: 'button',
-                      className: 'sw-orig-search-clr',
-                      title: '清空搜索',
-                      'aria-label': '清空搜索',
-                      onClick: () => setQ(''),
-                    }, '×')
-                    : null,
-                ),
-                h(HScrollBar, {
-                  className: 'sw-orig-kinds-hs',
-                  innerClassName: 'sw-orig-kinds-in',
-                  size: 'none',
-                  fadeBg: 'var(--sw-card, #ffffff)',
-                  role: 'tablist',
-                  'aria-label': '按文件类型筛选',
-                },
-                  ...ORIGINAL_KIND_FILTER_OPTIONS.map((opt) => h('button', {
-                    key: 'ok-' + opt.key,
-                    type: 'button',
-                    role: 'tab',
-                    'aria-selected': kindFilter === opt.key,
-                    className: 'sw-orig-kind-pill' + (kindFilter === opt.key ? ' on' : ''),
-                    onClick: () => setKindFilter(opt.key),
-                  }, opt.label)),
-                ),
-                allTags.length > 0
-                  ? h(HScrollBar, {
-                    className: 'sw-orig-kinds-hs sw-orig-tags-hs',
-                    innerClassName: 'sw-orig-kinds-in',
-                    size: 'none',
-                    fadeBg: 'var(--sw-card, #ffffff)',
-                    role: 'tablist',
-                    'aria-label': '按标签筛选',
-                  },
-                    h('button', {
-                      type: 'button',
-                      role: 'tab',
-                      'aria-selected': tagFilter === '',
-                      className: 'sw-orig-tag-pill' + (tagFilter === '' ? ' on' : ''),
-                      onClick: () => setTagFilter(''),
-                    }, h('span', { className: 'sw-orig-tag-pill-t' }, '全部标签')),
-                    ...allTags.map((tg) => h('button', {
-                      key: 'otg-' + tg.name,
-                      type: 'button',
-                      role: 'tab',
-                      'aria-selected': tagFilter === tg.name,
-                      className: 'sw-orig-tag-pill' + (tagFilter === tg.name ? ' on' : ''),
-                      onClick: () => setTagFilter(tagFilter === tg.name ? '' : tg.name),
-                    },
-                      h('span', { className: 'sw-orig-tag-pill-t' }, tg.name),
-                      h('span', { className: 'sw-orig-tag-pill-c' }, String(tg.count)),
-                    )),
-                  )
-                  : null,
-              ),
-              h('div', { className: 'sw-nlm-list' },
-                loading
-                  ? h('div', { className: 'sw-dim', style: { padding: '24px', textAlign: 'center' } }, '正在读取原件库…')
-                  : filteredItems.length === 0
-                    ? h('div', { className: 'sw-dim', style: { padding: '24px 14px', textAlign: 'center', lineHeight: 1.6 } },
-                      items.length === 0
-                        ? '原件库为空。点击右上角「+ 上传原件」或直接拖入文件即可归档。'
-                        : '暂无匹配筛选条件的原件',
-                    )
-                    : filteredItems.map((it) => {
+        (() => {
+          const origFiltersEl = h('div', { key: 'orig-ltop', className: 'sw-orig-ltop' },
+            h(SplitModalSearchInput, {
+              value: q,
+              onChange: setQ,
+              placeholder: '搜索标题、文件名或标签…',
+              ariaLabel: '搜索文件',
+              className: 'sw-orig-search-box',
+              inputClassName: 'sw-orig-search-in',
+              clearLabel: '清空搜索',
+            }),
+            h(UiFilterPills<string>, {
+              value: kindFilter,
+              scrollable: true,
+              ariaLabel: '按文件类型筛选',
+              className: 'sw-orig-kinds-hs',
+              options: ORIGINAL_KIND_FILTER_OPTIONS.map((opt) => ({
+                value: opt.key,
+                label: opt.label,
+              })),
+              onChange: setKindFilter,
+            }),
+            allTags.length > 0
+              ? h(UiFilterPills<string>, {
+                value: tagFilter,
+                scrollable: true,
+                ariaLabel: '按标签筛选',
+                className: 'sw-orig-kinds-hs sw-orig-tags-hs',
+                options: [
+                  { value: '', label: '全部标签' },
+                  ...allTags.map((tg) => ({
+                    value: tg.name,
+                    label: tg.name,
+                    count: tg.count,
+                  })),
+                ],
+                onChange: (next) => setTagFilter(next !== '' && next === tagFilter ? '' : next),
+              })
+              : null,
+          )
+
+          const origListWrapEl = h('div', { className: 'sw-nlm-listwrap' },
+            h('div', { ref: listRef, className: 'sw-nlm-list' },
+              loading
+                ? h(UiEmptyState, { compact: true, title: '正在读取文件库…' })
+                : filteredItems.length === 0
+                  ? h(UiEmptyState, {
+                    compact: true,
+                    title: items.length === 0 ? '文件库为空' : '暂无匹配筛选条件的文件',
+                    description: items.length === 0 ? '点击「+ 上传」或直接拖入文件即可归档。' : undefined,
+                  })
+                  : letterBuckets.map((b) => h('div', { key: 'origaz-' + b.letter, className: 'sw-nlm-azsec' },
+                    h('div', { className: 'sw-nlm-azsec-h', 'data-orig-az': b.letter },
+                      h('span', { className: 'sw-nlm-azsec-l' }, b.letter),
+                      h('span', { className: 'sw-nlm-azsec-c' }, String(b.items.length)),
+                    ),
+                    ...b.items.map((it) => {
                       const badge = originalKindBadgeMeta(it.kind)
-                      return h('button', {
+                      const rowMenuOpen = rowMenuId === it.id
+                      const rowConfirmDel = rowDeleteConfirmId === it.id
+                      const selectRow = (): void => {
+                        setActiveId(it.id)
+                        if (isCompactMobile) setMobilePane('detail')
+                      }
+                      return h('div', {
                         key: it.id,
-                        type: 'button',
+                        role: 'button',
+                        tabIndex: 0,
                         className: 'sw-nlm-row sw-orig-row' + (activeId === it.id ? ' on' : ''),
-                        onClick: () => {
-                          setActiveId(it.id)
-                          if (isCompactMobile) setMobilePane('detail')
+                        onClick: selectRow,
+                        onKeyDown: (e: { key: string; preventDefault: () => void }) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            selectRow()
+                          }
                         },
                       },
                         h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
                         h('span', { className: 'sw-orig-row-body' },
                           h('span', { className: 'sw-orig-row-top' },
                             h('span', { className: 'sw-orig-row-title', title: it.title }, it.title),
-                            it.convertedKbId ? h('span', { className: 'sw-orig-kb-badge' }, '已入知识库') : null,
+                            it.convertedKbId ? h(UiBadge, { tone: 'green', size: 'xs' }, '已入知识库') : null,
                           ),
                           h('span', { className: 'sw-orig-row-sub' },
                             h('span', { className: 'sw-orig-row-fname', title: it.fileName }, it.fileName),
                             h('span', null, formatOriginalBytes(it.bytes)),
-                            ...(it.tags ?? []).slice(0, 2).map((tg) => h('span', { key: it.id + ':' + tg, className: 'sw-nlm-tag' }, tg)),
+                            ...(it.tags ?? []).slice(0, 2).map((tg) => h(UiBadge, { key: it.id + ':' + tg, tone: 'blue', size: 'xs' }, tg)),
                           ),
+                        ),
+                        h(SplitRowMoreMenu, {
+                          open: rowMenuOpen,
+                          onToggle: () => {
+                            setRowDeleteConfirmId('')
+                            setRowMenuId((cur) => (cur === it.id ? '' : it.id))
+                          },
+                          onClose: () => { setRowMenuId(''); setRowDeleteConfirmId('') },
+                          ariaLabel: '更多文件操作',
+                          title: '更多操作',
+                        },
+                          !rowConfirmDel
+                            ? h('button', {
+                              type: 'button',
+                              role: 'menuitem',
+                              className: 'sw-split-more-item danger',
+                              disabled: deleting,
+                              onClick: () => setRowDeleteConfirmId(it.id),
+                            }, '删除')
+                            : h('div', { className: 'sw-split-more-confirm', role: 'alert' },
+                              h('div', { className: 'sw-split-more-confirm-t' }, '确认从文件库删除该文件？'),
+                              h('div', { className: 'sw-split-more-confirm-acts' },
+                                h('button', {
+                                  type: 'button',
+                                  className: 'sw-mini danger',
+                                  disabled: deleting,
+                                  onClick: () => { void handleDeleteItem(it) },
+                                }, deleting ? '删除中…' : '确认'),
+                                h('button', {
+                                  type: 'button',
+                                  className: 'sw-mini',
+                                  disabled: deleting,
+                                  onClick: () => setRowDeleteConfirmId(''),
+                                }, '取消'),
+                              ),
+                            ),
                         ),
                       )
                     }),
-              ),
-            )
-            : null,
+                  )),
+            ),
+            filteredItems.length > 0 && !loading
+              ? h(SplitModalAzRail, {
+                availableLetters: availableLetterSet,
+                activeLetter,
+                hudLetter: azHudLetter,
+                ariaLabel: '文件首字母快速索引',
+                onSelectLetter: jumpToLetter,
+              })
+              : null,
+          )
 
-          (!isCompactMobile || mobilePane === 'detail')
-            ? h('div', { className: 'sw-nlm-edit' },
-              activeItem != null
-                ? [
-                  h('div', { key: 'sticky', className: 'sw-nlm-sticky sw-orig-sticky' },
-                    h('div', { className: 'sw-nlm-sticky-l' },
-                      h('div', { className: 'sw-orig-title-line' },
-                        h('span', { className: 'sw-orig-badge ' + originalKindBadgeMeta(activeItem.kind).cls }, originalKindBadgeMeta(activeItem.kind).label),
-                        renamingTitle
-                          ? h('input', {
-                            className: 'sw-input sw-orig-title-in',
-                            value: titleDraft,
-                            autoFocus: true,
-                            onChange: (e: { target: { value: string } }) => setTitleDraft(e.target.value),
-                            onBlur: () => { void commitTitleRename() },
-                            onKeyDown: (e: { key: string }) => {
-                              if (e.key === 'Enter') void commitTitleRename()
-                              if (e.key === 'Escape') { setRenamingTitle(false); setTitleDraft(activeItem.title) }
-                            },
-                          })
+          if (!isCompactMobile) {
+            return h(SplitModalFrame, {
+              sideTitle: '文件管理',
+              sideActions: desktopSideActionsEl,
+              sideTop: [desktopSideSegEl, origFiltersEl],
+              sideBody: origListWrapEl,
+              mainEmpty: activeItem == null,
+              mainHeaderLeft: activeItem != null ? renderDetailTitleMetaContent() : undefined,
+              mainHeaderLeftClassName: 'sw-nlm-sticky-l',
+              mainHeaderActions: activeItem != null ? renderPrimaryDetActs() : undefined,
+              mainHeaderActionsClassName: 'sw-orig-det-acts',
+              winControls: desktopWinControlsEl,
+              body: [noteBarEl, renderPreviewArea()],
+              bodyOverlay: activeItem != null && preview?.kind === 'markdown'
+                ? h(FloatingHoverPill, { key: 'orig-zoom-pill', ariaLabel: '纸面缩放控制' },
+                  h(UnifiedPaperZoomBar, {
+                    zoom: paperZoom,
+                    onChangeZoom: (next) => setPaperZoom(clampPaperZoom(next)),
+                    ariaLabel: '纸面缩放控制',
+                    selectAriaLabel: '纸面缩放比例',
+                  }),
+                )
+                : undefined,
+            })
+          }
+
+          return h('div', { className: 'sw-nlm-body' + (isCompactMobile ? ' sw-mob-single' : '') },
+            mobilePane === 'list'
+              ? h('div', { className: 'sw-nlm-left' }, origFiltersEl, origListWrapEl)
+              : h('div', { className: 'sw-nlm-edit' },
+                activeItem != null
+                  ? [
+                    h('div', { key: 'sticky', className: 'sw-nlm-sticky sw-orig-sticky' },
+                      h('div', { className: 'sw-nlm-sticky-l' }, renderDetailTitleMetaContent()),
+                      h('div', { className: 'sw-orig-det-acts' },
+                        renderPrimaryDetActs(),
+                        confirmDel
+                          ? h('span', { className: 'sw-inline-confirm' },
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-mini danger',
+                              disabled: deleting,
+                              onClick: () => { void handleDeleteCurrent() },
+                            }, deleting ? '删除中…' : '确认'),
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-mini',
+                              disabled: deleting,
+                              onClick: () => setConfirmDel(false),
+                            }, '取消'),
+                          )
                           : h('button', {
                             type: 'button',
-                            className: 'sw-orig-title-btn',
-                            title: `${activeItem.fileName}（点击重命名原件标题）`,
-                            onClick: () => { setTitleDraft(activeItem.title); setRenamingTitle(true) },
-                          }, h('span', { className: 'sw-orig-title-clamp' }, activeItem.title)),
-                      ),
-                      h('div', { className: 'sw-orig-tags-meta' },
-                        ...(activeItem.tags ?? []).map((tg) => h('button', {
-                          key: 'det-tg-' + tg,
-                          type: 'button',
-                          className: 'sw-nlm-tag sw-orig-tag-btn',
-                          title: '点击管理当前原件标签',
-                          onClick: () => setTagMgrOpen(true),
-                        }, tg)),
-                        (activeItem.tags ?? []).length === 0
-                          ? h('button', {
-                            type: 'button',
-                            className: 'sw-nlm-belong sw-orig-tag-btn',
-                            title: '点击为当前原件添加标签',
-                            onClick: () => setTagMgrOpen(true),
-                          }, '+ 标签')
-                          : null,
-                        activeItem.convertedKbId
-                          ? h('span', {
-                            className: 'sw-orig-kb-badge',
-                            title: activeItem.convertedKbTitle ? '知识库条目：' + activeItem.convertedKbTitle : '已转入全局知识库',
-                          }, '已入知识库')
-                          : null,
-                        h('span', {
-                          className: 'sw-orig-meta-txt',
-                          title: `${activeItem.fileName} · ${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)} · 更新于 ${fmtLocalFull(activeItem.updatedAt)}`,
-                        }, origMetaBrief),
-                        !hasNote && !editingNote
-                          ? h('button', {
-                            type: 'button',
-                            className: 'sw-orig-note-add-btn',
-                            title: '为当前原件添加备注（可记录文号、资质有效期或用途说明）',
-                            onClick: () => { setNoteDraft(activeItem.note); setEditingNote(true) },
-                          }, '+ 备注')
-                          : (inMobileDetail && hasNote && !editingNote && !mobileNoteInScroll
-                            ? h('button', {
-                              type: 'button',
-                              className: 'sw-orig-note-add-btn is-has-note',
-                              title: activeItem.note,
-                              onClick: () => { setNoteDraft(activeItem.note); setEditingNote(true) },
-                            }, '备注')
-                            : null),
-                      ),
-                    ),
-                    h('div', { className: 'sw-orig-det-acts' },
-                      !isCompactMobile && preview?.kind === 'markdown'
-                        ? h(UnifiedPaperZoomBar, {
-                          zoom: paperZoom,
-                          onChangeZoom: (next) => setPaperZoom(clampPaperZoom(next)),
-                          ariaLabel: '纸面缩放控制',
-                          selectAriaLabel: '纸面缩放比例',
-                        })
-                        : null,
-                      hasDirectShare && hasPreviewBridge
-                        ? [
-                          h('button', {
-                            key: 'orig-sys-share',
-                            type: 'button',
-                            className: 'sw-btn pri',
-                            disabled: openingSystem,
-                            title: '通过系统分享面板转发该原件',
-                            onClick: () => { void openOriginalWithSystem('share') },
-                          }, '分享'),
-                          h('button', {
-                            key: 'orig-sys-preview',
-                            type: 'button',
                             className: 'sw-btn',
-                            disabled: openingSystem,
-                            title: '使用系统文档预览打开完整原件',
-                            onClick: () => { void openOriginalWithSystem('preview') },
-                          }, openingSystem ? '打开中…' : '系统预览'),
-                        ]
-                        : (hasAnyBridge
-                          ? h('button', {
-                            type: 'button',
-                            className: 'sw-btn pri',
-                            disabled: openingSystem,
-                            title: '使用系统文档预览查看完整版，并可在预览窗左下角直接分享',
-                            onClick: () => { void openOriginalWithSystem('share') },
-                          }, openingSystem ? '打开中…' : '预览 / 分享')
-                          : (!isMobileShareEnv
-                            ? h('button', {
-                              type: 'button',
-                              className: 'sw-btn',
-                              disabled: openingSystem,
-                              title: '使用本机默认程序打开原件',
-                              onClick: () => { void openOriginalWithSystem('preview') },
-                            }, openingSystem ? '打开中…' : '打开')
-                            : null)),
-                      h('a', {
-                        className: 'sw-btn',
-                        href: downloadUrl,
-                        download: activeItem.fileName,
-                      }, isCompactMobile ? '下载' : '下载原件'),
-                      convertible
-                        ? h('button', {
-                          type: 'button',
-                          className: 'sw-btn',
-                          disabled: converting,
-                          title: '解析原件正文与表格并生成全局知识库条目，同时保留原件附件与双向溯源',
-                          onClick: () => { void handleConvertToKnowledge() },
-                        }, converting ? '转入中…' : (isCompactMobile ? '转知识库' : (activeItem.convertedKbId ? '再次转入知识库' : '转入知识库')))
-                        : null,
-                      confirmDel
-                        ? h('span', { className: 'sw-inline-confirm' },
-                          h('button', {
-                            type: 'button',
-                            className: 'sw-mini danger',
                             disabled: deleting,
-                            onClick: () => { void handleDeleteCurrent() },
-                          }, deleting ? '删除中…' : '确认'),
-                          h('button', {
-                            type: 'button',
-                            className: 'sw-mini',
-                            disabled: deleting,
-                            onClick: () => setConfirmDel(false),
-                          }, '取消'),
-                        )
-                        : h('button', {
-                          type: 'button',
-                          className: 'sw-btn',
-                          disabled: deleting,
-                          onClick: () => setConfirmDel(true),
-                        }, '删除'),
+                            onClick: () => setConfirmDel(true),
+                          }, '删除'),
+                      ),
                     ),
-                  ),
-
-                  (!inMobileDetail || editingNote) && (hasNote || editingNote)
-                    ? h('div', { key: 'notebar', className: 'sw-orig-note-bar' },
-                      h('span', { className: 'sw-orig-note-lbl' }, '备注说明'),
-                      editingNote
-                        ? [
-                          h('input', {
-                            key: 'note-in',
-                            className: 'sw-input sw-orig-note-in',
-                            value: noteDraft,
-                            autoFocus: true,
-                            placeholder: '记录文件来源文号、资质有效期或使用说明…',
-                            onChange: (e: { target: { value: string } }) => setNoteDraft(e.target.value),
-                            onKeyDown: (e: { key: string }) => {
-                              if (e.key === 'Enter') void commitNoteEdit()
-                              if (e.key === 'Escape') { setEditingNote(false); setNoteDraft(activeItem.note) }
-                            },
-                          }),
-                          h('button', {
-                            key: 'note-ok',
-                            type: 'button',
-                            className: 'sw-mini pri',
-                            onClick: () => { void commitNoteEdit() },
-                          }, '保存'),
-                          h('button', {
-                            key: 'note-cancel',
-                            type: 'button',
-                            className: 'sw-mini',
-                            onClick: () => { setEditingNote(false); setNoteDraft(activeItem.note) },
-                          }, '取消'),
-                        ]
-                        : [
-                          h('span', {
-                            key: 'note-txt',
-                            className: 'sw-orig-note-txt',
-                            title: activeItem.note,
-                          }, activeItem.note),
-                          h('button', {
-                            key: 'note-edit',
-                            type: 'button',
-                            className: 'sw-mini',
-                            onClick: () => { setNoteDraft(activeItem.note); setEditingNote(true) },
-                          }, '编辑备注'),
-                        ],
-                    )
-                    : null,
-                ]
-                : null,
-
-              renderPreviewArea(),
-            )
-            : null,
-        ),
+                    noteBarEl,
+                  ]
+                  : null,
+                renderPreviewArea(),
+              ),
+          )
+        })(),
       ),
     ),
 

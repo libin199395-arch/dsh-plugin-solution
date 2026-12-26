@@ -487,16 +487,6 @@ export function skippedTail(v: unknown): string {
   }).join('、')
 }
 
-/** 响应里的节 id：edit/add 在 node.id，remove 在 removed（可能是 id / 对象 / id 数组），给 toast 文案用 */
-export function respId(j: Record<string, unknown>): string {
-  const node = (j.node ?? {}) as { id?: unknown }
-  const r = j.removed
-  const fromRemoved = Array.isArray(r) ? r[0] : (r != null && typeof r === 'object' ? (r as { id?: unknown }).id : r)
-  const v = j.id ?? node.id ?? fromRemoved
-  return typeof v === 'string' || typeof v === 'number' ? String(v) : ''
-}
-
-
 /** 诊断开关：默认关；localStorage['sw-debug']='1' 或 URL 带 ?swdebug=1 才显示 */
 export function debugOn(): boolean {
   try { if (window.localStorage.getItem('sw-debug') === '1') return true } catch { /* 隐私模式：当没开 */ }

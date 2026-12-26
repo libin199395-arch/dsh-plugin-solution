@@ -32,6 +32,7 @@ import { HomeCategoryManageModal, renderHomeCategorySections, type HomeCategoryM
 import { renderHomeTodoDrawerMount, renderHomeTodoRestoreBtn, renderHomeTodoSideMount, useHomeTodosController } from './home-todo-panel.js'
 import { renderHomeMemoDrawerMount, renderHomeMemoRestoreBtn, renderHomeMemoSideMount, useHomeMemosController } from './home-memo-panel.js'
 import { HomeTopbarGroupMenu, HomeTopbarMobileQuick, partitionHomeTopbarItems, type HomeTopbarMoreItem } from './home-topbar-more.js'
+import { SplitAddMenuButton } from './split-modal-shell.js'
 import { InfoHelpButton, Sheet, ThemeModePicker, UiIcon, fmtLocalFull, type RState, type ThemePref } from './ui-shared.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { readCurrent, readTabs, writeCurrent, writeTabs } from './work-tree.js'
@@ -160,6 +161,7 @@ export function Entry(props: {
   const [dropTargetCatKey, setDropTargetCatKey] = useState('')
   const [draggingCatKey, setDraggingCatKey] = useState('')
   const [catDropTarget, setCatDropTarget] = useState<{ key: string; position: HomeCategoryDropPosition } | null>(null)
+  const [openCatMenuKey, setOpenCatMenuKey] = useState('')
   // v0.26.2：项目 ↔ 工作区一对一。主按钮「新建项目」= 建目录 + 注册工作区 + 建板一步到位；
   /** v0.26.3：待删除的项目（确认弹层）+ 进行中/失败原因 */
   const [delDlg, setDelDlg] = useState<DialogView | null>(null)
@@ -939,13 +941,13 @@ export function Entry(props: {
   const cloudDotCls = cloudDotClass(cloudToneOfAutoState(cloudAuto))
   const openCloudModal = (): void => { cloudPulledRef.current = false; setCloudOpen(true) }
   const topbarMoreItems: HomeTopbarMoreItem[] = [
-    { id: 'scenarios', label: '场景管理', iconPath: 'M2.5 4.5h11M2.5 8h11M2.5 11.5h7', badge: String(scenarios.length), disabled: loading, title: '场景管理：编辑场景章节结构与前置依赖，或新建/删除场景', onClick: () => openScenarioManager() },
+    { id: 'scenarios', label: '场景管理', iconPath: 'M2.5 4.5h11M2.5 8h11M2.5 11.5h7', disabled: loading, title: '场景管理：编辑场景章节结构与前置依赖，或新建/删除场景', onClick: () => openScenarioManager() },
     { id: 'nodes', label: '节点管理', iconPath: 'M3 3h4v4H3V3Zm6 0h4v4H9V3ZM3 9h4v4H3V9Zm6 0h4v4H9V9Z', disabled: loading, title: '节点管理：浏览/编辑全局节点配置（影响所有项目）', onClick: () => setLibMgr(true) },
     { id: 'kb', label: '知识库', iconPath: 'M3.5 2.5h8.5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3h5.5M5.5 8h5.5M5.5 10.5h3.5', title: '全局知识库：跨项目沉淀与管理政务云现状、业主概况、政策依据及台账表格（支持上传 Word/PDF/Excel 解析与云同步）', onClick: () => setKbLibOpen(true) },
     { id: 'covers', label: '封面管理', iconPath: 'M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 3.5h5M5.5 8.5h3.5', title: '封面管理：导入 Word 封面、渲染直编/分栏编辑模板与删除（跨所有项目共用）', onClick: () => setCoverLib(true) },
     { id: 'formats', label: '格式管理', iconPath: 'M3.5 3h9M8 3v10M5.5 13h5', title: '格式管理：配置全局合稿格式、从 Word 提取参数与实时预览（跨所有项目共用）', onClick: () => setFormatLib(true) },
     { id: 'deliverables', label: '配套材料', iconPath: 'M4 2.5h6l3 3v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5H13M5.5 8.5h5M5.5 11h3.5', title: '配套材料管理：跨项目模板库，支持导入 Word、可视化直编与复用', onClick: () => setDeliverableLib(true) },
-    { id: 'originals', label: '原件管理', iconPath: 'M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5h3.5M5.5 9h5', title: '全局原件管理：跨项目原样归档 PDF 红头文件、资质扫描件、高清拓扑图与各类原始文件（支持在线预览、一键转入知识库与云同步）', onClick: () => setOrigLibOpen(true) },
+    { id: 'originals', label: '文件管理', iconPath: 'M3.5 2.5h6l3 3v8a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Zm5.5 0v3.5h3.5M5.5 9h5', title: '文件管理：跨项目原样归档 PDF 红头文件、资质扫描件、高清拓扑图与各类原始文件（支持在线预览、一键转入知识库与云同步）', onClick: () => setOrigLibOpen(true) },
     { id: 'skills', label: '技能管理', iconPath: 'M8 2.5l1.6 3.3 3.6.5-2.6 2.5.6 3.6L8 10.7l-3.2 1.7.6-3.6-2.6-2.5 3.6-.5L8 2.5Z', title: '技能管理：查看私有与全局技能、单个/批量 .skill.zip 导出导入分享、纳管与删除私有技能', onClick: () => setSkillLib(true) },
     { id: 'transfer', label: '迁移交接', iconPath: 'M3 5.5h9.5M10 3l2.5 2.5L10 8M13 10.5H3.5M6 8l-2.5 2.5L6 13', title: '场景包与项目交接包 .zip 导入导出（支持 dry-run 红字对比三选一）', onClick: () => setTransferOpen(true) },
     { id: 'billing', label: 'AI 账单', iconPath: 'M3 3.5h10v9H3v-9Zm2.5 3h5M5.5 9h3.5', title: 'AI 账单：查看全工作台章节生成、AI 审查、会话、润色与 PPT 折算费用及缓存节省', onClick: () => setBillingOpen(true) },
@@ -1072,25 +1074,31 @@ export function Entry(props: {
         h('div', { className: 'sw-home-head' },
           h('div', { className: 'sw-home-head-l' },
             h('h1', { className: 'sw-home-h1' }, '我的项目'),
-            h('span', { className: 'sw-home-stat' }, '共 ' + String(dialogs.length) + ' 个项目'),
           ),
           h('div', { className: 'sw-home-acts' },
             renderHomeTodoRestoreBtn(todoCtrl),
             renderHomeMemoRestoreBtn(memoCtrl),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn',
+            h(SplitAddMenuButton, {
+              label: '+ 新增项目',
               disabled: busy,
-              title: '导入已有 .docx / .md / .txt 方案，按原文档目录直接建项目（不绑场景）',
-              onClick: () => setImportProjOpen(true),
-            }, h(UiIcon, { name: 'upload' }), h('span', { className: 'sw-home-act-full' }, '导入已有方案'), h('span', { className: 'sw-home-act-short' }, '导入')),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn pri sw-create-go',
-              disabled: busy,
-              title: projectRoot === '' ? '在项目根目录下新建同名目录' : '目录：' + projectRoot + '\\<项目名>',
-              onClick: openCreate,
-            }, h(UiIcon, { name: 'plus' }), h('span', { className: 'sw-home-act-full' }, '新建项目'), h('span', { className: 'sw-home-act-short' }, '新建')),
+              title: projectRoot === '' ? '新建空白项目或导入已有方案' : '新建空白项目或导入已有方案（目录：' + projectRoot + '\\<项目名>）',
+              ariaLabel: '新增项目',
+              menuAriaLabel: '新增项目方式',
+              items: [
+                {
+                  key: 'create',
+                  label: '新建空白项目',
+                  desc: '基于编制场景或独立目录新建方案项目',
+                  onSelect: openCreate,
+                },
+                {
+                  key: 'import',
+                  label: '导入已有方案',
+                  desc: '导入已有 .docx / .md / .txt 方案按原目录建项目',
+                  onSelect: () => setImportProjOpen(true),
+                },
+              ],
+            }),
           ),
         ),
         loadErr === '' ? null : h('div', { className: 'sw-warn' }, '读场景 / 项目列表失败：' + loadErr),
@@ -1108,16 +1116,19 @@ export function Entry(props: {
                 : (activeScnOpt?.label ?? (scnFilter === '__standalone__' ? '独立导入' : scnFilter))
               const catTxt = catFilter === '__all__' ? '' : activeCatLabel
               const triggerTxt = !hasDropFilter
-                ? '筛选：全部'
-                : '筛选：' + [catTxt, scnTxt].filter((x) => x !== '').join(' · ')
-              const chkEl = h('span', { className: 'sw-home-scn-chk', 'aria-hidden': true }, h(UiIcon, { name: 'check', size: 13.5 }))
+                ? '全部'
+                : [catTxt, scnTxt].filter((x) => x !== '').join(' · ')
+              const chkSlot = (on: boolean): unknown => h('span', {
+                className: 'sw-home-scn-chk' + (on ? ' is-on' : ''),
+                'aria-hidden': true,
+              }, on ? h(UiIcon, { name: 'check', size: 13.5 }) : null)
               return h('div', { ref: scnWrapRef, className: 'sw-home-scn-wrap' },
                 h('button', {
                   type: 'button',
                   className: 'sw-home-scn-trigger' + (hasDropFilter ? ' active' : '') + (scnMenuOpen ? ' open' : ''),
                   'aria-expanded': scnMenuOpen,
                   'aria-haspopup': 'listbox',
-                  title: hasDropFilter ? '当前' + triggerTxt : '按分类、星标或编制场景筛选项目',
+                  title: hasDropFilter ? '当前筛选：' + triggerTxt : '按分类、星标或编制场景筛选项目',
                   onClick: () => { setScnMenuOpen((v) => !v); setCatMenuOpen(false); setSortMenuOpen(false) },
                 },
                   h('span', { className: 'sw-home-scn-lbl' }, triggerTxt),
@@ -1162,7 +1173,7 @@ export function Entry(props: {
                       h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, '全部项目')),
                       h('span', { className: 'sw-home-scn-opt-r' },
                         h('span', { className: 'sw-home-scn-opt-cnt' }, String(dialogs.length)),
-                        !hasDropFilter ? chkEl : null,
+                        chkSlot(!hasDropFilter),
                       ),
                     ),
                     h('div', { className: 'sw-home-menu-sep', role: 'separator' }),
@@ -1180,7 +1191,7 @@ export function Entry(props: {
                       h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, '星标项目')),
                       h('span', { className: 'sw-home-scn-opt-r' },
                         h('span', { className: 'sw-home-scn-opt-cnt' }, String(catSummary.starredCount)),
-                        catFilter === '__starred__' ? chkEl : null,
+                        chkSlot(catFilter === '__starred__'),
                       ),
                     ),
                     h('button', {
@@ -1191,7 +1202,7 @@ export function Entry(props: {
                       onClick: () => { setCatFilter(catFilter === '__has_todo__' ? '__all__' : '__has_todo__'); setScnMenuOpen(false) },
                     },
                       h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, '有关联待办')),
-                      h('span', { className: 'sw-home-scn-opt-r' }, h('span', { className: 'sw-home-scn-opt-cnt' }, String(todoCtrl.todoDirsSet.size)), catFilter === '__has_todo__' ? chkEl : null),
+                      h('span', { className: 'sw-home-scn-opt-r' }, h('span', { className: 'sw-home-scn-opt-cnt' }, String(todoCtrl.todoDirsSet.size)), chkSlot(catFilter === '__has_todo__')),
                     ),
                     ...catSummary.categories.map((opt) => {
                       const selected = catFilter === opt.value
@@ -1209,7 +1220,7 @@ export function Entry(props: {
                         h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, opt.label)),
                         h('span', { className: 'sw-home-scn-opt-r' },
                           h('span', { className: 'sw-home-scn-opt-cnt' }, String(opt.count)),
-                          selected ? chkEl : null,
+                          chkSlot(selected),
                         ),
                       )
                     }),
@@ -1227,7 +1238,7 @@ export function Entry(props: {
                         h('span', { className: 'sw-home-scn-opt-l' }, h('span', { className: 'sw-home-scn-opt-name' }, '未分类')),
                         h('span', { className: 'sw-home-scn-opt-r' },
                           h('span', { className: 'sw-home-scn-opt-cnt' }, String(catSummary.uncategorizedCount)),
-                          catFilter === '__uncategorized__' ? chkEl : null,
+                          chkSlot(catFilter === '__uncategorized__'),
                         ),
                       )
                       : null,
@@ -1255,7 +1266,7 @@ export function Entry(props: {
                             ),
                             h('span', { className: 'sw-home-scn-opt-r' },
                               h('span', { className: 'sw-home-scn-opt-cnt' }, String(opt.count)),
-                              selected ? chkEl : null,
+                              chkSlot(selected),
                             ),
                           )
                         }),
@@ -1302,7 +1313,7 @@ export function Entry(props: {
                 title: '分栏内项目卡片排序方式：' + sortLabelMap[sortBy],
                 onClick: () => { setSortMenuOpen((v) => !v); setScnMenuOpen(false); setCatMenuOpen(false) },
               },
-                h('span', { className: 'sw-home-scn-lbl' }, '排序：' + sortLabelMap[sortBy]),
+                h('span', { className: 'sw-home-scn-lbl' }, sortLabelMap[sortBy]),
                 h('span', { className: 'sw-home-scn-caret', 'aria-hidden': true },
                   h('svg', { width: 11, height: 11, viewBox: '0 0 12 12', fill: 'none', stroke: 'currentColor', strokeWidth: 1.65, strokeLinecap: 'round', strokeLinejoin: 'round' },
                     h('path', { d: 'M2.75 4.5L6 7.75 9.25 4.5' }),
@@ -1398,6 +1409,9 @@ export function Entry(props: {
               dropTargetCatKey,
               starBusyMap,
               cardMenuDir: cardMenu?.dlg.dir ?? '',
+              openCatMenuKey,
+              onToggleCatMenu: (catKey) => setOpenCatMenuKey((cur) => (cur === catKey ? '' : catKey)),
+              onCloseCatMenu: () => setOpenCatMenuKey(''),
               todoCountByDir: todoCtrl.todoCountByDir,
               onQuickAddTodo: todoCtrl.triggerQuickAddForDialog,
               busy,
@@ -1407,6 +1421,7 @@ export function Entry(props: {
               draggingCatKey,
               catDropTarget,
               onCategoryDragStart: (catKey) => {
+                setOpenCatMenuKey('')
                 setDraggingCatKey(catKey)
                 setCatDropTarget(null)
               },

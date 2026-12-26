@@ -8,6 +8,18 @@ import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { isLatestRequest, shouldCommitSaveResult } from './async-request-guard.js'
 import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
+import {
+  FloatingHoverPill,
+  SplitAddMenuButton,
+  SplitModalAzRail,
+  SplitModalFrame,
+  SplitModalSearchInput,
+  SplitModalWinControls,
+  SplitRowMoreMenu,
+  groupItemsByInitial,
+} from './split-modal-shell.js'
+import { UiBadge, UiButton, UiEmptyState, UiSegmented } from './ui-primitives.js'
+import { UiSelectMenu, type UiSelectOption } from './ui-select-menu.js'
 import { InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
 import {
   HeaderFieldInsertMenu,
@@ -74,15 +86,41 @@ const MARGIN_PRESETS: Array<{ label: string; margins: { top: number; bottom: num
   { label: '公文 3.7/3.5/2.8/2.6', margins: { top: 3.7, bottom: 3.5, left: 2.8, right: 2.6 } },
 ]
 
-const GROUPS: Array<{ id: string; sec: FormatSectionKey; label: string }> = [
-  { id: 'grp-page', sec: 'page', label: '基础与页面' },
-  { id: 'grp-body', sec: 'body', label: '正文' },
-  { id: 'grp-headings', sec: 'headings', label: '标题' },
-  { id: 'grp-table', sec: 'table', label: '表格' },
-  { id: 'grp-media', sec: 'media', label: '图片与标注' },
-  { id: 'grp-hf', sec: 'hf', label: '页眉页脚' },
-  { id: 'grp-toc', sec: 'toc', label: '目录' },
+const GROUPS: Array<{ id: string; sec: FormatSectionKey; label: string; shortLabel: string }> = [
+  { id: 'grp-page', sec: 'page', label: '基础与页面', shortLabel: '基础' },
+  { id: 'grp-body', sec: 'body', label: '正文', shortLabel: '正文' },
+  { id: 'grp-headings', sec: 'headings', label: '标题', shortLabel: '标题' },
+  { id: 'grp-table', sec: 'table', label: '表格', shortLabel: '表格' },
+  { id: 'grp-media', sec: 'media', label: '图片与标注', shortLabel: '图片' },
+  { id: 'grp-hf', sec: 'hf', label: '页眉页脚', shortLabel: '页眉页脚' },
+  { id: 'grp-toc', sec: 'toc', label: '目录', shortLabel: '目录' },
 ]
+
+/** 统一自绘下拉选择辅助（全部 33 处格式排版属性均复用 UiSelectMenu，选项数 > 8 自动开启检索） */
+function renderFmtSelect(opts: {
+  ariaLabel: string
+  value: string
+  options: readonly UiSelectOption[]
+  onChange: (value: string) => void
+  disabled?: boolean
+  searchable?: boolean
+  align?: 'left' | 'right'
+  menuMinWidth?: number
+  className?: string
+}): unknown {
+  return h(UiSelectMenu, {
+    ariaLabel: opts.ariaLabel,
+    value: opts.value,
+    options: opts.options,
+    onChange: opts.onChange,
+    disabled: opts.disabled,
+    block: true,
+    searchable: opts.searchable ?? opts.options.length > 8,
+    className: 'sw-fmt-uisel' + (opts.className != null && opts.className !== '' ? ' ' + opts.className : ''),
+    align: opts.align,
+    menuMinWidth: opts.menuMinWidth,
+  })
+}
 
 function fontOptions(current: string, presets: readonly string[]): readonly string[] {
   return current && !presets.includes(current) ? [current, ...presets] : presets
@@ -262,6 +300,13 @@ export function FormatLibraryModal(props: {
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err' | 'info'; text: string } | null>(null)
   const [dirty, setDirty] = useState(false)
+  const [listSearch, setListSearch] = useState('')
+  const [rowMenuId, setRowMenuId] = useState('')
+  const [rowDelConfirmId, setRowDelConfirmId] = useState('')
+  const [activeAzLetter, setActiveAzLetter] = useState('')
+  const [azHudLetter, setAzHudLetter] = useState('')
+  const listScrollRef = useRef<HTMLDivElement | null>(null)
+  const azHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const itemReqSeqRef = useRef(0)
   const listReqSeqRef = useRef(0)
   const selectedIdRef = useRef(selectedId)
@@ -274,6 +319,7 @@ export function FormatLibraryModal(props: {
       mountedRef.current = false
       itemReqSeqRef.current += 1
       listReqSeqRef.current += 1
+      if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
     }
   }, [])
 
@@ -617,10 +663,12 @@ export function FormatLibraryModal(props: {
     }
   }
 
-  async function onDeleteConfirm() {
-    if (!deleteTarget) return
-    const target = deleteTarget
+  async function onDeleteConfirm(explicitTarget?: { id: string; name: string }) {
+    const target = explicitTarget ?? deleteTarget
+    if (!target) return
     setDeleteTarget(null)
+    setRowMenuId('')
+    setRowDelConfirmId('')
     setBusy(true)
     try {
       await apiPost(API + '/formats/delete', { id: target.id })
@@ -857,9 +905,8 @@ export function FormatLibraryModal(props: {
     }
   }
 
-  const inputStyle = { width: '100%', height: '30px', boxSizing: 'border-box' as const, padding: '4px 6px', border: '1px solid var(--sw-line, #d1d5db)', borderRadius: '5px', fontSize: '12px', background: 'var(--sw-card, #fff)', color: 'var(--sw-ink, #0f172a)' }
+  const inputStyle = { width: '100%', height: '30px', boxSizing: 'border-box' as const }
   const labelStyle = { display: 'flex', flexDirection: 'column' as const, gap: '3px', minWidth: 0, fontSize: '12px', color: 'var(--sw-mut, #334155)' }
-  const btnStyle = { padding: '4px 8px', border: '1px solid var(--sw-btn-bd, #d1d5db)', borderRadius: '5px', background: 'var(--sw-btn-bg, #fff)', color: 'var(--sw-btn-fg, #334155)', cursor: 'pointer', fontSize: '12px', whiteSpace: 'nowrap' as const }
 
   const previewFormat = effectiveDraft ?? draft
   const pageWcm = previewFormat == null
@@ -1033,11 +1080,12 @@ export function FormatLibraryModal(props: {
           ),
           createMode === 'copy'
             ? h('label', { style: labelStyle }, '复制来源',
-              h('select', {
-                style: inputStyle,
+              renderFmtSelect({
+                ariaLabel: '复制来源',
                 value: copySourceId || defaultId,
-                onChange: (e: Event) => setCopySourceId((e.target as HTMLSelectElement).value),
-              }, items.map((x) => h('option', { key: x.id, value: x.id }, x.name + (x.isDefault ? '（默认样式）' : '')))),
+                options: items.map((x) => ({ value: x.id, label: x.name + (x.isDefault ? '（默认样式）' : '') })),
+                onChange: (v) => setCopySourceId(v),
+              }),
             )
             : null,
           h('div', { className: 'sw-fmt-creator-f' },
@@ -1066,15 +1114,15 @@ export function FormatLibraryModal(props: {
           docxDraft != null
             ? h('div', { className: 'sw-fmt-docxres' },
               h('div', { className: 'sw-fmt-docxsum' },
-                h('div', { style: { fontWeight: 600, fontSize: '12.5px', color: '#0f172a' } }, `已解析「${docxDraft.fileName}」`),
+                h('div', { className: 'sw-fmt-docxsum-t' }, `已解析「${docxDraft.fileName}」`),
                 docxDraft.summary.length > 0
-                  ? h('div', { style: { fontSize: '11.5px', color: '#475569', lineHeight: 1.5 } }, docxDraft.summary.join('；'))
+                  ? h('div', { className: 'sw-fmt-docxsum-s' }, docxDraft.summary.join('；'))
                   : null,
                 h('div', { className: 'sw-fmt-diffpills' },
-                  h('span', { style: { fontSize: '11.5px', color: '#64748b' } }, '检测到差异模块：'),
+                  h('span', { className: 'sw-fmt-docxsum-lbl' }, '检测到差异模块：'),
                   docxDraft.overrides.length === 0
-                    ? h('span', { className: 'sw-badge' }, '与当前默认一致（沿用默认）')
-                    : docxDraft.overrides.map((k) => h('span', { key: k, className: 'sw-badge sw-badge-cur' }, FORMAT_SECTION_LABELS[k])),
+                    ? h(UiBadge, { tone: 'neutral', size: 'xs' }, '与当前默认一致（沿用默认）')
+                    : docxDraft.overrides.map((k) => h(UiBadge, { key: k, tone: 'blue', size: 'xs' }, FORMAT_SECTION_LABELS[k])),
                 ),
               ),
               h('label', { style: labelStyle }, '新格式名称',
@@ -1146,19 +1194,21 @@ export function FormatLibraryModal(props: {
     onPatch: (patch: Partial<DocFormatCaption>) => void,
   ): unknown => h('div', { className: 'sw-fmt-subbox' },
     h('div', { className: 'sw-fmt-subbox-h' }, capLabel),
-    h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 96px 30px 54px', gap: '5px', alignItems: 'center' } },
-      h('select', {
-        style: inputStyle,
-        'aria-label': capLabel + '字体',
+    h('div', { className: 'sw-fmt-caprow' },
+      renderFmtSelect({
+        ariaLabel: capLabel + '字体',
         value: cap.font ?? '黑体',
-        onChange: (e: Event) => onPatch({ font: (e.target as HTMLSelectElement).value }),
-      }, ...fontOptions(cap.font ?? '黑体', CN_FONTS).map((f) => h('option', { key: f, value: f }, f))),
-      h('select', {
-        style: inputStyle,
-        'aria-label': capLabel + '字号',
-        value: cap.size ?? 10.5,
-        onChange: (e: Event) => onPatch({ size: Number((e.target as HTMLSelectElement).value) }),
-      }, ...sizeOptions(cap.size ?? 10.5).map((s) => h('option', { key: s.pt, value: s.pt }, s.label))),
+        options: fontOptions(cap.font ?? '黑体', CN_FONTS).map((f) => ({ value: f, label: f })),
+        onChange: (v) => onPatch({ font: v }),
+        menuMinWidth: 156,
+      }),
+      renderFmtSelect({
+        ariaLabel: capLabel + '字号',
+        value: String(cap.size ?? 10.5),
+        options: sizeOptions(cap.size ?? 10.5).map((s) => ({ value: String(s.pt), label: s.label })),
+        onChange: (v) => onPatch({ size: Number(v) }),
+        menuMinWidth: 144,
+      }),
       h('button', {
         type: 'button',
         className: 'sw-fmt-boldbtn' + ((cap.bold ?? defaultBold) ? ' on' : ''),
@@ -1166,16 +1216,18 @@ export function FormatLibraryModal(props: {
         'aria-pressed': cap.bold ?? defaultBold,
         onClick: () => onPatch({ bold: !(cap.bold ?? defaultBold) }),
       }, 'B'),
-      h('select', {
-        style: inputStyle,
-        'aria-label': capLabel + '对齐',
+      renderFmtSelect({
+        ariaLabel: capLabel + '对齐',
         value: cap.align ?? 'center',
-        onChange: (e: Event) => onPatch({ align: (e.target as HTMLSelectElement).value as TextAlign }),
-      },
-        h('option', { value: 'left' }, '左'),
-        h('option', { value: 'center' }, '中'),
-        h('option', { value: 'right' }, '右'),
-      ),
+        options: [
+          { value: 'left', label: '左' },
+          { value: 'center', label: '中' },
+          { value: 'right', label: '右' },
+        ],
+        onChange: (v) => onPatch({ align: v as TextAlign }),
+        align: 'right',
+        menuMinWidth: 96,
+      }),
     ),
     h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' } },
       h('label', { style: labelStyle }, '段前(pt)',
@@ -1223,275 +1275,275 @@ export function FormatLibraryModal(props: {
       onSubmit: () => { void onSubmitSaveAsGlobal() },
     })
     : null
-  return h(Sheet, {
-    title: isProjectMode ? '本项目排版格式' : '全局格式管理',
-    className: 'sw-covlib-sheet sw-fmt-sheet' + fsCls,
-    wrapClassName: 'sw-mgr-fullwrap' + fsCls + overCls,
-    onClose: handleClose,
-    subMeta: isProjectMode
-      ? [
-        dirty
-          ? h('span', { key: 'st', className: 'sw-badge sw-badge-warn' }, '未保存')
-          : draft
-            ? h('span', { key: 'st', className: 'sw-badge sw-badge-ok' }, '已保存')
-            : null,
-        h('span', { key: 'scope', className: 'sw-badge' },
-          `仅影响本项目 · 基于《${projectBaseFormat?.name ?? '默认格式'}》`,
-        ),
-        activeProjectCustomSections.length > 0
-          ? h('span', { key: 'cnt', className: 'sw-badge sw-badge-cur' }, `已定制 ${activeProjectCustomSections.length} 项`)
-          : null,
-      ]
-      : [
-        dirty
-          ? h('span', { key: 'st', className: 'sw-badge sw-badge-warn' }, '未保存')
-          : draft
-            ? h('span', { key: 'st', className: 'sw-badge sw-badge-ok' }, '已保存')
-            : null,
-        isEditingDefault
-          ? h('span', { key: 'def', className: 'sw-badge sw-badge-cur' }, '默认样式')
-          : selectedMeta?.builtin === true
-            ? h('span', { key: 'bi', className: 'sw-badge' }, '内置')
-            : null,
-      ],
-    onEscape: () => {
-      if (pendingAction != null) { setPendingAction(null); return }
-      if (saveGlobalOpen) { setSaveGlobalOpen(false); return }
-      if (creatorOpen) { setCreatorOpen(false); return }
-      if (renamingId !== '') { setRenamingId(''); return }
-      if (!isMobile && isFullscreen) { toggleFullscreen(); return }
-      handleClose()
+
+  const openCreatorWithTab = (tab: 'new' | 'docx'): void => {
+    guardUnsaved(() => {
+      setCreateName('自定义格式')
+      setCreateMode('inherit')
+      setCopySourceId(defaultId || items[0]?.id || '')
+      setDocxDraft(null)
+      setDocxErr('')
+      setCreatorTab(tab)
+      setCreatorOpen(true)
+      if (isMobile) setMobileTab('params')
+    })
+  }
+
+  const closeRowMenu = (): void => {
+    setRowMenuId('')
+    setRowDelConfirmId('')
+  }
+
+  const searchKw = listSearch.trim().toLowerCase()
+  const filteredItems = searchKw === ''
+    ? items
+    : items.filter((it) => it.name.toLowerCase().includes(searchKw) || listRowSubtitle(it).toLowerCase().includes(searchKw))
+  const azGroups = groupItemsByInitial(filteredItems, (it) => it.name)
+  const availableAzLetters = new Set(azGroups.map((g) => g.letter))
+  const jumpToAzLetter = (letter: string, showHud: boolean): void => {
+    if (!availableAzLetters.has(letter)) return
+    setActiveAzLetter(letter)
+    if (showHud) {
+      setAzHudLetter(letter)
+      if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
+      azHudTimerRef.current = setTimeout(() => { setAzHudLetter('') }, 650)
+    }
+    const scroller = listScrollRef.current
+    if (scroller != null) {
+      const target = scroller.querySelector('[data-az-sec="' + letter + '"]') as HTMLElement | null
+      if (target != null && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ block: 'start' })
+      }
+    }
+  }
+
+  const helpBtnEl = h(InfoHelpButton, {
+    title: '合稿格式说明',
+    items: [
+      { label: '格式数量', value: '共 ' + String(items.length) + ' 套格式' },
+      '全局格式作用于正文、各级标题、目录、页眉页脚与正文表格；封面与扉页采用独立排版（在「封面管理」维护），默认不继承正文首行缩进。',
+      '自定义格式默认实时继承「默认样式」，仅需按模块开启需要覆写的项。',
+      '独立分页规则：按图注/图片文件名或表注为大图或宽表拆出独立 A3/A4 纸页（逗号、竖线或分号分隔，首条命中生效）。支持 * / XXX / ? 占位符做前缀、后缀或中间精准匹配（如 XXX系统功能架构图 或 *系统功能架构图 匹配所有以「系统功能架构图」结尾的题注）；不带占位符则按包含匹配。',
+    ],
+  })
+
+  const renderFormatRow = (it: DocFormatMeta): unknown => {
+    const isSel = it.id === selectedId
+    const isRenaming = renamingId === it.id
+    const canDelete = !it.isDefault && items.length > 1
+    const menuOpen = rowMenuId === it.id
+    const selectRow = (): void => {
+      if (isRenaming) return
+      if (it.id === selectedId) {
+        if (isMobile) setMobileTab('params')
+      } else {
+        guardUnsaved(() => {
+          setCreatorOpen(false)
+          void loadItem(it.id)
+          if (isMobile) setMobileTab('params')
+        })
+      }
+    }
+    return h('div', {
+      key: it.id,
+      role: 'button',
+      tabIndex: 0,
+      className: 'sw-fmt-row' + (isSel ? ' on' : ''),
+      onClick: selectRow,
+      onKeyDown: (e: KeyboardEvent) => {
+        if (!isRenaming && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault()
+          selectRow()
+        }
+      },
+      onDoubleClick: () => { setRenamingId(it.id); setRenameVal(it.name) },
     },
-    headAction: h('div', { className: 'sw-covlib-headr' },
-      !isProjectMode && props.mode === 'project' && canProjectMode
-        ? h('button', {
-          type: 'button',
-          className: 'sw-btn',
-          disabled: busy,
-          onClick: () => guardUnsaved(() => {
-            setCreatorOpen(false)
-            setEditorMode('project')
-          }),
-        }, '← 返回本项目格式')
-        : null,
-      h('button', {
-        type: 'button',
-        className: 'sw-btn pri',
-        disabled: busy || !draft,
-        onClick: () => void onSave(),
-      }, h(UiIcon, { name: 'save' }), busy ? '保存中…' : (isProjectMode ? '保存（仅本项目）' : '保存')),
-      h(InfoHelpButton, {
-        title: '合稿格式说明',
-        items: [
-          { label: '格式数量', value: '共 ' + String(items.length) + ' 套格式' },
-          '全局格式作用于正文、各级标题、目录、页眉页脚与正文表格；封面与扉页采用独立排版（在「封面管理」维护），默认不继承正文首行缩进。',
-          '自定义格式默认实时继承「默认样式」，仅需按模块开启需要覆写的项。',
-          '独立分页规则：按图注/图片文件名或表注为大图或宽表拆出独立 A3/A4 纸页（逗号、竖线或分号分隔，首条命中生效）。支持 * / XXX / ? 占位符做前缀、后缀或中间精准匹配（如 XXX系统功能架构图 或 *系统功能架构图 匹配所有以「系统功能架构图」结尾的题注）；不带占位符则按包含匹配。',
-        ],
-      }),
-      !isMobile
-        ? h('button', {
-          type: 'button',
-          className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
-          title: isFullscreen ? '退出全屏' : '全屏展开',
-          'aria-label': isFullscreen ? '退出全屏' : '全屏展开',
-          'aria-pressed': isFullscreen,
-          onClick: toggleFullscreen,
+      h('div', { className: 'sw-fmt-row-main' },
+        isRenaming
+          ? h('input', {
+            autoFocus: true,
+            style: inputStyle,
+            value: renameVal,
+            onClick: (e: Event) => e.stopPropagation(),
+            onChange: (e: Event) => setRenameVal((e.target as HTMLInputElement).value),
+            onBlur: () => void onRenameSubmit(it.id),
+            onKeyDown: (e: KeyboardEvent) => {
+              e.stopPropagation()
+              if (e.key === 'Enter') void onRenameSubmit(it.id)
+              if (e.key === 'Escape') setRenamingId('')
+            },
+          })
+          : h('div', { className: 'sw-fmt-row-top' },
+            h('span', { className: 'sw-fmt-rt', title: it.name }, it.name),
+            it.isDefault
+              ? h(UiBadge, { tone: 'blue', size: 'xs' }, '默认')
+              : it.builtin
+                ? h(UiBadge, { tone: 'neutral', size: 'xs' }, '内置')
+                : null,
+          ),
+        h('div', { className: 'sw-fmt-row-sub' }, listRowSubtitle(it)),
+      ),
+      !isRenaming
+        ? h(SplitRowMoreMenu, {
+          open: menuOpen,
+          ariaLabel: it.name + ' 更多操作',
+          title: '更多操作',
+          onToggle: () => {
+            setRowDelConfirmId('')
+            setRowMenuId((cur) => (cur === it.id ? '' : it.id))
+          },
+          onClose: closeRowMenu,
         },
-          isFullscreen
-            ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
-              h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }))
-            : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
-              h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' })),
+          h('button', {
+            type: 'button',
+            role: 'menuitem',
+            className: 'sw-split-more-item',
+            disabled: busy,
+            onClick: () => {
+              closeRowMenu()
+              setRenamingId(it.id)
+              setRenameVal(it.name)
+            },
+          }, '重命名'),
+          !it.isDefault
+            ? h('button', {
+              type: 'button',
+              role: 'menuitem',
+              className: 'sw-split-more-item',
+              disabled: busy,
+              onClick: () => {
+                closeRowMenu()
+                guardUnsaved(() => void onSetDefault(it))
+              },
+            }, '设为默认')
+            : null,
+          h('button', {
+            type: 'button',
+            role: 'menuitem',
+            className: 'sw-split-more-item',
+            disabled: busy,
+            onClick: () => {
+              closeRowMenu()
+              guardUnsaved(() => void onDuplicateItem(it))
+            },
+          }, '另存副本'),
+          canDelete ? h('div', { className: 'sw-split-more-sep', role: 'separator' }) : null,
+          canDelete
+            ? (rowDelConfirmId === it.id
+              ? h('div', { className: 'sw-split-more-confirm', role: 'alert' },
+                h('div', { className: 'sw-split-more-confirm-t' }, `确定删除格式「${it.name}」？`),
+                h('div', { className: 'sw-split-more-confirm-acts' },
+                  h(UiButton, { variant: 'soft', size: 'sm', disabled: busy, onClick: () => setRowDelConfirmId('') }, '取消'),
+                  h(UiButton, { variant: 'danger', size: 'sm', active: true, disabled: busy, onClick: () => void onDeleteConfirm({ id: it.id, name: it.name }) }, '确认删除'),
+                ),
+              )
+              : h('button', {
+                type: 'button',
+                role: 'menuitem',
+                className: 'sw-split-more-item danger',
+                disabled: busy,
+                onClick: () => setRowDelConfirmId(it.id),
+              }, '删除'))
+            : null,
         )
         : null,
-    ),
-  },
-    isMobile
-      ? h('div', { className: 'sw-fmt-mobtabs', role: 'tablist', 'aria-label': '格式管理视图切换' },
-        ...([
-          ['list', '格式列表'],
-          ['params', '参数设置'],
-          ['preview', '实时预览'],
-        ] as const).map(([key, label]) =>
-          h('button', {
-            key,
-            type: 'button',
-            role: 'tab',
-            'aria-selected': mobileTab === key,
-            className: 'sw-fmt-mobtab' + (mobileTab === key ? ' on' : ''),
-            onClick: () => setMobileTab(key),
-          }, label),
-        ),
-      )
-      : null,
-    isMobile ? feedbackBannerEl : null,
-    isMobile ? unsavedBannerEl : null,
-    isMobile ? deleteBannerEl : null,
-    isMobile ? projectResetBannerEl : null,
-    // 三栏主体（配置区优先 + 弹性压缩右栏 + 可拖拽分隔条，手机竖屏单栏切页）
-    h('div', {
-      ref: bodyRef,
-      className: 'sw-fmt-body' + (isMobile ? ' sw-mob-single' : ''),
-      style: clampedMidW != null ? ({ '--sw-fmt-mid-w': String(clampedMidW) + 'px' } as Record<string, string>) : undefined,
-    },
-      // 左栏：项目专属模式显示项目定制概览 + 基准切换；全局模式显示全局格式列表
-      !isMobile || mobileTab === 'list'
-        ? (isProjectMode
-          ? renderProjectLeftSidebar({
-            leftRef,
-            projectName: props.projectName,
-            baseFormat: projectBaseFormat,
-            activeCustomSections: activeProjectCustomSections,
-            items,
-            busy,
-            dirty,
-            isMobile,
-            onResetAll: () => setResetProjectConfirm(true),
-            onOpenSaveGlobal: () => {
-              setSaveGlobalName((props.projectName ? props.projectName + '专属格式' : (projectBaseFormat?.name ?? '自定义') + '（定制版）'))
-              setSaveGlobalOpen(true)
-              if (isMobile) setMobileTab('params')
-            },
-            onSwitchToLibrary: () => guardUnsaved(() => {
-              setSaveGlobalOpen(false)
-              setResetProjectConfirm(false)
-              setEditorMode('library')
-            }),
-            onSelectBaseFormat: (fid) => guardUnsaved(() => {
-              void onSwitchProjectBase(fid)
-              if (isMobile) setMobileTab('params')
-            }),
-            onSelectMobileParams: () => setMobileTab('params'),
+    )
+  }
+
+  const globalListSearchEl = h('div', { className: 'sw-fmt-ltop' },
+    h(SplitModalSearchInput, {
+      value: listSearch,
+      onChange: setListSearch,
+      placeholder: '搜索格式名称…',
+      ariaLabel: '搜索格式名称',
+    }),
+  )
+
+  const globalListBodyEl = h('div', { className: 'sw-nlm-listwrap' },
+    h('div', { ref: listScrollRef, className: 'sw-fmt-list' },
+      items.length === 0
+        ? h(UiEmptyState, { compact: true, title: '暂无格式配置' })
+        : filteredItems.length === 0
+          ? h(UiEmptyState, {
+            compact: true,
+            title: '没有匹配的格式',
+            action: h(UiButton, { variant: 'soft', size: 'sm', onClick: () => setListSearch('') }, '清空搜索'),
           })
-          : h('div', { ref: leftRef, className: 'sw-fmt-left', style: { borderRight: '1px solid var(--border, #e5e7eb)', display: 'flex', flexDirection: 'column', minHeight: 0 } },
-          h('div', { className: 'sw-fmt-left-top' },
-            h('button', {
-              type: 'button',
-              className: 'sw-btn pri sw-fmt-createbtn',
-              disabled: busy,
-              onClick: () => guardUnsaved(() => {
-                setCreateName('自定义格式')
-                setCreateMode('inherit')
-                setCopySourceId(defaultId || items[0]?.id || '')
-                setDocxDraft(null)
-                setDocxErr('')
-                setCreatorTab('new')
-                setCreatorOpen(true)
-                if (isMobile) setMobileTab('params')
-              }),
-            }, h(UiIcon, { name: 'plus' }), '新建 / 从 Word 提取'),
-          ),
-          h('div', { style: { flex: 1, overflowY: 'auto', padding: '8px' } },
-            ...items.map((it) =>
-              h('div', {
-                key: it.id,
-                className: 'sw-fmt-row' + (it.id === selectedId ? ' on' : ''),
-                onClick: () => {
-                  if (it.id === selectedId) {
-                    if (isMobile) setMobileTab('params')
-                  } else {
-                    guardUnsaved(() => {
-                      setCreatorOpen(false)
-                      void loadItem(it.id)
-                      if (isMobile) setMobileTab('params')
-                    })
-                  }
-                },
-                onDoubleClick: () => { setRenamingId(it.id); setRenameVal(it.name) },
-              },
-                renamingId === it.id
-                  ? h('input', {
-                    autoFocus: true,
-                    style: inputStyle,
-                    value: renameVal,
-                    onClick: (e: Event) => e.stopPropagation(),
-                    onChange: (e: Event) => setRenameVal((e.target as HTMLInputElement).value),
-                    onBlur: () => void onRenameSubmit(it.id),
-                    onKeyDown: (e: KeyboardEvent) => {
-                      if (e.key === 'Enter') void onRenameSubmit(it.id)
-                      if (e.key === 'Escape') setRenamingId('')
-                    },
-                  })
-                  : h('div', { className: 'sw-fmt-row-top' },
-                    h('span', { className: 'sw-fmt-rt', title: it.name }, it.name),
-                    it.isDefault
-                      ? h('span', { className: 'sw-badge sw-badge-cur' }, '默认样式')
-                      : it.builtin
-                        ? h('span', { className: 'sw-badge' }, '内置')
-                        : null,
-                  ),
-                h('div', { className: 'sw-fmt-row-sub' }, listRowSubtitle(it)),
-                it.id === selectedId && renamingId !== it.id
-                  ? h('div', { className: 'sw-fmt-row-acts', onClick: (e: Event) => e.stopPropagation() },
-                    h('button', { type: 'button', className: 'sw-fmt-act', disabled: busy, onClick: () => { setRenamingId(it.id); setRenameVal(it.name) } }, '重命名'),
-                    !it.isDefault
-                      ? h('button', { type: 'button', className: 'sw-fmt-act', disabled: busy, onClick: () => guardUnsaved(() => void onSetDefault(it)) }, '设为默认')
-                      : null,
-                    h('button', { type: 'button', className: 'sw-fmt-act', disabled: busy, onClick: () => guardUnsaved(() => void onDuplicateItem(it)) }, '另存副本'),
-                    !it.isDefault && items.length > 1
-                      ? h('button', { type: 'button', className: 'sw-fmt-act danger', disabled: busy, onClick: () => setDeleteTarget({ id: it.id, name: it.name }) }, '删除')
-                      : null,
-                  )
-                  : null,
-              ),
-            ),
-          ),
-        ))
-        : null,
-      // 中栏：内联创建面板 + 7 大可选覆写模块
-      !isMobile || mobileTab === 'params'
-        ? h('div', { ref: midRef, className: 'sw-fmt-mid', style: { display: 'flex', flexDirection: 'column', minHeight: 0, background: '#f8fafc' } },
-          h('div', { className: 'sw-fmt-anchors' },
-            ...GROUPS.map((g) => {
-              const activeOvr = !isEditingDefault && isSectionOverridden(g.sec)
-              return h('button', {
-                key: g.id,
-                type: 'button',
-                onClick: () => {
-                  setActiveGroup(g.id)
-                  document.getElementById(g.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-                  scrollPreviewForGroup(g.id)
-                },
-                style: {
-                  border: 'none',
-                  borderRadius: '4px',
-                  background: activeGroup === g.id ? '#eff6ff' : 'transparent',
-                  cursor: 'pointer',
-                  fontWeight: activeGroup === g.id ? 600 : 400,
-                  color: activeGroup === g.id ? '#1d4ed8' : (activeOvr ? '#0f172a' : '#64748b'),
-                },
-              }, g.label + (activeOvr ? ' •' : ''))
-            }),
-          ),
-          !isMobile ? feedbackBannerEl : null,
-          !isMobile ? unsavedBannerEl : null,
-          !isMobile ? deleteBannerEl : null,
-          !isMobile ? projectResetBannerEl : null,
-          saveAsGlobalPanelEl,
-          !isProjectMode ? creatorPanelEl : null,
-          draft ? h('div', { style: { flex: 1, overflowY: 'auto', padding: '10px', display: 'flex', flexDirection: 'column', gap: '8px' } },
+          : azGroups.map((grp) => h('div', { key: 'az-' + grp.letter, 'data-az-sec': grp.letter, className: 'sw-nlm-azsec' },
+            azGroups.length > 1 ? h('div', { className: 'sw-nlm-azsec-h' }, grp.letter) : null,
+            ...grp.items.map((it) => renderFormatRow(it)),
+          )),
+    ),
+    filteredItems.length > 0
+      ? h(SplitModalAzRail, {
+        availableLetters: availableAzLetters,
+        activeLetter: activeAzLetter,
+        hudLetter: azHudLetter,
+        ariaLabel: '格式首字母快速索引',
+        onSelectLetter: jumpToAzLetter,
+      })
+      : null,
+  )
+
+  const addFormatBtnEl = h(SplitAddMenuButton, {
+    label: '+ 新增格式',
+    disabled: busy,
+    title: '新建空白样式或从 Word 文档提取排版格式',
+    items: [
+      {
+        key: 'new',
+        label: '新建空白样式',
+        desc: '基于全局默认按需覆写或复制已有样式',
+        disabled: busy,
+        onSelect: () => openCreatorWithTab('new'),
+      },
+      {
+        key: 'docx',
+        label: '从 Word 提取',
+        desc: '解析 .docx 页边距、字体、标题、表格与目录',
+        disabled: busy,
+        onSelect: () => openCreatorWithTab('docx'),
+      },
+    ],
+  })
+
+  const formCardsEl = draft ? h('div', { className: 'sw-fmt-form-scroll' },
             // 1. 基础与页面
             renderSectionCard('grp-page', 'page', '基础与页面', (d) => h('div', { className: 'sw-fmt-card-b' },
               h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px' } },
                 h('label', { style: labelStyle }, '纸张',
-                  h('select', { style: inputStyle, value: d.page.size, onChange: (e: Event) => patchDraft((p) => ({ ...p, page: { ...p.page, size: (e.target as HTMLSelectElement).value as 'A4' | 'A3' } })) },
-                    h('option', { value: 'A4' }, 'A4'),
-                    h('option', { value: 'A3' }, 'A3'),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '纸张',
+                    value: d.page.size,
+                    options: [
+                      { value: 'A4', label: 'A4' },
+                      { value: 'A3', label: 'A3' },
+                    ],
+                    onChange: (v) => patchDraft((p) => ({ ...p, page: { ...p.page, size: v as 'A4' | 'A3' } })),
+                  }),
                 ),
                 h('label', { style: labelStyle }, '方向',
-                  h('select', { style: inputStyle, value: d.page.orientation, onChange: (e: Event) => patchDraft((p) => ({ ...p, page: { ...p.page, orientation: (e.target as HTMLSelectElement).value as 'portrait' | 'landscape' } })) },
-                    h('option', { value: 'portrait' }, '纵向'),
-                    h('option', { value: 'landscape' }, '横向'),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '方向',
+                    value: d.page.orientation,
+                    options: [
+                      { value: 'portrait', label: '纵向' },
+                      { value: 'landscape', label: '横向' },
+                    ],
+                    onChange: (v) => patchDraft((p) => ({ ...p, page: { ...p.page, orientation: v as 'portrait' | 'landscape' } })),
+                  }),
                 ),
                 h('label', { style: labelStyle }, '页码',
-                  h('select', { style: inputStyle, value: d.page.pageNumber, onChange: (e: Event) => patchDraft((p) => ({ ...p, page: { ...p.page, pageNumber: (e.target as HTMLSelectElement).value as DocFormatRecord['page']['pageNumber'] } })) },
-                    h('option', { value: 'decimal' }, '1, 2, 3'),
-                    h('option', { value: 'lowerRoman' }, 'i, ii, iii'),
-                    h('option', { value: 'none' }, '无'),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '页码',
+                    value: d.page.pageNumber,
+                    options: [
+                      { value: 'decimal', label: '1, 2, 3' },
+                      { value: 'lowerRoman', label: 'i, ii, iii' },
+                      { value: 'none', label: '无' },
+                    ],
+                    onChange: (v) => patchDraft((p) => ({ ...p, page: { ...p.page, pageNumber: v as DocFormatRecord['page']['pageNumber'] } })),
+                  }),
                 ),
               ),
               h('div', { className: 'sw-fmt-presets' },
@@ -1520,39 +1572,57 @@ export function FormatLibraryModal(props: {
             renderSectionCard('grp-body', 'body', '正文', (d) => h('div', { className: 'sw-fmt-card-b' },
               h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' } },
                 h('label', { style: labelStyle }, '中文字体',
-                  h('select', { style: inputStyle, value: d.body.font, onChange: (e: Event) => patchDraft((p) => ({ ...p, body: { ...p.body, font: (e.target as HTMLSelectElement).value } })) },
-                    ...fontOptions(d.body.font, CN_FONTS).map((f) => h('option', { key: f, value: f }, f)),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '正文中文字体',
+                    value: d.body.font,
+                    options: fontOptions(d.body.font, CN_FONTS).map((f) => ({ value: f, label: f })),
+                    onChange: (v) => patchDraft((p) => ({ ...p, body: { ...p.body, font: v } })),
+                  }),
                 ),
                 h('label', { style: labelStyle }, '西文字体',
-                  h('select', { style: inputStyle, value: d.body.westFont ?? 'Times New Roman', onChange: (e: Event) => patchDraft((p) => ({ ...p, body: { ...p.body, westFont: (e.target as HTMLSelectElement).value } })) },
-                    ...fontOptions(d.body.westFont ?? 'Times New Roman', WEST_FONTS).map((f) => h('option', { key: f, value: f }, f)),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '正文西文字体',
+                    value: d.body.westFont ?? 'Times New Roman',
+                    options: fontOptions(d.body.westFont ?? 'Times New Roman', WEST_FONTS).map((f) => ({ value: f, label: f })),
+                    onChange: (v) => patchDraft((p) => ({ ...p, body: { ...p.body, westFont: v } })),
+                  }),
                 ),
               ),
               h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px' } },
                 h('label', { style: labelStyle }, '字号',
-                  h('select', { style: inputStyle, value: d.body.size, onChange: (e: Event) => patchDraft((p) => ({ ...p, body: { ...p.body, size: Number((e.target as HTMLSelectElement).value) } })) },
-                    ...sizeOptions(d.body.size).map((s) => h('option', { key: s.pt, value: s.pt }, s.label)),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '正文字号',
+                    value: String(d.body.size),
+                    options: sizeOptions(d.body.size).map((s) => ({ value: String(s.pt), label: s.label })),
+                    onChange: (v) => patchDraft((p) => ({ ...p, body: { ...p.body, size: Number(v) } })),
+                  }),
                 ),
                 h('label', { style: labelStyle }, '对齐方式',
-                  h('select', { style: inputStyle, value: d.body.align ?? 'both', onChange: (e: Event) => patchDraft((p) => ({ ...p, body: { ...p.body, align: (e.target as HTMLSelectElement).value as TextAlign } })) },
-                    h('option', { value: 'both' }, '两端对齐'),
-                    h('option', { value: 'left' }, '左对齐'),
-                    h('option', { value: 'center' }, '居中'),
-                    h('option', { value: 'right' }, '右对齐'),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '正文对齐方式',
+                    value: d.body.align ?? 'both',
+                    options: [
+                      { value: 'both', label: '两端对齐' },
+                      { value: 'left', label: '左对齐' },
+                      { value: 'center', label: '居中' },
+                      { value: 'right', label: '右对齐' },
+                    ],
+                    onChange: (v) => patchDraft((p) => ({ ...p, body: { ...p.body, align: v as TextAlign } })),
+                  }),
                 ),
                 h('label', { style: labelStyle }, '缩进(字)', h('input', { type: 'number', step: '0.5', style: inputStyle, value: d.body.firstLineIndent ?? 0, onChange: (e: Event) => patchDraft((p) => ({ ...p, body: { ...p.body, firstLineIndent: Number((e.target as HTMLInputElement).value) } })) })),
               ),
               h('div', { style: { display: 'grid', gridTemplateColumns: 'minmax(88px, 1.35fr) repeat(3, minmax(0, 1fr))', gap: '6px' } },
                 h('label', { style: labelStyle }, '行距规则',
-                  h('select', {
-                    style: inputStyle,
+                  renderFmtSelect({
+                    ariaLabel: '行距规则',
                     value: d.body.lineSpacingRule ?? 'auto',
-                    onChange: (e: Event) => {
-                      const nextRule = (e.target as HTMLSelectElement).value as 'auto' | 'exact'
+                    options: [
+                      { value: 'auto', label: '多倍行距' },
+                      { value: 'exact', label: '固定值(pt)' },
+                    ],
+                    onChange: (v) => {
+                      const nextRule = v as 'auto' | 'exact'
                       patchDraft((p) => ({
                         ...p,
                         body: {
@@ -1564,10 +1634,7 @@ export function FormatLibraryModal(props: {
                         },
                       }))
                     },
-                  },
-                    h('option', { value: 'auto' }, '多倍行距'),
-                    h('option', { value: 'exact' }, '固定值(pt)'),
-                  ),
+                  }),
                 ),
                 h('label', { style: labelStyle }, d.body.lineSpacingRule === 'exact' ? '固定值(pt)' : '行距(倍)',
                   h('input', {
@@ -1585,14 +1652,19 @@ export function FormatLibraryModal(props: {
             // 3. 标题 1–9 级
             renderSectionCard('grp-headings', 'headings', '标题 1–9 级', (d) => h('div', { className: 'sw-fmt-card-b' },
               h('label', { style: labelStyle }, '标题编号预设',
-                h('select', { style: inputStyle, value: d.headingNumbering, onChange: (e: Event) => patchDraft((p) => ({ ...p, headingNumbering: (e.target as HTMLSelectElement).value as DocFormatRecord['headingNumbering'] })) },
-                  h('option', { value: 'chapter' }, '章编号 (第1章 / 1.1)'),
-                  h('option', { value: 'numeric' }, '全数字 (1 / 1.1)'),
-                  h('option', { value: 'official' }, '公文编号 (一、/（一）)'),
-                  h('option', { value: 'none' }, '无自动编号'),
-                ),
+                renderFmtSelect({
+                  ariaLabel: '标题编号预设',
+                  value: d.headingNumbering,
+                  options: [
+                    { value: 'chapter', label: '章编号 (第1章 / 1.1)' },
+                    { value: 'numeric', label: '全数字 (1 / 1.1)' },
+                    { value: 'official', label: '公文编号 (一、/（一）)' },
+                    { value: 'none', label: '无自动编号' },
+                  ],
+                  onChange: (v) => patchDraft((p) => ({ ...p, headingNumbering: v as DocFormatRecord['headingNumbering'] })),
+                }),
               ),
-              h('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: '#334155' } },
+              h('label', { className: 'sw-fmt-chk' },
                 h('input', {
                   type: 'checkbox',
                   checked: d.headings[0]?.pageBreakBefore !== false,
@@ -1622,12 +1694,20 @@ export function FormatLibraryModal(props: {
                       onClick: () => setExpandedHeadings((prev) => ({ ...prev, [hd.level]: !isExp })),
                     }, isExp ? '▾' : '▸'),
                     h('span', { className: 'sw-fmt-hlv' }, `H${hd.level}`),
-                    h('select', { style: inputStyle, value: hd.font, onChange: (e: Event) => updateHd({ font: (e.target as HTMLSelectElement).value }) },
-                      ...fontOptions(hd.font, CN_FONTS).map((f) => h('option', { key: f, value: f }, f)),
-                    ),
-                    h('select', { style: inputStyle, value: hd.size, onChange: (e: Event) => updateHd({ size: Number((e.target as HTMLSelectElement).value) }) },
-                      ...sizeOptions(hd.size).map((s) => h('option', { key: s.pt, value: s.pt }, s.label)),
-                    ),
+                    renderFmtSelect({
+                      ariaLabel: `H${hd.level} 中文字体`,
+                      value: hd.font,
+                      options: fontOptions(hd.font, CN_FONTS).map((f) => ({ value: f, label: f })),
+                      onChange: (v) => updateHd({ font: v }),
+                      menuMinWidth: 156,
+                    }),
+                    renderFmtSelect({
+                      ariaLabel: `H${hd.level} 字号`,
+                      value: String(hd.size),
+                      options: sizeOptions(hd.size).map((s) => ({ value: String(s.pt), label: s.label })),
+                      onChange: (v) => updateHd({ size: Number(v) }),
+                      menuMinWidth: 144,
+                    }),
                     h('button', {
                       type: 'button',
                       className: 'sw-fmt-boldbtn' + (hd.bold !== false ? ' on' : ''),
@@ -1635,11 +1715,18 @@ export function FormatLibraryModal(props: {
                       'aria-pressed': hd.bold !== false,
                       onClick: () => updateHd({ bold: hd.bold === false }),
                     }, 'B'),
-                    h('select', { style: inputStyle, value: hd.align ?? 'left', onChange: (e: Event) => updateHd({ align: (e.target as HTMLSelectElement).value as 'left' | 'center' | 'right' }) },
-                      h('option', { value: 'left' }, '左'),
-                      h('option', { value: 'center' }, '中'),
-                      h('option', { value: 'right' }, '右'),
-                    ),
+                    renderFmtSelect({
+                      ariaLabel: `H${hd.level} 对齐`,
+                      value: hd.align ?? 'left',
+                      options: [
+                        { value: 'left', label: '左' },
+                        { value: 'center', label: '中' },
+                        { value: 'right', label: '右' },
+                      ],
+                      onChange: (v) => updateHd({ align: v as 'left' | 'center' | 'right' }),
+                      align: 'right',
+                      menuMinWidth: 96,
+                    }),
                   ),
                   isExp
                     ? h('div', { className: 'sw-fmt-hdet' },
@@ -1653,9 +1740,13 @@ export function FormatLibraryModal(props: {
                         h('input', { type: 'number', step: '0.05', style: inputStyle, value: hd.lineSpacing ?? 1.5, onChange: (e: Event) => updateHd({ lineSpacing: Number((e.target as HTMLInputElement).value) }) }),
                       ),
                       h('label', { style: labelStyle }, '西文字体',
-                        h('select', { style: inputStyle, value: hd.westFont ?? 'Arial', onChange: (e: Event) => updateHd({ westFont: (e.target as HTMLSelectElement).value }) },
-                          ...fontOptions(hd.westFont ?? 'Arial', WEST_FONTS).map((f) => h('option', { key: f, value: f }, f)),
-                        ),
+                        renderFmtSelect({
+                          ariaLabel: `H${hd.level} 西文字体`,
+                          value: hd.westFont ?? 'Arial',
+                          options: fontOptions(hd.westFont ?? 'Arial', WEST_FONTS).map((f) => ({ value: f, label: f })),
+                          onChange: (v) => updateHd({ westFont: v }),
+                          menuMinWidth: 168,
+                        }),
                       ),
                     )
                     : null,
@@ -1666,54 +1757,84 @@ export function FormatLibraryModal(props: {
             renderSectionCard('grp-table', 'table', '表格', (d) => h('div', { className: 'sw-fmt-card-b' },
               h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' } },
                 h('label', { style: labelStyle }, '边框预设',
-                  h('select', { style: inputStyle, value: d.table.style, onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, style: (e.target as HTMLSelectElement).value as DocFormatRecord['table']['style'] } })) },
-                    h('option', { value: 'doubleOuter' }, '外双内单'),
-                    h('option', { value: 'grid' }, '全网格'),
-                    h('option', { value: 'threeLine' }, '三线表'),
-                    h('option', { value: 'borderless' }, '无边框'),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '表格边框预设',
+                    value: d.table.style,
+                    options: [
+                      { value: 'doubleOuter', label: '外双内单' },
+                      { value: 'grid', label: '全网格' },
+                      { value: 'threeLine', label: '三线表' },
+                      { value: 'borderless', label: '无边框' },
+                    ],
+                    onChange: (v) => patchDraft((p) => ({ ...p, table: { ...p.table, style: v as DocFormatRecord['table']['style'] } })),
+                  }),
                 ),
                 h('label', { style: labelStyle }, '表内字号',
-                  h('select', { style: inputStyle, value: d.table.size ?? 10.5, onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, size: Number((e.target as HTMLSelectElement).value) } })) },
-                    ...sizeOptions(d.table.size ?? 10.5).map((s) => h('option', { key: s.pt, value: s.pt }, s.label)),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '表内字号',
+                    value: String(d.table.size ?? 10.5),
+                    options: sizeOptions(d.table.size ?? 10.5).map((s) => ({ value: String(s.pt), label: s.label })),
+                    onChange: (v) => patchDraft((p) => ({ ...p, table: { ...p.table, size: Number(v) } })),
+                  }),
                 ),
               ),
               h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' } },
                 h('label', { style: labelStyle }, '表内中文字体',
-                  h('select', { style: inputStyle, value: d.table.font ?? '宋体', onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, font: (e.target as HTMLSelectElement).value } })) },
-                    ...fontOptions(d.table.font ?? '宋体', CN_FONTS).map((f) => h('option', { key: f, value: f }, f)),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '表内中文字体',
+                    value: d.table.font ?? '宋体',
+                    options: fontOptions(d.table.font ?? '宋体', CN_FONTS).map((f) => ({ value: f, label: f })),
+                    onChange: (v) => patchDraft((p) => ({ ...p, table: { ...p.table, font: v } })),
+                  }),
                 ),
                 h('label', { style: labelStyle }, '表内西文字体',
-                  h('select', { style: inputStyle, value: d.table.westFont ?? 'Times New Roman', onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, westFont: (e.target as HTMLSelectElement).value } })) },
-                    ...fontOptions(d.table.westFont ?? 'Times New Roman', WEST_FONTS).map((f) => h('option', { key: f, value: f }, f)),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '表内西文字体',
+                    value: d.table.westFont ?? 'Times New Roman',
+                    options: fontOptions(d.table.westFont ?? 'Times New Roman', WEST_FONTS).map((f) => ({ value: f, label: f })),
+                    onChange: (v) => patchDraft((p) => ({ ...p, table: { ...p.table, westFont: v } })),
+                  }),
                 ),
               ),
               h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px' } },
                 h('label', { style: labelStyle }, '表头对齐',
-                  h('select', { style: inputStyle, value: d.table.headerAlign ?? 'center', onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, headerAlign: (e.target as HTMLSelectElement).value as 'left' | 'center' | 'right' } })) },
-                    h('option', { value: 'left' }, '左'),
-                    h('option', { value: 'center' }, '中'),
-                    h('option', { value: 'right' }, '右'),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '表头对齐',
+                    value: d.table.headerAlign ?? 'center',
+                    options: [
+                      { value: 'left', label: '左' },
+                      { value: 'center', label: '中' },
+                      { value: 'right', label: '右' },
+                    ],
+                    onChange: (v) => patchDraft((p) => ({ ...p, table: { ...p.table, headerAlign: v as 'left' | 'center' | 'right' } })),
+                  }),
                 ),
                 h('label', { style: labelStyle }, '表体对齐',
-                  h('select', { style: inputStyle, value: d.table.align ?? 'left', onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, align: (e.target as HTMLSelectElement).value as 'left' | 'center' | 'right' | 'both' } })) },
-                    h('option', { value: 'left' }, '左'),
-                    h('option', { value: 'center' }, '中'),
-                    h('option', { value: 'right' }, '右'),
-                    h('option', { value: 'both' }, '两端'),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '表体对齐',
+                    value: d.table.align ?? 'left',
+                    options: [
+                      { value: 'left', label: '左' },
+                      { value: 'center', label: '中' },
+                      { value: 'right', label: '右' },
+                      { value: 'both', label: '两端' },
+                    ],
+                    onChange: (v) => patchDraft((p) => ({ ...p, table: { ...p.table, align: v as 'left' | 'center' | 'right' | 'both' } })),
+                  }),
                 ),
                 h('label', { style: labelStyle }, '表内行距',
-                  h('select', { style: inputStyle, value: d.table.lineSpacing ?? 1.15, onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, lineSpacing: Number((e.target as HTMLSelectElement).value) } })) },
-                    h('option', { value: 1 }, '1.0'),
-                    h('option', { value: 1.15 }, '1.15'),
-                    h('option', { value: 1.25 }, '1.25'),
-                    h('option', { value: 1.5 }, '1.5'),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '表内行距',
+                    value: String(d.table.lineSpacing ?? 1.15),
+                    options: [
+                      { value: '1', label: '1.0' },
+                      { value: '1.15', label: '1.15' },
+                      { value: '1.25', label: '1.25' },
+                      { value: '1.5', label: '1.5' },
+                    ],
+                    onChange: (v) => patchDraft((p) => ({ ...p, table: { ...p.table, lineSpacing: Number(v) } })),
+                    align: 'right',
+                  }),
                 ),
               ),
               h('label', { style: labelStyle }, '表头底纹',
@@ -1751,7 +1872,7 @@ export function FormatLibraryModal(props: {
                       onInput: (e: Event) => applyPickerBg((e.target as HTMLInputElement).value),
                       onChange: (e: Event) => applyPickerBg((e.target as HTMLInputElement).value),
                       onBlur: flushHeaderBgRecent,
-                      style: { width: '32px', height: '30px', padding: '1px', border: '1px solid #d1d5db', borderRadius: '4px', cursor: 'pointer' },
+                      style: { width: '32px', height: '30px', padding: '1px', border: '1px solid var(--sw-hairline, #d1d5db)', borderRadius: '4px', cursor: 'pointer' },
                     }),
                     h('input', {
                       style: inputStyle,
@@ -1780,12 +1901,12 @@ export function FormatLibraryModal(props: {
                   h('button', {
                     key: c.label,
                     type: 'button',
+                    className: 'sw-fmt-swatchbtn' + ((d.table.headerBg ?? '') === c.val ? ' on' : ''),
                     onClick: () => {
                       headerBgDirtyRef.current = null
                       if (c.val !== '') recordRecentColor(c.val)
                       patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: c.val } }))
                     },
-                    style: { ...btnStyle, padding: '2px 6px', fontSize: '11px', background: (d.table.headerBg ?? '') === c.val ? '#eff6ff' : '#fff' },
                   }, c.label),
                 ),
               ),
@@ -1815,7 +1936,7 @@ export function FormatLibraryModal(props: {
                   ),
                 )
                 : null,
-            ), h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: '#334155', marginRight: '4px' } },
+            ), h('label', { className: 'sw-fmt-chk', style: { marginRight: '4px' } },
               h('input', { type: 'checkbox', checked: draft.table.headerBold !== false, onChange: (e: Event) => patchDraft((p) => ({ ...p, table: { ...p.table, headerBold: (e.target as HTMLInputElement).checked } })) }),
               '表头加粗',
             )),
@@ -1823,35 +1944,39 @@ export function FormatLibraryModal(props: {
             renderSectionCard('grp-media', 'media', '图片与标注', (d) => h('div', { className: 'sw-fmt-card-b' },
               h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: '6px' } },
                 h('label', { style: labelStyle }, '缩放模式',
-                  h('select', {
-                    style: inputStyle,
+                  renderFmtSelect({
+                    ariaLabel: '图片缩放模式',
                     value: (d.image.widthPct ?? 85) >= 100 ? 'fill' : 'keep',
-                    onChange: (e: Event) => {
-                      const mode = (e.target as HTMLSelectElement).value
-                      patchDraft((p) => ({ ...p, image: { ...p.image, widthPct: mode === 'fill' ? 100 : 85 } }))
-                    },
-                  },
-                    h('option', { value: 'keep' }, '等比缩放'),
-                    h('option', { value: 'fill' }, '铺满版心'),
-                  ),
+                    options: [
+                      { value: 'keep', label: '等比缩放' },
+                      { value: 'fill', label: '铺满版心' },
+                    ],
+                    onChange: (mode) => patchDraft((p) => ({ ...p, image: { ...p.image, widthPct: mode === 'fill' ? 100 : 85 } })),
+                  }),
                 ),
                 h('label', { style: labelStyle }, '图宽(%)', h('input', { type: 'number', min: 10, max: 100, style: inputStyle, value: d.image.widthPct ?? 85, onChange: (e: Event) => patchDraft((p) => ({ ...p, image: { ...p.image, widthPct: Number((e.target as HTMLInputElement).value) } })) })),
                 h('label', { style: labelStyle, title: '0 表示不限高（自动按单页版心高度适配）' }, '限高(cm)', h('input', { type: 'number', min: 0, max: 25, step: '0.5', title: '0 表示不限高（自动按单页版心高度适配）', style: inputStyle, value: d.image.maxHeight ?? 14, onChange: (e: Event) => patchDraft((p) => ({ ...p, image: { ...p.image, maxHeight: Math.max(0, Number((e.target as HTMLInputElement).value) || 0) } })) })),
                 h('label', { style: labelStyle }, '图片对齐',
-                  h('select', { style: inputStyle, value: d.image.align ?? 'center', onChange: (e: Event) => patchDraft((p) => ({ ...p, image: { ...p.image, align: (e.target as HTMLSelectElement).value as 'left' | 'center' | 'right' } })) },
-                    h('option', { value: 'left' }, '左'),
-                    h('option', { value: 'center' }, '居中'),
-                    h('option', { value: 'right' }, '右'),
-                  ),
+                  renderFmtSelect({
+                    ariaLabel: '图片对齐',
+                    value: d.image.align ?? 'center',
+                    options: [
+                      { value: 'left', label: '左' },
+                      { value: 'center', label: '居中' },
+                      { value: 'right', label: '右' },
+                    ],
+                    onChange: (v) => patchDraft((p) => ({ ...p, image: { ...p.image, align: v as 'left' | 'center' | 'right' } })),
+                    align: 'right',
+                  }),
                 ),
               ),
               renderCaptionEditor('图注', d.figureCaption, false, (patch) => patchDraft((p) => ({ ...p, figureCaption: { ...p.figureCaption, ...patch } }))),
               renderCaptionEditor('表注', d.tableCaption, true, (patch) => patchDraft((p) => ({ ...p, tableCaption: { ...p.tableCaption, ...patch } }))),
-              h('div', { style: { marginTop: '4px', paddingTop: '8px', borderTop: '1px dashed var(--sw-line, #e2e8f0)', display: 'flex', flexDirection: 'column', gap: '6px' } },
-                h('div', { style: { fontSize: '12px', lineHeight: '1.5', color: 'var(--sw-mut, #64748b)' } },
+              h('div', { style: { marginTop: '4px', paddingTop: '8px', borderTop: '1px dashed var(--sw-hairline, var(--sw-line))', display: 'flex', flexDirection: 'column', gap: '6px' } },
+                h('div', { style: { fontSize: '12px', lineHeight: '1.5', color: 'var(--sw-mut)' } },
                   '个别宽表或大图需横向/A3 排版时，直接在章节编辑器工具栏切换横向页面，或让工作台助手将该表设为横向即可'),
                 (d.image.pageRules?.length ?? 0) > 0
-                  ? h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '5px 8px', borderRadius: '6px', background: 'var(--sw-soft, #f8fafc)', border: '1px solid var(--sw-line, #e2e8f0)', fontSize: '12px', color: 'var(--sw-ink, #334155)' } },
+                  ? h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', padding: '5px 8px', borderRadius: '6px', background: 'var(--sw-soft)', border: '1px solid var(--sw-hairline, var(--sw-line))', fontSize: '12px', color: 'var(--sw-ink)' } },
                     h('span', null, `当前格式含 ${String(d.image.pageRules?.length ?? 0)} 条历史图表自动分幅规则（渲染与导出仍生效）`),
                     h('button', {
                       type: 'button',
@@ -1896,37 +2021,50 @@ export function FormatLibraryModal(props: {
               const tocSelBtnCls = 'sw-mini'
 
               return h('div', { className: 'sw-fmt-card-b' },
-                h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', fontSize: '12px', color: '#334155' } },
-                  h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap' } },
+                  h('label', { className: 'sw-fmt-chk' },
                     h('input', { type: 'checkbox', checked: d.header.enabled !== false, onChange: (e: Event) => patchDraft((p) => ({ ...p, header: { ...p.header, enabled: (e.target as HTMLInputElement).checked } })) }),
                     '启用页眉',
                   ),
-                  h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                  h('label', { className: 'sw-fmt-chk' },
                     h('input', { type: 'checkbox', checked: d.header.underline !== false, onChange: (e: Event) => patchDraft((p) => ({ ...p, header: { ...p.header, underline: (e.target as HTMLInputElement).checked } })) }),
                     '页眉底线',
                   ),
-                  h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                  h('label', { className: 'sw-fmt-chk' },
                     h('input', { type: 'checkbox', checked: d.header.showOnToc === true, onChange: (e: Event) => patchDraft((p) => ({ ...p, header: { ...p.header, showOnToc: (e.target as HTMLInputElement).checked } })) }),
                     '目录页显示页眉',
                   ),
                 ),
-                h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 64px', gap: '6px' } },
+                h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 68px', gap: '6px' } },
                   h('label', { style: labelStyle }, '页眉字体',
-                    h('select', { style: inputStyle, value: d.header.font ?? '宋体', onChange: (e: Event) => patchDraft((p) => ({ ...p, header: { ...p.header, font: (e.target as HTMLSelectElement).value } })) },
-                      ...fontOptions(d.header.font ?? '宋体', CN_FONTS).map((f) => h('option', { key: f, value: f }, f)),
-                    ),
+                    renderFmtSelect({
+                      ariaLabel: '页眉字体',
+                      value: d.header.font ?? '宋体',
+                      options: fontOptions(d.header.font ?? '宋体', CN_FONTS).map((f) => ({ value: f, label: f })),
+                      onChange: (v) => patchDraft((p) => ({ ...p, header: { ...p.header, font: v } })),
+                    }),
                   ),
                   h('label', { style: labelStyle }, '页眉字号',
-                    h('select', { style: inputStyle, value: d.header.size ?? 9, onChange: (e: Event) => patchDraft((p) => ({ ...p, header: { ...p.header, size: Number((e.target as HTMLSelectElement).value) } })) },
-                      ...sizeOptions(d.header.size ?? 9).map((s) => h('option', { key: s.pt, value: s.pt }, s.label)),
-                    ),
+                    renderFmtSelect({
+                      ariaLabel: '页眉字号',
+                      value: String(d.header.size ?? 9),
+                      options: sizeOptions(d.header.size ?? 9).map((s) => ({ value: String(s.pt), label: s.label })),
+                      onChange: (v) => patchDraft((p) => ({ ...p, header: { ...p.header, size: Number(v) } })),
+                    }),
                   ),
                   h('label', { style: labelStyle }, '对齐',
-                    h('select', { style: inputStyle, value: d.header.align ?? 'right', onChange: (e: Event) => patchDraft((p) => ({ ...p, header: { ...p.header, align: (e.target as HTMLSelectElement).value as 'left' | 'center' | 'right' } })) },
-                      h('option', { value: 'left' }, '左'),
-                      h('option', { value: 'center' }, '中'),
-                      h('option', { value: 'right' }, '右'),
-                    ),
+                    renderFmtSelect({
+                      ariaLabel: '页眉对齐',
+                      value: d.header.align ?? 'right',
+                      options: [
+                        { value: 'left', label: '左' },
+                        { value: 'center', label: '中' },
+                        { value: 'right', label: '右' },
+                      ],
+                      onChange: (v) => patchDraft((p) => ({ ...p, header: { ...p.header, align: v as 'left' | 'center' | 'right' } })),
+                      align: 'right',
+                      menuMinWidth: 96,
+                    }),
                   ),
                 ),
                 h('div', { style: { display: 'grid', gridTemplateColumns: '1fr auto', gap: '6px', alignItems: 'end' } },
@@ -1999,36 +2137,50 @@ export function FormatLibraryModal(props: {
                 ),
                 h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' } },
                   h('label', { style: labelStyle }, '页码起始',
-                    h('select', {
-                      style: inputStyle,
+                    renderFmtSelect({
+                      ariaLabel: '页码起始',
                       value: d.page.pageNumberStart === 1 ? '1' : 'continue',
-                      onChange: (e: Event) => patchDraft((p) => ({ ...p, page: { ...p.page, pageNumberStart: (e.target as HTMLSelectElement).value === '1' ? 1 : undefined } })),
-                    },
-                      h('option', { value: '1' }, '从 1 开始'),
-                      h('option', { value: 'continue' }, '接上节续编'),
-                    ),
+                      options: [
+                        { value: '1', label: '从 1 开始' },
+                        { value: 'continue', label: '接上节续编' },
+                      ],
+                      onChange: (v) => patchDraft((p) => ({ ...p, page: { ...p.page, pageNumberStart: v === '1' ? 1 : undefined } })),
+                    }),
                   ),
                   h('label', { style: labelStyle }, '页脚文字',
                     h('input', { style: inputStyle, value: d.footer.text ?? '', onChange: (e: Event) => patchDraft((p) => ({ ...p, footer: { ...p.footer, enabled: true, text: (e.target as HTMLInputElement).value } })) }),
                   ),
                 ),
-                h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 64px', gap: '6px' } },
+                h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 68px', gap: '6px' } },
                   h('label', { style: labelStyle }, '页脚字体',
-                    h('select', { style: inputStyle, value: d.footer.font ?? '宋体', onChange: (e: Event) => patchDraft((p) => ({ ...p, footer: { ...p.footer, font: (e.target as HTMLSelectElement).value } })) },
-                      ...fontOptions(d.footer.font ?? '宋体', CN_FONTS).map((f) => h('option', { key: f, value: f }, f)),
-                    ),
+                    renderFmtSelect({
+                      ariaLabel: '页脚字体',
+                      value: d.footer.font ?? '宋体',
+                      options: fontOptions(d.footer.font ?? '宋体', CN_FONTS).map((f) => ({ value: f, label: f })),
+                      onChange: (v) => patchDraft((p) => ({ ...p, footer: { ...p.footer, font: v } })),
+                    }),
                   ),
                   h('label', { style: labelStyle }, '页脚字号',
-                    h('select', { style: inputStyle, value: d.footer.size ?? 9, onChange: (e: Event) => patchDraft((p) => ({ ...p, footer: { ...p.footer, size: Number((e.target as HTMLSelectElement).value) } })) },
-                      ...sizeOptions(d.footer.size ?? 9).map((s) => h('option', { key: s.pt, value: s.pt }, s.label)),
-                    ),
+                    renderFmtSelect({
+                      ariaLabel: '页脚字号',
+                      value: String(d.footer.size ?? 9),
+                      options: sizeOptions(d.footer.size ?? 9).map((s) => ({ value: String(s.pt), label: s.label })),
+                      onChange: (v) => patchDraft((p) => ({ ...p, footer: { ...p.footer, size: Number(v) } })),
+                    }),
                   ),
                   h('label', { style: labelStyle }, '页脚对齐',
-                    h('select', { style: inputStyle, value: d.footer.align ?? 'center', onChange: (e: Event) => patchDraft((p) => ({ ...p, footer: { ...p.footer, align: (e.target as HTMLSelectElement).value as 'left' | 'center' | 'right' } })) },
-                      h('option', { value: 'left' }, '左'),
-                      h('option', { value: 'center' }, '中'),
-                      h('option', { value: 'right' }, '右'),
-                    ),
+                    renderFmtSelect({
+                      ariaLabel: '页脚对齐',
+                      value: d.footer.align ?? 'center',
+                      options: [
+                        { value: 'left', label: '左' },
+                        { value: 'center', label: '中' },
+                        { value: 'right', label: '右' },
+                      ],
+                      onChange: (v) => patchDraft((p) => ({ ...p, footer: { ...p.footer, align: v as 'left' | 'center' | 'right' } })),
+                      align: 'right',
+                      menuMinWidth: 96,
+                    }),
                   ),
                 ),
                 // 目录页码（目录页自身页脚）
@@ -2186,16 +2338,16 @@ export function FormatLibraryModal(props: {
               const tocSelBtnCls = 'sw-mini'
 
               return h('div', { className: 'sw-fmt-card-b' },
-                h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap', fontSize: '12px', color: '#334155' } },
-                  h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                h('div', { style: { display: 'flex', gap: '12px', flexWrap: 'wrap' } },
+                  h('label', { className: 'sw-fmt-chk' },
                     h('input', { type: 'checkbox', checked: d.toc.enabled !== false, onChange: (e: Event) => patchDraft((p) => ({ ...p, toc: { ...p.toc, enabled: (e.target as HTMLInputElement).checked } })) }),
                     '生成目录',
                   ),
-                  h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                  h('label', { className: 'sw-fmt-chk' },
                     h('input', { type: 'checkbox', checked: d.toc.listOfFigures === true, onChange: (e: Event) => patchDraft((p) => ({ ...p, toc: { ...p.toc, listOfFigures: (e.target as HTMLInputElement).checked } })) }),
                     '附带图目录',
                   ),
-                  h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                  h('label', { className: 'sw-fmt-chk' },
                     h('input', { type: 'checkbox', checked: d.toc.listOfTables === true, onChange: (e: Event) => patchDraft((p) => ({ ...p, toc: { ...p.toc, listOfTables: (e.target as HTMLInputElement).checked } })) }),
                     '附带表目录',
                   ),
@@ -2228,7 +2380,7 @@ export function FormatLibraryModal(props: {
                 h('div', { className: 'sw-fmt-subbox', style: { gap: '6px' } },
                   h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
                     h('span', { className: 'sw-fmt-subbox-h' }, '目录条目页码与前导符'),
-                    h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '12px', color: '#334155', cursor: 'pointer' } },
+                    h('label', { className: 'sw-fmt-chk' },
                       h('input', {
                         type: 'checkbox',
                         checked: showEntryPageNums,
@@ -2491,59 +2643,349 @@ export function FormatLibraryModal(props: {
                   : null,
               )
             }),
-          ) : null,
-        )
+          ) : null
+
+  const zoomOptions = [
+    {
+      value: 'auto',
+      label: '自适应',
+      title: `自适应宽度（当前约 ${Math.round(effectiveZoom * 100)}%，支持 Ctrl+滚轮自由缩放）`,
+    },
+    { value: '0.6', label: '60%', title: '固定缩放 60%' },
+    { value: '0.85', label: '85%', title: '固定缩放 85%' },
+    { value: '1', label: '100%', title: '固定缩放 100%' },
+  ]
+
+  const desktopWinControlsEl = h(SplitModalWinControls, {
+    fullscreen: isFullscreen,
+    help: helpBtnEl,
+    onToggleFullscreen: toggleFullscreen,
+    onClose: handleClose,
+  })
+
+  const desktopMainEmpty = !isProjectMode && draft == null && !creatorOpen
+  const desktopActiveTitle = isProjectMode
+    ? (projectBaseFormat?.name ?? '本项目排版格式')
+    : (draft?.name ?? selectedMeta?.name ?? (creatorOpen ? '新建格式' : '格式管理'))
+
+  const desktopMainHeaderLeftEl = [
+    !isProjectMode && props.mode === 'project' && canProjectMode
+      ? h(UiButton, {
+        key: 'back-proj',
+        variant: 'soft',
+        size: 'sm',
+        disabled: busy,
+        onClick: () => guardUnsaved(() => {
+          setCreatorOpen(false)
+          setEditorMode('project')
+        }),
+      }, '← 本项目')
+      : null,
+    h('span', { key: 'fmt-t', className: 'sw-fmt-main-title', title: desktopActiveTitle }, desktopActiveTitle),
+    dirty
+      ? h(UiBadge, { key: 'st', tone: 'amber', size: 'sm' }, '未保存')
+      : draft
+        ? h(UiBadge, { key: 'st', tone: 'green', size: 'sm' }, '已保存')
         : null,
-      // 中栏与右栏可拖拽分隔条（仅桌面/平板三栏模式）
-      !isMobile
-        ? h('div', {
-          className: 'sw-fmt-dragh' + (draggingSplit ? ' dragging' : ''),
-          role: 'separator',
-          'aria-orientation': 'vertical',
-          'aria-label': '拖拽调整参数配置区与实时预览区宽度（双击恢复默认）',
-          title: '左右拖拽调整配置区与预览区宽度，双击恢复默认',
-          onPointerDown: onSplitPointerDown,
-          onDoubleClick: onSplitDoubleClick,
-        })
-        : null,
-      // 右栏：真实多页纸张实时预览（统一渲染内核：始终传入与全局默认合并后的 effectiveDraft；顶部 48px 栏头与左中栏齐平）
-      !isMobile || mobileTab === 'preview'
-        ? h('div', { ref: prevRef, className: 'sw-fmt-prev', style: { display: 'flex', flexDirection: 'column', background: 'var(--bg-soft, #eef2f6)', minHeight: 0, minWidth: 0, overflow: 'hidden' } },
-          h('div', { className: 'sw-fmt-prev-hd' },
-            h('div', { className: 'sw-fmt-prev-hdl' },
-              h('span', { className: 'sw-fmt-prev-t' }, '实时预览'),
-              previewFormat
-                ? h('span', { className: 'sw-badge' },
-                  previewFormat.page.size + ' · ' + (previewFormat.page.orientation === 'landscape' ? '横向' : '纵向'),
-                )
-                : null,
-            ),
-            h('div', { className: 'sw-fmt-prev-zoom' },
-              h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '预览缩放' },
-                ...([
-                  { value: 'auto' as const, label: '自适应' },
-                  { value: 0.6 as const, label: '60%' },
-                  { value: 0.85 as const, label: '85%' },
-                  { value: 1 as const, label: '100%' },
-                ]).map((opt) =>
-                  h('button', {
-                    key: String(opt.value),
-                    type: 'button',
-                    className: zoom === opt.value ? 'on' : undefined,
-                    title: opt.value === 'auto'
-                      ? `自适应宽度（当前约 ${Math.round(effectiveZoom * 100)}%，支持 Ctrl+滚轮自由缩放）`
-                      : `固定缩放 ${opt.label}`,
-                    onClick: () => setZoom(opt.value),
-                  }, opt.label),
-                ),
-              ),
-            ),
-          ),
-          h('div', { ref: prevWrapRef, style: { flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' } },
-            previewFormat ? h(DocPagePreview, { format: previewFormat, scale: effectiveZoom, baseWidthPx: pageWidthPx, sample: DOC_PAGE_SAMPLE, headerFormFields }) : null,
-          ),
+    isProjectMode
+      ? (activeProjectCustomSections.length > 0
+        ? h(UiBadge, { key: 'cnt', tone: 'blue', size: 'sm' }, `已定制 ${activeProjectCustomSections.length} 项`)
+        : null)
+      : (isEditingDefault
+        ? h(UiBadge, { key: 'def', tone: 'blue', size: 'sm' }, '默认样式')
+        : selectedMeta?.builtin === true
+          ? h(UiBadge, { key: 'bi', tone: 'neutral', size: 'sm' }, '内置')
+          : null),
+    draft != null
+      ? h('div', { key: 'anchors', className: 'sw-fmt-main-anchors', role: 'navigation', 'aria-label': '排版分区快捷跳转' },
+        ...GROUPS.map((g) => {
+          const activeOvr = !isEditingDefault && isSectionOverridden(g.sec)
+          return h('button', {
+            key: g.id,
+            type: 'button',
+            className: 'sw-fmt-anchor-btn' + (activeGroup === g.id ? ' on' : '') + (activeOvr ? ' is-ovr' : ''),
+            title: g.label,
+            onClick: () => {
+              setActiveGroup(g.id)
+              document.getElementById(g.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+              scrollPreviewForGroup(g.id)
+            },
+          }, g.shortLabel + (activeOvr ? ' •' : ''))
+        }),
+      )
+      : null,
+  ]
+
+  const desktopMainHeaderActionsEl = h(UiButton, {
+    variant: 'primary',
+    size: 'sm',
+    disabled: busy || !draft,
+    onClick: () => void onSave(),
+  }, h(UiIcon, { name: 'save' }), busy ? '保存中…' : (isProjectMode ? '保存（仅本项目）' : '保存'))
+
+  const desktopDualBodyEl = h('div', {
+    className: 'sw-fmt-body sw-fmt-dual',
+    style: clampedMidW != null ? ({ '--sw-fmt-mid-w': String(clampedMidW) + 'px' } as Record<string, string>) : undefined,
+  },
+    h('div', { ref: midRef, className: 'sw-fmt-mid' },
+      feedbackBannerEl,
+      unsavedBannerEl,
+      deleteBannerEl,
+      projectResetBannerEl,
+      saveAsGlobalPanelEl,
+      !isProjectMode ? creatorPanelEl : null,
+      formCardsEl ?? (!creatorOpen ? h(UiEmptyState, { title: '从左侧选择一套格式开始查看或编辑' }) : null),
+    ),
+    h('div', {
+      className: 'sw-fmt-dragh' + (draggingSplit ? ' dragging' : ''),
+      role: 'separator',
+      'aria-orientation': 'vertical',
+      'aria-label': '拖拽调整参数配置区与实时预览区宽度（双击恢复默认）',
+      title: '左右拖拽调整配置区与预览区宽度，双击恢复默认',
+      onPointerDown: onSplitPointerDown,
+      onDoubleClick: onSplitDoubleClick,
+    }),
+    h('div', { ref: prevRef, className: 'sw-fmt-prev' },
+      h('div', { ref: prevWrapRef, style: { flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' } },
+        previewFormat
+          ? h(DocPagePreview, { format: previewFormat, scale: effectiveZoom, baseWidthPx: pageWidthPx, sample: DOC_PAGE_SAMPLE, headerFormFields })
+          : h(UiEmptyState, { title: '选择格式后在此实时预览 A4 排版效果' }),
+      ),
+      previewFormat
+        ? h(FloatingHoverPill, { ariaLabel: '预览缩放控制' },
+          h(UiSegmented<string>, {
+            size: 'sm',
+            role: 'group',
+            ariaLabel: '预览缩放',
+            value: String(zoom),
+            options: zoomOptions,
+            onChange: (v) => setZoom(v === 'auto' ? 'auto' : Number(v)),
+          }),
         )
         : null,
     ),
+  )
+
+  return h(Sheet, {
+    bare: !isMobile,
+    title: isProjectMode ? '本项目排版格式' : '全局格式管理',
+    className: 'sw-covlib-sheet sw-fmt-sheet' + fsCls + (!isMobile ? ' sw-split-sheet' : ''),
+    wrapClassName: 'sw-mgr-fullwrap' + fsCls + overCls,
+    onClose: handleClose,
+    subMeta: isMobile
+      ? (isProjectMode
+        ? [
+          dirty
+            ? h(UiBadge, { key: 'st', tone: 'amber', size: 'sm' }, '未保存')
+            : draft
+              ? h(UiBadge, { key: 'st', tone: 'green', size: 'sm' }, '已保存')
+              : null,
+          activeProjectCustomSections.length > 0
+            ? h(UiBadge, { key: 'cnt', tone: 'blue', size: 'sm' }, `已定制 ${activeProjectCustomSections.length} 项`)
+            : null,
+        ]
+        : [
+          dirty
+            ? h(UiBadge, { key: 'st', tone: 'amber', size: 'sm' }, '未保存')
+            : draft
+              ? h(UiBadge, { key: 'st', tone: 'green', size: 'sm' }, '已保存')
+              : null,
+          isEditingDefault
+            ? h(UiBadge, { key: 'def', tone: 'blue', size: 'sm' }, '默认样式')
+            : selectedMeta?.builtin === true
+              ? h(UiBadge, { key: 'bi', tone: 'neutral', size: 'sm' }, '内置')
+              : null,
+        ])
+      : undefined,
+    onEscape: () => { if (pendingAction != null) { setPendingAction(null); return } if (saveGlobalOpen) { setSaveGlobalOpen(false); return } if (creatorOpen) { setCreatorOpen(false); return } if (renamingId !== '') { setRenamingId(''); return } if (!isMobile && isFullscreen) { toggleFullscreen(); return } handleClose() },
+    headAction: isMobile
+      ? h('div', { className: 'sw-covlib-headr' },
+        !isProjectMode && props.mode === 'project' && canProjectMode
+          ? h(UiButton, {
+            variant: 'soft',
+            size: 'sm',
+            disabled: busy,
+            onClick: () => guardUnsaved(() => {
+              setCreatorOpen(false)
+              setEditorMode('project')
+            }),
+          }, '← 本项目')
+          : null,
+        h(UiButton, {
+          variant: 'primary',
+          size: 'sm',
+          disabled: busy || !draft,
+          onClick: () => void onSave(),
+        }, h(UiIcon, { name: 'save' }), busy ? '保存中…' : (isProjectMode ? '保存（仅本项目）' : '保存')),
+        helpBtnEl,
+      )
+      : undefined,
+  },
+    !isMobile
+      ? h('div', { ref: bodyRef, className: 'sw-fmt-wrap' },
+        h(SplitModalFrame, {
+          isMobile: false,
+          sideRef: leftRef,
+          sideTitle: isProjectMode ? '本项目格式' : '格式管理',
+          sideActions: isProjectMode
+            ? h(UiButton, {
+              variant: 'soft',
+              size: 'sm',
+              disabled: busy,
+              title: '原地切换到全局格式库管理（不退回首页）',
+              onClick: () => guardUnsaved(() => {
+                setSaveGlobalOpen(false)
+                setResetProjectConfirm(false)
+                setEditorMode('library')
+              }),
+            }, '全局库 →')
+            : addFormatBtnEl,
+          sideTop: isProjectMode ? undefined : globalListSearchEl,
+          sideBody: isProjectMode
+            ? renderProjectLeftSidebar({
+              leftRef,
+              projectName: props.projectName,
+              baseFormat: projectBaseFormat,
+              activeCustomSections: activeProjectCustomSections,
+              items,
+              busy,
+              dirty,
+              isMobile: false,
+              hideTopBar: true,
+              onResetAll: () => setResetProjectConfirm(true),
+              onOpenSaveGlobal: () => {
+                setSaveGlobalName((props.projectName ? props.projectName + '专属格式' : (projectBaseFormat?.name ?? '自定义') + '（定制版）'))
+                setSaveGlobalOpen(true)
+              },
+              onSwitchToLibrary: () => guardUnsaved(() => {
+                setSaveGlobalOpen(false)
+                setResetProjectConfirm(false)
+                setEditorMode('library')
+              }),
+              onSelectBaseFormat: (fid) => guardUnsaved(() => { void onSwitchProjectBase(fid) }),
+              onSelectMobileParams: () => setMobileTab('params'),
+            })
+            : globalListBodyEl,
+          sideClassName: 'sw-fmt-left' + (isProjectMode ? ' sw-fmt-proj-left' : ''),
+          mainEmpty: desktopMainEmpty,
+          mainHeaderLeft: desktopMainEmpty ? undefined : desktopMainHeaderLeftEl,
+          mainHeaderLeftClassName: 'sw-fmt-main-hl',
+          mainHeaderActions: desktopMainEmpty ? undefined : desktopMainHeaderActionsEl,
+          winControls: desktopWinControlsEl,
+          body: desktopDualBodyEl,
+          bodyClassName: 'sw-fmt-dual-island',
+        }),
+      )
+      : [
+        h('div', { key: 'mob-tabs', className: 'sw-fmt-mobtabs', role: 'tablist', 'aria-label': '格式管理视图切换' },
+          ...([
+            ['list', '格式列表'],
+            ['params', '参数设置'],
+            ['preview', '实时预览'],
+          ] as const).map(([key, label]) =>
+            h('button', {
+              key,
+              type: 'button',
+              role: 'tab',
+              'aria-selected': mobileTab === key,
+              className: 'sw-fmt-mobtab' + (mobileTab === key ? ' on' : ''),
+              onClick: () => setMobileTab(key),
+            }, label),
+          ),
+        ),
+        feedbackBannerEl,
+        unsavedBannerEl,
+        deleteBannerEl,
+        projectResetBannerEl,
+        h('div', {
+          key: 'mob-body',
+          ref: bodyRef,
+          className: 'sw-fmt-body sw-mob-single',
+        },
+          mobileTab === 'list'
+            ? (isProjectMode
+              ? renderProjectLeftSidebar({
+                leftRef,
+                projectName: props.projectName,
+                baseFormat: projectBaseFormat,
+                activeCustomSections: activeProjectCustomSections,
+                items,
+                busy,
+                dirty,
+                isMobile: true,
+                onResetAll: () => setResetProjectConfirm(true),
+                onOpenSaveGlobal: () => {
+                  setSaveGlobalName((props.projectName ? props.projectName + '专属格式' : (projectBaseFormat?.name ?? '自定义') + '（定制版）'))
+                  setSaveGlobalOpen(true)
+                  setMobileTab('params')
+                },
+                onSwitchToLibrary: () => guardUnsaved(() => {
+                  setSaveGlobalOpen(false)
+                  setResetProjectConfirm(false)
+                  setEditorMode('library')
+                }),
+                onSelectBaseFormat: (fid) => guardUnsaved(() => {
+                  void onSwitchProjectBase(fid)
+                  setMobileTab('params')
+                }),
+                onSelectMobileParams: () => setMobileTab('params'),
+              })
+              : h('div', { ref: leftRef, className: 'sw-fmt-left', style: { display: 'flex', flexDirection: 'column', minHeight: 0 } },
+                h('div', { className: 'sw-fmt-left-top' }, addFormatBtnEl),
+                globalListSearchEl,
+                globalListBodyEl,
+              ))
+            : null,
+          mobileTab === 'params'
+            ? h('div', { ref: midRef, className: 'sw-fmt-mid', style: { display: 'flex', flexDirection: 'column', minHeight: 0 } },
+              h('div', { className: 'sw-fmt-anchors' },
+                ...GROUPS.map((g) => {
+                  const activeOvr = !isEditingDefault && isSectionOverridden(g.sec)
+                  return h('button', {
+                    key: g.id,
+                    type: 'button',
+                    className: 'sw-fmt-anchor-btn' + (activeGroup === g.id ? ' on' : '') + (activeOvr ? ' is-ovr' : ''),
+                    onClick: () => {
+                      setActiveGroup(g.id)
+                      document.getElementById(g.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                      scrollPreviewForGroup(g.id)
+                    },
+                  }, g.label + (activeOvr ? ' •' : ''))
+                }),
+              ),
+              saveAsGlobalPanelEl,
+              !isProjectMode ? creatorPanelEl : null,
+              formCardsEl,
+            )
+            : null,
+          mobileTab === 'preview'
+            ? h('div', { ref: prevRef, className: 'sw-fmt-prev', style: { display: 'flex', flexDirection: 'column', minHeight: 0, minWidth: 0, overflow: 'hidden' } },
+              h('div', { className: 'sw-fmt-prev-hd' },
+                h('div', { className: 'sw-fmt-prev-hdl' },
+                  h('span', { className: 'sw-fmt-prev-t' }, '实时预览'),
+                  previewFormat
+                    ? h(UiBadge, { tone: 'neutral', size: 'xs' },
+                      previewFormat.page.size + ' · ' + (previewFormat.page.orientation === 'landscape' ? '横向' : '纵向'),
+                    )
+                    : null,
+                ),
+                h('div', { className: 'sw-fmt-prev-zoom' },
+                  h(UiSegmented<string>, {
+                    size: 'sm',
+                    role: 'group',
+                    ariaLabel: '预览缩放',
+                    value: String(zoom),
+                    options: zoomOptions,
+                    onChange: (v) => setZoom(v === 'auto' ? 'auto' : Number(v)),
+                  }),
+                ),
+              ),
+              h('div', { ref: prevWrapRef, style: { flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' } },
+                previewFormat ? h(DocPagePreview, { format: previewFormat, scale: effectiveZoom, baseWidthPx: pageWidthPx, sample: DOC_PAGE_SAMPLE, headerFormFields }) : null,
+              ),
+            )
+            : null,
+        ),
+      ],
   )
 }

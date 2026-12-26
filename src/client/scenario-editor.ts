@@ -12,6 +12,12 @@ import type {
   ScenarioSyncResultView, ScenarioSyncTargetsResponse, ScenarioView,
 } from '../api.js'
 import { InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
+import { UiSelectMenu, type UiSelectOption } from './ui-select-menu.js'
+import {
+  SplitActionMenuButton, SplitAddMenuButton, SplitModalFrame, SplitModalSearchInput,
+  SplitModalWinControls, SplitRowMoreMenu,
+} from './split-modal-shell.js'
+import { UiBadge, UiButton, UiEmptyState } from './ui-primitives.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import {
   KnowledgeMultiPickerSheet,
@@ -25,6 +31,11 @@ import {
   isScenarioPreludeModule,
   type ScenarioTreeNumberNode,
 } from './scenario-tree-num.js'
+import {
+  canDropScenarioSlot,
+  reorderScenarioSlots,
+  type ScenarioDropPlacement,
+} from './scenario-tree-dnd.js'
 export {
   computeScenarioTreeNumbers,
   formatScenarioTreeDisplayParts,
@@ -160,6 +171,9 @@ export function ScenarioEditor(props: {
   const [slots, setSlots] = useState<ScenarioSlotView[]>([])
   const [sel, setSel] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [dragKey, setDragKey] = useState('')
+  const [dropTarget, setDropTarget] = useState<{ key: string; placement: ScenarioDropPlacement } | null>(null)
+  const dragExpandTimerRef = useRef<{ modId: string; timer: ReturnType<typeof setTimeout> } | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
@@ -184,9 +198,10 @@ export function ScenarioEditor(props: {
   const [depOnlySel, setDepOnlySel] = useState(false)
   /** 左侧大纲树搜索 */
   const [treeQ, setTreeQ] = useState('')
-  /** 顶栏左侧「⋯」场景操作菜单 */
+  /** 左栏场景级「···」操作菜单与大纲行尾「···」菜单 */
   const [scnMenuOpen, setScnMenuOpen] = useState(false)
-  const scnMenuRef = useRef<HTMLDivElement | null>(null)
+  const [rowMenuKey, setRowMenuKey] = useState('')
+  const [delTargetKey, setDelTargetKey] = useState('')
   /** 未保存离开/切换/新建/删除确认条（固定在顶栏下方，不随内容滚动） */
   const [pendingAct, setPendingAct] = useState<PendingAction | null>(null)
   const [sheet, setSheet] = useState<'' | 'addModule' | 'addTask' | 'del' | 'sync' | 'rename'>('')
@@ -346,38 +361,15 @@ export function ScenarioEditor(props: {
     setDepOnlySel(false)
   }, [sel])
 
-  /** 切换场景或打开子弹窗时收起顶栏「⋯」菜单 */
+  /** 切换场景或打开子弹窗时收起菜单 */
   useEffect(() => {
     setScnMenuOpen(false)
+    setRowMenuKey('')
   }, [props.scn.dir, sheet])
 
   useEffect(() => {
     setMobilePane('tree')
   }, [props.scn.dir])
-
-  /** 顶栏「⋯」场景操作菜单：点击外部或按 Esc 关闭 */
-  useEffect(() => {
-    if (!scnMenuOpen || typeof document === 'undefined') return
-    const onDown = (e: Event): void => {
-      const target = e.target as HTMLElement | null
-      if (scnMenuRef.current != null && target != null && scnMenuRef.current.contains(target)) return
-      setScnMenuOpen(false)
-    }
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        setScnMenuOpen(false)
-      }
-    }
-    document.addEventListener('mousedown', onDown)
-    document.addEventListener('touchstart', onDown, { passive: true })
-    document.addEventListener('keydown', onKey)
-    return () => {
-      document.removeEventListener('mousedown', onDown)
-      document.removeEventListener('touchstart', onDown)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [scnMenuOpen])
 
   /**
    * 依赖候选（v0.45.16）：本框架里**除自己以外的节**（章不参与依赖），按框架顺序排 ——
@@ -494,10 +486,15 @@ export function ScenarioEditor(props: {
     setSheet('')
   }
 
-  /**
-   * 工具条「可选」（2026-11-24）：勾上 = 这一章/节默认不生成。
-   * 提醒放在选择的那一刻（老板：选择时提醒）：新建项目默认不生成；已有项目要它，走「同步到项目」/项目内开关。
-   */
+  /** 卸载时清理拖拽悬停展开定时器 */
+  useEffect(() => () => {
+    if (dragExpandTimerRef.current != null) {
+      clearTimeout(dragExpandTimerRef.current.timer)
+      dragExpandTimerRef.current = null
+    }
+  }, [])
+
+  /** 工具条「可选」勾选切换：勾上 = 这一章/节默认不生成。 */
   const toggleOptional = (): void => {
     if (selSlot == null) return
     const next = selSlot.optional !== true
@@ -508,18 +505,23 @@ export function ScenarioEditor(props: {
       : '已取消可选：新建项目会生成这一' + (selSlot.type === 'module' ? '章' : '节'))
   }
 
-  /** 删除选中（章会连同整棵子树）；同时把其它节里指向被删节的依赖摘掉 */
-  const removeSel = (): void => {
-    if (selSlot == null) return
+  const delTargetSlot: ScenarioSlotView | null = (delTargetKey !== ''
+    ? slots.find((s) => edKeyOf(s) === delTargetKey)
+    : selSlot) ?? null
+
+  /** 删除目标章/节（章会连同整棵子树）；同时把其它节里指向被删节的依赖摘掉 */
+  const removeTarget = (): void => {
+    const target = delTargetSlot
+    if (target == null) return
     const removed = new Set<string>()
-    if (selSlot.type === 'module') {
-      const mods = descendantsOf(selSlot.id)
+    if (target.type === 'module') {
+      const mods = descendantsOf(target.id)
       for (const s of slots) {
         if (s.type === 'module') { if (mods.has(s.id)) removed.add(edKeyOf(s)) }
         else if (s.parent != null && mods.has(s.parent)) removed.add(edKeyOf(s))
       }
     } else {
-      removed.add(edKeyOf(selSlot))
+      removed.add(edKeyOf(target))
     }
     const removedIds = new Set<string>()
     for (const key of removed) removedIds.add(key.slice(key.indexOf(':') + 1))
@@ -531,43 +533,136 @@ export function ScenarioEditor(props: {
       for (const id of removedIds) delete next[id]
       return next
     })
-    setSel(selSlot.type === 'module'
-      ? (selSlot.parent == null ? '' : 'module:' + selSlot.parent)
-      : 'module:' + selSlot.parent)
+    if (removed.has(sel)) {
+      setSel(target.type === 'module'
+        ? (target.parent == null ? '' : 'module:' + target.parent)
+        : (target.parent == null ? '' : 'module:' + target.parent))
+    }
     setDirty(true)
+    setDelTargetKey('')
     setSheet('')
   }
 
   /** 删除确认里要显示的影响面 */
   const removeCount = (): number => {
-    if (selSlot == null) return 0
-    if (selSlot.type !== 'module') return 1
-    const mods = descendantsOf(selSlot.id)
+    const target = delTargetSlot
+    if (target == null) return 0
+    if (target.type !== 'module') return 1
+    const mods = descendantsOf(target.id)
     return slots.filter((s) => (s.type === 'module' ? mods.has(s.id) : (s.parent != null && mods.has(s.parent)))).length
   }
 
-  /** 同级上移/下移：在扁平 slots 里换位（顺序 = 以后新建项目的板子顺序） */
-  const moveSibling = (dir: -1 | 1): void => {
-    if (selSlot == null) return
-    const siblings = slots.filter((s) => s.type === selSlot.type && s.parent === selSlot.parent)
-    const at = siblings.findIndex((s) => edKeyOf(s) === sel)
-    const target = siblings[at + dir]
-    if (target == null) return
-    const from = slots.findIndex((s) => edKeyOf(s) === sel)
-    const to = slots.findIndex((s) => edKeyOf(s) === edKeyOf(target))
-    if (from < 0 || to < 0) return
-    const arr = [...slots]
-    const [item] = arr.splice(from, 1)
-    arr.splice(to, 0, item)
-    setSlots(arr)
-    setDirty(true)
+  const clearDragExpandTimer = (): void => {
+    if (dragExpandTimerRef.current != null) {
+      clearTimeout(dragExpandTimerRef.current.timer)
+      dragExpandTimerRef.current = null
+    }
   }
 
-  const canMove = (dir: -1 | 1): boolean => {
-    if (selSlot == null) return false
-    const siblings = slots.filter((s) => s.type === selSlot.type && s.parent === selSlot.parent)
-    const at = siblings.findIndex((s) => edKeyOf(s) === sel)
-    return at + dir >= 0 && at + dir < siblings.length
+  const clearDragState = (): void => {
+    clearDragExpandTimer()
+    setDragKey('')
+    setDropTarget(null)
+  }
+
+  const scheduleAutoExpand = (modId: string): void => {
+    if (dragExpandTimerRef.current?.modId === modId) return
+    clearDragExpandTimer()
+    const timer = setTimeout(() => {
+      dragExpandTimerRef.current = null
+      setCollapsed((c) => (c[modId] === true ? { ...c, [modId]: false } : c))
+    }, 450)
+    dragExpandTimerRef.current = { modId, timer }
+  }
+
+  const computeDropPlacement = (
+    dragSlot: ScenarioSlotView,
+    targetSlot: ScenarioSlotView,
+    clientY: number,
+    rect: { top: number; height: number } | null | undefined,
+  ): ScenarioDropPlacement | null => {
+    const ratio = rect != null && rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5
+    if (targetSlot.type === 'task') {
+      if (dragSlot.type === 'module') return null
+      return ratio < 0.5 ? 'before' : 'after'
+    }
+    if (dragSlot.type === 'task') {
+      return 'inside'
+    }
+    if (ratio < 0.25) return 'before'
+    if (ratio > 0.75) return 'after'
+    return 'inside'
+  }
+
+  type RowDragEvent = {
+    clientY: number
+    currentTarget: { getBoundingClientRect?: () => { top: number; height: number }; contains?: (n: unknown) => boolean }
+    relatedTarget?: unknown
+    dataTransfer?: { effectAllowed?: string; dropEffect?: string; setData?: (t: string, v: string) => void; getData?: (t: string) => string }
+    preventDefault: () => void
+    stopPropagation: () => void
+  }
+
+  const handleRowDragStart = (e: RowDragEvent, slot: ScenarioSlotView): void => {
+    if (hasTreeSearch) { e.preventDefault(); return }
+    const k = edKeyOf(slot)
+    setDragKey(k)
+    setDropTarget(null)
+    try {
+      e.dataTransfer?.setData?.('text/plain', k)
+      if (e.dataTransfer != null) e.dataTransfer.effectAllowed = 'move'
+    } catch { /* ignore */ }
+  }
+
+  const handleRowDragOver = (e: RowDragEvent, targetSlot: ScenarioSlotView): void => {
+    if (hasTreeSearch || dragKey === '') return
+    const dragSlot = slots.find((s) => edKeyOf(s) === dragKey)
+    if (dragSlot == null) return
+    const targetKey = edKeyOf(targetSlot)
+    const placement = computeDropPlacement(dragSlot, targetSlot, e.clientY, e.currentTarget?.getBoundingClientRect?.())
+    if (placement == null || !canDropScenarioSlot(slots, dragKey, targetKey, placement)) {
+      clearDragExpandTimer()
+      if (dropTarget != null) setDropTarget(null)
+      return
+    }
+    e.preventDefault()
+    if (e.dataTransfer != null) e.dataTransfer.dropEffect = 'move'
+    if (dropTarget == null || dropTarget.key !== targetKey || dropTarget.placement !== placement) {
+      setDropTarget({ key: targetKey, placement })
+    }
+    if (targetSlot.type === 'module' && placement === 'inside' && collapsed[targetSlot.id] === true) {
+      scheduleAutoExpand(targetSlot.id)
+    } else {
+      clearDragExpandTimer()
+    }
+  }
+
+  const handleRowDragLeave = (e: RowDragEvent, targetKey: string): void => {
+    if (e.currentTarget?.contains?.(e.relatedTarget) === true) return
+    if (dropTarget?.key === targetKey) setDropTarget(null)
+    clearDragExpandTimer()
+  }
+
+  const handleRowDrop = (e: RowDragEvent, targetSlot: ScenarioSlotView): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    const srcKey = dragKey !== '' ? dragKey : (e.dataTransfer?.getData?.('text/plain') ?? '')
+    const targetKey = edKeyOf(targetSlot)
+    const dragSlot = slots.find((s) => edKeyOf(s) === srcKey)
+    const placement: ScenarioDropPlacement | null = dropTarget?.key === targetKey
+      ? dropTarget.placement
+      : (dragSlot != null ? computeDropPlacement(dragSlot, targetSlot, e.clientY, e.currentTarget?.getBoundingClientRect?.()) : null)
+    clearDragState()
+    if (srcKey === '' || placement == null) return
+    const res = reorderScenarioSlots(slots, srcKey, targetKey, placement)
+    if (!res.changed) return
+    setSlots(res.slots)
+    setDirty(true)
+    setSel(srcKey)
+    const destParent = placement === 'inside' ? targetSlot.id : targetSlot.parent
+    if (destParent != null && destParent !== '') {
+      setCollapsed((c) => (c[destParent] === true ? { ...c, [destParent]: false } : c))
+    }
   }
 
   const changeTaskKey = (key: string): void => {
@@ -902,16 +997,54 @@ export function ScenarioEditor(props: {
 
   const modNumMap = useMemo(() => computeScenarioTreeNumbers(tree), [tree])
 
+  const renderDragGrip = (): unknown => hasTreeSearch
+    ? null
+    : h('span', { className: 'sw-scned-draggrip', 'aria-hidden': 'true', title: '按住拖拽排序或跨章移动' },
+      h('svg', { width: 10, height: 14, viewBox: '0 0 10 14', fill: 'currentColor' },
+        h('circle', { cx: 3, cy: 3, r: 1.1 }),
+        h('circle', { cx: 7, cy: 3, r: 1.1 }),
+        h('circle', { cx: 3, cy: 7, r: 1.1 }),
+        h('circle', { cx: 7, cy: 7, r: 1.1 }),
+        h('circle', { cx: 3, cy: 11, r: 1.1 }),
+        h('circle', { cx: 7, cy: 11, r: 1.1 }),
+      ),
+    )
+
+  const dropClassOf = (rowKey: string): string => {
+    let cls = ''
+    if (dragKey === rowKey) cls += ' is-dragging'
+    if (dropTarget?.key === rowKey) cls += ' is-drop-' + dropTarget.placement
+    return cls
+  }
+
   const renderTask = (t: ScenarioSlotView): unknown => {
     const dep = depMetaOf(t)
     const kbCnt = (kbSlots[t.id] ?? []).length
     const displayTitle = t.title === '' ? '（节点库缺失：' + (t.key ?? '') + '）' : t.title
+    const rowKey = edKeyOf(t)
     return h('div', {
-      className: 'sw-scned-row is-task' + (sel === edKeyOf(t) ? ' on' : ''),
+      className: 'sw-scned-row is-task' + (sel === rowKey ? ' on' : '') + dropClassOf(rowKey),
       key: 't:' + t.id,
-      title: displayTitle + '；' + dep.tip + (kbCnt > 0 ? '；已绑知识库 ' + String(kbCnt) + ' 条' : ''),
-      onClick: () => { setSel(edKeyOf(t)); if (isMobile) setMobilePane('detail') },
+      role: 'button',
+      tabIndex: 0,
+      draggable: !hasTreeSearch,
+      title: displayTitle + '；' + dep.tip + (kbCnt > 0 ? '；已绑知识库 ' + String(kbCnt) + ' 条' : '') + (hasTreeSearch ? '' : '；可拖拽排序或跨章移动'),
+      onClick: () => { setSel(rowKey); if (isMobile) setMobilePane('detail') },
+      onKeyDown: (e: KeyboardEvent) => {
+        if (e.target !== e.currentTarget) return
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          setSel(rowKey)
+          if (isMobile) setMobilePane('detail')
+        }
+      },
+      onDragStart: (e: RowDragEvent) => handleRowDragStart(e, t),
+      onDragOver: (e: RowDragEvent) => handleRowDragOver(e, t),
+      onDragLeave: (e: RowDragEvent) => handleRowDragLeave(e, rowKey),
+      onDrop: (e: RowDragEvent) => handleRowDrop(e, t),
+      onDragEnd: clearDragState,
     },
+      renderDragGrip(),
       h('span', { className: 'sw-scned-dot', 'aria-hidden': 'true' }),
       h('span', { className: 'sw-scned-rt' }, hasTreeSearch ? hlText(displayTitle, treeQTrim) : displayTitle),
       t.missing === true ? h('span', { className: 'sw-scned-missbadge' }, '库缺失') : null,
@@ -923,6 +1056,25 @@ export function ScenarioEditor(props: {
           className: 'sw-scned-dep' + (dep.miss ? ' miss' : ' has'),
           title: dep.tip,
         }, dep.miss ? '悬空 ' + String(dep.count) : '↳ ' + String(dep.count)),
+      h(SplitRowMoreMenu, {
+        open: rowMenuKey === rowKey,
+        ariaLabel: `更多操作：${displayTitle}`,
+        title: '更多操作',
+        onToggle: () => setRowMenuKey((cur) => (cur === rowKey ? '' : rowKey)),
+        onClose: () => setRowMenuKey(''),
+      },
+        h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-split-more-item danger',
+          title: '从框架中删除本节',
+          onClick: () => {
+            setRowMenuKey('')
+            setDelTargetKey(rowKey)
+            setSheet('del')
+          },
+        }, '删除'),
+      ),
     )
   }
 
@@ -935,15 +1087,34 @@ export function ScenarioEditor(props: {
     const isPre = isScenarioPreludeModule(m)
     const { numPrefix, displayTitle } = formatScenarioTreeDisplayParts(m.title, modNumMap.get(m.id))
     const kbCnt = (kbSlots[m.id] ?? []).length
+    const rowKey = edKeyOf(m)
     return [
       h('div', { className: 'sw-scned-mod' + (isRoot ? ' lv-0' : ' lv-sub'), key: 'm:' + m.id },
         h('div', {
-          className: 'sw-scned-row is-mod ' + (isRoot ? 'lv-0' : 'lv-sub') + (sel === edKeyOf(m) ? ' on' : ''),
+          className: 'sw-scned-row is-mod ' + (isRoot ? 'lv-0' : 'lv-sub') + (sel === rowKey ? ' on' : '') + dropClassOf(rowKey),
+          role: 'button',
+          tabIndex: 0,
+          draggable: !hasTreeSearch,
           title: (numPrefix !== '' ? numPrefix + ' ' : '') + displayTitle + '（' + String(cnt) + ' 节）'
             + (kbCnt > 0 ? '；已绑章级知识库 ' + String(kbCnt) + ' 条（向下自动继承）' : '')
-            + (m.optional === true ? '；可选：新建项目默认不生成' : ''),
-          onClick: () => { setSel(edKeyOf(m)); if (isMobile) setMobilePane('detail') },
+            + (m.optional === true ? '；可选：新建项目默认不生成' : '')
+            + (hasTreeSearch ? '' : '；可拖拽排序或调整层级'),
+          onClick: () => { setSel(rowKey); if (isMobile) setMobilePane('detail') },
+          onKeyDown: (e: KeyboardEvent) => {
+            if (e.target !== e.currentTarget) return
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              setSel(rowKey)
+              if (isMobile) setMobilePane('detail')
+            }
+          },
+          onDragStart: (e: RowDragEvent) => handleRowDragStart(e, m),
+          onDragOver: (e: RowDragEvent) => handleRowDragOver(e, m),
+          onDragLeave: (e: RowDragEvent) => handleRowDragLeave(e, rowKey),
+          onDrop: (e: RowDragEvent) => handleRowDrop(e, m),
+          onDragEnd: clearDragState,
         },
+          renderDragGrip(),
           h('span', {
             className: 'sw-scned-caret',
             title: isCollapsed ? '展开' : '折叠',
@@ -964,6 +1135,25 @@ export function ScenarioEditor(props: {
           isRoot || cnt > 1
             ? h('span', { className: 'sw-scned-cnt' + (isRoot ? '' : ' sub'), title: '包含 ' + String(cnt) + ' 节' }, String(cnt))
             : null,
+          h(SplitRowMoreMenu, {
+            open: rowMenuKey === rowKey,
+            ariaLabel: `更多操作：${displayTitle}`,
+            title: '更多操作',
+            onToggle: () => setRowMenuKey((cur) => (cur === rowKey ? '' : rowKey)),
+            onClose: () => setRowMenuKey(''),
+          },
+            h('button', {
+              type: 'button',
+              role: 'menuitem',
+              className: 'sw-split-more-item danger',
+              title: '删除本章及其子项',
+              onClick: () => {
+                setRowMenuKey('')
+                setDelTargetKey(rowKey)
+                setSheet('del')
+              },
+            }, '删除'),
+          ),
         ),
         isCollapsed ? null : h('div', { className: 'sw-scned-kids' + (isRoot ? ' lv-0' : '') },
           ...n.tasks.map((t) => renderTask(t)),
@@ -1000,79 +1190,56 @@ export function ScenarioEditor(props: {
     ? []
     : [...selModNode.tasks, ...selModNode.children.map((c) => c.mod)]
 
-  const rightStickyEl = selSlot == null
-    ? null
-    : h('div', { className: 'sw-scned-sticky' },
-      h('div', { className: 'sw-scned-sticky-l' },
-        h('div', { className: 'sw-scned-sticky-top' },
-          h('span', { className: 'sw-ed-tag' + (selSlot.type === 'task' ? ' task' : '') }, selSlot.type === 'module' ? '章' : '节'),
-          h('span', { className: 'sw-scned-sticky-t' }, selSlot.type === 'module'
-            ? (selSlot.title || '（未命名章）')
-            : (selSlot.title === '' ? '（节点库缺失）' : selSlot.title)),
-          selSlot.optional === true
-            ? h('span', { className: 'sw-ed-opt', title: '可选：新建项目默认不生成' }, '可选')
-            : null,
-        ),
-        h('div', { className: 'sw-scned-sticky-path' },
-          crumbs.length === 0
-            ? h('span', null, selSlot.type === 'module' ? '根章 · 顶层目录' : '未归属章')
-            : crumbs.flatMap((c, idx) => [
-              idx > 0 ? h('span', { key: 'sep-' + c.id, className: 'sw-scned-crumb-sep' }, '/') : null,
-              h('button', {
-                key: 'cr-' + c.id,
-                type: 'button',
-                className: 'sw-scned-crumb',
-                title: '跳转到「' + c.title + '」',
-                onClick: () => setSel(edKeyOf(c)),
-              }, c.title),
-            ]),
-        ),
+  const mainHeaderLeftEl = selSlot == null
+    ? (dirty
+      ? h('div', { className: 'sw-scned-sticky-top' },
+        h('span', { className: 'sw-scned-sticky-t' }, '未选中章节'),
+        h(UiBadge, { tone: 'amber', size: 'xs', title: '存在未保存改动（Ctrl+S 保存）' }, '未保存'),
+      )
+      : undefined)
+    : [
+      h('div', { key: 'scn-top', className: 'sw-scned-sticky-top' },
+        h(UiBadge, {
+          tone: selSlot.type === 'module' ? 'blue' : 'neutral',
+          size: 'xs',
+          className: 'sw-ed-tag' + (selSlot.type === 'task' ? ' task' : ''),
+        }, selSlot.type === 'module' ? '章' : '节'),
+        h('span', { className: 'sw-scned-sticky-t' }, selSlot.type === 'module'
+          ? (selSlot.title || '（未命名章）')
+          : (selSlot.title === '' ? '（节点库缺失）' : selSlot.title)),
+        selSlot.optional === true
+          ? h(UiBadge, { tone: 'amber', size: 'xs', className: 'sw-ed-opt', title: '可选：新建项目默认不生成' }, '可选')
+          : null,
+        dirty
+          ? h(UiBadge, { tone: 'amber', size: 'xs', title: '存在未保存改动（Ctrl+S 保存）' }, '未保存')
+          : null,
       ),
-      h('div', { className: 'sw-scned-sticky-acts' },
-        h('button', {
-          type: 'button',
-          className: 'sw-mini',
-          disabled: !canMove(-1),
-          title: selSlot.type === 'module' ? '和同级上一章换位' : '和同章上一节换位',
-          onClick: () => moveSibling(-1),
-        }, '上移'),
-        h('button', {
-          type: 'button',
-          className: 'sw-mini',
-          disabled: !canMove(1),
-          title: selSlot.type === 'module' ? '和同级下一章换位' : '和同章下一节换位',
-          onClick: () => moveSibling(1),
-        }, '下移'),
-        h('button', {
-          type: 'button',
-          className: 'sw-mini sw-scned-optbtn' + (selSlot.optional === true ? ' on' : ''),
-          'aria-pressed': selSlot.optional === true,
-          title: selSlot.optional === true
-            ? '「可选」已开启：新建项目默认不生成这一' + (selSlot.type === 'module' ? '章' : '节') + '；点击取消可选'
-            : '设为可选：新建项目默认不生成这一' + (selSlot.type === 'module' ? '章' : '节') + '（已有项目可通过「同步到项目」或项目内开关启用）',
-          onClick: toggleOptional,
-        }, selSlot.optional === true ? '✓ 可选' : '可选'),
-        h('button', {
-          type: 'button',
-          className: 'sw-mini danger',
-          title: selSlot.type === 'module' ? '删除本章及其子项' : '从框架中删除本节',
-          onClick: () => setSheet('del'),
-        }, h(UiIcon, { name: 'trash' }), '删除'),
+      h('div', { key: 'scn-path', className: 'sw-scned-sticky-path' },
+        crumbs.length === 0
+          ? h('span', null, selSlot.type === 'module' ? '根章 · 顶层目录' : '未归属章')
+          : crumbs.flatMap((c, idx) => [
+            idx > 0 ? h('span', { key: 'sep-' + c.id, className: 'sw-scned-crumb-sep' }, '/') : null,
+            h('button', {
+              key: 'cr-' + c.id,
+              type: 'button',
+              className: 'sw-scned-crumb',
+              title: '跳转到「' + c.title + '」',
+              onClick: () => setSel(edKeyOf(c)),
+            }, c.title),
+          ]),
       ),
-    )
+    ]
 
   const rightCanvasEl = selSlot == null
-    ? h('div', { className: 'sw-scned-empty' }, '从左侧大纲选择一个章或节进行编辑')
+    ? h(UiEmptyState, { title: '从左侧大纲选择一个章或节进行编辑' })
     : selSlot.type === 'module'
       ? h('div', { className: 'sw-scned-canvas' },
         // 卡片 1 · 章配置
         h('div', { className: 'sw-block' },
           h('div', { className: 'sw-block-h' },
-            h('span', null, '章配置'),
             h('span', {
-              className: 'sw-nlm-qtip',
-              title: '章只维护标题与层级，节写什么由节点库决定。在右上角开启「可选」后，新建项目默认不生成这一章；已有项目可通过「同步到项目」或项目内开关启用。',
-            }, '?'),
+              title: '章只维护标题与层级，节写什么由节点库决定；左侧大纲可直接拖拽排序或调整归属。勾选下方「设为可选」后，新建项目默认不生成这一章；已有项目可通过「同步到项目」或项目内开关启用。',
+            }, '章配置'),
           ),
           h('div', { className: 'sw-block-b' },
             h('div', { className: 'sw-scned-grid2' },
@@ -1088,31 +1255,29 @@ export function ScenarioEditor(props: {
               ),
               h('div', { className: 'sw-field' },
                 h('label', { htmlFor: 'sw-ed-mod-parent' }, '父章'),
-                h('select', {
+                h(UiSelectMenu, {
                   id: 'sw-ed-mod-parent',
-                  className: 'sw-input',
+                  block: true,
+                  ariaLabel: '父章',
                   value: selSlot.parent ?? '',
-                  onChange: (e: { target: { value: string } }) => patchSel({ parent: e.target.value === '' ? null : e.target.value }),
-                },
-                  h('option', { value: '' }, '（根章：直接挂在顶层目录）'),
-                  ...parentOptions(selSlot.id).map((m) => h('option', { key: m.id, value: m.id }, m.title)),
-                ),
+                  searchable: parentOptions(selSlot.id).length > 8,
+                  options: [
+                    { value: '', label: '（根章：直接挂在顶层目录）' },
+                    ...parentOptions(selSlot.id).map((m) => ({ value: m.id, label: m.title })),
+                  ],
+                  onChange: (val: string) => patchSel({ parent: val === '' ? null : val }),
+                }),
               ),
             ),
-            h('div', { style: { marginTop: '10px', paddingTop: '10px', borderTop: '1px solid #e2e8f0' } },
-              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer', color: '#1e293b' } },
+            h('div', { className: 'sw-scned-optrow' },
+              h('label', { className: 'sw-scned-optchk' },
                 h('input', {
                   type: 'checkbox',
-                  checked: selSlot.deliverable === true,
-                  onChange: (e: { target: { checked: boolean } }) => {
-                    if (e.target.checked) patchSel({ deliverable: true, doc: false })
-                    else patchSel({ deliverable: undefined, doc: undefined })
-                  },
+                  checked: selSlot.optional === true,
+                  onChange: toggleOptional,
                 }),
-                h('span', { style: { fontWeight: 500 } }, '独立配套材料（不并入主方案合稿）'),
+                h('span', null, '设为可选（新建项目默认不生成，可按需开启）'),
               ),
-              h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '3px', paddingLeft: '20px' } },
-                '勾选后，本章及其下属节在新建项目时自动归入「配套材料管理」独立出稿，不参与主方案正文合稿。'),
             ),
           ),
         ),
@@ -1131,7 +1296,7 @@ export function ScenarioEditor(props: {
         h('div', { className: 'sw-block' },
           h('div', { className: 'sw-block-h' },
             h('span', null, '本章内容一览'),
-            h('span', { className: 'sw-nlm-cntpill' },
+            h(UiBadge, { tone: 'neutral', size: 'xs' },
               selModNode == null
                 ? '0 项'
                 : (selModNode.children.length > 0
@@ -1194,11 +1359,9 @@ export function ScenarioEditor(props: {
         // 卡片 1 · 节归属
         h('div', { className: 'sw-block' },
           h('div', { className: 'sw-block-h' },
-            h('span', null, '节归属'),
             h('span', {
-              className: 'sw-nlm-qtip',
-              title: '节标题、正文与提示词归「节点管理」维护，这里只管目录位置与前置依赖；开启「可选」后新建项目默认不生成这一节。',
-            }, '?'),
+              title: '节标题、正文与提示词归「节点管理」维护，这里只管目录位置与前置依赖；左侧大纲可直接拖拽排序或跨章移动，勾选下方「设为可选」后新建项目默认不生成这一节。',
+            }, '节归属'),
             selSlot.key != null && selSlot.key !== ''
               ? h('span', { className: 'sw-scned-keypill', title: '对应节点库 key' }, selSlot.key)
               : null,
@@ -1207,84 +1370,42 @@ export function ScenarioEditor(props: {
             h('div', { className: 'sw-scned-grid2' },
               h('div', { className: 'sw-field' },
                 h('label', { htmlFor: 'sw-ed-task-parent' }, '所属章'),
-                h('select', {
+                h(UiSelectMenu, {
                   id: 'sw-ed-task-parent',
-                  className: 'sw-input',
+                  block: true,
+                  ariaLabel: '所属章',
                   value: selSlot.parent ?? '',
-                  onChange: (e: { target: { value: string } }) => patchSel({ parent: e.target.value }),
-                },
-                  ...moduleSlots.map((m) => h('option', { key: m.id, value: m.id }, m.title)),
-                ),
+                  searchable: moduleSlots.length > 8,
+                  options: moduleSlots.map((m) => ({ value: m.id, label: m.title })),
+                  onChange: (val: string) => patchSel({ parent: val }),
+                }),
               ),
               h('div', { className: 'sw-field' },
                 h('label', { htmlFor: 'sw-ed-task-key' }, '对应节点（来自节点库）'),
-                h('select', {
+                h(UiSelectMenu, {
                   id: 'sw-ed-task-key',
-                  className: 'sw-input',
+                  block: true,
+                  ariaLabel: '对应节点（来自节点库）',
+                  searchable: true,
+                  searchPlaceholder: '搜索节点名称或 key…',
+                  menuMaxWidth: 420,
                   value: selSlot.key ?? '',
-                  onChange: (e: { target: { value: string } }) => changeTaskKey(e.target.value),
-                },
-                  ...(data?.nodes ?? [])
+                  options: (data?.nodes ?? [])
                     .filter((n) => n.key === selSlot.key || !usedKeys.has(n.key))
-                    .map((n) => h('option', { key: n.key, value: n.key }, n.title)),
-                ),
+                    .map((n) => ({ value: n.key, label: n.title, badge: n.key, title: n.title + '（' + n.key + '）' })),
+                  onChange: (val: string) => changeTaskKey(val),
+                }),
               ),
             ),
-            h('div', { style: { marginTop: '10px', paddingTop: '10px', borderTop: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '8px' } },
-              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12.5px', cursor: 'pointer', color: '#1e293b' } },
+            h('div', { className: 'sw-scned-optrow' },
+              h('label', { className: 'sw-scned-optchk' },
                 h('input', {
                   type: 'checkbox',
-                  checked: selSlot.deliverable === true,
-                  onChange: (e: { target: { checked: boolean } }) => {
-                    if (e.target.checked) {
-                      patchSel({
-                        deliverable: true,
-                        doc: false,
-                        deliverableMode: selSlot.deliverableMode ?? 'ai',
-                      })
-                    } else {
-                      patchSel({
-                        deliverable: undefined,
-                        doc: undefined,
-                        deliverableMode: undefined,
-                        formatId: undefined,
-                        deliverableTemplate: undefined,
-                      })
-                    }
-                  },
+                  checked: selSlot.optional === true,
+                  onChange: toggleOptional,
                 }),
-                h('span', { style: { fontWeight: 500 } }, '独立配套材料（不并入主方案合稿）'),
+                h('span', null, '设为可选（新建项目默认不生成，可按需开启）'),
               ),
-              selSlot.deliverable === true
-                ? h('div', { className: 'sw-scned-grid2' },
-                  h('div', { className: 'sw-field' },
-                    h('label', { htmlFor: 'sw-ed-deliv-mode' }, '默认形态'),
-                    h('select', {
-                      id: 'sw-ed-deliv-mode',
-                      className: 'sw-input',
-                      value: selSlot.deliverableMode ?? 'ai',
-                      onChange: (e: { target: { value: string } }) => patchSel({
-                        deliverableMode: e.target.value === 'template' ? 'template' : 'ai',
-                      }),
-                    },
-                      h('option', { value: 'ai' }, '纯 AI 生成'),
-                      h('option', { value: 'template' }, '固定模板（表单变量 + AI 槽位）'),
-                    ),
-                  ),
-                  h('div', { className: 'sw-field' },
-                    h('label', { htmlFor: 'sw-ed-deliv-fmt' }, '默认格式'),
-                    h('select', {
-                      id: 'sw-ed-deliv-fmt',
-                      className: 'sw-input',
-                      value: selSlot.formatId ?? '',
-                      onChange: (e: { target: { value: string } }) => patchSel({ formatId: e.target.value }),
-                    },
-                      h('option', { value: '' }, '自由排版（默认）'),
-                      ...formatList.map((f) => h('option', { key: f.id, value: f.id }, f.name)),
-                    ),
-                  ),
-                )
-                : null,
             ),
           ),
         ),
@@ -1302,13 +1423,11 @@ export function ScenarioEditor(props: {
         // 卡片 2 · 前置依赖
         h('div', { className: 'sw-block' },
           h('div', { className: 'sw-block-h' },
-            h('span', null, '前置依赖'),
-            h('span', { className: 'sw-nlm-cntpill' },
-              depSelected.length === 0 ? '无依赖' : '已选 ' + String(depSelected.length) + ' 项'),
             h('span', {
-              className: 'sw-nlm-qtip',
               title: '只能选本框架里已有的节；上游节会先生成完成，本节生成时可读取其产物。保存时服务端会校验悬空或指向自己。',
-            }, '?'),
+            }, '前置依赖'),
+            h(UiBadge, { tone: 'neutral', size: 'xs' },
+              depSelected.length === 0 ? '无依赖' : '已选 ' + String(depSelected.length) + ' 项'),
           ),
           h('div', { className: 'sw-block-b sw-scned-depbody' },
             depSelected.length === 0
@@ -1390,157 +1509,203 @@ export function ScenarioEditor(props: {
 
   const scenarioList = props.scenarios ?? []
   const lastSceneLocked = scenarioList.length <= 1
+  const scenarioOptions: UiSelectOption[] = scenarioList.map((s) => {
+    const label = s.dir === props.scn.dir && activeDataName != null ? activeDataName : s.name
+    return { value: s.dir, label, title: label + '（' + s.dir + '）' }
+  })
+  const frameworkOptions: UiSelectOption[] = data != null
+    ? data.frameworks.map((f) => ({ value: f.name, label: f.name }))
+    : []
+  const formatOptions: UiSelectOption[] = [
+    { value: '', label: '跟随全局默认（当前：' + defaultFormatName + '）' },
+    ...(docFormatId !== '' && !formatList.some((f) => f.id === docFormatId)
+      ? [{ value: docFormatId, label: docFormatId + '（已删除）' }]
+      : []),
+    ...formatList.map((f) => ({
+      value: f.id,
+      label: f.name,
+      badge: f.isDefault ? '默认' : undefined,
+      title: f.name + (f.isDefault ? '（默认）' : ''),
+    })),
+  ]
 
-  const headLeftEl = h('div', { className: 'sw-scned-headl' },
+  const scnSideTitleEl = h('div', { className: 'sw-scned-sidehead sw-scned-headl' },
     scenarioList.length > 0 && props.onSelectScenario != null
-      ? h('select', {
-        className: 'sw-scned-fwsel',
-        'aria-label': '切换场景',
+      ? h(UiSelectMenu, {
+        className: 'sw-scned-scnsel',
+        ariaLabel: '切换场景',
         value: props.scn.dir,
         disabled: busy,
         title: '切换当前编辑的场景（' + props.scn.dir + '）',
-        onChange: (e: { target: { value: string } }) => {
-          const target = scenarioList.find((s) => s.dir === e.target.value)
+        menuMinWidth: 200,
+        options: scenarioOptions,
+        onChange: (nextDir) => {
+          const target = scenarioList.find((s) => s.dir === nextDir)
           if (target != null && target.dir !== props.scn.dir) {
             requestAction({ kind: 'switch', scn: target })
           }
         },
-      }, ...scenarioList.map((s) => h('option', { key: s.dir, value: s.dir }, s.dir === props.scn.dir && activeDataName != null ? activeDataName : s.name)))
-      : h('span', { className: 'sw-badge sw-scned-namepill', title: props.scn.dir }, currentScenarioName),
+      })
+      : h(UiBadge, { tone: 'blue', size: 'sm', className: 'sw-scned-namepill', title: props.scn.dir }, currentScenarioName),
     data != null && data.frameworks.length > 1
-      ? h('select', {
+      ? h(UiSelectMenu, {
         className: 'sw-scned-fwsel',
-        'aria-label': '切换框架',
+        ariaLabel: '切换框架',
         value: data.framework.name,
         disabled: dirty || busy,
         title: dirty ? '先保存或放弃改动再换框架' : '切换要编辑的框架',
-        onChange: (e: { target: { value: string } }) => { void load(e.target.value) },
-      }, ...data.frameworks.map((f) => h('option', { key: f.name, value: f.name }, f.name)))
+        menuMinWidth: 180,
+        options: frameworkOptions,
+        onChange: (nextFw) => { void load(nextFw) },
+      })
       : null,
-    h('div', { className: 'sw-scned-more-wrap', ref: scnMenuRef },
+    h(SplitActionMenuButton, {
+      open: scnMenuOpen,
+      onToggle: () => setScnMenuOpen((v) => !v),
+      onClose: () => setScnMenuOpen(false),
+      label: '···',
+      buttonClassName: 'sw-mini sw-split-more-btn sw-scned-more-btn',
+      ariaLabel: '场景更多操作',
+      title: '场景操作（重命名 / 新建 / 删除）',
+      menuAriaLabel: '场景更多操作',
+    },
       h('button', {
         type: 'button',
-        className: 'sw-mini sw-scned-more-btn' + (scnMenuOpen ? ' on' : ''),
-        'aria-haspopup': 'menu',
-        'aria-expanded': scnMenuOpen,
-        'aria-label': '场景更多操作',
-        title: '场景操作（重命名 / 新建 / 删除）',
-        onClick: () => setScnMenuOpen((v) => !v),
-      }, h(UiIcon, { name: 'more' }), '更多'),
-      scnMenuOpen
-        ? h('div', { className: 'sw-scned-more-menu', role: 'menu' },
-          h('button', {
-            type: 'button',
-            role: 'menuitem',
-            className: 'sw-scned-more-item',
-            disabled: busy || renameBusy || loading || data == null,
-            title: '修改当前场景的显示名称（不影响目录与已有项目绑定）',
-            onClick: () => { setScnMenuOpen(false); openRename() },
-          }, '重命名当前场景'),
-          props.onCreateScenario != null
-            ? h('button', {
-              type: 'button',
-              role: 'menuitem',
-              className: 'sw-scned-more-item',
-              disabled: busy || loading,
-              title: '复制现有场景包或空白新建一个场景',
-              onClick: () => { setScnMenuOpen(false); requestAction({ kind: 'create' }) },
-            }, '+ 新建场景')
-            : null,
-          props.onDeleteScenario != null
-            ? h('div', { className: 'sw-scned-more-sep', role: 'separator' })
-            : null,
-          props.onDeleteScenario != null
-            ? h('button', {
-              type: 'button',
-              role: 'menuitem',
-              className: 'sw-scned-more-item danger',
-              disabled: busy || loading || lastSceneLocked,
-              title: lastSceneLocked
-                ? '至少要保留一个场景：这是最后一个，不能删除'
-                : '删除当前场景包（整个目录删除，不可恢复）',
-              onClick: () => { setScnMenuOpen(false); requestAction({ kind: 'delete', scn: props.scn }) },
-            }, '删除当前场景')
-            : null,
-          h('div', { className: 'sw-scned-more-path', title: props.scn.dir }, props.scn.dir),
-        )
+        role: 'menuitem',
+        className: 'sw-split-more-item',
+        disabled: busy || renameBusy || loading || data == null,
+        title: '修改当前场景的显示名称（不影响目录与已有项目绑定）',
+        onClick: () => { setScnMenuOpen(false); openRename() },
+      }, '重命名当前场景'),
+      props.onCreateScenario != null
+        ? h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-split-more-item',
+          disabled: busy || loading,
+          title: '复制现有场景包或空白新建一个场景',
+          onClick: () => { setScnMenuOpen(false); requestAction({ kind: 'create' }) },
+        }, '+ 新建场景')
+        : null,
+      props.onDeleteScenario != null
+        ? h('div', { className: 'sw-split-more-sep', role: 'separator' })
+        : null,
+      props.onDeleteScenario != null
+        ? h('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'sw-split-more-item danger',
+          disabled: busy || loading || lastSceneLocked,
+          title: lastSceneLocked
+            ? '至少要保留一个场景：这是最后一个，不能删除'
+            : '删除当前场景包（整个目录删除，不可恢复）',
+          onClick: () => { setScnMenuOpen(false); requestAction({ kind: 'delete', scn: props.scn }) },
+        }, '删除当前场景')
         : null,
     ),
   )
 
-  const headRightEl = h('div', { className: 'sw-scned-headr' },
-    h('label', {
-      className: 'sw-scned-fmtwrap',
-      title: '该场景默认合稿格式（写入 scenario.json 的 docFormatId；项目内可单独覆盖）',
-    },
-      h('span', { className: 'sw-scned-fmtlbl' }, '格式：'),
-      h('select', {
-        className: 'sw-scned-fwsel sw-scned-fmtsel',
-        'aria-label': '默认合稿格式',
-        value: docFormatId,
-        disabled: busy || loading || data == null,
-        onChange: (e: { target: { value: string } }) => {
-          setDocFormatId(e.target.value)
-          setDirty(true)
-        },
+  const addOutlineMenuBtnEl = h(SplitAddMenuButton, {
+    label: '+ 新增',
+    disabled: loading || data == null,
+    ariaLabel: '新增章或节',
+    title: '向场景框架添加章或节',
+    items: [
+      {
+        key: 'add-module',
+        label: '添加章',
+        desc: '向场景框架添加新章或子章',
+        disabled: loading || data == null,
+        onSelect: () => openAddModule(),
       },
-        h('option', { key: '__global_default__', value: '' }, '跟随全局默认（当前：' + defaultFormatName + '）'),
-        docFormatId !== '' && !formatList.some((f) => f.id === docFormatId)
-          ? h('option', { key: '__cur__', value: docFormatId }, docFormatId + '（已删除）')
-          : null,
-        ...formatList.map((f) => h('option', { key: f.id, value: f.id }, f.name + (f.isDefault ? '（默认）' : ''))),
-      ),
-    ),
+      {
+        key: 'add-task',
+        label: '添加节',
+        desc: moduleSlots.length === 0 ? '请先添加一个章' : '从节点库挑一个节点加到章下',
+        disabled: loading || data == null || moduleSlots.length === 0,
+        onSelect: () => openAddTask(),
+      },
+    ],
+  })
+
+  const scnHelpBtn = h(InfoHelpButton, {
+    title: '场景结构说明',
+    items: [
+      { label: '目录规模', value: String(moduleSlots.length) + ' 章 · ' + String(taskSlots.length) + ' 节' },
+      { label: '场景目录', value: props.scn.dir },
+      '章只维护标题、层级与可选开关；节标题、正文与提示词归「节点管理」维护，左侧大纲支持直接拖拽排序或跨章调整归属。',
+      '前置依赖只能选择本框架内已有的节，上游节先生成完成供本节读取产物；保存后影响后续新建项目，已有项目请点「同步到项目」。',
+      ...(warnSummary !== '' ? [warnSummary.trim()] : []),
+    ],
+  })
+
+  const desktopWinControlsEl = props.modal === true
+    ? h(SplitModalWinControls, {
+      fullscreen: isFullscreen,
+      onToggleFullscreen: () => setFullscreen((v) => !v),
+      onClose: back,
+      help: scnHelpBtn,
+    })
+    : scnHelpBtn
+
+  const selectedFormatName = docFormatId === ''
+    ? defaultFormatName
+    : (formatList.find((f) => f.id === docFormatId)?.name ?? (docFormatId + '（已删除）'))
+  const formatTriggerLabel = '格式：' + selectedFormatName
+  const formatTriggerTitle = docFormatId === ''
+    ? '默认合稿格式：跟随全局默认（当前：' + defaultFormatName + '）'
+    : '默认合稿格式：' + selectedFormatName
+
+  const scnMainActsEl = [
+    h(UiSelectMenu, {
+      key: 'scn-act-fmt',
+      className: 'sw-scned-fmtsel',
+      ariaLabel: '默认合稿格式',
+      title: formatTriggerTitle,
+      triggerLabel: formatTriggerLabel,
+      value: docFormatId,
+      disabled: busy || loading || data == null,
+      align: 'right',
+      menuMinWidth: 240,
+      options: formatOptions,
+      onChange: (next) => {
+        setDocFormatId(next)
+        setDirty(true)
+      },
+    }),
     h(ScenarioBaselineKnowledgeControl, {
+      key: 'scn-act-kb',
       baselineIds: kbBaseline,
       kbMap,
       disabled: busy || loading || data == null,
       onOpen: () => setKbPicker({ kind: 'baseline' }),
     }),
-    h('span', { className: 'sw-scned-hsep', 'aria-hidden': 'true' }),
-    h('button', {
-      type: 'button',
-      className: 'sw-mini',
+    h(UiButton, {
+      key: 'scn-act-sync',
+      variant: 'soft',
+      size: 'sm',
       disabled: loading || data == null || dirty,
       title: dirty
         ? '先保存场景结构，再同步到项目（同步用的是已保存的框架）'
         : '把这里的章/节结构同步给已有项目：新增/取消/换父/改标题/改依赖；产物与确认状态保留',
       onClick: () => { void openSync() },
     }, '同步到项目'),
-    h('button', {
-      type: 'button',
-      className: 'sw-btn pri',
+    h(UiButton, {
+      key: 'scn-act-save',
+      variant: 'primary',
+      size: 'sm',
       disabled: busy || loading || data == null || !dirty,
       title: dirty ? '保存场景结构到场景包（Ctrl+S）' : '没有未保存的改动（Ctrl+S）',
       onClick: () => { void save() },
     }, h(UiIcon, { name: 'save' }), busy ? '保存中…' : '保存'),
-    h(InfoHelpButton, {
-      title: '场景结构说明',
-      items: [
-        { label: '目录规模', value: String(moduleSlots.length) + ' 章 · ' + String(taskSlots.length) + ' 节' },
-        { label: '场景目录', value: props.scn.dir },
-        '维护场景的章/节目录层级、顺序、可选开关与前置依赖（节点正文与提示词请前往「节点管理」）。保存后影响后续新建项目；已有项目请点「同步到项目」。',
-        ...(warnSummary !== '' ? [warnSummary.trim()] : []),
-      ],
-    }),
-    props.modal === true && !isMobile
-      ? h('button', {
-        type: 'button',
-        className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
-        title: isFullscreen ? '退出全屏 (Esc)' : '全屏编辑',
-        'aria-label': isFullscreen ? '退出全屏 (Esc)' : '全屏编辑',
-        'aria-pressed': isFullscreen,
-        onClick: () => setFullscreen((v) => !v),
-      },
-        isFullscreen
-          ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-            h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
-          )
-          : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-            h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
-          ),
-      )
+    props.modal !== true
+      ? h(UiButton, { key: 'scn-act-back', variant: 'soft', size: 'sm', onClick: back }, '返回')
       : null,
+  ]
+
+  const mobileHeadRightEl = h('div', { className: 'sw-scned-headr' },
+    ...scnMainActsEl,
+    scnHelpBtn,
   )
 
   const pendingMsg = pendingAct == null
@@ -1615,97 +1780,78 @@ export function ScenarioEditor(props: {
     )
     : null
 
+  const scnSideTopEl = h('div', { className: 'sw-scned-ltop' },
+    h(SplitModalSearchInput, {
+      value: treeQ,
+      onChange: setTreeQ,
+      placeholder: '搜索章/节…',
+      ariaLabel: '搜索章或节',
+      inputClassName: 'sw-scned-q',
+      clearLabel: '清空搜索',
+    }),
+    h(UiButton, {
+      variant: 'soft',
+      size: 'sm',
+      className: 'sw-scned-foldbtn',
+      disabled: moduleSlots.length === 0 || hasTreeSearch,
+      title: hasTreeSearch ? '搜索时已自动展开命中分支；清空搜索恢复原折叠态' : (allExpanded ? '折叠全部章节，仅看根章总览' : '展开全部章与节'),
+      onClick: () => {
+        const next: Record<string, boolean> = {}
+        if (allExpanded) for (const m of moduleSlots) next[m.id] = true
+        setCollapsed(next)
+      },
+    }, allExpanded ? '收起' : '展开'),
+    isMobile ? addOutlineMenuBtnEl : null,
+  )
+
+  const scnSideBodyEl = h('div', { className: 'sw-scned-tree' },
+    loading
+      ? h(UiEmptyState, { compact: true, title: '正在读取场景结构…' })
+      : slots.length === 0
+        ? h(UiEmptyState, {
+          compact: true,
+          title: '这个框架还没有章/节',
+          description: '点击上方「+ 新增」添加第一个章，再在章下添加节。',
+        })
+        : filteredTree.length === 0
+          ? h(UiEmptyState, { compact: true, title: '没有匹配的章或节，换个关键词试试' })
+          : renderMods(filteredTree, 0),
+  )
+
   const workbenchEl = h('div', { className: 'sw-scned' },
-    props.modal === true
-      ? null
-      : h('div', { className: 'sw-scned-standalone-h' },
-        h('span', { className: 'sw-sheet-t' }, '场景管理'),
-        headLeftEl,
-        h('span', { className: 'sw-grow' }),
-        headRightEl,
-        h('button', { type: 'button', className: 'sw-btn sw-scned-back', onClick: back }, '返回'),
-      ),
-    fixedBannersEl,
-    h('div', { className: 'sw-scned-body' + (isMobile ? ' sw-mob-single' : '') },
-      !isMobile || mobilePane === 'tree'
-        ? h('div', { className: 'sw-scned-left' },
-        h('div', { className: 'sw-scned-ltop' },
-          h('div', { className: 'sw-scned-searchbox' },
-            h('input', {
-              className: 'sw-input sw-scned-q',
-              value: treeQ,
-              placeholder: '搜索章/节…',
-              'aria-label': '搜索章或节',
-              onInput: (e: { target: { value: string } }) => setTreeQ(e.target.value),
-            }),
-            treeQ !== ''
-              ? h('button', {
-                type: 'button',
-                className: 'sw-scned-qclr',
-                'aria-label': '清空搜索',
-                onClick: () => setTreeQ(''),
-              }, '×')
-              : null,
-          ),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini sw-scned-foldbtn',
-            disabled: moduleSlots.length === 0 || hasTreeSearch,
-            title: hasTreeSearch ? '搜索时已自动展开命中分支；清空搜索恢复原折叠态' : (allExpanded ? '折叠全部章节，仅看根章总览' : '展开全部章与节'),
-            onClick: () => {
-              const next: Record<string, boolean> = {}
-              if (allExpanded) for (const m of moduleSlots) next[m.id] = true
-              setCollapsed(next)
-            },
-          }, allExpanded ? '仅看章' : '展开全部'),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini sw-scned-addbtn',
-            disabled: loading || data == null,
-            title: '添加章：向场景框架添加新章',
-            onClick: () => openAddModule(),
-          }, h(UiIcon, { name: 'plus' }), '添加章'),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini sw-scned-addbtn',
-            disabled: loading || data == null || moduleSlots.length === 0,
-            title: moduleSlots.length === 0 ? '先加一个章' : '添加节：从节点库挑一个节点加到章下',
-            onClick: () => openAddTask(),
-          }, h(UiIcon, { name: 'plus' }), '添加节'),
-        ),
-        h('div', { className: 'sw-scned-tree' },
-          loading
-            ? h('div', { className: 'sw-scned-empty' }, '正在读取场景结构…')
-            : slots.length === 0
-              ? h('div', { className: 'sw-scned-empty' },
-                h('div', { style: { fontWeight: 600, color: 'var(--sw-ink)', marginBottom: '4px' } }, '这个框架还没有章/节'),
-                h('div', null, '点上方「添加章」建第一个章，再在章下「添加节」。'))
-              : filteredTree.length === 0
-                ? h('div', { className: 'sw-scned-empty' }, '没有匹配的章或节，换个关键词试试')
-                : renderMods(filteredTree, 0),
-        ),
-      )
-      : null,
-      !isMobile || mobilePane === 'detail'
-        ? h('div', { className: 'sw-scned-main' },
-          isMobile
-            ? h('div', { className: 'sw-mob-backbar' },
-              h('button', {
-                type: 'button',
-                className: 'sw-mob-backbtn',
-                onClick: () => setMobilePane('tree'),
-              }, '‹ 目录'),
-              h('span', {
-                className: 'sw-mob-backtitle',
-                title: selSlot != null ? (selSlot.title || selSlot.key || '详情') : '详情',
-              }, selSlot != null ? (selSlot.title || selSlot.key || '详情') : '详情'),
-            )
-            : null,
-          rightStickyEl,
-          rightCanvasEl,
-        )
-        : null,
-    ),
+    isMobile ? fixedBannersEl : null,
+    h(SplitModalFrame, {
+      isMobile,
+      mobilePane: mobilePane === 'tree' ? 'list' : 'detail',
+      sideClassName: 'sw-scned-left',
+      rightClassName: 'sw-scned-main',
+      sideTitle: scnSideTitleEl,
+      sideActions: addOutlineMenuBtnEl,
+      sideTop: scnSideTopEl,
+      sideBody: scnSideBodyEl,
+      mainEmpty: selSlot == null && !dirty,
+      mainHeaderLeft: mainHeaderLeftEl,
+      mainHeaderLeftClassName: 'sw-scned-sticky-l',
+      mainHeaderActions: !isMobile ? scnMainActsEl : undefined,
+      winControls: desktopWinControlsEl,
+      body: [
+        isMobile
+          ? h('div', { key: 'scn-mob-back', className: 'sw-mob-backbar' },
+            h('button', {
+              type: 'button',
+              className: 'sw-mob-backbtn',
+              onClick: () => setMobilePane('tree'),
+            }, '‹ 目录'),
+            h('span', {
+              className: 'sw-mob-backtitle',
+              title: selSlot != null ? (selSlot.title || selSlot.key || '详情') : '详情',
+            }, selSlot != null ? (selSlot.title || selSlot.key || '详情') : '详情'),
+          )
+          : null,
+        !isMobile ? fixedBannersEl : null,
+        rightCanvasEl,
+      ],
+    }),
     sheet === 'rename'
       ? h(Sheet, {
         key: 'ed-rename',
@@ -1760,10 +1906,8 @@ export function ScenarioEditor(props: {
       ? h(Sheet, {
         key: 'ed-addmod',
         title: '添加章',
-        sub: '插到框架末尾（不动已有顺序）',
         onClose: () => setSheet(''),
         footer: h('div', { className: 'sw-sheet-f' },
-          h('span', { className: 'sw-footl' }, '章 id 自动生成；只写关系层'),
           h('span', { className: 'sw-grow' }),
           h('button', { className: 'sw-btn', onClick: () => setSheet('') }, '取消'),
           h('button', { className: 'sw-btn pri', onClick: submitAddModule }, '添加章'),
@@ -1780,13 +1924,22 @@ export function ScenarioEditor(props: {
           ),
           h('div', { className: 'sw-field' },
             h('label', { htmlFor: 'sw-ed-newmod-parent' }, '父章'),
-            h('select', {
-              id: 'sw-ed-newmod-parent', className: 'sw-input', value: addParent,
-              onChange: (e: { target: { value: string } }) => setAddParent(e.target.value),
-            },
-              h('option', { value: '' }, '（根章）'),
-              ...parentOptions(null).map((m) => h('option', { key: m.id, value: m.id }, m.title)),
-            ),
+            (() => {
+              const opts = [
+                { value: '', label: '（根章）' },
+                ...parentOptions(null).map((m) => ({ value: m.id, label: m.title })),
+              ]
+              return h(UiSelectMenu, {
+                id: 'sw-ed-newmod-parent',
+                block: true,
+                ariaLabel: '父章',
+                value: addParent,
+                searchable: opts.length > 8,
+                searchPlaceholder: '搜索父章…',
+                options: opts,
+                onChange: (v: string) => setAddParent(v),
+              })
+            })(),
           ),
           addErr === '' ? null : h('div', { className: 'sw-create-err sw-ed-err', role: 'alert' }, addErr),
         ),
@@ -1796,10 +1949,8 @@ export function ScenarioEditor(props: {
       ? h(Sheet, {
         key: 'ed-addtask',
         title: '添加节',
-        sub: '从节点库挑一个节点挂到章下',
         onClose: () => setSheet(''),
         footer: h('div', { className: 'sw-sheet-f' },
-          h('span', { className: 'sw-footl' }, '节标题/写法由节点库决定；这里只挂位置'),
           h('span', { className: 'sw-grow' }),
           h('button', { className: 'sw-btn', onClick: () => setSheet('') }, '取消'),
           h('button', { className: 'sw-btn pri', disabled: usedKeys.size >= (data?.nodes.length ?? 0), onClick: submitAddTask }, '添加节'),
@@ -1808,15 +1959,19 @@ export function ScenarioEditor(props: {
         h('div', { className: 'sw-form' },
           h('div', { className: 'sw-field' },
             h('label', { htmlFor: 'sw-ed-newtask-parent' }, '所属章'),
-            h('select', {
-              id: 'sw-ed-newtask-parent', className: 'sw-input', value: addParent,
-              onChange: (e: { target: { value: string } }) => setAddParent(e.target.value),
-            },
-              ...moduleSlots.map((m) => h('option', { key: m.id, value: m.id }, m.title)),
-            ),
+            h(UiSelectMenu, {
+              id: 'sw-ed-newtask-parent',
+              block: true,
+              ariaLabel: '所属章',
+              value: addParent,
+              searchable: moduleSlots.length > 8,
+              searchPlaceholder: '搜索所属章…',
+              options: moduleSlots.map((m) => ({ value: m.id, label: m.title })),
+              onChange: (v: string) => setAddParent(v),
+            }),
           ),
           h('div', { className: 'sw-field' },
-            h('label', { htmlFor: 'sw-ed-newtask-key' }, '节点'),
+            h('label', null, '节点'),
             (() => {
               const tagCountMap = new Map<string, number>()
               for (const n of unusedNodes) {
@@ -1832,28 +1987,33 @@ export function ScenarioEditor(props: {
                 const tagStr = Array.isArray(n.tags) ? n.tags.join(' ') : ''
                 return (n.title + ' ' + tagStr + ' ' + n.key).toLowerCase().includes(qLow)
               })
+              const totalLibNodes = data?.nodes.length ?? 0
+              const emptyPickText = totalLibNodes === 0
+                ? '节点库暂无节点，请先前往顶栏「节点管理」新建节点后再加入章节'
+                : (unusedNodes.length === 0 ? '节点库已无未使用的节点' : '没有匹配的未使用节点')
               return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-                h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
-                  h('input', {
-                    id: 'sw-ed-newtask-key',
-                    type: 'text',
-                    className: 'sw-input',
-                    style: { flex: 1, minWidth: 0 },
+                h('div', { className: 'sw-scned-pickbar' },
+                  h(SplitModalSearchInput, {
+                    className: 'sw-scned-picksearch',
                     value: addTaskQ,
+                    onChange: setAddTaskQ,
                     placeholder: '搜索节点名称或标签…',
-                    onInput: (e: { target: { value: string } }) => setAddTaskQ(e.target.value),
+                    ariaLabel: '搜索可选节点',
                   }),
                   availTags.length > 0
-                    ? h('select', {
-                      className: 'sw-input',
+                    ? h(UiSelectMenu, {
+                      block: true,
                       style: { width: '148px', flex: 'none' },
-                      'aria-label': '按自定义标签筛选可选节点',
+                      ariaLabel: '按自定义标签筛选可选节点',
                       value: addTaskTag,
-                      onChange: (e: { target: { value: string } }) => setAddTaskTag(e.target.value),
-                    },
-                      h('option', { value: '' }, '全部标签 (' + String(availTags.length) + ')'),
-                      ...availTags.map((t) => h('option', { key: 'stf-' + t.name, value: t.name }, t.name + ' (' + String(t.count) + ')')),
-                    )
+                      searchable: availTags.length + 1 > 8,
+                      searchPlaceholder: '搜索标签…',
+                      options: [
+                        { value: '', label: '全部标签' },
+                        ...availTags.map((t) => ({ value: t.name, label: t.name, badge: String(t.count) })),
+                      ],
+                      onChange: (v: string) => setAddTaskTag(v),
+                    })
                     : null,
                 ),
                 h('div', {
@@ -1862,7 +2022,7 @@ export function ScenarioEditor(props: {
                   className: 'sw-scned-picklist',
                 },
                   matchedUnused.length === 0
-                    ? h('div', { className: 'sw-dim', style: { padding: '14px 12px', textAlign: 'center', fontSize: '12.5px' } }, '没有匹配的未使用节点')
+                    ? h('div', { className: 'sw-dim sw-scned-pickempty' }, emptyPickText)
                     : matchedUnused.map((n) => h('button', {
                       key: n.key,
                       type: 'button',
@@ -1884,10 +2044,6 @@ export function ScenarioEditor(props: {
               )
             })(),
           ),
-          h('div', { className: 'sw-form-hint' }, (data?.nodes.length ?? 0) === 0
-            ? '节点库暂无节点，请先前往顶栏「节点管理」新建节点后再加入章节'
-            : (unusedNodes.length === 0 ? '节点库已经没有未被使用的节点。' : '只列还没被其它节使用的节点。')),
-          h('div', { className: 'sw-form-hint' }, '加完之后可在右侧顶部点「可选」= 新建项目默认不生成这一节。'),
           addErr === '' ? null : h('div', { className: 'sw-create-err sw-ed-err', role: 'alert' }, addErr),
         ),
       )
@@ -2129,24 +2285,24 @@ export function ScenarioEditor(props: {
         )
       })()
       : null,
-    sheet === 'del' && selSlot != null
+    sheet === 'del' && delTargetSlot != null
       ? h(Sheet, {
         key: 'ed-del',
-        title: selSlot.type === 'module' ? '删除章' : '删除节',
-        sub: selSlot.title,
-        onClose: () => setSheet(''),
+        title: delTargetSlot.type === 'module' ? '删除章' : '删除节',
+        sub: delTargetSlot.title,
+        onClose: () => { setDelTargetKey(''); setSheet('') },
         footer: h('div', { className: 'sw-sheet-f' },
           h('span', { className: 'sw-footl' }, '保存前都可以返回；保存后不可撤销'),
           h('span', { className: 'sw-grow' }),
-          h('button', { className: 'sw-btn', onClick: () => setSheet('') }, '取消'),
-          h('button', { className: 'sw-btn danger', onClick: removeSel }, '确认删除'),
+          h('button', { className: 'sw-btn', onClick: () => { setDelTargetKey(''); setSheet('') } }, '取消'),
+          h('button', { className: 'sw-btn danger', onClick: removeTarget }, '确认删除'),
         ),
       },
         h('div', { className: 'sw-form' },
           h('div', { className: 'sw-form-warn' },
-            selSlot.type === 'module'
-              ? '这会从框架里删掉「' + selSlot.title + '」及其下 ' + String(removeCount() - 1) + ' 个子项；其它节里指向被删节的依赖也会一起摘掉。'
-              : '这会从框架里删掉「' + (selSlot.title === '' ? selSlot.key : selSlot.title) + '」；其它节里指向它的依赖也会一起摘掉。',
+            delTargetSlot.type === 'module'
+              ? '这会从框架里删掉「' + delTargetSlot.title + '」及其下 ' + String(removeCount() - 1) + ' 个子项；其它节里指向被删节的依赖也会一起摘掉。'
+              : '这会从框架里删掉「' + (delTargetSlot.title === '' ? delTargetSlot.key : delTargetSlot.title) + '」；其它节里指向它的依赖也会一起摘掉。',
             h('br'),
             '节点库、节点正文、历史项目都不动。',
           ),
@@ -2184,16 +2340,18 @@ export function ScenarioEditor(props: {
 
   if (props.modal !== true) return workbenchEl
   return h(Sheet, {
+    bare: !isMobile,
     title: '场景管理',
-    className: 'sw-scned-sheet' + (isFullscreen ? ' is-fullscreen' : ''),
+    className: 'sw-scned-sheet' + (isFullscreen ? ' is-fullscreen' : '') + (!isMobile ? ' sw-split-sheet' : ''),
     wrapClassName: 'sw-mgr-fullwrap' + (isFullscreen ? ' is-fullscreen' : ''),
-    subMeta: dirty
+    subMeta: isMobile && dirty
       ? h('span', { key: 'dirty', className: 'sw-badge sw-badge-warn sw-scned-dirty', title: '存在未保存改动（Ctrl+S 保存）' }, '未保存')
       : undefined,
-    headLeft: headLeftEl,
-    headAction: headRightEl,
+    headLeft: isMobile ? scnSideTitleEl : undefined,
+    headAction: isMobile ? mobileHeadRightEl : undefined,
     onClose: back,
     onEscape: () => {
+      if (rowMenuKey !== '') { setRowMenuKey(''); return }
       if (scnMenuOpen) { setScnMenuOpen(false); return }
       if (sheet === '' && isFullscreen) { setFullscreen(false); return }
       if (sheet === '') back()
@@ -2301,12 +2459,21 @@ export function NewScenarioModal(props: {
         )
         : h('div', { className: 'sw-field' },
           h('label', { htmlFor: 'sw-newscn-from' }, '复制自（必须选一个）'),
-          h('select', {
+          h(UiSelectMenu, {
             id: 'sw-newscn-from',
-            className: 'sw-input',
+            block: true,
+            ariaLabel: '复制自场景',
             value: from,
-            onChange: (e: { target: { value: string } }) => setFrom(e.target.value),
-          }, ...props.scenarios.map((s) => h('option', { key: s.dir, value: s.dir }, s.name + '（' + s.dir + '）'))),
+            searchable: props.scenarios.length > 8,
+            searchPlaceholder: '搜索场景名称…',
+            options: props.scenarios.map((s) => ({
+              value: s.dir,
+              label: s.name,
+              badge: s.dir,
+              title: s.name + '（' + s.dir + '）',
+            })),
+            onChange: (v: string) => setFrom(v),
+          }),
         ),
       h('div', { className: 'sw-form-hint' },
         mode === 'blank'

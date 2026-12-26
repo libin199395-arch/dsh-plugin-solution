@@ -4,6 +4,7 @@
 import { createElement as h } from 'react'
 import { buildTocEntries, interpolatePptVars, isVisualPptLayout, type PptDeck, type PptLayoutId, type PptSlide, type PptSlideItem, type PptSlideKind } from '../pptschema.js'
 import type { PptListDragState, PptPointerDownLike } from './ppt-reorder.js'
+import { UiSegmented } from './ui-primitives.js'
 
 export function resolvePptTemplateText(
   raw: string | undefined,
@@ -188,69 +189,41 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
             gap: '9px',
             padding: '10px',
             borderRadius: '8px',
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
+            background: 'var(--sw-modal-card, #f8fafc)',
+            border: '1px solid var(--sw-hairline, #e2e8f0)',
             minWidth: 0,
             boxSizing: 'border-box',
           },
         },
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
-            h('span', { style: { fontSize: '12px', fontWeight: 700, color: '#0f172a' } }, '目录配置'),
-            h('div', {
-              role: 'tablist',
-              'aria-label': '目录生成模式',
-              style: {
-                display: 'inline-flex',
-                background: '#e2e8f0',
-                padding: '2px',
-                borderRadius: '6px',
-                gap: '2px',
+            h('span', { style: { fontSize: '12px', fontWeight: 700, color: 'var(--sw-ink, #0f172a)' } }, '目录配置'),
+            h(UiSegmented<'auto' | 'custom'>, {
+              ariaLabel: '目录生成模式',
+              size: 'sm',
+              value: tocMode,
+              options: [
+                { value: 'auto', label: '自动汇总' },
+                { value: 'custom', label: '自定义目录' },
+              ],
+              onChange: (next) => {
+                if (next === 'auto') {
+                  updateActiveSlide((s) => ({ ...s, tocMode: 'auto' }))
+                } else {
+                  updateActiveSlide((s) => ({
+                    ...s,
+                    tocMode: 'custom',
+                    items: (s.items != null && s.items.length > 0) ? s.items : buildSeedTocItems(),
+                  }))
+                }
               },
-            },
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                'aria-selected': tocMode === 'auto',
-                onClick: () => updateActiveSlide((s) => ({ ...s, tocMode: 'auto' })),
-                style: {
-                  border: 'none',
-                  borderRadius: '4px',
-                  padding: '3px 8px',
-                  fontSize: '11px',
-                  fontWeight: tocMode === 'auto' ? 700 : 500,
-                  cursor: 'pointer',
-                  background: tocMode === 'auto' ? '#ffffff' : 'transparent',
-                  color: tocMode === 'auto' ? '#0f172a' : '#475569',
-                },
-              }, '自动汇总'),
-              h('button', {
-                type: 'button',
-                role: 'tab',
-                'aria-selected': tocMode === 'custom',
-                onClick: () => updateActiveSlide((s) => ({
-                  ...s,
-                  tocMode: 'custom',
-                  items: (s.items != null && s.items.length > 0) ? s.items : buildSeedTocItems(),
-                })),
-                style: {
-                  border: 'none',
-                  borderRadius: '4px',
-                  padding: '3px 8px',
-                  fontSize: '11px',
-                  fontWeight: tocMode === 'custom' ? 700 : 500,
-                  cursor: 'pointer',
-                  background: tocMode === 'custom' ? '#ffffff' : 'transparent',
-                  color: tocMode === 'custom' ? '#1d4ed8' : '#475569',
-                },
-              }, '自定义目录'),
-            ),
+            }),
           ),
           tocMode === 'auto'
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '7px' } },
-              h('div', { style: { fontSize: '11.5px', color: '#475569', lineHeight: 1.45 } },
+              h('div', { style: { fontSize: '11.5px', color: 'var(--sw-mut, #475569)', lineHeight: 1.45 } },
                 `当前自动识别到 ${autoTocEntries.length} 个汇报章节（支持按上限截取前 N 项）。`),
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
-                h('span', { style: { fontSize: '11px', fontWeight: 600, color: '#64748b' } }, '展示个数'),
+                h('span', { style: { fontSize: '11px', fontWeight: 600, color: 'var(--sw-mut, #64748b)' } }, '展示个数'),
                 h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '5px' } },
                   ...([undefined, 3, 4, 5, 6, 8] as const).map((cap) => {
                     const active = activeSlide.tocMaxItems === cap
@@ -272,7 +245,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
             : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 } },
               h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px', flexWrap: 'wrap' } },
                 h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
-                  h('span', { style: { fontSize: '11.5px', fontWeight: 600, color: '#475569' } }, '目录个数'),
+                  h('span', { style: { fontSize: '11.5px', fontWeight: 600, color: 'var(--sw-mut, #475569)' } }, '目录个数'),
                   h('div', { className: 'sw-ppt-fontctl' },
                     h('button', {
                       type: 'button',
@@ -287,7 +260,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                         textAlign: 'center',
                         fontSize: '11.5px',
                         fontWeight: 600,
-                        color: '#0f172a',
+                        color: 'var(--sw-ink, #0f172a)',
                       },
                     }, String(customTocItems.length)),
                     h('button', {
@@ -338,8 +311,8 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                         style: {
                           fontSize: '12px',
                           fontWeight: 700,
-                          color: '#1d4ed8',
-                          background: '#eff6ff',
+                          color: 'var(--sw-btn-on-fg, #1d4ed8)',
+                          background: 'var(--sw-btn-on-bg, #eff6ff)',
                           borderRadius: '4px',
                           padding: '1px 5px',
                           flexShrink: 0,
@@ -384,14 +357,14 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
             gap: '8px',
             padding: '10px',
             borderRadius: '8px',
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
+            background: 'var(--sw-modal-card, #f8fafc)',
+            border: '1px solid var(--sw-hairline, #e2e8f0)',
             minWidth: 0,
             boxSizing: 'border-box',
           },
         },
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
-            h('span', { style: { fontSize: '12px', fontWeight: 700, color: '#0f172a' } }, '本页 AI 生成'),
+            h('span', { style: { fontSize: '12px', fontWeight: 700, color: 'var(--sw-ink, #0f172a)' } }, '本页 AI 生成'),
             h('button', {
               type: 'button',
               className: 'sw-mini',
@@ -412,16 +385,16 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                     fontSize: '11px',
                     padding: '2px 7px',
                     borderRadius: '999px',
-                    background: '#eff6ff',
-                    border: '1px solid #bfdbfe',
-                    color: '#1e3a8a',
+                    background: 'var(--sw-btn-on-bg, #eff6ff)',
+                    border: '1px solid var(--sw-btn-on-bd, #bfdbfe)',
+                    color: 'var(--sw-btn-on-fg, #1e3a8a)',
                   },
                 },
                   h('span', { style: { maxWidth: '170px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, label),
                   h('button', {
                     type: 'button',
                     onClick: () => toggleSourceChapter(uid),
-                    style: { border: 'none', background: 'transparent', cursor: 'pointer', color: '#64748b', padding: 0, fontSize: '12px', lineHeight: 1 },
+                    style: { border: 'none', background: 'transparent', cursor: 'pointer', color: 'var(--sw-mut, #64748b)', padding: 0, fontSize: '12px', lineHeight: 1 },
                     title: '移除绑定',
                   }, '×'),
                 )
@@ -434,8 +407,8 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                 display: 'flex',
                 flexDirection: 'column',
                 gap: '6px',
-                background: '#ffffff',
-                border: '1px solid #cbd5e1',
+                background: 'var(--sw-modal-side, #ffffff)',
+                border: '1px solid var(--sw-modal-bd, #cbd5e1)',
                 borderRadius: '6px',
                 padding: '6px',
                 minWidth: 0,
@@ -463,7 +436,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                         padding: '3px 4px',
                         borderRadius: '4px',
                         cursor: 'pointer',
-                        background: checked ? '#eff6ff' : 'transparent',
+                        background: checked ? 'var(--sw-btn-on-bg, #eff6ff)' : 'transparent',
                       },
                     },
                       h('input', {
@@ -471,18 +444,18 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                         checked,
                         onChange: () => toggleSourceChapter(c.id),
                       }),
-                      h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: '#0f172a' } },
+                      h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--sw-ink, #0f172a)' } },
                         (c.headingNum ? c.headingNum + ' ' : '') + c.title),
                       c.hasContent
-                        ? h('span', { style: { fontSize: '10px', color: '#059669', flexShrink: 0 } }, '有稿')
-                        : h('span', { style: { fontSize: '10px', color: '#94a3b8', flexShrink: 0 } }, '空'),
+                        ? h('span', { style: { fontSize: '10px', color: 'var(--sw-done, #059669)', flexShrink: 0 } }, '有稿')
+                        : h('span', { style: { fontSize: '10px', color: 'var(--sw-mut, #94a3b8)', flexShrink: 0 } }, '空'),
                     )
                   }),
               ),
             )
             : null,
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 } },
-            h('label', { style: { fontSize: '11.5px', fontWeight: 600, color: '#475569' } }, '本页汇报要求'),
+            h('label', { style: { fontSize: '11.5px', fontWeight: 600, color: 'var(--sw-mut, #475569)' } }, '本页汇报要求'),
             h('textarea', {
               className: 'sw-input',
               rows: 3,
@@ -493,7 +466,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
             }),
           ),
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
-            h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11.5px', color: '#475569', cursor: 'pointer' } },
+            h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11.5px', color: 'var(--sw-mut, #475569)', cursor: 'pointer' } },
               h('input', {
                 type: 'checkbox',
                 checked: lockLayout,
@@ -520,14 +493,14 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
             gap: '7px',
             padding: '9px',
             borderRadius: '8px',
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
+            background: 'var(--sw-modal-card, #f8fafc)',
+            border: '1px solid var(--sw-hairline, #e2e8f0)',
             minWidth: 0,
             boxSizing: 'border-box',
           },
         },
           h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
-            h('span', { style: { fontSize: '11.5px', fontWeight: 700, color: '#0f172a' } }, '配图与图注'),
+            h('span', { style: { fontSize: '11.5px', fontWeight: 700, color: 'var(--sw-ink, #0f172a)' } }, '配图与图注'),
             h('div', { style: { display: 'flex', gap: '4px' } },
               h('input', {
                 ref: imgFileInputRef,
@@ -562,9 +535,9 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
             ? h('div', {
               style: {
                 fontSize: '11px',
-                color: '#1e3a8a',
-                background: '#eff6ff',
-                border: '1px solid #bfdbfe',
+                color: 'var(--sw-btn-on-fg, #1e3a8a)',
+                background: 'var(--sw-btn-on-bg, #eff6ff)',
+                border: '1px solid var(--sw-btn-on-bd, #bfdbfe)',
                 borderRadius: '5px',
                 padding: '4px 7px',
                 wordBreak: 'break-all',
@@ -572,7 +545,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
             }, '已选图件：' + activeSlide.image.rel)
             : h('div', { className: 'sw-dim', style: { fontSize: '11px' } }, '尚未选择图件，可从下方项目图件快选或上传本地图片/SVG'),
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
-            h('span', { style: { fontSize: '11px', fontWeight: 600, color: '#475569' } },
+            h('span', { style: { fontSize: '11px', fontWeight: 600, color: 'var(--sw-mut, #475569)' } },
               '选择项目图件（' + String(sortedProjectImages.length) + '）'),
             sortedProjectImages.length === 0
               ? h('div', { className: 'sw-dim', style: { fontSize: '11px' } }, '暂未扫描到项目图件，可点击上方「上传图片/SVG」')
@@ -597,22 +570,19 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                       gap: '6px',
                       padding: '4px 6px',
                       borderRadius: '5px',
-                      border: picked ? '1.5px solid #2563eb' : '1px solid #e2e8f0',
-                      background: picked ? '#eff6ff' : '#ffffff',
+                      border: picked ? '1.5px solid var(--sw-btn-on-bd, #2563eb)' : '1px solid var(--sw-hairline, #e2e8f0)',
+                      background: picked ? 'var(--sw-btn-on-bg, #eff6ff)' : 'var(--sw-modal-side, #ffffff)',
                       cursor: 'pointer',
                       textAlign: 'left',
                       fontSize: '11px',
-                      color: '#0f172a',
+                      color: 'var(--sw-ink, #0f172a)',
                     },
                   },
                     h('span', {
+                      className: 'sw-uip-badge is-xs ' + (img.ext === 'svg' ? 'is-green' : 'is-neutral'),
                       style: {
                         fontSize: '9.5px',
                         fontWeight: 700,
-                        padding: '1px 4px',
-                        borderRadius: '3px',
-                        background: img.ext === 'svg' ? '#ecfdf5' : '#f1f5f9',
-                        color: img.ext === 'svg' ? '#047857' : '#475569',
                         textTransform: 'uppercase',
                         flexShrink: 0,
                       },
@@ -620,12 +590,9 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                     h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, img.name),
                     isBoundChapter
                       ? h('span', {
+                        className: 'sw-uip-badge is-xs is-amber',
                         style: {
                           fontSize: '9.5px',
-                          padding: '1px 5px',
-                          borderRadius: '999px',
-                          background: '#fef3c7',
-                          color: '#92400e',
                           flexShrink: 0,
                         },
                       }, '本页章节')
@@ -635,7 +602,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
               ),
           ),
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 } },
-            h('label', { style: { fontSize: '11px', color: '#475569' } }, '图注（可选）'),
+            h('label', { style: { fontSize: '11px', color: 'var(--sw-mut, #475569)' } }, '图注（可选）'),
             h('input', {
               className: 'sw-input',
               style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '11.5px', padding: '4px 7px' },
@@ -659,15 +626,15 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
           display: 'flex',
           flexDirection: 'column',
           gap: '8px',
-          borderTop: hasTopInspectorBlock ? '1px solid #e2e8f0' : undefined,
+          borderTop: hasTopInspectorBlock ? '1px solid var(--sw-hairline, #e2e8f0)' : undefined,
           paddingTop: hasTopInspectorBlock ? '10px' : '0',
           minWidth: 0,
         },
       },
-        h('div', { style: { fontSize: '12px', fontWeight: 700, color: '#334155' } }, '页面内容微调'),
+        h('div', { style: { fontSize: '12px', fontWeight: 700, color: 'var(--sw-ink, #334155)' } }, '页面内容微调'),
         activeSlide.kind === 'content'
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 } },
-            h('label', { style: { fontSize: '11.5px', color: '#475569' } }, '所属汇报章节'),
+            h('label', { style: { fontSize: '11.5px', color: 'var(--sw-mut, #475569)' } }, '所属汇报章节'),
             h('input', {
               className: 'sw-input',
               style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px' },
@@ -677,7 +644,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
           )
           : null,
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 } },
-          h('label', { style: { fontSize: '11.5px', color: '#475569' } }, '页面标题'),
+          h('label', { style: { fontSize: '11.5px', color: 'var(--sw-mut, #475569)' } }, '页面标题'),
           h('input', {
             className: 'sw-input',
             style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px' },
@@ -688,7 +655,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
         activeSlide.kind !== 'content'
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 } },
             h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 } },
-              h('label', { style: { fontSize: '11.5px', color: '#475569' } }, '副标题'),
+              h('label', { style: { fontSize: '11.5px', color: 'var(--sw-mut, #475569)' } }, '副标题'),
               h('input', {
                 className: 'sw-input',
                 style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px' },
@@ -698,7 +665,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
             ),
             activeSlide.kind === 'cover' || activeSlide.kind === 'ending'
               ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 } },
-                h('label', { style: { fontSize: '11.5px', color: '#475569' } }, '落款 / 元信息行'),
+                h('label', { style: { fontSize: '11.5px', color: 'var(--sw-mut, #475569)' } }, '落款 / 元信息行'),
                 h('input', {
                   className: 'sw-input',
                   style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '12px' },
@@ -712,9 +679,9 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
           : null,
         activeSlide.kind === 'content'
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '3px', minWidth: 0 } },
-            h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', color: '#475569' } },
+            h('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', color: 'var(--sw-mut, #475569)' } },
               h('label', null, '一句话主结论（建议 <= 30 字）'),
-              h('span', { style: { color: takeawayLen > 30 ? '#d97706' : '#64748b' } }, String(takeawayLen) + '/30'),
+              h('span', { style: { color: takeawayLen > 30 ? 'var(--sw-rework, #d97706)' : 'var(--sw-mut, #64748b)' } }, String(takeawayLen) + '/30'),
             ),
             h('input', {
               className: 'sw-input',
@@ -729,7 +696,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
         activeSlide.kind === 'content' && activeSlide.layout === 'table'
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 } },
             h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
-              h('span', { style: { fontSize: '11.5px', fontWeight: 600, color: '#475569' } }, '精简表格数据'),
+              h('span', { style: { fontSize: '11.5px', fontWeight: 600, color: 'var(--sw-mut, #475569)' } }, '精简表格数据'),
               h('button', { type: 'button', className: 'sw-mini', onClick: addTableRow }, '+ 加一行'),
             ),
             activeSlide.table != null
@@ -738,7 +705,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
                   ...activeSlide.table.headers.map((hd, ci) => h('input', {
                     key: 'h-' + String(ci),
                     className: 'sw-input',
-                    style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '11px', padding: '4px 6px', fontWeight: 600, background: '#f8fafc' },
+                    style: { width: '100%', minWidth: 0, boxSizing: 'border-box', fontSize: '11px', padding: '4px 6px', fontWeight: 600, background: 'var(--sw-modal-side, #f8fafc)' },
                     value: hd,
                     onInput: (e: { target: { value: string } }) => updateTableHeader(ci, e.target.value),
                   })),
@@ -770,7 +737,7 @@ export function buildPptRightInspectorRenderer(ctx: { activeSlide: PptSlide | nu
           : activeSlide.kind === 'content'
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 } },
               h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
-                h('span', { style: { fontSize: '11.5px', fontWeight: 600, color: '#475569' } },
+                h('span', { style: { fontSize: '11.5px', fontWeight: 600, color: 'var(--sw-mut, #475569)' } },
                   '图示要点（' + String((activeSlide.items ?? []).length) + '）'),
                 h('button', { type: 'button', className: 'sw-mini', onClick: addSlideItem }, '+ 加一项'),
               ),

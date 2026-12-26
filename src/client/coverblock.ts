@@ -713,8 +713,6 @@ export function CoverInteractivePreview(props: {
   )
 }
 
-export const CoverVisualEditor = CoverInteractivePreview
-
 /**
  * 将模板/封面 Markdown 实时转换为纯净只读 `CoverPreviewLineLite[]`（供 `[浏览 | 编辑]` 的浏览态渲染 `CoverPageCard` 使用）：
  * 同步保留未保存改动、图片 URL 映射、表单变量实值替换、AI 块已生成内容、表格合并与横/纵向分节。

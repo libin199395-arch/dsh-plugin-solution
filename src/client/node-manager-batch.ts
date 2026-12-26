@@ -12,6 +12,7 @@ import type {
 } from '../api.js'
 import { InfoHelpButton, PROMPT_CATS, Sheet, type LibRow } from './ui-shared.js'
 import { ModelEffortPicker, resolveModelDisplayName } from './node-config-editors.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 
 export interface BatchPreviewUpdated {
   key: string
@@ -397,16 +398,19 @@ export function BatchEditNodesModal(props: {
             h('div', { className: 'sw-nlm-bsubrow' },
               h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '挂载：'),
               props.installedSkills.length > 0
-                ? h('select', {
-                  className: 'sw-input',
-                  style: { width: '168px', height: '28px', fontSize: '12.5px' },
-                  'aria-label': '选择要挂载的技能',
+                ? h(UiSelectMenu, {
+                  block: true,
+                  style: { width: '168px', height: '28px', minHeight: '28px', fontSize: '12.5px' },
+                  ariaLabel: '选择要挂载的技能',
                   value: '',
-                  onChange: (e: { target: { value: string } }) => { if (e.target.value !== '') addSkillTag(e.target.value) },
-                },
-                  h('option', { value: '' }, '选择已安装技能…'),
-                  props.installedSkills.map((sk) => h('option', { key: sk, value: sk }, sk)),
-                )
+                  searchable: props.installedSkills.length > 8,
+                  searchPlaceholder: '搜索技能…',
+                  options: [
+                    { value: '', label: '选择已安装技能…' },
+                    ...props.installedSkills.map((sk) => ({ value: sk, label: sk })),
+                  ],
+                  onChange: (v: string) => { if (v !== '') addSkillTag(v) },
+                })
                 : null,
               h('input', {
                 className: 'sw-input',
@@ -543,13 +547,14 @@ export function BatchEditNodesModal(props: {
           ? h('div', { className: 'sw-nlm-bacc-b' },
             h('div', { className: 'sw-nlm-bsubrow' },
               h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '目标分类：'),
-              h('select', {
-                className: 'sw-input',
-                style: { width: '170px', height: '28px', fontSize: '12.5px' },
-                'aria-label': '目标提示词分类',
+              h(UiSelectMenu, {
+                block: true,
+                style: { width: '170px', height: '28px', minHeight: '28px', fontSize: '12.5px' },
+                ariaLabel: '目标提示词分类',
                 value: promptCat,
-                onChange: (e: { target: { value: string } }) => setPromptCat(e.target.value),
-              }, PROMPT_CATS.map(([ck, label]) => h('option', { key: ck, value: ck }, label))),
+                options: PROMPT_CATS.map(([ck, label]) => ({ value: ck, label })),
+                onChange: (v: string) => setPromptCat(v),
+              }),
               h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '操作模式：'),
               h('div', { className: 'sw-edseg', role: 'group', 'aria-label': '提示词操作模式' },
                 ([

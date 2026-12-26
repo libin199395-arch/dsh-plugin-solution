@@ -48,7 +48,6 @@ import {
   type TableFormulaMap,
 } from '../formula.js'
 import {
-  XLSX_FULLSCREEN_KEY,
   XLSX_HISTORY_LIMIT,
   readXlsxFullscreenPref,
   writeXlsxFullscreenPref,
@@ -63,8 +62,6 @@ import {
   formatXlsxRangeRef,
   applyXlsxStyleRangeOptimistic,
   computeXlsxAutoSumFormula,
-  type XlsxModalEscapeAction,
-  type XlsxModalEscapeState,
   type XlsxEditSnapshot,
   type XlsxHistoryState,
   type XlsxSelectionRect,

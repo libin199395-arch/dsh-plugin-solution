@@ -754,7 +754,7 @@ function isTopModalLayer(id: symbol): boolean {
 
 const FOCUSABLE = 'a[href],area[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),iframe,object,embed,[tabindex]:not([tabindex="-1"]),[contenteditable="true"]'
 
-export function Sheet(props: { title: string; titleTip?: string; sub?: string; subMeta?: unknown; onClose: () => void; onEscape?: () => void; wide?: boolean; cmp?: boolean; kind?: 'config'; bare?: boolean; editor?: boolean; className?: string; wrapClassName?: string; wrapStyle?: Record<string, string | number>; footer?: unknown; headLeft?: unknown; headAction?: unknown; closeLabel?: string; closeDanger?: boolean; children?: unknown }): unknown {
+export function Sheet(props: { title: string; titleTip?: string; sub?: string; subMeta?: unknown; onClose: () => void; onEscape?: () => void; wide?: boolean; cmp?: boolean; kind?: 'config'; bare?: boolean; editor?: boolean; className?: string; wrapClassName?: string; wrapStyle?: Record<string, string | number>; footer?: unknown; headLeft?: unknown; headAction?: unknown; hideClose?: boolean; closeLabel?: string; closeDanger?: boolean; children?: unknown }): unknown {
   const stop = (e: { stopPropagation(): void }): void => e.stopPropagation()
   /** 标题 id 序号：同一页面内唯一即可；用 useRef 存一次，重渲染不换 id（aria-labelledby 不会断） */
   const idRef = useRef('')
@@ -878,14 +878,16 @@ export function Sheet(props: { title: string; titleTip?: string; sub?: string; s
           props.sub == null || props.sub === '' ? null : h('span', { className: 'sw-sheet-s' }, props.sub),
           h('span', { className: 'sw-grow' }),
           props.headAction == null ? null : props.headAction,
-          // 2026-11-25（老板：X 换成「关闭」红底白字）：节点配置等按需传 closeLabel；其它弹层仍是 ×
-          props.closeLabel == null
-            ? h('button', { className: 'sw-x', title: '关闭', 'aria-label': '关闭弹层', onClick: props.onClose }, '×')
-            : h('button', {
-              className: 'sw-mini' + (props.closeDanger === true ? ' danger solid' : ''),
-              title: '关闭', 'aria-label': '关闭弹层',
-              onClick: props.onClose,
-            }, props.closeLabel),
+          // 2026-11-25（老板：X 换成「关闭」红底白字）：节点配置等按需传 closeLabel；已托管给 SplitModalWinControls 时传 hideClose: true
+          props.hideClose === true
+            ? null
+            : (props.closeLabel == null
+              ? h('button', { className: 'sw-x', title: '关闭', 'aria-label': '关闭弹层', onClick: props.onClose }, '×')
+              : h('button', {
+                className: 'sw-mini' + (props.closeDanger === true ? ' danger solid' : ''),
+                title: '关闭', 'aria-label': '关闭弹层',
+                onClick: props.onClose,
+              }, props.closeLabel)),
         ),
       h('div', { className: 'sw-sheet-b' + (props.bare === true ? ' sw-editor-b' : '') }, ...kids),
       props.footer == null ? null : h('div', { className: 'sw-sheet-fo' }, props.footer),
@@ -1305,6 +1307,7 @@ export type UiIconName =
   | 'folder'
   | 'search'
   | 'replace'
+  | 'comment'
   | 'check'
   | 'settings'
   | 'eye'
@@ -1349,6 +1352,7 @@ export const UI_ICON_SPECS: Readonly<Record<UiIconName, UiIconSpec>> = {
   folder: { paths: ['M2.5 4.2h4l1.2 1.4h5.8v6.6h-11z'] },
   search: { paths: ['M7 11.5a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z', 'M13.5 13.5l-3.1-3.1'] },
   replace: { paths: ['M3 6.2h9.2', 'M9.8 3.8L12.2 6.2 9.8 8.6', 'M13 10.2H3.8', 'M6.2 7.8L3.8 10.2 6.2 12.6'] },
+  comment: { paths: ['M3 3.5h10a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H6.5L3.4 14v-2.3H3a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1z', 'M5.2 6.6h5.6', 'M5.2 9h3.6'] },
   check: { paths: ['M3.5 8.3l3 3 6-6.3'] },
   settings: { paths: ['M3 5h10', 'M3 11h10', 'M6 3.5v3', 'M10 9.5v3'] },
   eye: { paths: ['M2 8s2.3-4 6-4 6 4 6 4-2.3 4-6 4-6-4-6-4z'], circles: [{ cx: 8, cy: 8, r: 1.7 }] },

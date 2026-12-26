@@ -1485,7 +1485,7 @@ export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_DOCK_MI
           onClick: () => { void openOriginalsQuickPicker() },
         },
           imSvg(['M3 4.5A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v7A1.5 1.5 0 0 1 11.5 13h-7A1.5 1.5 0 0 1 3 11.5z', 'M5.5 6.2h5', 'M5.5 9h5', 'M5.5 11.5h3'], 14),
-          '从全局原件库选取',
+          '从文件库选取',
         ),
         h('button', {
           type: 'button',
@@ -1675,7 +1675,7 @@ const libPortal = libPopOpen && plusPos != null && typeof document !== 'undefine
         style: { bottom: String(plusPos.bottom) + 'px', left: String(plusPos.left) + 'px' },
       },
         h('div', { className: 'sw-im-libpop-hd' },
-          h('span', null, '从全局原件库选取'),
+          h('span', null, '从文件库选取'),
           h('button', {
             type: 'button',
             className: 'sw-im-hd-x',
@@ -1687,16 +1687,16 @@ const libPortal = libPopOpen && plusPos != null && typeof document !== 'undefine
           h('input', {
             type: 'text',
             value: origSearch,
-            placeholder: '搜索全局原件标题 / 文件名 / 标签…',
-            'aria-label': '搜索全局原件',
+            placeholder: '搜索文件标题 / 文件名 / 标签…',
+            'aria-label': '搜索文件库',
             onInput: (e: { target: { value: string } }) => setOrigSearch(e.target.value),
           }),
         ),
         h('div', { className: 'sw-im-libpop-list' },
           origLoading
-            ? h('div', { className: 'sw-im-empty' }, '正在加载全局原件库…')
+            ? h('div', { className: 'sw-im-empty' }, '正在加载文件库…')
             : filteredOrigItems.length === 0
-              ? h('div', { className: 'sw-im-empty' }, origItems.length === 0 ? '全局原件库暂无文件' : '未找到匹配原件')
+              ? h('div', { className: 'sw-im-empty' }, origItems.length === 0 ? '文件库暂无文件' : '未找到匹配文件')
               : filteredOrigItems.map((it) => {
                 const refKey = '_orig/' + it.id
                 const checked = stagedFiles.includes(refKey)

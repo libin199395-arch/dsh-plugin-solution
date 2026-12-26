@@ -277,6 +277,16 @@ export function selectQueryInElement(el: HTMLElement, query: string): boolean {
   return true
 }
 
+export function shouldCommitRichBlockMd(
+  currentDomMd: string,
+  baselineDomMd: string,
+  lastCommittedMd: string,
+): boolean {
+  if (currentDomMd === baselineDomMd) return false
+  if (currentDomMd === lastCommittedMd) return false
+  return true
+}
+
 export function RichInlineEditable(props: {
   blockKey: string
   initialMd: string
@@ -286,6 +296,7 @@ export function RichInlineEditable(props: {
   style?: Record<string, string | number>
   placeholder?: string
   editorRef: (el: HTMLDivElement | null) => void
+  onBaselineSync?: (baselineDomMd: string, blockKey: string) => void
   onChangeMd: (nextMd: string) => void
   onSplitAtCaret?: (beforeMd: string, afterMd: string) => void
   onPasteMultiline?: (beforeMd: string, pastedText: string, afterMd: string) => void
@@ -308,6 +319,7 @@ export function RichInlineEditable(props: {
   onStepFontSize?: (delta: 1 | -1) => void
 }): unknown {
   const elRef = useRef<HTMLDivElement | null>(null)
+  const baselineDomMdRef = useRef<string>('\u0000__init__')
   const lastMdRef = useRef<string>('\u0000__init__')
   const lastKeyRef = useRef<string>('')
   const isComposingRef = useRef<boolean>(false)
@@ -358,8 +370,11 @@ export function RichInlineEditable(props: {
     if (el == null) return
     if (lastKeyRef.current !== props.blockKey || lastMdRef.current !== props.initialMd) {
       el.innerHTML = inlineMdToHtml(props.initialMd)
+      const domBaseline = readMd(el)
+      baselineDomMdRef.current = domBaseline
       lastKeyRef.current = props.blockKey
       lastMdRef.current = props.initialMd
+      props.onBaselineSync?.(domBaseline, props.blockKey)
     }
   })
 
@@ -380,10 +395,11 @@ export function RichInlineEditable(props: {
     const el = elRef.current
     if (el == null) return
     const next = readMd(el)
-    if (next !== lastMdRef.current) {
-      lastMdRef.current = next
-      props.onChangeMd(next)
-    }
+    if (!shouldCommitRichBlockMd(next, baselineDomMdRef.current, lastMdRef.current)) return
+    baselineDomMdRef.current = next
+    lastMdRef.current = next
+    props.onBaselineSync?.(next, props.blockKey)
+    props.onChangeMd(next)
   }
 
   const insertSoftLineBreakAtCaret = (el: HTMLDivElement): void => {

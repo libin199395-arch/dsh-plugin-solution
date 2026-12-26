@@ -63,7 +63,7 @@ function QuickOriginalPreviewSheet(props: {
     ).then((j) => {
       if (!alive) return
       if (j.ok === true) setPreview(j)
-      else setErr(String(j.error ?? '加载原件预览失败'))
+      else setErr(String(j.error ?? '加载文件预览失败'))
     }).catch((e: unknown) => {
       if (alive) setErr(e instanceof Error ? e.message : String(e))
     }).finally(() => {
@@ -85,7 +85,7 @@ function QuickOriginalPreviewSheet(props: {
       download: props.item.fileName,
       className: 'sw-btn',
       style: { textDecoration: 'none' },
-    }, '下载原件'),
+    }, '下载文件'),
   },
     h('div', { style: { padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '72vh', overflow: 'auto' } },
       h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', fontSize: '12.5px' } },
@@ -95,7 +95,7 @@ function QuickOriginalPreviewSheet(props: {
         ...(props.item.tags ?? []).map((tg) => h('span', { key: 'ptg-' + tg, className: 'sw-nlm-tag' }, tg)),
       ),
       loading
-        ? h('div', { className: 'sw-dim', style: { padding: '24px', textAlign: 'center' } }, '正在加载原件预览…')
+        ? h('div', { className: 'sw-dim', style: { padding: '24px', textAlign: 'center' } }, '正在加载文件预览…')
         : err !== ''
           ? h('div', { className: 'sw-err', role: 'alert' }, err)
           : preview == null
@@ -136,7 +136,7 @@ function QuickOriginalPreviewSheet(props: {
                     ? h('pre', { className: 'sw-orig-text-pre' }, preview.text ?? '')
                     : h('div', { className: 'sw-orig-unsup-card' },
                       h('div', { className: 'sw-orig-unsup-title' }, props.item.fileName),
-                      h('div', { className: 'sw-orig-unsup-tip' }, preview.note ?? '该文件格式暂不支持在线预览，请点击右上角「下载原件」查看。'),
+                      h('div', { className: 'sw-orig-unsup-tip' }, preview.note ?? '该文件格式暂不支持在线预览，请点击右上角「下载文件」查看。'),
                     ),
     ),
     lightboxUrl !== ''
@@ -216,8 +216,8 @@ export function OriginalMultiPickerSheet(props: {
     setDraftIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
   }
 
-  const sheetTitle = props.title ?? '选择全局原件（零拷贝只读关联）'
-  const helpSub = props.sub ?? '勾选后将全局原件以只读引用（orig:<id>）挂载到当前节点，不复制文件；派工时自动放行给写手读取（含高清原图直接复用）。'
+  const sheetTitle = props.title ?? '从文件库选择（零拷贝只读关联）'
+  const helpSub = props.sub ?? '勾选后将文件库中的文件以只读引用（orig:<id>）挂载到当前节点，不复制文件；派工时自动放行给写手读取（含高清原图直接复用）。'
 
   return h(Sheet, {
     title: sheetTitle,
@@ -229,7 +229,7 @@ export function OriginalMultiPickerSheet(props: {
       items: [helpSub],
     }),
     footer: h('div', { className: 'sw-sheet-f' },
-      h('span', { className: 'sw-hint' }, `已选 ${String(draftIds.length)} 份原件`),
+      h('span', { className: 'sw-hint' }, `已选 ${String(draftIds.length)} 份文件`),
       draftIds.length > 0
         ? h('button', {
           type: 'button',
@@ -257,8 +257,8 @@ export function OriginalMultiPickerSheet(props: {
       h('input', {
         className: 'sw-input',
         value: q,
-        placeholder: '搜索原件标题 / 文件名 / 标签 / 拼音首字母…',
-        'aria-label': '搜索全局原件',
+        placeholder: '搜索文件标题 / 文件名 / 标签 / 拼音首字母…',
+        'aria-label': '搜索文件库',
         onChange: (e: { target: { value: string } }) => setQ(e.target.value),
       }),
       h('div', { className: 'sw-orig-pick-kinds', role: 'tablist', 'aria-label': '按文件类型筛选' },
@@ -288,12 +288,12 @@ export function OriginalMultiPickerSheet(props: {
         )
         : null,
       loading
-        ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } }, '正在读取全局原件库…')
+        ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } }, '正在读取文件库…')
         : filtered.length === 0
           ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } },
             loadedItems.length === 0
-              ? '全局原件库暂无文件，请先前往顶栏「原件库」上传原件。'
-              : '没有匹配的全局原件')
+              ? '文件库暂无文件，请先前往『文件管理』上传文件。'
+              : '没有匹配的文件')
           : filtered.map((it) => {
             const on = draftIds.includes(it.id)
             const badge = originalKindBadgeMeta(it.kind)
@@ -378,13 +378,13 @@ export function UnitOriginalRefsSection(props: {
         { dialog: props.dir, unitId: props.unitId, ids: nextIds },
       )
       if (j.ok !== true) {
-        props.toast(String(j.error ?? '更新节点原件关联失败'))
+        props.toast(String(j.error ?? '更新节点文件关联失败'))
         return
       }
       setPickerOpen(false)
       props.onChanged()
       const cnt = Array.isArray(j.ids) ? j.ids.length : nextIds.length
-      props.toast(cnt > 0 ? `本节已关联 ${String(cnt)} 份全局原件` : '已清空本节全局原件关联')
+      props.toast(cnt > 0 ? `本节已关联 ${String(cnt)} 份文件` : '已清空本节文件关联')
     } catch (e) {
       props.toast('更新失败：' + (e instanceof Error ? e.message : String(e)))
     } finally {
@@ -396,20 +396,20 @@ export function UnitOriginalRefsSection(props: {
     h('div', { className: 'sw-cfg-lf-row' },
       h('div', { className: 'sw-cfg-lf-meta' },
         h('div', { className: 'sw-cfg-lf-title' },
-          '关联全局参考原件',
+          '关联文件库参考文件',
           boundIds.length > 0
             ? h('span', { className: 'sw-cfg-lf-cnt' }, `已关联 ${String(boundIds.length)} 份`)
             : null,
         ),
         h('div', { className: 'sw-form-hint sw-cfg-lf-hint' },
-          '零拷贝只读挂载全局原件库文件（资质证明、政策原件、高清架构图等），派工时自动纳入写手只读参考材料范围。'),
+          '零拷贝只读挂载文件库文件（资质证明、政策文件、高清架构图等），派工时自动纳入写手只读参考材料范围。'),
       ),
       h('button', {
         type: 'button',
         className: 'sw-btn',
         disabled: saving,
         onClick: () => setPickerOpen(true),
-      }, '从全局原件库选择'),
+      }, '从文件库选择'),
     ),
 
     boundIds.length > 0
@@ -417,7 +417,7 @@ export function UnitOriginalRefsSection(props: {
         ...boundIds.map((id) => {
           const meta = metaById.get(id) ?? null
           const mat = (props.mats ?? []).find((m) => m.rel === 'orig:' + id)
-          const badge = meta != null ? originalKindBadgeMeta(meta.kind) : { label: '原件', cls: 'is-other' }
+          const badge = meta != null ? originalKindBadgeMeta(meta.kind) : { label: '文件', cls: 'is-other' }
           const title = meta?.title ?? mat?.name ?? id
           const fileName = meta?.fileName ?? mat?.name ?? ''
           const bytes = meta?.bytes ?? mat?.bytes ?? 0
@@ -435,30 +435,30 @@ export function UnitOriginalRefsSection(props: {
                 ? h('span', { className: 'sw-kb-ref-meta sw-orig-ref-fname', title: fileName }, fileName)
                 : null,
               bytes > 0 ? h('span', { className: 'sw-kb-ref-meta' }, formatOriginalBytes(bytes)) : null,
-              missing ? h('span', { className: 'sw-nlm-belong' }, '原件已删除') : null,
+              missing ? h('span', { className: 'sw-nlm-belong' }, '文件已删除') : null,
             ),
             h('div', { className: 'sw-kb-ref-acts' },
               !missing && meta != null
                 ? h('button', {
                   type: 'button',
                   className: 'sw-mini',
-                  title: '预览或下载该全局原件',
+                  title: '预览或下载该文件',
                   onClick: () => setPreviewItem(meta),
-                }, '下载/预览原件')
+                }, '下载/预览')
                 : (!missing
                   ? h('a', {
                     href: downloadUrl,
                     download: fileName || id,
                     className: 'sw-mini',
                     style: { textDecoration: 'none' },
-                    title: '下载该全局原件',
-                  }, '下载/预览原件')
+                    title: '下载该文件',
+                  }, '下载/预览')
                   : null),
               h('button', {
                 type: 'button',
                 className: 'sw-mini sw-orig-ref-unbind',
                 disabled: saving,
-                title: '解除本节对该原件的关联（不删除全局原件库文件）',
+                title: '解除本节对该文件的关联（不删除文件库文件）',
                 'aria-label': '解除关联 ' + title,
                 onClick: () => { void applyRefs(boundIds.filter((x) => x !== id)) },
               }, '×'),
@@ -470,7 +470,7 @@ export function UnitOriginalRefsSection(props: {
 
     pickerOpen
       ? h(OriginalMultiPickerSheet, {
-        title: '从全局原件库选择参考原件',
+        title: '从文件库选择参考文件',
         selectedIds: boundIds,
         confirmText: '确认关联',
         busy: saving,

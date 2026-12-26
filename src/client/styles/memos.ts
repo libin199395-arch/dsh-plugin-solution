@@ -5,9 +5,9 @@
 export const MEMOS_CSS = `
 /* ---- 首页独立便签栏头与恢复计数徽章 ---- */
 .sw-memo-head .sw-home-head-l{min-width:0;gap:7px}
-.sw-memo-head .sw-todo-swap-btn,.sw-memo-head .sw-todo-collapse-btn,.sw-todo-head .sw-todo-swap-btn,.sw-todo-head .sw-todo-collapse-btn{padding:0 8px;font-size:12px}
-.sw-memo-head-asr{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:var(--sw-bar-h,32px);min-height:var(--sw-bar-h,32px);padding:0 8px;border-radius:7px;border:1px solid var(--sw-line);background:transparent;color:var(--sw-mut);font:inherit;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;box-sizing:border-box;transition:background .12s,border-color .12s,color .12s}
-.sw-memo-head-asr:hover{background:#ffffff;border-color:#93c5fd;color:#1d4ed8}
+.sw-memo-head .sw-todo-swap-btn,.sw-memo-head .sw-todo-collapse-btn,.sw-todo-head .sw-todo-swap-btn,.sw-todo-head .sw-todo-collapse-btn{width:26px;height:26px;min-width:26px;min-height:26px;padding:0;font-size:12px}
+.sw-memo-head-asr{display:inline-flex;align-items:center;justify-content:center;gap:0;width:26px;height:26px;min-width:26px;min-height:26px;padding:0;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--sw-mut);font:inherit;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;box-sizing:border-box;transition:background .12s,border-color .12s,color .12s}
+.sw-memo-head-asr:hover{background:rgba(15,23,42,.06);border-color:transparent;color:var(--sw-ink)}
 .sw-home-memo-restore .sw-memo-nav-cnt{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:#d97706;color:#ffffff;font-size:12px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums}
 
 /* ---- 便签列主体（低饱和莫兰迪细边框 + 3px 优雅左侧色条，与左待办/中项目和谐统一） ---- */
@@ -36,6 +36,9 @@ export const MEMOS_CSS = `
 .sw-memo-dot.is-color-sky,.sw-memo-sdot.is-color-sky{background:#8fb4de}
 .sw-memo-dot.is-color-peach,.sw-memo-sdot.is-color-peach{background:#dfa29b}
 .sw-memo-proj-btn{display:inline-flex;align-items:center;height:24px;padding:0 7px;border-radius:6px;border:1px solid rgba(15,23,42,.12);background:rgba(255,255,255,.62);color:var(--sw-mut,#4b5563);font:inherit;font-size:12px;cursor:pointer;max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:background .12s,border-color .12s,color .12s}
+.sw-memo-proj-btn.is-icon{width:24px;min-width:24px;padding:0;justify-content:center;border-color:transparent;background:transparent}
+.sw-memo-proj-btn.is-icon:hover{background:rgba(15,23,42,.06);border-color:transparent;color:var(--sw-ink,#2b3037)}
+.sw-memo-at-ic{font-size:13px;font-weight:600;line-height:1}
 .sw-memo-proj-btn:hover{background:#ffffff;color:var(--sw-ink,#2b3037)}
 .sw-memo-proj-btn.has-val{background:#eff6ff;border-color:#93c5fd;color:#1d4ed8;font-weight:500}
 .sw-memo-add-btn{height:26px;padding:0 11px;border:none;border-radius:6px;background:var(--sw-pri-bg,#2563eb);color:#ffffff;font:inherit;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .12s,opacity .12s}
@@ -58,8 +61,6 @@ export const MEMOS_CSS = `
 /* ---- 实体便签卡片流 ---- */
 .sw-memo-list{display:flex;flex-direction:column;gap:10px}
 .sw-memo-empty{padding:28px 16px;border-radius:10px;border:1px dashed var(--sw-line,#dce1e8);background:var(--sw-card,#ffffff);text-align:center;display:flex;flex-direction:column;align-items:center;gap:6px}
-.sw-memo-empty-t{font-size:13.5px;font-weight:600;color:var(--sw-ink,#2b3037)}
-.sw-memo-empty-sub{font-size:12.5px;color:var(--sw-mut,#5e6673);line-height:1.55}
 .sw-memo-reset-btn{margin-top:4px;height:28px;padding:0 12px;border-radius:7px;border:1px solid #bfdbfe;background:#eff6ff;color:#1d4ed8;font:inherit;font-size:12px;font-weight:600;cursor:pointer}
 .sw-memo-reset-btn:hover{background:#dbeafe}
 
@@ -154,6 +155,8 @@ export const MEMOS_CSS = `
 [data-sw-theme="dark"] .sw-memo-card-ft{border-top-color:rgba(255,255,255,.10)}
 [data-sw-theme="dark"] .sw-memo-dot.on,[data-sw-theme="dark"] .sw-memo-sdot.on{border-color:#cbd5e1;box-shadow:0 0 0 2px #353538,0 0 0 3px #94a3b8}
 [data-sw-theme="dark"] .sw-memo-proj-btn{background:rgba(255,255,255,.07);border-color:rgba(255,255,255,.14);color:#d4d4dc}
+[data-sw-theme="dark"] .sw-memo-proj-btn.is-icon{background:transparent;border-color:transparent;color:#9a9aa6}
+[data-sw-theme="dark"] .sw-memo-proj-btn.is-icon:hover{background:rgba(255,255,255,.08);border-color:transparent;color:#f4f4f6}
 [data-sw-theme="dark"] .sw-memo-proj-btn:hover{background:rgba(255,255,255,.12);color:#ffffff}
 [data-sw-theme="dark"] .sw-memo-proj-btn.has-val{background:rgba(59,130,246,.22);border-color:rgba(96,165,250,.45);color:#93c5fd}
 [data-sw-theme="dark"] .sw-memo-search-wrap{background:#353538;border-color:var(--sw-hairline)}
@@ -163,8 +166,6 @@ export const MEMOS_CSS = `
 [data-sw-theme="dark"] .sw-memo-fall-btn{background:#353538;border-color:var(--sw-hairline);color:#d4d4dc}
 [data-sw-theme="dark"] .sw-memo-fall-btn.on{background:rgba(59,130,246,.22);border-color:rgba(96,165,250,.45);color:#93c5fd}
 [data-sw-theme="dark"] .sw-memo-empty{background:#353538;border-color:var(--sw-hairline)}
-[data-sw-theme="dark"] .sw-memo-empty-t{color:#ececf1}
-[data-sw-theme="dark"] .sw-memo-empty-sub{color:#a1a1ad}
 [data-sw-theme="dark"] .sw-memo-pin-badge{background:rgba(96,165,250,.20);color:#93c5fd}
 [data-sw-theme="dark"] .sw-memo-voice-tag{background:rgba(255,255,255,.12);color:#e4e4ec}
 [data-sw-theme="dark"] .sw-memo-audio{color-scheme:dark;background:#141418;border:1px solid #2e2e38;border-radius:8px}
@@ -184,8 +185,6 @@ export const MEMOS_CSS = `
 [data-sw-theme="dark"] .sw-memo-tr-retry{background:rgba(255,255,255,.08);border-color:rgba(253,230,138,.35);color:#fde68a}
 
 /* ---- 便签语音配置入口、卡片重转与定位高亮 ---- */
-.sw-memo-asr-btn{display:inline-flex;align-items:center;gap:4px;height:28px;padding:0 9px;border-radius:7px;border:1px solid var(--sw-line,#dce1e8);background:var(--sw-card,#ffffff);color:var(--sw-mut,#5e6673);font:inherit;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background .12s,border-color .12s,color .12s}
-.sw-memo-asr-btn:hover{border-color:#93c5fd;background:#eff6ff;color:#1d4ed8}
 .sw-memo-retrans-row{display:flex;align-items:center;justify-content:flex-end;gap:6px;margin-top:2px}
 .sw-memo-retrans-btn{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 9px;border-radius:6px;border:1px solid rgba(15,23,42,.16);background:rgba(255,255,255,.76);color:#1e293b;font:inherit;font-size:12px;font-weight:500;cursor:pointer;transition:background .12s,border-color .12s,color .12s}
 .sw-memo-retrans-btn:hover:not(:disabled){border-color:#93c5fd;background:#eff6ff;color:#1d4ed8}
@@ -313,9 +312,6 @@ export const MEMOS_CSS = `
 
 [data-sw-palette="warm-print"]:not([data-sw-theme="dark"]) .sw-qc-sheet.is-color-paper{background:#ffffff;border-color:#ddd7ca}
 [data-sw-palette="crisp-slate"]:not([data-sw-theme="dark"]) .sw-qc-sheet{box-shadow:0 18px 46px rgba(15,23,42,.26)}
-
-[data-sw-theme="dark"] .sw-memo-asr-btn{background:#1b1b1f;border-color:#2c2c35;color:#c2c2cc}
-[data-sw-theme="dark"] .sw-memo-asr-btn:hover{background:rgba(59,130,246,.22);border-color:rgba(96,165,250,.45);color:#93c5fd}
 [data-sw-theme="dark"] .sw-memo-retrans-btn{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.16);color:#ececf1}
 [data-sw-theme="dark"] .sw-memo-retrans-btn:hover:not(:disabled){background:rgba(59,130,246,.22);border-color:rgba(96,165,250,.45);color:#93c5fd}
 [data-sw-theme="dark"] .sw-voice-toast{background:#1c1c21;border-color:#32323c;color:#ececf1;box-shadow:0 16px 40px rgba(0,0,0,.5)}

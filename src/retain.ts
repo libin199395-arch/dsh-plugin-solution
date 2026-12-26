@@ -83,6 +83,7 @@ export function affectedUnits(board: Board): AffectedUnit[] {
   const out: AffectedUnit[] = []
 
   for (const node of board.nodes) {
+    if (node.status === 'canceled') continue
     if (isDeliverableNode(board.nodes, node)) continue
     const refs = refsOf(node)
     if (refs.length === 0) continue

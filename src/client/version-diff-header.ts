@@ -43,6 +43,7 @@ export interface VersionDiffModalHeaderProps {
   canToggleShowSame: boolean
   onToggleShowSame: () => void
   editButton?: unknown
+  extraAction?: unknown
   fullscreen?: boolean
   onToggleFullscreen?: () => void
   onClose: () => void
@@ -60,6 +61,7 @@ export function VersionDiffModalHeader(props: VersionDiffModalHeaderProps): unkn
         ? h('span', { className: 'sw-sheet-s' }, props.sub)
         : null,
       h('div', { className: 'sw-rl-h-right' },
+        props.extraAction ?? null,
         props.editButton ?? null,
         h(InfoHelpButton, {
           title: '版本对比说明',

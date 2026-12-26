@@ -81,59 +81,6 @@ export function replaceAllLiteral(text: string, query: string, replacement: stri
   return { next: parts.join(''), count: hits.length }
 }
 
-/** 将 <textarea> 滚动到指定字符偏移量，尽量使其位于可视区居中（用隐藏镜像容器精确测量折行高度） */
-export function scrollTextareaToOffset(ta: HTMLTextAreaElement, offset: number): void {
-  if (typeof document === 'undefined' || typeof window === 'undefined') return
-  const clamped = Math.max(0, Math.min(offset, ta.value.length))
-  try {
-    const cs = window.getComputedStyle(ta)
-    const lhRaw = Number.parseFloat(cs.lineHeight)
-    const fsRaw = Number.parseFloat(cs.fontSize) || 14
-    const lh = Number.isFinite(lhRaw) ? lhRaw : fsRaw * 1.5
-    const mirror = document.createElement('div')
-    mirror.style.position = 'fixed'
-    mirror.style.visibility = 'hidden'
-    mirror.style.pointerEvents = 'none'
-    mirror.style.top = '-9999px'
-    mirror.style.left = '-9999px'
-    mirror.style.overflow = 'hidden'
-    mirror.style.boxSizing = 'border-box'
-    mirror.style.width = String(ta.clientWidth) + 'px'
-    mirror.style.paddingTop = cs.paddingTop
-    mirror.style.paddingRight = cs.paddingRight
-    mirror.style.paddingBottom = cs.paddingBottom
-    mirror.style.paddingLeft = cs.paddingLeft
-    mirror.style.fontFamily = cs.fontFamily
-    mirror.style.fontSize = cs.fontSize
-    mirror.style.fontWeight = cs.fontWeight
-    mirror.style.fontStyle = cs.fontStyle
-    mirror.style.lineHeight = cs.lineHeight
-    mirror.style.letterSpacing = cs.letterSpacing
-    mirror.style.tabSize = cs.tabSize
-    mirror.style.whiteSpace = 'pre-wrap'
-    mirror.style.wordWrap = 'break-word'
-    mirror.style.overflowWrap = 'break-word'
-    mirror.appendChild(document.createTextNode(ta.value.slice(0, clamped)))
-    const marker = document.createElement('span')
-    marker.textContent = '\u200b'
-    mirror.appendChild(marker)
-    document.body.appendChild(mirror)
-    const markerTop = marker.offsetTop
-    document.body.removeChild(mirror)
-    const target = Math.max(0, markerTop - ta.clientHeight / 2 + lh / 2)
-    const maxScroll = Math.max(0, ta.scrollHeight - ta.clientHeight)
-    ta.scrollTop = Math.min(target, maxScroll)
-  } catch {
-    let lines = 0
-    for (let i = 0; i < clamped; i += 1) {
-      if (ta.value.charCodeAt(i) === 10) lines += 1
-    }
-    const target = Math.max(0, lines * 22 - ta.clientHeight / 2)
-    ta.scrollTop = Math.min(target, Math.max(0, ta.scrollHeight - ta.clientHeight))
-  }
-}
-
-
 export function ProjectSearchModal(props: {
   dir: string
   query: string

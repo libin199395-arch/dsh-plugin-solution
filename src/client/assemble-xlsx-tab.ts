@@ -1,13 +1,19 @@
 /**
  * 「合稿 → 表格合集（Excel）」独立面板：
  *  - 通过 `GET /table/list` 扫描项目全部参与合稿章节的表格元数据；
- *  - 支持按章节/表题/列名检索、快捷勾选（全选 / 全不选 / 仅选含公式 / 仅选报价/概算）、上下调序与自定义 Sheet 名；
- *  - 支持 3 种组合模式（每表独立 Sheet / 按名称分组合并 / 合并为 1 个 Sheet），按名称分组模式提供已有分组名 datalist 联想；
+ *  - 顶部配置卡片采用共享 `UiSectionCard` + `UiSegmented` 承载组合方式与输出文件配置；
+ *  - 清单卡片整合共享 `SplitModalSearchInput` 与 `SplitAddMenuButton`（「快速选择 ▾」收拢 4 项批量勾选）；
+ *  - 支持行级直接 HTML5 拖拽排序（6 点拖拽柄 + 2px 主题蓝插入指示线 + 搜索态自动禁用 + `Alt+↑/↓` 键盘微调），彻底移除逐行上下按钮；
  *  - 导出时通过 `POST /table/export-xlsx` 生成真公式 `.xlsx`，可选同步落盘至 `<项目>/成果/` 并联动刷新成品列表。
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet } from './http.js'
+import { reorderXlsxTableOrder, stepReorderXlsxTableOrder, type XlsxDropPlacement } from './assemble-xlsx-order.js'
+import { SplitAddMenuButton, SplitModalSearchInput } from './split-modal-shell.js'
+import { UiBadge, UiButton, UiEmptyState, UiSectionCard, UiSegmented } from './ui-primitives.js'
 import { InfoHelpButton } from './ui-shared.js'
+
+export { reorderXlsxTableOrder, stepReorderXlsxTableOrder, type XlsxDropPlacement }
 
 export type XlsxCombineMode = 'per-sheet' | 'by-group' | 'single-sheet'
 
@@ -33,6 +39,58 @@ export interface AssembleXlsxTabProps {
   onOpenOutputRel?: (rel: string) => void
 }
 
+interface RowDragEvt {
+  target?: unknown
+  currentTarget?: {
+    getBoundingClientRect?: () => { top: number; height: number }
+    contains?: (node: unknown) => boolean
+  } | null
+  relatedTarget?: unknown
+  clientY?: number
+  dataTransfer?: {
+    effectAllowed?: string
+    dropEffect?: string
+    setData?: (type: string, val: string) => void
+    getData?: (type: string) => string
+  } | null
+  preventDefault?: () => void
+  stopPropagation?: () => void
+}
+
+interface RowKeyEvt {
+  key: string
+  altKey?: boolean
+  target?: unknown
+  currentTarget?: unknown
+  preventDefault?: () => void
+  stopPropagation?: () => void
+}
+
+function isInteractiveDragTarget(target: unknown): boolean {
+  if (target == null || typeof target !== 'object') return false
+  const tag = typeof (target as { tagName?: unknown }).tagName === 'string'
+    ? (target as { tagName: string }).tagName.toUpperCase()
+    : ''
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return true
+  const closest = (target as { closest?: (sel: string) => unknown }).closest
+  if (typeof closest === 'function') {
+    try {
+      if (closest.call(target, 'input,textarea,select,button') != null) return true
+    } catch { /* ignore */ }
+  }
+  return false
+}
+
+function computeDropPlacement(e: RowDragEvt, fallback: XlsxDropPlacement = 'after'): XlsxDropPlacement {
+  const rect = typeof e.currentTarget?.getBoundingClientRect === 'function'
+    ? e.currentTarget.getBoundingClientRect()
+    : null
+  if (rect != null && typeof e.clientY === 'number' && rect.height > 0) {
+    return e.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+  }
+  return fallback
+}
+
 function triggerXlsxBlobDownload(blob: Blob, fileName: string): void {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -53,8 +111,15 @@ function normalizeXlsxFileInput(raw: string, fallbackBase: string): string {
   return trimmed.toLowerCase().endsWith('.xlsx') ? trimmed : trimmed + '.xlsx'
 }
 
+const COMBINE_MODE_OPTIONS: ReadonlyArray<{ value: XlsxCombineMode; label: string }> = [
+  { value: 'per-sheet', label: '每表独立 Sheet' },
+  { value: 'by-group', label: '按名称分组合并' },
+  { value: 'single-sheet', label: '合并为 1 个 Sheet' },
+]
+
 export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
   const groupDatalistId = useRef('sw-ax-grp-' + Math.random().toString(36).slice(2, 9)).current
+  const dragIdRef = useRef('')
   const [loading, setLoading] = useState(true)
   const [loadErr, setLoadErr] = useState('')
   const [projectName, setProjectName] = useState('')
@@ -71,6 +136,8 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
   const [exporting, setExporting] = useState(false)
   const [exportErr, setExportErr] = useState('')
   const [lastSaved, setLastSaved] = useState<{ rel: string; name: string } | null>(null)
+  const [dragTableId, setDragTableId] = useState('')
+  const [dropTarget, setDropTarget] = useState<{ tableId: string; placement: XlsxDropPlacement } | null>(null)
 
   const dirBase = useMemo(() => {
     const seg = props.dir.replace(/[\\/]+$/, '').replace(/^.*[\\/]/, '').trim()
@@ -115,6 +182,9 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
     setFileNameDirty(false)
     setLastSaved(null)
     setExportErr('')
+    dragIdRef.current = ''
+    setDragTableId('')
+    setDropTarget(null)
     void loadTableList()
   }, [props.dir])
 
@@ -175,17 +245,82 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
     })
   }
 
-  const moveTable = (tableId: string, delta: -1 | 1): void => {
-    setOrderIds((prev) => {
-      const idx = prev.indexOf(tableId)
-      if (idx < 0) return prev
-      const target = idx + delta
-      if (target < 0 || target >= prev.length) return prev
-      const next = [...prev]
-      const [item] = next.splice(idx, 1)
-      next.splice(target, 0, item)
-      return next
-    })
+  const clearDragState = (): void => {
+    dragIdRef.current = ''
+    setDragTableId('')
+    setDropTarget(null)
+  }
+
+  const disableOrderDrag = normalizedQuery !== '' || exporting
+
+  useEffect(() => {
+    if (disableOrderDrag && (dragIdRef.current !== '' || dragTableId !== '' || dropTarget != null)) {
+      clearDragState()
+    }
+  }, [disableOrderDrag, dragTableId, dropTarget])
+
+  const handleRowDragStart = (e: RowDragEvt, tableId: string): void => {
+    if (disableOrderDrag || isInteractiveDragTarget(e.target)) {
+      e.preventDefault?.()
+      return
+    }
+    dragIdRef.current = tableId
+    setDragTableId(tableId)
+    setDropTarget(null)
+    if (e.dataTransfer != null) {
+      e.dataTransfer.effectAllowed = 'move'
+      try { e.dataTransfer.setData?.('text/plain', tableId) } catch { /* ignore */ }
+    }
+  }
+
+  const handleRowDragOver = (e: RowDragEvt, targetId: string): void => {
+    if (disableOrderDrag) return
+    const activeDrag = dragIdRef.current || dragTableId
+    if (activeDrag === '' || activeDrag === targetId) {
+      if (dropTarget != null) setDropTarget(null)
+      return
+    }
+    e.preventDefault?.()
+    if (e.dataTransfer != null) e.dataTransfer.dropEffect = 'move'
+    const placement = computeDropPlacement(e, 'after')
+    setDropTarget((cur) => (cur?.tableId === targetId && cur.placement === placement ? cur : { tableId: targetId, placement }))
+  }
+
+  const handleRowDragLeave = (e: RowDragEvt, targetId: string): void => {
+    if (e.relatedTarget != null && typeof e.currentTarget?.contains === 'function') {
+      try {
+        if (e.currentTarget.contains(e.relatedTarget)) return
+      } catch { /* ignore */ }
+    }
+    setDropTarget((cur) => (cur?.tableId === targetId ? null : cur))
+  }
+
+  const handleRowDrop = (e: RowDragEvt, targetId: string): void => {
+    e.preventDefault?.()
+    e.stopPropagation?.()
+    if (disableOrderDrag) {
+      clearDragState()
+      return
+    }
+    let activeDrag = dragIdRef.current || dragTableId
+    if (activeDrag === '' && typeof e.dataTransfer?.getData === 'function') {
+      try { activeDrag = e.dataTransfer.getData('text/plain') || '' } catch { /* ignore */ }
+    }
+    const fallbackPlacement: XlsxDropPlacement = dropTarget?.tableId === targetId ? dropTarget.placement : 'after'
+    const placement = computeDropPlacement(e, fallbackPlacement)
+    if (activeDrag !== '' && activeDrag !== targetId) {
+      setOrderIds((prev) => reorderXlsxTableOrder(prev, activeDrag, targetId, placement))
+    }
+    clearDragState()
+  }
+
+  const handleRowKeyDown = (e: RowKeyEvt, tableId: string): void => {
+    if (e.target !== e.currentTarget) return
+    if (!disableOrderDrag && e.altKey === true && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+      e.preventDefault?.()
+      e.stopPropagation?.()
+      setOrderIds((prev) => stepReorderXlsxTableOrder(prev, tableId, e.key === 'ArrowUp' ? -1 : 1))
+    }
   }
 
   const selectAllVisible = (): void => {
@@ -280,77 +415,59 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
   }
 
   const showSheetInput = combineMode === 'per-sheet' || combineMode === 'by-group'
-  const disableOrderMove = normalizedQuery !== '' || exporting
+  const stopChildDrag = (e: { stopPropagation?: () => void; preventDefault?: () => void }): void => {
+    e.preventDefault?.()
+    e.stopPropagation?.()
+  }
+  const stopChildPointer = (e: { stopPropagation?: () => void }): void => {
+    e.stopPropagation?.()
+  }
+
+  const renderDragGrip = (): unknown => h('span', {
+    className: 'sw-ax-draggrip' + (disableOrderDrag ? ' is-disabled' : ''),
+    'aria-hidden': 'true',
+    title: normalizedQuery !== ''
+      ? '清空搜索后可拖拽排序'
+      : (exporting ? '导出进行中暂不可调整顺序' : '拖拽调整顺序（聚焦行时支持 Alt+↑/↓ 微调）'),
+  },
+    h('svg', { width: 10, height: 14, viewBox: '0 0 10 14', fill: 'currentColor' },
+      h('circle', { cx: 3, cy: 3, r: 1.15 }),
+      h('circle', { cx: 7, cy: 3, r: 1.15 }),
+      h('circle', { cx: 3, cy: 7, r: 1.15 }),
+      h('circle', { cx: 7, cy: 7, r: 1.15 }),
+      h('circle', { cx: 3, cy: 11, r: 1.15 }),
+      h('circle', { cx: 7, cy: 11, r: 1.15 }),
+    ),
+  )
 
   return h('div', { className: 'sw-ax-root' },
-    // 顶部筛选与快选工具条
-    h('div', { className: 'sw-ax-bar' },
-      h('input', {
-        type: 'search',
-        className: 'sw-input sw-ax-search',
-        placeholder: '搜索章节、表题或列名…',
-        'aria-label': '搜索项目表格',
-        value: query,
-        onChange: (e: { target: { value: string } }) => setQuery(e.target.value),
+    // 顶部配置卡片（组合方式 + 输出文件）
+    h(UiSectionCard, {
+      title: '导出设置',
+      className: 'sw-ax-cfg-card',
+      bodyClassName: 'sw-ax-cfg sw-ax-cfg-in',
+      titleRight: h(InfoHelpButton, {
+        compact: true,
+        title: '多表组合与公式说明',
+        items: [
+          { label: '每表独立 Sheet', value: '每张勾选的表格独立生成一个工作表，可在行内自定义工作表名。' },
+          { label: '按名称分组合并', value: '将目标 Sheet 名相同的表格按顺序纵向拼入同一工作表，不同名称自动分表。' },
+          { label: '合并为 1 个 Sheet', value: '将全部勾选表格按序纵向拼入同一个工作表，表间留空行分隔。' },
+          { label: '活公式自动平移', value: '同 Sheet 合并时自动加表题行并精确平移重写所有活公式与合并单元格坐标。' },
+        ],
       }),
-      h('button', {
-        type: 'button',
-        className: 'sw-mini',
-        disabled: loading || visibleTables.length === 0,
-        onClick: selectAllVisible,
-      }, '全选'),
-      h('button', {
-        type: 'button',
-        className: 'sw-mini',
-        disabled: loading || selectedOrdered.length === 0,
-        onClick: clearAll,
-      }, '全不选'),
-      h('button', {
-        type: 'button',
-        className: 'sw-mini',
-        disabled: loading || tables.length === 0,
-        title: '仅勾选包含活公式的表格（共 ' + String(formulaTotal) + ' 张）',
-        onClick: selectFormulaOnly,
-      }, '仅选含公式'),
-      h('button', {
-        type: 'button',
-        className: 'sw-mini',
-        disabled: loading || tables.length === 0,
-        title: '仅勾选表题或列名含金额/单价/总价/概算/报价/清单/测算/投资/收益的表格（共 ' + String(quoteTotal) + ' 张）',
-        onClick: selectQuoteOnly,
-      }, '仅选报价/概算'),
-      h('span', { className: 'sw-ax-stat' },
-        '已选 ' + String(selectedOrdered.length) + ' / 共 ' + String(tables.length) + ' 张表',
-      ),
-    ),
-
-    // 组合方式与输出配置条
-    h('div', { className: 'sw-ax-cfg' },
+    },
       h('div', { className: 'sw-ax-cfg-row' },
         h('span', { className: 'sw-asm-cfg-lbl' }, '组合方式'),
-        h('div', { className: 'sw-ax-seg', role: 'tablist', 'aria-label': 'Excel 工作表组合模式' },
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': combineMode === 'per-sheet',
-            className: 'sw-ax-seg-b' + (combineMode === 'per-sheet' ? ' on' : ''),
-            onClick: () => setCombineMode('per-sheet'),
-          }, '每表独立 Sheet'),
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': combineMode === 'by-group',
-            className: 'sw-ax-seg-b' + (combineMode === 'by-group' ? ' on' : ''),
-            onClick: () => setCombineMode('by-group'),
-          }, '按名称分组合并'),
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': combineMode === 'single-sheet',
-            className: 'sw-ax-seg-b' + (combineMode === 'single-sheet' ? ' on' : ''),
-            onClick: () => setCombineMode('single-sheet'),
-          }, '合并为 1 个 Sheet'),
-        ),
+        h(UiSegmented<XlsxCombineMode>, {
+          size: 'sm',
+          role: 'tablist',
+          ariaLabel: 'Excel 工作表组合模式',
+          className: 'sw-ax-mode-seg',
+          value: combineMode,
+          options: COMBINE_MODE_OPTIONS,
+          onChange: (next) => setCombineMode(next),
+        }),
         combineMode === 'single-sheet'
           ? h('input', {
             type: 'text',
@@ -362,16 +479,6 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
             onChange: (e: { target: { value: string } }) => setSingleSheetName(e.target.value),
           })
           : null,
-        h(InfoHelpButton, {
-          compact: true,
-          title: '多表组合与公式说明',
-          items: [
-            { label: '每表独立 Sheet', value: '每张勾选的表格独立生成一个工作表，可在行内自定义工作表名。' },
-            { label: '按名称分组合并', value: '将目标 Sheet 名相同的表格按顺序纵向拼入同一工作表，不同名称自动分表。' },
-            { label: '合并为 1 个 Sheet', value: '将全部勾选表格按序纵向拼入同一个工作表，表间留空行分隔。' },
-            { label: '活公式自动平移', value: '同 Sheet 合并时自动加表题行并精确平移重写所有活公式与合并单元格坐标。' },
-          ],
-        }),
       ),
       h('div', { className: 'sw-ax-cfg-row' },
         h('span', { className: 'sw-asm-cfg-lbl' }, '输出文件'),
@@ -407,58 +514,143 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
       )
       : null,
 
-    // 表格清单区
-    loadErr !== ''
-      ? h('div', { className: 'sw-create-err', role: 'alert' }, loadErr)
-      : loading
-        ? h('div', { className: 'sw-form-hint' }, '正在扫描项目表格…')
-        : tables.length === 0
-          ? h('div', { className: 'sw-form-hint' }, '当前项目参与合稿的章节中暂未检测到 Markdown 表格。')
-          : visibleTables.length === 0
-            ? h('div', { className: 'sw-form-hint' }, '未找到匹配的表格，请尝试清空或调整搜索关键词。')
-            : h('div', { className: 'sw-ax-list', role: 'list', 'aria-label': '可导出表格清单' },
-              ...visibleTables.map((t) => {
-                const checked = selectedSet.has(t.tableId)
-                const fullIdx = orderIds.indexOf(t.tableId)
-                const isFirst = fullIdx <= 0
-                const isLast = fullIdx < 0 || fullIdx >= orderIds.length - 1
-                const curSheet = sheetNames[t.tableId] ?? t.defaultSheetName
-                return h('div', {
-                  key: t.tableId,
-                  role: 'listitem',
-                  className: 'sw-ax-row' + (checked ? ' checked' : ''),
-                },
-                  h('input', {
-                    type: 'checkbox',
-                    className: 'sw-asm-chk',
-                    checked,
-                    'aria-label': '选择表格 ' + t.caption,
-                    onChange: () => toggleTable(t.tableId),
-                  }),
-                  h('div', {
-                    className: 'sw-ax-row-main',
-                    onClick: () => toggleTable(t.tableId),
+    // 表格清单卡片（检索 + 快速选择 ▾ + 拖拽排序列表一体）
+    h('section', { className: 'sw-uip-card sw-ax-list-card', 'aria-label': '表格清单' },
+      h('div', { className: 'sw-ax-bar' },
+        h(SplitModalSearchInput, {
+          className: 'sw-ax-searchbox',
+          inputClassName: 'sw-ax-search',
+          value: query,
+          onChange: setQuery,
+          placeholder: '搜索章节、表题或列名…',
+          ariaLabel: '搜索项目表格',
+        }),
+        h('span', { className: 'sw-ax-stat' },
+          '已选 ' + String(selectedOrdered.length) + ' / ' + String(tables.length) + ' 张表',
+        ),
+        h(SplitAddMenuButton, {
+          variant: 'soft',
+          size: 'sm',
+          align: 'right',
+          showCaret: true,
+          label: '快速选择',
+          ariaLabel: '快速选择表格',
+          menuAriaLabel: '快速选择表格',
+          disabled: loading || tables.length === 0,
+          items: [
+            {
+              key: 'select-all',
+              label: '全选当前',
+              disabled: loading || visibleTables.length === 0,
+              onSelect: selectAllVisible,
+            },
+            {
+              key: 'clear-all',
+              label: '全部取消',
+              disabled: loading || selectedOrdered.length === 0,
+              onSelect: clearAll,
+            },
+            {
+              key: 'formula-only',
+              label: '仅选含公式 (' + String(formulaTotal) + ')',
+              separatorBefore: true,
+              disabled: loading || tables.length === 0,
+              onSelect: selectFormulaOnly,
+            },
+            {
+              key: 'quote-only',
+              label: '仅选报价/概算 (' + String(quoteTotal) + ')',
+              disabled: loading || tables.length === 0,
+              onSelect: selectQuoteOnly,
+            },
+          ],
+        }),
+      ),
+
+      loadErr !== ''
+        ? h('div', { className: 'sw-ax-card-msg' },
+          h('div', { className: 'sw-create-err', role: 'alert' }, loadErr),
+        )
+        : loading
+          ? h(UiEmptyState, { compact: true, title: '正在扫描项目表格…' })
+          : tables.length === 0
+            ? h(UiEmptyState, {
+              compact: true,
+              title: '暂无可导出的项目表格',
+              description: '当前参与合稿的章节中暂未检测到 Markdown 表格。',
+            })
+            : visibleTables.length === 0
+              ? h(UiEmptyState, {
+                compact: true,
+                title: '未找到匹配的表格',
+                description: '请尝试清空或调整搜索关键词。',
+              })
+              : h('div', { className: 'sw-ax-list sw-ax-list-in', role: 'list', 'aria-label': '可导出表格清单' },
+                ...visibleTables.map((t) => {
+                  const checked = selectedSet.has(t.tableId)
+                  const curSheet = sheetNames[t.tableId] ?? t.defaultSheetName
+                  const isDragging = dragTableId === t.tableId
+                  const dropCls = dropTarget?.tableId === t.tableId ? ' is-drop-' + dropTarget.placement : ''
+                  return h('div', {
+                    key: t.tableId,
+                    role: 'listitem',
+                    tabIndex: 0,
+                    draggable: !disableOrderDrag,
+                    className: 'sw-ax-row'
+                      + (checked ? ' checked' : '')
+                      + (isDragging ? ' is-dragging' : '')
+                      + dropCls
+                      + (disableOrderDrag ? ' is-drag-disabled' : ''),
+                    onKeyDown: (e: RowKeyEvt) => handleRowKeyDown(e, t.tableId),
+                    onDragStart: (e: RowDragEvt) => handleRowDragStart(e, t.tableId),
+                    onDragOver: (e: RowDragEvt) => handleRowDragOver(e, t.tableId),
+                    onDragLeave: (e: RowDragEvt) => handleRowDragLeave(e, t.tableId),
+                    onDrop: (e: RowDragEvt) => handleRowDrop(e, t.tableId),
+                    onDragEnd: clearDragState,
                   },
-                    h('div', { className: 'sw-ax-row-top' },
-                      h('span', { className: 'sw-ax-cap', title: t.caption }, t.caption),
-                      h('span', { className: 'sw-ax-ch', title: '所属章节：' + t.chapterTitle }, t.chapterTitle),
+                    renderDragGrip(),
+                    h('input', {
+                      type: 'checkbox',
+                      className: 'sw-asm-chk',
+                      checked,
+                      'aria-label': '选择表格 ' + t.caption,
+                      onMouseDown: stopChildPointer,
+                      onClick: stopChildPointer,
+                      onDragStart: stopChildDrag,
+                      onChange: () => toggleTable(t.tableId),
+                    }),
+                    h('div', {
+                      className: 'sw-ax-row-main',
+                      onClick: () => toggleTable(t.tableId),
+                    },
+                      h('div', { className: 'sw-ax-row-top' },
+                        h('span', { className: 'sw-ax-cap', title: t.caption }, t.caption),
+                        h(UiBadge, {
+                          tone: 'neutral',
+                          size: 'xs',
+                          className: 'sw-ax-ch-badge',
+                          title: '所属章节：' + t.chapterTitle,
+                        }, t.chapterTitle),
+                      ),
+                      h('div', { className: 'sw-ax-row-sub' },
+                        h('span', { className: 'sw-ax-dim' }, String(t.rows) + '行×' + String(t.cols) + '列'),
+                        t.formulaCount > 0
+                          ? h(UiBadge, {
+                            tone: 'blue',
+                            size: 'xs',
+                            className: 'sw-ax-fx-uip',
+                          }, String(t.formulaCount) + ' 公式')
+                          : null,
+                        t.previewHeaders.length > 0
+                          ? h('span', { className: 'sw-ax-hdrs', title: t.previewHeaders.join(' | ') },
+                            t.previewHeaders.join(' · '),
+                          )
+                          : null,
+                      ),
                     ),
-                    h('div', { className: 'sw-ax-row-sub' },
-                      h('span', { className: 'sw-ax-dim' }, String(t.rows) + '行×' + String(t.cols) + '列'),
-                      t.formulaCount > 0
-                        ? h('span', { className: 'sw-ax-fx-badge' }, String(t.formulaCount) + ' 公式')
-                        : null,
-                      t.previewHeaders.length > 0
-                        ? h('span', { className: 'sw-ax-hdrs', title: t.previewHeaders.join(' | ') },
-                          t.previewHeaders.join(' · '),
-                        )
-                        : null,
-                    ),
-                  ),
-                  checked
-                    ? h('div', { className: 'sw-ax-row-r' },
-                      showSheetInput
-                        ? h('input', {
+                    checked && showSheetInput
+                      ? h('div', { className: 'sw-ax-row-r' },
+                        h('input', {
                           type: 'text',
                           className: 'sw-input sw-ax-sheet-in',
                           value: curSheet,
@@ -469,35 +661,20 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
                             ? '目标分组 Sheet 名（填写相同名称的表格将按序合并到同一 Sheet）'
                             : '自定义导出后的工作表名称（限 31 字符）',
                           'aria-label': '目标 Sheet 名 ' + t.caption,
+                          onMouseDown: stopChildPointer,
+                          onClick: stopChildPointer,
+                          onDragStart: stopChildDrag,
                           onChange: (e: { target: { value: string } }) => {
                             const val = e.target.value
                             setSheetNames((prev) => ({ ...prev, [t.tableId]: val }))
                           },
-                        })
-                        : null,
-                      h('div', { className: 'sw-ax-ord' },
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-mini sw-ax-ord-b',
-                          disabled: disableOrderMove || isFirst,
-                          title: disableOrderMove ? '清空搜索后可调整顺序' : '上移',
-                          'aria-label': '上移 ' + t.caption,
-                          onClick: () => moveTable(t.tableId, -1),
-                        }, '↑'),
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-mini sw-ax-ord-b',
-                          disabled: disableOrderMove || isLast,
-                          title: disableOrderMove ? '清空搜索后可调整顺序' : '下移',
-                          'aria-label': '下移 ' + t.caption,
-                          onClick: () => moveTable(t.tableId, 1),
-                        }, '↓'),
-                      ),
-                    )
-                    : null,
-                )
-              }),
-            ),
+                        }),
+                      )
+                      : null,
+                  )
+                }),
+              ),
+    ),
 
     exportErr !== ''
       ? h('div', { className: 'sw-create-err', role: 'alert' }, exportErr)
@@ -509,31 +686,31 @@ export function AssembleXlsxTab(props: AssembleXlsxTabProps): unknown {
         ? h('div', { className: 'sw-ax-saved' },
           h('span', { className: 'sw-ax-saved-txt', title: lastSaved.rel }, '已存至 ' + lastSaved.rel),
           props.onOpenOutputRel != null
-            ? h('button', {
-              type: 'button',
-              className: 'sw-mini',
+            ? h(UiButton, {
+              variant: 'soft',
+              size: 'sm',
               onClick: () => props.onOpenOutputRel?.(lastSaved.rel),
             }, '查看成品')
             : null,
         )
         : h('span', { className: 'sw-ax-hint' },
           combineMode === 'by-group'
-            ? '提示：右侧填写相同 Sheet 名即可合并到同一工作表'
+            ? '拖拽行可调整工作表顺序 · 同名自动合并'
             : (combineMode === 'single-sheet'
-              ? '提示：将按当前列表顺序纵向拼入单个工作表并平移活公式'
-              : '提示：勾选表格并按需调整顺序或工作表名'),
+              ? '拖拽行可调整拼接顺序 · 自动平移活公式'
+              : '拖拽行可调整工作表顺序'),
         ),
       h('span', { className: 'sw-grow' }),
-      h('button', {
-        type: 'button',
-        className: 'sw-btn',
+      h(UiButton, {
+        variant: 'soft',
+        size: 'md',
         disabled: exporting || props.busy || selectedOrdered.length === 0,
         title: '直接下载 .xlsx 到浏览器默认下载目录，不写入项目成品目录',
         onClick: () => { void runExport(false) },
       }, '仅下载 (.xlsx)'),
-      h('button', {
-        type: 'button',
-        className: 'sw-btn pri',
+      h(UiButton, {
+        variant: 'primary',
+        size: 'md',
         disabled: exporting || props.busy || selectedOrdered.length === 0,
         title: saveToOutput
           ? '导出选中的表格为 .xlsx 并同步保存到项目「成果/」目录'

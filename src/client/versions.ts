@@ -33,6 +33,9 @@ import {
   localizeInfoList,
 } from './mdview.js'
 import { AlertBanner, HScrollBar, ImageLightbox, InfoHelpButton, useMobileNarrow, type Mod } from './ui-shared.js'
+import { SplitModalSearchInput, SplitModalWinControls, SplitRowMoreMenu } from './split-modal-shell.js'
+import { UiBadge, UiButton, UiEmptyState, UiSegmented } from './ui-primitives.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { useMediaQueryMatch } from './version-diff-header.js'
 import { computeTreeHeadingNumbers, formatTreeHeadingNum, isPreludeHeadingItem, orderedModChildren } from '../headingnum.js'
@@ -60,9 +63,11 @@ import {
 import {
   COVER_VERSION_DISPLAY_LABEL,
   COVER_VERSION_UNIT_ID,
+  CoverWarningsButton,
   VersionCoverComparePanel,
   VersionCoverPreviewPanel,
   resolveCoverComparePair,
+  type CoverVersionPreviewMode,
 } from './version-cover-preview.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { splitPendingTips } from '../pendingtips.js'
@@ -128,6 +133,8 @@ export interface VersionsPageProps {
   fullscreen?: boolean
   /** 可选：切换桌面端全屏态 */
   onToggleFullscreen?: () => void
+  /** 可选：直达对比模式状态变化通知（供外层壳同步隐藏/恢复底层版本管理大窗口，不卸载组件） */
+  onDirectCompareChange?: (direct: boolean) => void
 }
 
 const VERSIONS_FULLSCREEN_KEY = 'sw-versions-fullscreen'
@@ -171,10 +178,27 @@ interface MergeRow {
 
 const SHORT_LANDSCAPE_MQ = '(max-width: 960px) and (max-height: 520px)'
 
+function hasValidCompareReq(req?: VersionsInitialCompareReq | null): boolean {
+  return req != null && (req.nodeId ?? '').trim() !== ''
+}
+
 export function VersionsPage(props: VersionsPageProps): unknown {
   const isMobile = useMobileNarrow(768)
   const isShortLandscape = useMediaQueryMatch(SHORT_LANDSCAPE_MQ)
   const isCompactMobile = isMobile || isShortLandscape
+  const initialDirectCompare = hasValidCompareReq(props.initialCompareReq)
+  const [directCompareMode, setDirectCompareModeState] = useState<boolean>(() => initialDirectCompare)
+  const directCompareModeRef = useRef(directCompareMode)
+  directCompareModeRef.current = directCompareMode
+  /** 记录用户是否处于主动打开的完整版本管理浏览态（无 initialCompareReq 进入，或主动点了「版本管理」按钮） */
+  const userBrowsingFullRef = useRef(!initialDirectCompare)
+  const onDirectCompareChangeRef = useRef(props.onDirectCompareChange)
+  onDirectCompareChangeRef.current = props.onDirectCompareChange
+  const setDirectCompareMode = (next: boolean): void => {
+    directCompareModeRef.current = next
+    setDirectCompareModeState(next)
+    onDirectCompareChangeRef.current?.(next)
+  }
   const initialTargetNodeId = (props.initialCompareReq?.nodeId ?? props.initialNodeId ?? '').trim()
   const [mobilePane, setMobilePane] = useState<'list' | 'detail'>(() => (initialTargetNodeId !== '' ? 'detail' : 'list'))
   const [tab, setTab] = useState<'nodes' | 'merge'>('nodes')
@@ -183,6 +207,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const [loading, setLoading] = useState(true)
   const [q, setQ] = useState('')
   const [only, setOnly] = useState<'all' | 'multi'>('all')
+  const [outcomeFilter, setOutcomeFilter] = useState<string>('all')
+  const [verRowMenuN, setVerRowMenuN] = useState<number | null>(null)
+  const [mergeRowMenuN, setMergeRowMenuN] = useState<number | null>(null)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [sel, setSel] = useState(() => initialTargetNodeId)
   const selRef = useRef(sel)
@@ -210,6 +237,11 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const [detail, setDetail] = useState<VersionList | null>(null)
   const [detailErr, setDetailErr] = useState('')
   const [selectedVerN, setSelectedVerN] = useState<number>(0)
+  const [coverRenderMode, setCoverRenderMode] = useState<CoverVersionPreviewMode>('values')
+  const [coverWarnings, setCoverWarnings] = useState<string[]>([])
+  useEffect(() => {
+    setCoverWarnings([])
+  }, [sel, selectedVerN])
   const [reading, setReading] = useState<{ n: number; text: string } | null>(null)
   const [readLoading, setReadLoading] = useState(false)
   const [artZoom, setArtZoom] = useState('')
@@ -218,9 +250,16 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   /** 遮罩点击防护：从弹层里拖选到遮罩上松手不能关（同 Sheet 的 R11 口径） */
   const maskDown = useRef(false)
   const cmpGuardRef = useRef<{ requestClose: () => void; requestSwitch: (run: () => void) => void; isDirty: () => boolean } | null>(null)
+  const [cmpOpen, setCmpOpen] = useState(false)
+  const cmpOpenRef = useRef(cmpOpen)
+  cmpOpenRef.current = cmpOpen
+  const [cmpUpgradeNotice, setCmpUpgradeNotice] = useState<{ aiVer: number; latestVer: number } | null>(null)
   const closeCmp = (): void => {
     setCmpOpen(false)
     setCmpUpgradeNotice(null)
+    if (directCompareModeRef.current) {
+      props.onBack()
+    }
   }
   const requestCloseCmp = (): void => {
     if (cmpGuardRef.current != null) {
@@ -229,8 +268,19 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     }
     closeCmp()
   }
-  const [cmpOpen, setCmpOpen] = useState(false)
-  const [cmpUpgradeNotice, setCmpUpgradeNotice] = useState<{ aiVer: number; latestVer: number } | null>(null)
+  const openFullVersionsFromCompare = (): void => {
+    const switchToFull = (): void => {
+      userBrowsingFullRef.current = true
+      setDirectCompareMode(false)
+      setCmpOpen(false)
+      setCmpUpgradeNotice(null)
+    }
+    if (cmpGuardRef.current != null) {
+      cmpGuardRef.current.requestSwitch(switchToFull)
+      return
+    }
+    switchToFull()
+  }
   const [cmpFullscreen, setCmpFullscreen] = useState<boolean>(() => {
     try { return typeof localStorage !== 'undefined' && localStorage.getItem('sw-diff-fullscreen') === '1' } catch { return false }
   })
@@ -301,10 +351,18 @@ export function VersionsPage(props: VersionsPageProps): unknown {
 
   useEffect(() => {
     const req = props.initialCompareReq
-    if (req == null || !req.nodeId || req.seq <= appliedCompareSeqRef.current) return
+    if (req == null) {
+      if (directCompareModeRef.current) setDirectCompareMode(false)
+      userBrowsingFullRef.current = true
+      return
+    }
+    if (!req.nodeId || req.seq <= appliedCompareSeqRef.current) return
     appliedCompareSeqRef.current = req.seq
     const targetId = req.nodeId.trim()
     if (targetId === '') return
+    if (!userBrowsingFullRef.current) {
+      setDirectCompareMode(true)
+    }
     setTab('nodes')
     setSel(targetId)
     setMobilePane('detail')
@@ -327,11 +385,21 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     void loadOv()
   }, [props.initialCompareReq])
 
+  /** 直达对比模式下若拉取节点版本链失败，自动退出直达态切入版本管理展示明确错误，避免卡死 */
+  useEffect(() => {
+    if (!directCompareMode) return
+    if (detailErr !== '') {
+      setPendingAutoCompare(null)
+      setDirectCompareMode(false)
+    }
+  }, [directCompareMode, detailErr])
+
   /** 选中节点 → 拉版本链并自动在右侧内嵌加载最新版本 */
   useEffect(() => {
     if (sel === '') { setDetail(null); setSelectedVerN(0); setReading(null); setCmpUpgradeNotice(null); return }
     let stop = false
     setDetail(null); setDetailErr(''); setSelectedVerN(0); setReading(null); setReadLoading(false)
+    setOutcomeFilter('all'); setVerRowMenuN(null)
     setCmpOpen(false); setCmpUpgradeNotice(null); setCmpText(null); setConfirmN(0); setRestoreNote(''); setNoteEditN(null); setNoteEditVal(''); setOpeningVer(null)
     textCache.current = new Map()
     void (async () => {
@@ -574,6 +642,13 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   const isPreviewImageFile = detail?.isFile === true && isPreviewableImageOutput(detail.output)
   const isNonPreviewFile = detail?.isFile === true && !isPreviewImageFile
 
+  const exitDirectOnCompareFailure = (msg: string): void => {
+    if (directCompareModeRef.current && !cmpOpenRef.current) {
+      props.toast(msg)
+      setDirectCompareMode(false)
+    }
+  }
+
   const runCompare = async (
     pair?: { a: number; b: number },
     upgradeNotice?: { aiVer: number; latestVer: number } | null,
@@ -582,13 +657,19 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     const bN = pair?.b ?? cmpB
     if (isCoverNode) {
       const resolved = resolveCoverComparePair(detail?.versions ?? [], aN, bN)
-      if (resolved == null) return
+      if (resolved == null) {
+        exitDirectOnCompareFailure('当前封面不足 2 个历史版本，无法对比差异，已切入版本管理')
+        return
+      }
       setCmpA(resolved.left); setCmpB(resolved.right)
       setCmpUpgradeNotice(upgradeNotice ?? null)
       setCmpErr(''); setCmpText(null); setCmpOpen(true)
       return
     }
-    if (aN < 1 || bN < 1) return
+    if (aN < 1 || bN < 1) {
+      exitDirectOnCompareFailure('当前节点不足 2 个历史版本，无法对比差异，已切入版本管理')
+      return
+    }
     if (pair != null) { setCmpA(aN); setCmpB(bN) }
     if (isPreviewImageFile) {
       setCmpUpgradeNotice(upgradeNotice ?? null)
@@ -602,7 +683,9 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       setCmpUpgradeNotice(upgradeNotice ?? null)
       setCmpOpen(true)
     } catch (e) {
-      setCmpErr(e instanceof Error ? e.message : String(e))
+      const msg = e instanceof Error ? e.message : String(e)
+      setCmpErr(msg)
+      exitDirectOnCompareFailure('加载版本对比失败：' + msg)
     } finally { setCmpBusy(false) }
   }
 
@@ -613,7 +696,10 @@ export function VersionsPage(props: VersionsPageProps): unknown {
     if (detail.id != null && detail.id !== sel) return
     const req = pendingAutoCompare
     setPendingAutoCompare(null)
-    if (isNonPreviewFile) return
+    if (isNonPreviewFile) {
+      exitDirectOnCompareFailure('该节点为文件类产物，暂不支持正文差异对比，已切入版本管理')
+      return
+    }
     const batchRec = batchFilterMap.get(sel)
     const resolved = resolveInitialComparePair({
       versionNumbers: (detail.versions ?? []).map((v) => v.n),
@@ -621,7 +707,10 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       fromVersion: req.fromVersion ?? batchRec?.fromVersion,
       toVersion: req.toVersion ?? batchRec?.toVersion,
     })
-    if (resolved == null) return
+    if (resolved == null) {
+      exitDirectOnCompareFailure('当前节点不足 2 个历史版本，无法对比差异，已切入版本管理')
+      return
+    }
     const upgradeNotice = resolved.upgradedFromAiVersion != null
       ? { aiVer: resolved.upgradedFromAiVersion, latestVer: resolved.right }
       : null
@@ -641,7 +730,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       })
       if (j.ok !== true) { setErr(String(j.error ?? '回滚失败')); return }
       props.toast(j.unchanged === true ? '内容已经是 v' + String(n) + '，无需回滚' : '已回滚到 v' + String(n) + '（并生成一个新版本）')
-      setConfirmN(0); setRestoreNote(''); closeCmp(); setCmpText(null)
+      setConfirmN(0); setRestoreNote(''); setCmpOpen(false); setCmpUpgradeNotice(null); setCmpText(null)
       textCache.current = new Map()
       props.onContentChanged?.()
       await loadOv()
@@ -717,15 +806,16 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       else if (artZoom !== '') setArtZoom('')
       else if (cmpOpen) requestCloseCmp()
       else if (mcmp != null) setMcmp(null)
+      else if (directCompareModeRef.current) props.onBack()
       else if (!isCompactMobile && props.fullscreen === true && props.onToggleFullscreen != null) props.onToggleFullscreen()
       else props.onBack()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [cmpImgPair, cmpOpen, mcmp, artZoom, isCompactMobile, props.fullscreen, props.onToggleFullscreen, props.onBack])
+  }, [cmpImgPair, cmpOpen, mcmp, artZoom, directCompareMode, isCompactMobile, props.fullscreen, props.onToggleFullscreen, props.onBack])
 
   useMobileBackHandler(true, () => props.onBack(), '关闭版本管理', MOBILE_BACK_PRIORITY.MODAL)
-  useMobileBackHandler(isCompactMobile && mobilePane === 'detail', () => {
+  useMobileBackHandler(!directCompareMode && isCompactMobile && mobilePane === 'detail', () => {
     setMobilePane('list')
     setRestoreView(null)
   }, '返回版本列表', MOBILE_BACK_PRIORITY.MODAL_PANE)
@@ -834,7 +924,40 @@ export function VersionsPage(props: VersionsPageProps): unknown {
   }
 
   const activeMergeIdx = (merge ?? []).findIndex((m) => m.n === msel)
+  const activeMergeRow = activeMergeIdx >= 0 && merge != null ? merge[activeMergeIdx] : null
   const activeMergePrev = activeMergeIdx >= 0 && merge != null && activeMergeIdx < merge.length - 1 ? (merge[activeMergeIdx + 1]?.n ?? 0) : 0
+
+  const desktopTabSeg = h(UiSegmented<'nodes' | 'merge'>, {
+    size: 'sm',
+    ariaLabel: '版本视图',
+    value: tab,
+    options: [
+      { value: 'nodes', label: '节点' },
+      { value: 'merge', label: '合稿' },
+    ],
+    onChange: (next) => {
+      setTab(next)
+      setMobilePane('list')
+      setVerRowMenuN(null)
+      setMergeRowMenuN(null)
+    },
+  })
+
+  const winControlsEl = h(SplitModalWinControls, {
+    help: h(InfoHelpButton, {
+      compact: true,
+      title: '内容版本说明',
+      items: [
+        { label: '版本库占用', value: fmtBytes(ov?.totalBytes ?? 0) },
+        { label: '章节总数', value: String(nodes.length) + ' 节' },
+        '每次生成成功、手动保存或回滚都会新建一版；支持任意两版红字对照与一键回滚。',
+      ],
+    }),
+    fullscreen: props.fullscreen === true,
+    onToggleFullscreen: props.onToggleFullscreen,
+    onClose: props.onBack,
+  })
+
   const mergeTab = isCompactMobile && mobilePane === 'detail'
     ? h('div', { className: 'sw-vc-body sw-mob-single' },
       h('div', { className: 'sw-vc-merge' },
@@ -848,15 +971,17 @@ export function VersionsPage(props: VersionsPageProps): unknown {
         ),
         h(HScrollBar, { className: 'sw-vc-mobbar', size: 'sub', fadeBg: '#f8fafc', 'aria-label': '合稿版本操作条' },
           merge != null && merge.length > 0
-            ? h('select', {
-              className: 'sw-input sw-vc-sel',
-              'aria-label': '切换合稿版本',
+            ? h(UiSelectMenu, {
+              className: 'sw-vc-selbtn',
+              ariaLabel: '切换合稿版本',
               value: String(msel),
-              onChange: (e: { target: { value: string } }) => {
-                const nextN = Number(e.target.value)
+              menuMinWidth: 168,
+              options: merge.map((m) => ({ value: String(m.n), label: 'v' + String(m.n) + ' · ' + fmtAt(m.at) })),
+              onChange: (val: string) => {
+                const nextN = Number(val)
                 if (nextN > 0) { setMsel(nextN); setRestoreView(null); void openMergeRead(nextN) }
               },
-            }, merge.map((m) => h('option', { key: m.n, value: String(m.n) }, 'v' + String(m.n) + ' · ' + fmtAt(m.at))))
+            })
             : null,
           h('button', {
             type: 'button',
@@ -908,102 +1033,235 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                 h(ArtPreview, { text: mtext.text, dir: props.dir, onPreview: setArtZoom })),
       ),
     )
-    : h('div', { className: 'sw-vc-body' + (isCompactMobile ? ' sw-mob-single' : '') },
-    h('div', { className: 'sw-vc-merge' },
-      h('div', { className: 'sw-vc-hero sw-vc-mid-h' },
-        h('div', { className: 'sw-vc-hero-t' }, '合稿版本'),
-        h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', flex: 'none' } },
-          isMobileOrTabletShareEnv() ? null : h('button', { type: 'button', className: 'sw-mini', onClick: () => { void openOutputDir() } }, '打开成果目录'),
-          h(InfoHelpButton, {
-            compact: true,
-            title: '合稿版本说明',
-            items: [
-              '每次合稿成功自动归档一版：包含合稿正文、排版规格、成品 Word 与各节快照。',
-              '支持查看正文、两版对照、按历史快照重出 Word 或整册回退。',
-            ],
-          }),
-        ),
-      ),
-      mergeErr !== '' ? h('div', { className: 'sw-warn', style: { margin: '8px 14px 0' } }, mergeErr) : null,
-      mErr !== '' ? h('div', { className: 'sw-warn', style: { margin: '8px 14px 0' } }, mErr) : null,
-      merge == null
-        ? h('div', { className: 'sw-vc-empty' }, '读取中…')
-        : merge.length === 0
-          ? h('div', { className: 'sw-vc-empty' }, '还没有合稿版本。下一次合稿成功后会自动记录；存量项目从这一版开始，不追溯。')
-          : h('div', { className: 'sw-vc-vlist' },
-            merge.map((m, i) => h('div', {
-              className: 'sw-vc-vrow' + (msel === m.n ? ' on' : ''),
-              key: m.n,
-              onClick: () => {
-                setMsel(m.n)
-                if (isCompactMobile) {
-                  void openMergeRead(m.n)
-                  setMobilePane('detail')
-                }
-              },
-            },
-              h('span', { className: 'sw-vc-vn' }, 'v' + String(m.n)),
-              h('span', { className: 'sw-vc-vat' }, fmtAt(m.at)),
-              h('span', { className: 'sw-vc-vsize' }, fmtBytes(m.docxBytes)),
-              h('span', { className: 'sw-vc-vkind' }, String(m.nodeCount) + ' 节'),
-              h('span', { className: 'sw-vc-vbadges' },
-                m.warnings.length > 0 ? h('span', { className: 'sw-badge sw-badge-warn', title: m.warnings.join('\n') }, String(m.warnings.length) + ' 提醒') : null,
-                m.sameAs != null ? h('span', { className: 'sw-badge' }, '内容同 v' + String(m.sameAs)) : null,
-              ),
-              h('span', { className: 'sw-grow' }),
-              h('span', { className: 'sw-hint', title: m.docxName }, m.docxName),
-              !isCompactMobile && msel === m.n
-                ? h(HScrollBar, { className: 'sw-vc-mactions-hs', innerClassName: 'sw-vc-mactions', size: 'sub', fadeBg: '#f8faff' },
-                  h('button', { className: 'sw-mini', disabled: mBusy, onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); void openMergeRead(m.n) } }, '看正文'),
-                  h('button', {
-                    className: 'sw-mini', disabled: mBusy || i >= merge.length - 1,
-                    title: i >= merge.length - 1 ? '这是最早一版，没有更早的可比' : '与上一版对比（红字）',
-                    onClick: (e: { stopPropagation?: () => void }) => {
-                      e.stopPropagation?.()
-                      const prev = merge[i + 1]?.n ?? 0
-                      void compareMerge(m.n, prev)
-                    },
-                  }, '对比上一版'),
-                  h('button', { className: 'sw-mini', disabled: mBusy, title: '用这一版的排版规格 + 合稿正文重新生成 docx（不动节点）', onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); void rebuildMerge(m.n) } }, '重出 docx'),
-                  h('button', { className: 'sw-mini danger', disabled: mBusy, title: '把这一版各节快照写回节点（先预演，再二次确认）', onClick: (e: { stopPropagation?: () => void }) => { e.stopPropagation?.(); void previewRestore(m.n) } }, '整册回退'),
-                )
-                : null,
-            )),
+    : isCompactMobile
+      ? h('div', { className: 'sw-vc-body sw-mob-single' },
+        h('div', { className: 'sw-vc-merge' },
+          h('div', { className: 'sw-vc-hero sw-vc-mid-h' },
+            h('div', { className: 'sw-vc-hero-t' }, '合稿版本'),
+            h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', flex: 'none' } },
+              isMobileOrTabletShareEnv() ? null : h('button', { type: 'button', className: 'sw-mini', onClick: () => { void openOutputDir() } }, '打开成果目录'),
+              h(InfoHelpButton, {
+                compact: true,
+                title: '合稿版本说明',
+                items: [
+                  '每次合稿成功自动归档一版：包含合稿正文、排版规格、成品 Word 与各节快照。',
+                  '支持查看正文、两版对照、按历史快照重出 Word 或整册回退。',
+                ],
+              }),
+            ),
           ),
-      restoreView == null ? null : h('div', { className: 'sw-vc-cmpbox' },
-        h('div', { className: 'sw-vc-reader-h' },
-          h('b', null, '整册回退预演：v' + String(restoreView.n)),
-          h('span', { className: 'sw-hint' }, '会写回 ' + String(restoreView.counts.write) + ' 节 · 没变 ' + String(restoreView.counts.unchanged) + ' 节 · 跳过 ' + String(restoreView.counts.skip) + ' 节'),
-          h('span', { className: 'sw-grow' }),
-          h('button', { className: 'sw-mini', onClick: () => setRestoreView(null) }, '取消'),
+          mergeErr !== '' ? h('div', { className: 'sw-warn', style: { margin: '8px 14px 0' } }, mergeErr) : null,
+          mErr !== '' ? h('div', { className: 'sw-warn', style: { margin: '8px 14px 0' } }, mErr) : null,
+          merge == null
+            ? h('div', { className: 'sw-vc-empty' }, '读取中…')
+            : merge.length === 0
+              ? h('div', { className: 'sw-vc-empty' }, '还没有合稿版本。下一次合稿成功后会自动记录；存量项目从这一版开始，不追溯。')
+              : h('div', { className: 'sw-vc-vlist' },
+                merge.map((m) => h('div', {
+                  className: 'sw-vc-vrow' + (msel === m.n ? ' on' : ''),
+                  key: m.n,
+                  onClick: () => {
+                    setMsel(m.n)
+                    void openMergeRead(m.n)
+                    setMobilePane('detail')
+                  },
+                },
+                  h('span', { className: 'sw-vc-vn' }, 'v' + String(m.n)),
+                  h('span', { className: 'sw-vc-vat' }, fmtAt(m.at)),
+                  h('span', { className: 'sw-vc-vsize' }, fmtBytes(m.docxBytes)),
+                  h('span', { className: 'sw-vc-vkind' }, String(m.nodeCount) + ' 节'),
+                  h('span', { className: 'sw-vc-vbadges' },
+                    m.warnings.length > 0 ? h('span', { className: 'sw-badge sw-badge-warn', title: m.warnings.join('\n') }, String(m.warnings.length) + ' 提醒') : null,
+                    m.sameAs != null ? h('span', { className: 'sw-badge' }, '内容同 v' + String(m.sameAs)) : null,
+                  ),
+                  h('span', { className: 'sw-grow' }),
+                  h('span', { className: 'sw-hint', title: m.docxName }, m.docxName),
+                )),
+              ),
         ),
-        h('div', { className: 'sw-vc-restore' },
-          h('div', { className: 'sw-hint' }, '回退会逐节写回并各生成一个新版本、取消确认；正在生成中的节会跳过。'),
-          ...restoreView.items.filter((x) => x.action !== 'unchanged').slice(0, 120).map((x) => h('div', { className: 'sw-vc-nodechg-row', key: x.id },
-            h('span', { className: 'sw-vc-nodechg-t', title: x.id }, x.title || x.id),
-            h('span', { className: x.action === 'write' ? 'sw-imp-badge sw-imp-changed' : 'sw-imp-badge' }, x.action === 'write' ? '会写回' : '跳过'),
-            x.reason != null ? h('span', { className: 'sw-hint' }, x.reason) : null,
-          )),
+      )
+      : h('div', { className: 'sw-vc-body' },
+        // 左独立悬浮岛：合稿版本列表
+        h('div', { className: 'sw-vc-side sw-vc-merge-side' },
+          h('div', { className: 'sw-split-side-h' },
+            h('div', { className: 'sw-split-side-hl' },
+              h('span', { className: 'sw-split-side-t' }, '版本管理'),
+            ),
+            h('div', { className: 'sw-split-side-acts' }, desktopTabSeg),
+          ),
+          h('div', { className: 'sw-vc-hero sw-vc-mid-h' },
+            h('div', { className: 'sw-vc-hero-t' }, '合稿快照'),
+            isMobileOrTabletShareEnv()
+              ? null
+              : h(UiButton, { size: 'sm', variant: 'soft', onClick: () => { void openOutputDir() } }, '成果目录'),
+          ),
+          mergeErr !== '' ? h('div', { className: 'sw-warn', style: { margin: '8px 10px 0' } }, mergeErr) : null,
+          mErr !== '' ? h('div', { className: 'sw-warn', style: { margin: '8px 10px 0' } }, mErr) : null,
+          merge == null
+            ? h(UiEmptyState, { compact: true, title: '读取中…' })
+            : merge.length === 0
+              ? h(UiEmptyState, { compact: true, title: '还没有合稿版本', description: '下一次合稿成功后会自动归档。' })
+              : h('div', { className: 'sw-vc-vlist' },
+                merge.map((m, i) => {
+                  const prevN = i < merge.length - 1 ? (merge[i + 1]?.n ?? 0) : 0
+                  const menuOpen = mergeRowMenuN === m.n
+                  return h('div', {
+                    key: m.n,
+                    role: 'button',
+                    tabIndex: 0,
+                    className: 'sw-vc-vrow' + (msel === m.n ? ' on' : ''),
+                    onClick: () => {
+                      setMsel(m.n)
+                      setRestoreView(null)
+                      void openMergeRead(m.n)
+                    },
+                    onKeyDown: (e: { key: string; preventDefault(): void }) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setMsel(m.n)
+                        setRestoreView(null)
+                        void openMergeRead(m.n)
+                      }
+                    },
+                  },
+                    h('div', { className: 'sw-vc-vrow-top' },
+                      h('span', { className: 'sw-vc-vn' }, 'v' + String(m.n)),
+                      h('span', { className: 'sw-vc-vkind' }, String(m.nodeCount) + ' 节'),
+                      h('span', { className: 'sw-vc-vbadges' },
+                        m.warnings.length > 0 ? h(UiBadge, { tone: 'amber', size: 'xs', title: m.warnings.join('\n') }, String(m.warnings.length) + ' 提醒') : null,
+                        m.sameAs != null ? h(UiBadge, { tone: 'neutral', size: 'xs' }, '同 v' + String(m.sameAs)) : null,
+                      ),
+                      h('span', { className: 'sw-vc-vrow-acts' },
+                        h(SplitRowMoreMenu, {
+                          open: menuOpen,
+                          ariaLabel: '合稿 v' + String(m.n) + ' 更多操作',
+                          onToggle: () => setMergeRowMenuN((cur) => (cur === m.n ? null : m.n)),
+                          onClose: () => setMergeRowMenuN((cur) => (cur === m.n ? null : cur)),
+                        },
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-split-more-item',
+                            disabled: mBusy || prevN < 1,
+                            onClick: () => {
+                              setMergeRowMenuN(null)
+                              if (prevN >= 1) void compareMerge(m.n, prevN)
+                            },
+                          }, '与上一版对比'),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-split-more-item',
+                            disabled: mBusy,
+                            onClick: () => {
+                              setMergeRowMenuN(null)
+                              void rebuildMerge(m.n)
+                            },
+                          }, '按此快照重出 Word'),
+                          h('div', { className: 'sw-split-more-sep' }),
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-split-more-item danger',
+                            disabled: mBusy,
+                            onClick: () => {
+                              setMergeRowMenuN(null)
+                              setMsel(m.n)
+                              void previewRestore(m.n)
+                            },
+                          }, '整册回退到此版'),
+                        ),
+                      ),
+                    ),
+                    h('div', { className: 'sw-vc-vrow-sub', title: m.docxName },
+                      fmtAt(m.at) + ' · ' + fmtBytes(m.docxBytes) + (m.docxName ? ' · ' + m.docxName : ''),
+                    ),
+                  )
+                }),
+              ),
         ),
-        h('div', { className: 'sw-imp-applybar' },
-          h('span', { className: 'sw-grow' }),
-          h('button', { className: 'sw-mini danger', disabled: mBusy || restoreView.counts.write === 0, onClick: () => { void doRestoreMerge(restoreView.n) } },
-            mBusy ? '回退中…' : '确认回退 ' + String(restoreView.counts.write) + ' 节'),
+        // 右双悬浮岛：轻控条浮岛 + 纯净内容浮岛
+        h('div', { className: 'sw-vc-rightcol' },
+          activeMergeRow == null
+            ? h('div', { className: 'sw-split-main-h is-empty' }, winControlsEl)
+            : h('div', { className: 'sw-split-main-h' },
+              h('div', { className: 'sw-split-main-hl sw-vc-main-hl' },
+                h('span', { className: 'sw-vc-main-title', title: activeMergeRow.docxName }, '合稿 v' + String(activeMergeRow.n)),
+                h('span', { className: 'sw-vc-main-sub', title: activeMergeRow.docxName },
+                  fmtAt(activeMergeRow.at) + ' · ' + String(activeMergeRow.nodeCount) + ' 节 · ' + fmtBytes(activeMergeRow.docxBytes)),
+              ),
+              h('div', { className: 'sw-split-main-hr' },
+                h(UiButton, {
+                  size: 'sm',
+                  variant: 'soft',
+                  disabled: mBusy || activeMergePrev < 1,
+                  onClick: () => { if (activeMergePrev >= 1) void compareMerge(activeMergeRow.n, activeMergePrev) },
+                }, '对比上一版'),
+                h(UiButton, {
+                  size: 'sm',
+                  variant: 'soft',
+                  disabled: mBusy,
+                  onClick: () => { void rebuildMerge(activeMergeRow.n) },
+                }, '重出 Word'),
+                h(UiButton, {
+                  size: 'sm',
+                  variant: 'danger',
+                  disabled: mBusy,
+                  onClick: () => { void previewRestore(activeMergeRow.n) },
+                }, '整册回退'),
+                winControlsEl,
+              ),
+            ),
+          h('div', { className: 'sw-split-body-island' },
+            restoreView != null
+              ? h('div', { className: 'sw-vc-cmpbox' },
+                h('div', { className: 'sw-vc-reader-h' },
+                  h('b', null, '整册回退预演：v' + String(restoreView.n)),
+                  h('span', { className: 'sw-hint' }, '会写回 ' + String(restoreView.counts.write) + ' 节 · 没变 ' + String(restoreView.counts.unchanged) + ' 节 · 跳过 ' + String(restoreView.counts.skip) + ' 节'),
+                  h('span', { className: 'sw-grow' }),
+                  h('button', { type: 'button', className: 'sw-mini', onClick: () => setRestoreView(null) }, '取消'),
+                ),
+                h('div', { className: 'sw-vc-restore' },
+                  h('div', { className: 'sw-hint' }, '回退会逐节写回并各生成一个新版本、取消确认；正在生成中的节会跳过。'),
+                  ...restoreView.items.filter((x) => x.action !== 'unchanged').slice(0, 120).map((x) => h('div', { className: 'sw-vc-nodechg-row', key: x.id },
+                    h('span', { className: 'sw-vc-nodechg-t', title: x.id }, x.title || x.id),
+                    h('span', { className: x.action === 'write' ? 'sw-imp-badge sw-imp-changed' : 'sw-imp-badge' }, x.action === 'write' ? '会写回' : '跳过'),
+                    x.reason != null ? h('span', { className: 'sw-hint' }, x.reason) : null,
+                  )),
+                ),
+                h('div', { className: 'sw-imp-applybar' },
+                  h('span', { className: 'sw-grow' }),
+                  h('button', { type: 'button', className: 'sw-mini danger', disabled: mBusy || restoreView.counts.write === 0, onClick: () => { void doRestoreMerge(restoreView.n) } },
+                    mBusy ? '回退中…' : '确认回退 ' + String(restoreView.counts.write) + ' 节'),
+                ),
+              )
+              : mBusy && mtext == null
+                ? h(UiEmptyState, { title: '正在读取合稿正文…' })
+                : mtext == null
+                  ? h(UiEmptyState, {
+                    title: activeMergeRow == null ? '请在左侧选择一次合稿版本' : '点击左侧合稿版本查看整册正文',
+                    description: '支持查阅历史合稿正文、红线对比、按快照重出 Word 或整册回退。',
+                  })
+                  : h('div', { className: 'sw-vc-reader-b' },
+                    h(ArtPreview, { text: mtext.text, dir: props.dir, onPreview: setArtZoom }),
+                  ),
+          ),
         ),
-      ),
-      mtext == null ? null : h('div', { className: 'sw-vc-reader' },
-        h('div', { className: 'sw-vc-reader-h' },
-          h('b', null, 'v' + String(mtext.n) + ' 合稿正文'),
-          h('span', { className: 'sw-grow' }),
-          h('button', { className: 'sw-mini', onClick: () => setMtext(null) }, '关闭'),
-        ),
-        h('div', { className: 'sw-vc-reader-b' },
-          h(ArtPreview, { text: mtext.text, dir: props.dir, onPreview: setArtZoom })),
-      ),
-    ),
-  )
+      )
 
   const versions = [...(detail?.versions ?? [])].sort((a, b) => b.n - a.n)
+  const outcomeOptions = useMemo(() => {
+    const seen = new Set<string>()
+    const opts: Array<{ value: string; label: string }> = [{ value: 'all', label: '全部来源' }]
+    for (const v of detail?.versions ?? []) {
+      const code = String(v.outcome ?? '').trim()
+      if (code === '' || seen.has(code)) continue
+      seen.add(code)
+      opts.push({ value: code, label: outcomeText(code) || code })
+    }
+    return opts
+  }, [detail?.versions])
+  const filteredVersions = useMemo(
+    () => (outcomeFilter === 'all' ? versions : versions.filter((v) => v.outcome === outcomeFilter)),
+    [versions, outcomeFilter],
+  )
   const selectedRow = versions.find((v) => v.n === selectedVerN) ?? null
   const currentVerN = detail?.current ?? versions[0]?.n ?? 0
   const prevVerN = selectedVerN > 0 ? (versions.find((x) => x.n < selectedVerN)?.n ?? 0) : 0
@@ -1129,19 +1387,22 @@ export function VersionsPage(props: VersionsPageProps): unknown {
         ),
         versions.length > 0
           ? h(HScrollBar, { className: 'sw-vc-mobbar', size: 'sub', fadeBg: '#f8fafc', 'aria-label': '版本选择与操作条' },
-            h('select', {
-              className: 'sw-input sw-vc-sel',
-              'aria-label': '选择节点版本',
+            h(UiSelectMenu, {
+              className: 'sw-vc-selbtn',
+              ariaLabel: '选择节点版本',
               value: String(selectedVerN),
-              onChange: (e: { target: { value: string } }) => {
-                const nextN = Number(e.target.value)
+              menuMinWidth: 136,
+              options: versions.map((v) => ({
+                value: String(v.n),
+                label: 'v' + String(v.n)
+                  + (v.n === (detail?.current ?? -1) ? ' (当前)' : '')
+                  + (v.n === (detail?.confirmed ?? -1) ? ' (已确认)' : ''),
+              })),
+              onChange: (val: string) => {
+                const nextN = Number(val)
                 if (nextN > 0) void selectVersion(nextN)
               },
-            }, versions.map((v) => h('option', { key: v.n, value: String(v.n) },
-              'v' + String(v.n)
-              + (v.n === (detail?.current ?? -1) ? ' (当前)' : '')
-              + (v.n === (detail?.confirmed ?? -1) ? ' (已确认)' : ''),
-            ))),
+            }),
             selectedRow != null
               ? h('button', {
                 type: 'button',
@@ -1378,17 +1639,28 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       disabled: noteEditBusy,
       title: selectedRow.note != null && selectedRow.note !== '' ? '修改该版本的修改备注' : '为该版本增加备注',
       onClick: () => toggleNoteEditor(selectedRow),
-    }, selectedRow.note != null && selectedRow.note !== '' ? '修改版本备注' : '增加版本备注')
+    }, selectedRow.note != null && selectedRow.note !== '' ? '改备注' : '加备注')
     : null
 
   const nodeTab = h('div', { className: 'sw-vc-body sw-vc-three' + (isCompactMobile ? ' sw-mob-single' : '') },
-    // 左栏：可折叠章节目录树（缺省 mods 时回退清爽单行列表；手机端 detail 态隐藏）
+    // 左独立悬浮岛：可折叠章节目录树（缺省 mods 时回退清爽单行列表；手机端 detail 态隐藏）
     !isCompactMobile || mobilePane === 'list'
       ? h('div', { className: 'sw-vc-side' },
+        !isCompactMobile
+          ? h('div', { className: 'sw-split-side-h' },
+            h('div', { className: 'sw-split-side-hl' },
+              h('span', { className: 'sw-split-side-t' }, '版本管理'),
+            ),
+            h('div', { className: 'sw-split-side-acts' }, desktopTabSeg),
+          )
+          : null,
         h('div', { className: 'sw-vc-side-top' },
-          h('input', {
-            className: 'sw-input sw-vc-search', placeholder: '搜章节或备注…', value: q,
-            onChange: (e: { target: { value: string } }) => setQ(e.target.value),
+          h(SplitModalSearchInput, {
+            value: q,
+            onChange: setQ,
+            placeholder: '搜章节或备注…',
+            ariaLabel: '搜索章节或备注',
+            inputClassName: 'sw-vc-search',
           }),
           batchFilterUnits.length >= 2
             ? h('div', { className: 'sw-vc-batch-bar' },
@@ -1405,10 +1677,17 @@ export function VersionsPage(props: VersionsPageProps): unknown {
             )
             : null,
           h('div', { className: 'sw-vc-filters' },
-            h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '筛选节点' },
-              h('button', { type: 'button', className: only === 'all' ? 'on' : undefined, onClick: () => setOnly('all') }, '全部'),
-              h('button', { type: 'button', className: only === 'multi' ? 'on' : undefined, onClick: () => setOnly('multi') }, '有多版'),
-            ),
+            h(UiSegmented<'all' | 'multi'>, {
+              size: 'sm',
+              role: 'group',
+              ariaLabel: '筛选节点',
+              value: only,
+              options: [
+                { value: 'all', label: '全部' },
+                { value: 'multi', label: '有多版' },
+              ],
+              onChange: setOnly,
+            }),
             hasTree
               ? h('div', { className: 'sw-vc-fold-acts', role: 'group', 'aria-label': '目录逐级展开与收起' },
                 h('button', {
@@ -1430,7 +1709,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
           ),
         ),
         loading
-          ? h('div', { className: 'sw-vc-empty' }, '读取中…')
+          ? h(UiEmptyState, { compact: true, title: '读取中…' })
           : ovErr !== ''
             ? h('div', { className: 'sw-vc-empty sw-err' },
               h('div', null, ovErr),
@@ -1442,7 +1721,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
               }, '重新加载'),
             )
             : (hasTree ? (filteredTree.length === 0 && coverShown == null) : shown.length === 0)
-              ? h('div', { className: 'sw-vc-empty' }, nodes.length === 0 ? '这个项目还没有节点' : '没有匹配的章节')
+              ? h(UiEmptyState, { compact: true, title: nodes.length === 0 ? '这个项目还没有节点' : '没有匹配的章节' })
               : h('div', { className: 'sw-vc-list' },
                 hasTree
                   ? [
@@ -1468,14 +1747,24 @@ export function VersionsPage(props: VersionsPageProps): unknown {
       : null,
     // 手机端 detail 态：顶部返回条 + HScrollBar 版本操作条 + 全高正文阅读区
     mobileNodeDetailPane,
-    // 中栏（桌面/平板）：当前节点的精简版本卡片链（无重复按钮、不暴露内部 ID）
+    // 中独立悬浮岛（桌面/平板）：当前节点来源筛选 + 版本时间线卡片链
     !isCompactMobile
       ? h('div', { className: 'sw-vc-mid' },
         selStat == null
-          ? h('div', { className: 'sw-vc-empty' }, nodes.length === 0 ? '没有可看的节点' : '左边选一个章节看版本')
+          ? h(UiEmptyState, { compact: true, title: nodes.length === 0 ? '没有可看的节点' : '左边选一个章节看版本' })
           : h('div', { className: 'sw-vc-main-in' },
             h('div', { className: 'sw-vc-hero sw-vc-mid-h' },
               h('div', { className: 'sw-vc-hero-t', title: selDisplayTitle }, selDisplayTitle),
+              outcomeOptions.length > 2
+                ? h(UiSelectMenu, {
+                  className: 'sw-vc-selbtn',
+                  ariaLabel: '按版本来源筛选',
+                  value: outcomeFilter,
+                  menuMinWidth: 112,
+                  options: outcomeOptions,
+                  onChange: setOutcomeFilter,
+                })
+                : null,
               h(InfoHelpButton, {
                 compact: true,
                 title: '节点版本统计',
@@ -1491,11 +1780,15 @@ export function VersionsPage(props: VersionsPageProps): unknown {
             detailErr !== ''
               ? h('div', { className: 'sw-warn', style: { margin: '6px 12px 0' } }, detailErr)
               : selStat.hasOutput === false
-                ? h('div', { className: 'sw-vc-empty' }, '这个节点没有产物路径（output），不会有版本。')
+                ? h(UiEmptyState, { compact: true, title: '这个节点没有产物路径（output），不会有版本。' })
                 : versions.length === 0
-                  ? h('div', { className: 'sw-vc-empty' }, isCoverNode
-                    ? '还没有封面历史版本。保存封面编辑或切换应用封面模板后会自动归档。'
-                    : '还没有版本。生成成功、表单提交、人工保存产物或回滚后才会出现在这里。')
+                  ? h(UiEmptyState, {
+                    compact: true,
+                    title: isCoverNode ? '还没有封面历史版本' : '还没有版本',
+                    description: isCoverNode
+                      ? '保存封面编辑或切换应用封面模板后会自动归档。'
+                      : '生成成功、表单提交、人工保存产物或回滚后才会出现在这里。',
+                  })
                   : isNonPreviewFile
                     ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: 'var(--sw-pane-main)' },
                       h('span', { className: 'sw-hint' }, '文件类节点不支持正文对比'),
@@ -1503,316 +1796,418 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                     )
                     : versions.length >= 2
                       ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: 'var(--sw-pane-main)' },
-                        h('select', {
-                          className: 'sw-input sw-vc-sel', 'aria-label': '基准版本', value: String(cmpA),
-                          onChange: (e: { target: { value: string } }) => { setCmpA(Number(e.target.value)); setCmpUpgradeNotice(null) },
-                        }, versions.map((v) => h('option', { key: v.n, value: String(v.n) }, 'v' + String(v.n)))),
+                        h(UiSelectMenu, {
+                          className: 'sw-vc-selbtn sw-vc-ver-sel',
+                          ariaLabel: '基准版本',
+                          value: String(cmpA),
+                          menuMinWidth: 112,
+                          options: versions.map((v) => ({
+                            value: String(v.n),
+                            label: 'v' + String(v.n),
+                            badge: v.n === (detail?.current ?? -1)
+                              ? '当前'
+                              : (v.n === (detail?.confirmed ?? -1) ? '已确认' : undefined),
+                          })),
+                          onChange: (val: string) => { setCmpA(Number(val)); setCmpUpgradeNotice(null) },
+                        }),
                         h('span', { className: 'sw-hint' }, '⇄'),
-                        h('select', {
-                          className: 'sw-input sw-vc-sel', 'aria-label': '对比版本', value: String(cmpB),
-                          onChange: (e: { target: { value: string } }) => { setCmpB(Number(e.target.value)); setCmpUpgradeNotice(null) },
-                        }, versions.map((v) => h('option', { key: v.n, value: String(v.n) }, 'v' + String(v.n)))),
-                        h('button', { className: 'sw-mini pri', disabled: cmpBusy, onClick: () => { void runCompare() } }, cmpBusy ? '对比中…' : '对比'),
+                        h(UiSelectMenu, {
+                          className: 'sw-vc-selbtn sw-vc-ver-sel',
+                          ariaLabel: '对比版本',
+                          value: String(cmpB),
+                          menuMinWidth: 112,
+                          options: versions.map((v) => ({
+                            value: String(v.n),
+                            label: 'v' + String(v.n),
+                            badge: v.n === (detail?.current ?? -1)
+                              ? '当前'
+                              : (v.n === (detail?.confirmed ?? -1) ? '已确认' : undefined),
+                          })),
+                          onChange: (val: string) => { setCmpB(Number(val)); setCmpUpgradeNotice(null) },
+                        }),
+                        h('button', { type: 'button', className: 'sw-mini pri', disabled: cmpBusy, onClick: () => { void runCompare() } }, cmpBusy ? '对比中…' : '对比'),
                         noteToolbarBtn,
                         cmpErr === '' ? null : h('span', { className: 'sw-warn' }, cmpErr),
                       )
                       : selectedRow != null
                         ? h(HScrollBar, { className: 'sw-vc-toolbar', innerClassName: 'sw-vc-cmp', size: 'sub', fadeBg: 'var(--sw-pane-main)' }, noteToolbarBtn)
                         : null,
-            versions.length === 0 ? null : h('div', { className: 'sw-vc-vlist' },
-              versions.map((v) => h('div', {
-                className: 'sw-vc-vrow' + (selectedVerN === v.n ? ' on' : ''),
-                key: v.n,
-                onClick: () => { void selectVersion(v.n) },
-              },
-                h('div', { className: 'sw-vc-vrow-top' },
-                  h('span', { className: 'sw-vc-vn' }, 'v' + String(v.n)),
-                  outcomeText(v.outcome) !== '' ? h('span', { className: 'sw-vc-vkind' }, outcomeText(v.outcome)) : null,
-                  h('span', { className: 'sw-vc-vbadges' },
-                    v.n === (detail?.current ?? -1) ? h('span', { className: 'sw-badge sw-badge-cur' }, '当前') : null,
-                    v.n === (detail?.confirmed ?? -1) ? h('span', { className: 'sw-badge sw-badge-ok' }, '已确认') : null,
-                  ),
+            versions.length === 0
+              ? null
+              : filteredVersions.length === 0
+                ? h(UiEmptyState, { compact: true, title: '该来源下暂无版本' })
+                : h('div', { className: 'sw-vc-vlist' },
+                  filteredVersions.map((v) => {
+                    const rowPrevN = versions.find((x) => x.n < v.n)?.n ?? 0
+                    const menuOpen = verRowMenuN === v.n
+                    return h('div', {
+                      key: v.n,
+                      role: 'button',
+                      tabIndex: 0,
+                      className: 'sw-vc-vrow' + (selectedVerN === v.n ? ' on' : ''),
+                      onClick: () => { void selectVersion(v.n) },
+                      onKeyDown: (e: { key: string; preventDefault(): void }) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          void selectVersion(v.n)
+                        }
+                      },
+                    },
+                      h('div', { className: 'sw-vc-vrow-top' },
+                        h('span', { className: 'sw-vc-vn' }, 'v' + String(v.n)),
+                        outcomeText(v.outcome) !== '' ? h('span', { className: 'sw-vc-vkind' }, outcomeText(v.outcome)) : null,
+                        h('span', { className: 'sw-vc-vbadges' },
+                          v.n === (detail?.current ?? -1) ? h('span', { className: 'sw-badge sw-badge-cur' }, '当前') : null,
+                          v.n === (detail?.confirmed ?? -1) ? h('span', { className: 'sw-badge sw-badge-ok' }, '已确认') : null,
+                        ),
+                        h('span', { className: 'sw-vc-vrow-acts' },
+                          h(SplitRowMoreMenu, {
+                            open: menuOpen,
+                            ariaLabel: 'v' + String(v.n) + ' 更多操作',
+                            onToggle: () => setVerRowMenuN((cur) => (cur === v.n ? null : v.n)),
+                            onClose: () => setVerRowMenuN((cur) => (cur === v.n ? null : cur)),
+                          },
+                            h('button', {
+                              type: 'button',
+                              className: 'sw-split-more-item',
+                              disabled: noteEditBusy,
+                              onClick: () => {
+                                setVerRowMenuN(null)
+                                if (selectedVerN !== v.n) void selectVersion(v.n)
+                                toggleNoteEditor(v)
+                              },
+                            }, v.note != null && v.note !== '' ? '修改版本备注' : '添加版本备注'),
+                            !isNonPreviewFile && (rowPrevN > 0 || (v.n !== currentVerN && currentVerN > 0))
+                              ? h('button', {
+                                type: 'button',
+                                className: 'sw-split-more-item',
+                                disabled: cmpBusy,
+                                onClick: () => {
+                                  setVerRowMenuN(null)
+                                  if (rowPrevN > 0) void runCompare({ a: rowPrevN, b: v.n })
+                                  else void runCompare({ a: v.n, b: currentVerN })
+                                },
+                              }, rowPrevN > 0 ? '与上一版对比' : '与当前版对比')
+                              : null,
+                            detail?.isFile === true
+                              ? h('button', {
+                                type: 'button',
+                                className: 'sw-split-more-item',
+                                disabled: openingVer != null,
+                                onClick: () => {
+                                  setVerRowMenuN(null)
+                                  void openVersionFile(v.n)
+                                },
+                              }, '用系统程序打开')
+                              : null,
+                            v.n !== currentVerN
+                              ? h('div', { className: 'sw-split-more-sep' })
+                              : null,
+                            v.n !== currentVerN
+                              ? h('button', {
+                                type: 'button',
+                                className: 'sw-split-more-item danger',
+                                disabled: busy,
+                                onClick: () => {
+                                  setVerRowMenuN(null)
+                                  if (selectedVerN !== v.n) void selectVersion(v.n)
+                                  toggleRestoreConfirm(v)
+                                },
+                              }, '恢复此版本')
+                              : null,
+                          ),
+                        ),
+                      ),
+                      h('div', { className: 'sw-vc-vrow-sub' },
+                        fmtAt(v.at)
+                        + (isCoverNode && v.coverName ? ' · ' + v.coverName : '')
+                        + (isCoverNode && v.assetCount != null ? ' · ' + (v.assetCount > 0 ? String(v.assetCount) + ' 张图' : '纯文字') : '')
+                        + ' · ' + fmtBytes(v.bytes),
+                      ),
+                      v.note != null && v.note !== ''
+                        ? h('div', { className: 'sw-vnote-bar' }, v.note)
+                        : null,
+                    )
+                  }),
                 ),
-                h('div', { className: 'sw-vc-vrow-sub' },
-                  fmtAt(v.at)
-                  + (isCoverNode && v.coverName ? ' · ' + v.coverName : '')
-                  + (isCoverNode && v.assetCount != null ? ' · ' + (v.assetCount > 0 ? String(v.assetCount) + ' 张图' : '纯文字') : '')
-                  + ' · ' + fmtBytes(v.bytes),
-                ),
-                v.note != null && v.note !== ''
-                  ? h('div', { className: 'sw-vnote-bar' }, v.note)
-                  : null,
-              )),
-            ),
           ),
       )
       : null,
-    // 右栏（桌面/平板）：内嵌直看正文 + 唯一统一操作出口（不重复堆中间卡片已有标签）
+    // 右双悬浮岛（桌面/平板）：上方轻控条浮岛（空态不隐身）+ 下方纯净内容浮岛
     !isCompactMobile
-      ? h('div', { className: 'sw-vc-reader-pane' },
-        selStat == null || versions.length === 0 || selectedVerN <= 0
-          ? h('div', { className: 'sw-vc-empty' },
-            selStat == null ? '请在左侧选择章节' : (isCoverNode ? '点选中间任意版本，右侧将直接仿真渲染' + COVER_VERSION_DISPLAY_LABEL : '点选中间任意版本，右侧将直接内嵌渲染正文'))
-          : isCoverNode && selectedRow != null
-            ? h(VersionCoverPreviewPanel, {
-              dir: props.dir,
-              selectedRow,
-              isCurrent: selectedRow.n === currentVerN,
-              busy,
-              onToggleRestore: () => toggleRestoreConfirm(selectedRow),
-              noteEditorBar,
-              restoreConfirmBar,
-            })
-            : detail?.isFile === true
-            ? h('div', { className: 'sw-vc-reader-in' },
-              h('div', { className: 'sw-vc-reader-h' },
-                h('div', { className: 'sw-vc-reader-hl' },
-                  h('b', null, 'v' + String(selectedVerN) + ' 文件快照'),
-                ),
-                h('div', { className: 'sw-vc-reader-acts' },
-                  isPreviewImageFile && prevVerN > 0
-                    ? h('button', {
-                      type: 'button',
-                      className: 'sw-mini',
-                      disabled: cmpBusy,
-                      onClick: () => { void runCompare({ a: prevVerN, b: selectedVerN }) },
-                    }, '对比上一版')
-                    : null,
-                  selectedRow != null && selectedRow.n !== currentVerN
-                    ? h('button', {
-                      type: 'button',
-                      className: 'sw-mini',
-                      disabled: busy,
-                      onClick: () => toggleRestoreConfirm(selectedRow),
-                    }, '回滚到此版')
-                    : null,
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini pri',
-                    disabled: openingVer != null,
-                    onClick: () => { void openVersionFile(selectedVerN) },
-                  }, openingVer === selectedVerN ? '打开中…' : '用系统程序打开'),
-                ),
+      ? (() => {
+        const rightIsEmpty = selStat == null || versions.length === 0 || selectedRow == null
+        const rightTitle = selectedRow == null
+          ? ''
+          : 'v' + String(selectedRow.n)
+            + (isCoverNode
+              ? ' · ' + ((selectedRow.coverName ?? '').trim() || COVER_VERSION_DISPLAY_LABEL)
+              : (detail?.isFile === true ? ' · 文件快照' : (isFormNode ? ' · 表单快照' : ' · 正文')))
+        const rightSub = selectedRow == null
+          ? ''
+          : fmtAt(selectedRow.at)
+            + (outcomeText(selectedRow.outcome) !== '' ? ' · ' + outcomeText(selectedRow.outcome) : '')
+            + ' · ' + fmtBytes(selectedRow.bytes)
+        return h('div', { className: 'sw-vc-rightcol' },
+          rightIsEmpty
+            ? h('div', { className: 'sw-split-main-h is-empty' }, winControlsEl)
+            : h('div', { className: 'sw-split-main-h' },
+              h('div', { className: 'sw-split-main-hl sw-vc-main-hl' },
+                h('span', { className: 'sw-vc-main-title', title: rightTitle }, rightTitle),
+                selectedRow.n === currentVerN ? h(UiBadge, { tone: 'blue', size: 'xs' }, '当前') : null,
+                selectedRow.n === (detail?.confirmed ?? -1) ? h(UiBadge, { tone: 'green', size: 'xs' }, '已确认') : null,
+                isCoverNode && coverWarnings.length > 0 ? h(CoverWarningsButton, { warnings: coverWarnings }) : null,
+                rightSub !== '' ? h('span', { className: 'sw-vc-main-sub', title: rightSub }, rightSub) : null,
               ),
-              noteEditorBar,
-              restoreConfirmBar,
-              isPreviewableImageOutput(detail.output)
-                ? h(VersionSvgPreview, {
-                  dir: props.dir,
-                  unitId: sel,
-                  output: String(detail.output ?? ''),
-                  selectedN: selectedVerN,
-                  versions,
-                  onZoom: setArtZoom,
+              h('div', { className: 'sw-split-main-hr' },
+                isCoverNode
+                  ? h(UiSegmented<CoverVersionPreviewMode>, {
+                    size: 'sm',
+                    role: 'group',
+                    ariaLabel: '封面变量预览模式',
+                    value: coverRenderMode,
+                    options: [
+                      { value: 'values', label: '实值预览' },
+                      { value: 'placeholder', label: '占位符' },
+                    ],
+                    onChange: setCoverRenderMode,
+                  })
+                  : null,
+                !isNonPreviewFile && versions.length >= 2
+                  ? h(UiButton, {
+                    size: 'sm',
+                    variant: 'soft',
+                    disabled: cmpBusy,
+                    onClick: () => {
+                      if (prevVerN > 0) void runCompare({ a: prevVerN, b: selectedRow.n })
+                      else void runCompare()
+                    },
+                  }, cmpBusy ? '对比中…' : '对比版本')
+                  : null,
+                detail?.isFile === true
+                  ? h(UiButton, {
+                    size: 'sm',
+                    variant: 'primary',
+                    disabled: openingVer != null,
+                    onClick: () => { void openVersionFile(selectedRow.n) },
+                  }, openingVer === selectedRow.n ? '打开中…' : '打开文件')
+                  : null,
+                selectedRow.n !== currentVerN
+                  ? h(UiButton, {
+                    size: 'sm',
+                    variant: detail?.isFile === true ? 'soft' : 'primary',
+                    disabled: busy,
+                    title: '恢复到 v' + String(selectedRow.n) + '（生成新版本）',
+                    onClick: () => toggleRestoreConfirm(selectedRow),
+                  }, '恢复此版本')
+                  : null,
+                winControlsEl,
+              ),
+            ),
+          h('div', { className: 'sw-split-body-island' },
+            h('div', { className: 'sw-vc-reader-pane' },
+              rightIsEmpty
+                ? h(UiEmptyState, {
+                  title: selStat == null
+                    ? '请在左侧选择章节'
+                    : (isCoverNode ? '点选中间任意版本预览' + COVER_VERSION_DISPLAY_LABEL : '点选中间任意版本预览正文'),
+                  description: selStat != null && versions.length === 0
+                    ? '当前节点暂无历史版本，保存或生成后将自动归档。'
+                    : undefined,
                 })
-                : h('div', { className: 'sw-vc-empty' }, '该节点为文件类产物（' + String(detail.output ?? '') + '），点击上方按钮用系统默认程序打开 v' + String(selectedVerN) + ' 的只读副本。'),
-            )
-            : (() => {
-              const displayReadingText = reading == null ? '' : (isFormNode ? localizeInfoList(reading.text, formLabels) : reading.text)
-              const sp = displayReadingText === '' ? null : splitPendingTips(displayReadingText)
-              const unarchivedRels = reading == null ? [] : findUnarchivedImageRels(reading.text, selectedVerN, currentVerN, versions)
-              return h('div', { className: 'sw-vc-reader-in' },
-                h('div', { className: 'sw-vc-reader-h' },
-                  h('div', { className: 'sw-vc-reader-hl' },
-                    h('b', null, 'v' + String(selectedVerN) + (isFormNode ? ' 表单快照' : ' 正文')),
-                  ),
-                  h('div', { className: 'sw-vc-reader-acts' },
-                    selectedRow != null && selectedRow.n !== currentVerN
-                      ? h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        disabled: busy,
-                        title: '回滚到 v' + String(selectedRow.n) + '（生成新版本）',
-                        onClick: () => toggleRestoreConfirm(selectedRow),
-                      }, '回滚到此版')
-                      : null,
-                  ),
-                ),
-                noteEditorBar,
-                restoreConfirmBar,
-                readLoading
-                  ? h('div', { className: 'sw-vc-empty' }, '正在读取 v' + String(selectedVerN) + ' 正文…')
-                  : reading == null
-                    ? h('div', { className: 'sw-vc-empty' }, '点选左侧任意版本查看正文')
-                    : reading.text === ''
-                      ? h('div', { className: 'sw-vc-empty' }, '（这一版是空内容）')
-                      : h('div', { className: 'sw-vc-reader-b' },
-                        unarchivedRels.length > 0
-                          ? h(AlertBanner, { tone: 'info' },
-                            '提示：v' + String(selectedVerN) + ' 归档于插图快照生效前，未能保留当时的旧图，下方插图当前显示为磁盘最新图；此后新生成或重生成的版本将自动独立保存每版插图。',
-                          )
-                          : null,
-                        sp != null && sp.tips.length > 0
-                          ? h(AlertBanner, {
-                            tone: 'warning',
-                            title: '【待确认】提示（共 ' + String(sp.tips.length) + ' 条，不进合稿正文）',
-                          },
-                            sp.tips.map((t, ti) => h('div', { key: 'vct-' + String(ti), style: { fontSize: '12.5px', lineHeight: 1.55 } }, '• ' + t)),
-                          )
-                          : null,
-                        sp != null && sp.body.trim() !== ''
-                          ? h(ArtPreview, {
-                            text: sp.body,
-                            dir: props.dir,
-                            onPreview: setArtZoom,
-                            resolveImageSrc: createVersionImageResolver(
-                              props.dir, sel, selectedVerN, versions, (rel) => contentMediaUrl(props.dir, rel),
-                            ),
-                          })
-                          : h('div', { className: 'sw-dim' }, '（这一版仅包含上方【待确认】提示，无正文内容）'),
-                      ),
-              )
-            })(),
-      )
+                : isCoverNode
+                  ? h(VersionCoverPreviewPanel, {
+                    dir: props.dir,
+                    selectedRow,
+                    isCurrent: selectedRow.n === currentVerN,
+                    busy,
+                    hideHeader: true,
+                    hideRestoreInHeader: true,
+                    renderMode: coverRenderMode,
+                    onRenderModeChange: setCoverRenderMode,
+                    onWarningsChange: setCoverWarnings,
+                    onToggleRestore: () => toggleRestoreConfirm(selectedRow),
+                    noteEditorBar,
+                    restoreConfirmBar,
+                  })
+                  : detail?.isFile === true
+                    ? h('div', { className: 'sw-vc-reader-in' },
+                      noteEditorBar,
+                      restoreConfirmBar,
+                      isPreviewableImageOutput(detail.output)
+                        ? h(VersionSvgPreview, {
+                          dir: props.dir,
+                          unitId: sel,
+                          output: String(detail.output ?? ''),
+                          selectedN: selectedVerN,
+                          versions,
+                          onZoom: setArtZoom,
+                        })
+                        : h(UiEmptyState, {
+                          title: '该节点为文件类产物（' + String(detail.output ?? '') + '）',
+                          description: '点击右上角「打开文件」使用系统默认程序打开 v' + String(selectedVerN) + ' 的只读副本。',
+                        }),
+                    )
+                    : (() => {
+                      const displayReadingText = reading == null ? '' : (isFormNode ? localizeInfoList(reading.text, formLabels) : reading.text)
+                      const sp = displayReadingText === '' ? null : splitPendingTips(displayReadingText)
+                      const unarchivedRels = reading == null ? [] : findUnarchivedImageRels(reading.text, selectedVerN, currentVerN, versions)
+                      return h('div', { className: 'sw-vc-reader-in' },
+                        noteEditorBar,
+                        restoreConfirmBar,
+                        readLoading
+                          ? h(UiEmptyState, { title: '正在读取 v' + String(selectedVerN) + ' 正文…' })
+                          : reading == null
+                            ? h(UiEmptyState, { title: '点选中间任意版本查看正文' })
+                            : reading.text === ''
+                              ? h(UiEmptyState, { title: '（这一版是空内容）' })
+                              : h('div', { className: 'sw-vc-reader-b' },
+                                unarchivedRels.length > 0
+                                  ? h(AlertBanner, { tone: 'info' },
+                                    '提示：v' + String(selectedVerN) + ' 归档于插图快照生效前，未能保留当时的旧图，下方插图当前显示为磁盘最新图；此后新生成或重生成的版本将自动独立保存每版插图。',
+                                  )
+                                  : null,
+                                sp != null && sp.tips.length > 0
+                                  ? h(AlertBanner, {
+                                    tone: 'warning',
+                                    title: '【待确认】提示（共 ' + String(sp.tips.length) + ' 条，不进合稿正文）',
+                                  },
+                                    sp.tips.map((t, ti) => h('div', { key: 'vct-' + String(ti), style: { fontSize: '12.5px', lineHeight: 1.55 } }, '• ' + t)),
+                                  )
+                                  : null,
+                                sp != null && sp.body.trim() !== ''
+                                  ? h(ArtPreview, {
+                                    text: sp.body,
+                                    dir: props.dir,
+                                    onPreview: setArtZoom,
+                                    resolveImageSrc: createVersionImageResolver(
+                                      props.dir, sel, selectedVerN, versions, (rel) => contentMediaUrl(props.dir, rel),
+                                    ),
+                                  })
+                                  : h('div', { className: 'sw-dim' }, '（这一版仅包含上方【待确认】提示，无正文内容）'),
+                              ),
+                      )
+                    })(),
+            ),
+          ),
+        )
+      })()
       : null,
   )
 
-  return h('div', { className: 'sw-vc' },
-    h('div', { className: 'sw-vc-head' },
-      h('div', { className: 'sw-hdr-titlewrap' },
-        h('span', { className: 'sw-title sw-hdr-title' }, '版本管理'),
-      ),
-      !isCompactMobile || mobilePane === 'list'
-        ? h('div', { className: 'sw-seg sw-vc-tabseg', role: 'tablist', 'aria-label': '版本视图' },
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': tab === 'nodes',
-            className: tab === 'nodes' ? 'on' : undefined,
-            onClick: () => { setTab('nodes'); setMobilePane('list') },
-          }, '节点版本'),
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': tab === 'merge',
-            className: tab === 'merge' ? 'on' : undefined,
-            onClick: () => { setTab('merge'); setMobilePane('list') },
-          }, '合稿版本'),
-        )
-        : null,
-      h('div', { className: 'sw-grow' }),
-      // 版本体积与说明统一收拢至 × 左侧 ?（切换与操作后自动刷新，不再放置冗余刷新按钮）
-      h(InfoHelpButton, {
-        title: '内容版本说明',
-        items: [
-          { label: '版本库占用', value: fmtBytes(ov?.totalBytes ?? 0) },
-          { label: '章节总数', value: String(nodes.length) + ' 节' },
-          '每次生成成功、手动保存或回滚都会新建一版；支持任意两版红字对照与一键回滚。',
-        ],
-      }),
-      !isCompactMobile && props.onToggleFullscreen != null
-        ? h('button', {
-          type: 'button',
-          className: 'sw-imp-fsbtn' + (props.fullscreen === true ? ' on' : ''),
-          title: props.fullscreen === true ? '退出全屏 (Esc)' : '全屏查看',
-          'aria-label': props.fullscreen === true ? '退出全屏 (Esc)' : '全屏查看',
-          'aria-pressed': props.fullscreen === true,
-          onClick: props.onToggleFullscreen,
-        }, renderFullscreenSvgIcon(props.fullscreen === true))
-        : null,
-      h('button', { type: 'button', className: 'sw-x', onClick: props.onBack, title: '关闭内容版本', 'aria-label': '关闭弹层' }, '×'),
-    ),
-    tab === 'nodes' ? nodeTab : mergeTab,
-    /** 节点/封面版本统一对比宽弹窗：正文/Word 修订 + 封面双版仿真对照 + 独立 SVG/图片共用 sw-sheet-cmp */
-    cmpOpen && (isCoverNode || isPreviewImageFile || cmpText != null)
-      ? (() => {
-        const cmpVersionOptions = buildCompareVersionOptions(detail?.versions ?? [], detail?.current, detail?.confirmed)
-        const cmpUpgradeNoticeText = cmpUpgradeNotice != null
-          ? '助手当时修订为 v' + String(cmpUpgradeNotice.aiVer)
-            + '，之后已更新至 v' + String(cmpUpgradeNotice.latestVer)
-            + '，当前对比 v' + String(cmpUpgradeNotice.aiVer)
-            + ' → v' + String(cmpUpgradeNotice.latestVer) + '（最新）'
-          : undefined
-        const handleCmpLeft = (nextA: number): void => {
-          const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'left', n: nextA })
-          setCmpUpgradeNotice(null)
-          void runCompare({ a: next.left, b: next.right })
-        }
-        const handleCmpRight = (nextB: number): void => {
-          const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'right', n: nextB })
-          setCmpUpgradeNotice(null)
-          void runCompare({ a: next.left, b: next.right })
-        }
-        const handleCmpSwap = (): void => {
-          const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'swap' })
-          setCmpUpgradeNotice(null)
-          void runCompare({ a: next.left, b: next.right })
-        }
-        const cmpOverlayEl = h('div', {
-          className: 'sw-sheetwrap sw-vc-cmp-wrap' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
-          onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
-            maskDown.current = e.target === e.currentTarget
-          },
-          onClick: (e: { target: unknown; currentTarget: unknown }) => {
-            const hit = maskDown.current && e.target === e.currentTarget
-            maskDown.current = false
-            if (hit) requestCloseCmp()
-          },
+  /** 直达对比顶栏快捷出口按钮（仅直达模式显示，平时从版本管理内部打开对比时不显示） */
+  const directOpenVersionsBtn = directCompareMode
+    ? h(UiButton, {
+      variant: 'soft',
+      size: 'sm',
+      title: '切入完整版本管理查看全部历史版本',
+      onClick: openFullVersionsFromCompare,
+    }, '版本管理')
+    : undefined
+
+  /** 节点/封面版本统一对比宽弹窗：正文/Word 修订 + 封面双版仿真对照 + 独立 SVG/图片共用 sw-sheet-cmp */
+  const cmpPortalEl = cmpOpen && (isCoverNode || isPreviewImageFile || cmpText != null)
+    ? (() => {
+      const cmpVersionOptions = buildCompareVersionOptions(detail?.versions ?? [], detail?.current, detail?.confirmed)
+      const cmpUpgradeNoticeText = cmpUpgradeNotice != null
+        ? '助手当时修订为 v' + String(cmpUpgradeNotice.aiVer)
+          + '，之后已更新至 v' + String(cmpUpgradeNotice.latestVer)
+          + '，当前对比 v' + String(cmpUpgradeNotice.aiVer)
+          + ' → v' + String(cmpUpgradeNotice.latestVer) + '（最新）'
+        : undefined
+      const handleCmpLeft = (nextA: number): void => {
+        const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'left', n: nextA })
+        setCmpUpgradeNotice(null)
+        void runCompare({ a: next.left, b: next.right })
+      }
+      const handleCmpRight = (nextB: number): void => {
+        const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'right', n: nextB })
+        setCmpUpgradeNotice(null)
+        void runCompare({ a: next.left, b: next.right })
+      }
+      const handleCmpSwap = (): void => {
+        const next = resolveCompareVersionChange(cmpA, cmpB, { kind: 'swap' })
+        setCmpUpgradeNotice(null)
+        void runCompare({ a: next.left, b: next.right })
+      }
+      const cmpOverlayEl = h('div', {
+        key: 'vc-cmp',
+        className: 'sw-sheetwrap sw-vc-cmp-wrap' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
+        onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
+          maskDown.current = e.target === e.currentTarget
         },
-          h('div', {
-            className: 'sw-sheet wide sw-sheet-cmp' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
-            role: 'dialog',
-            'aria-modal': 'true',
-            'aria-label': 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 版本对比',
-            onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
-          },
-            h('div', { className: 'sw-sheet-b' },
-              h('div', { className: 'sw-cmp-body' },
-                isCoverNode
-                  ? h(VersionCoverComparePanel, {
-                    dir: props.dir,
-                    leftVersion: cmpA,
-                    rightVersion: cmpB,
-                    versions,
-                    versionOptions: cmpVersionOptions,
-                    onChangeLeft: handleCmpLeft,
-                    onChangeRight: handleCmpRight,
-                    onSwap: handleCmpSwap,
-                    onClose: closeCmp,
+        onClick: (e: { target: unknown; currentTarget: unknown }) => {
+          const hit = maskDown.current && e.target === e.currentTarget
+          maskDown.current = false
+          if (hit) requestCloseCmp()
+        },
+      },
+        h('div', {
+          className: 'sw-sheet wide sw-sheet-cmp' + (!isCompactMobile && cmpFullscreen ? ' is-fullscreen' : ''),
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 版本对比',
+          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+        },
+          h('div', { className: 'sw-sheet-b' },
+            h('div', { className: 'sw-cmp-body' },
+              isCoverNode
+                ? h(VersionCoverComparePanel, {
+                  dir: props.dir,
+                  leftVersion: cmpA,
+                  rightVersion: cmpB,
+                  versions,
+                  versionOptions: cmpVersionOptions,
+                  onChangeLeft: handleCmpLeft,
+                  onChangeRight: handleCmpRight,
+                  onSwap: handleCmpSwap,
+                  onClose: closeCmp,
+                  compareNotice: cmpUpgradeNoticeText,
+                  headerExtra: directOpenVersionsBtn,
+                  fullscreen: !isCompactMobile && cmpFullscreen,
+                  onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
+                  compact: isCompactMobile,
+                })
+                : isPreviewImageFile
+                ? h(VersionSvgComparePanel, {
+                  dir: props.dir,
+                  unitId: sel,
+                  output: String(detail?.output ?? ''),
+                  title: selDisplayTitle,
+                  leftVersion: cmpA,
+                  rightVersion: cmpB,
+                  versions,
+                  versionOptions: cmpVersionOptions,
+                  onChangeLeft: handleCmpLeft,
+                  onChangeRight: handleCmpRight,
+                  onSwap: handleCmpSwap,
+                  onZoom: setArtZoom,
+                  onComparePair: setCmpImgPair,
+                  onClose: closeCmp,
+                  compareNotice: cmpUpgradeNoticeText,
+                  headerExtra: directOpenVersionsBtn,
+                  fullscreen: !isCompactMobile && cmpFullscreen,
+                  onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
+                  compact: isCompactMobile,
+                })
+                : cmpText == null ? null : (() => {
+                  const allRows = detail?.versions ?? []
+                  const leftMissing = findUnarchivedImageRels(cmpText.a, cmpA, currentVerN, allRows)
+                  const rightMissing = findUnarchivedImageRels(cmpText.b, cmpB, currentVerN, allRows)
+                  const missingLabels = [
+                    ...(leftMissing.length > 0 ? ['v' + String(cmpA)] : []),
+                    ...(rightMissing.length > 0 && cmpB !== cmpA ? ['v' + String(cmpB)] : []),
+                  ]
+                  const cmpMediaNotice = missingLabels.length > 0
+                    ? '提示：' + missingLabels.join('、') + ' 归档于插图快照生效前，未能保留当时的旧图，对应插图当前显示为磁盘最新图；此后新生成或重生成的版本将自动独立保存每版插图。'
+                    : undefined
+                  return h(RedlineView, {
+                    left: isFormNode ? localizeInfoList(cmpText.a, formLabels) : cmpText.a,
+                    right: isFormNode ? localizeInfoList(cmpText.b, formLabels) : cmpText.b,
+                    leftLabel: 'v' + String(cmpA),
+                    rightLabel: 'v' + String(cmpB),
                     compareNotice: cmpUpgradeNoticeText,
-                    fullscreen: !isCompactMobile && cmpFullscreen,
-                    onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
-                    compact: isCompactMobile,
-                  })
-                  : isPreviewImageFile
-                  ? h(VersionSvgComparePanel, {
-                    dir: props.dir,
-                    unitId: sel,
-                    output: String(detail?.output ?? ''),
-                    title: selDisplayTitle,
-                    leftVersion: cmpA,
-                    rightVersion: cmpB,
-                    versions,
-                    versionOptions: cmpVersionOptions,
-                    onChangeLeft: handleCmpLeft,
-                    onChangeRight: handleCmpRight,
-                    onSwap: handleCmpSwap,
-                    onZoom: setArtZoom,
-                    onComparePair: setCmpImgPair,
-                    onClose: closeCmp,
-                    compareNotice: cmpUpgradeNoticeText,
-                    fullscreen: !isCompactMobile && cmpFullscreen,
-                    onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
-                    compact: isCompactMobile,
-                  })
-                  : cmpText == null ? null : (() => {
-                    const allRows = detail?.versions ?? []
-                    const leftMissing = findUnarchivedImageRels(cmpText.a, cmpA, currentVerN, allRows)
-                    const rightMissing = findUnarchivedImageRels(cmpText.b, cmpB, currentVerN, allRows)
-                    const missingLabels = [
-                      ...(leftMissing.length > 0 ? ['v' + String(cmpA)] : []),
-                      ...(rightMissing.length > 0 && cmpB !== cmpA ? ['v' + String(cmpB)] : []),
-                    ]
-                    const cmpMediaNotice = missingLabels.length > 0
-                      ? '提示：' + missingLabels.join('、') + ' 归档于插图快照生效前，未能保留当时的旧图，对应插图当前显示为磁盘最新图；此后新生成或重生成的版本将自动独立保存每版插图。'
-                      : undefined
-                    return h(RedlineView, {
-                      left: isFormNode ? localizeInfoList(cmpText.a, formLabels) : cmpText.a,
-                      right: isFormNode ? localizeInfoList(cmpText.b, formLabels) : cmpText.b,
-                      leftLabel: 'v' + String(cmpA),
-                      rightLabel: 'v' + String(cmpB),
-                      compareNotice: cmpUpgradeNoticeText,
-                      mediaNotice: cmpMediaNotice,
+                    mediaNotice: cmpMediaNotice,
                     guardRef: cmpGuardRef,
                     versionOptions: cmpVersionOptions,
                     leftVersion: cmpA,
@@ -1825,6 +2220,7 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                       title: 'v' + String(cmpA) + ' → v' + String(cmpB) + ' 差异'
                         + (selDisplayTitle !== '' ? ' · ' + selDisplayTitle : ''),
                       onClose: closeCmp,
+                      extraAction: directOpenVersionsBtn,
                       fullscreen: !isCompactMobile && cmpFullscreen,
                       onToggleFullscreen: !isCompactMobile ? () => setCmpFullscreen((v) => !v) : undefined,
                     },
@@ -1883,15 +2279,105 @@ export function VersionsPage(props: VersionsPageProps): unknown {
                       }
                     },
                   })
-                  })(),
-              ),
+                })(),
             ),
-          ))
-        return typeof document !== 'undefined' && document.body != null
-          ? createPortal(cmpOverlayEl, document.body)
-          : cmpOverlayEl
-      })()
+          ),
+        ))
+      return typeof document !== 'undefined' && document.body != null
+        ? createPortal(cmpOverlayEl, document.body, 'vc-cmp')
+        : cmpOverlayEl
+    })()
+    : null
+
+  /** 直达对比数据加载中：仅渲染极轻的对比加载蒙层/卡片（含关闭按钮 / Esc 可取消退出），不闪出底层版本管理大窗口 */
+  const directLoadingPortalEl = directCompareMode && cmpPortalEl == null && detailErr === ''
+    ? (() => {
+      const loadingOverlayEl = h('div', {
+        key: 'vc-direct-loading',
+        className: 'sw-sheetwrap sw-vc-cmp-wrap sw-vc-cmp-loading-wrap',
+        onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
+          maskDown.current = e.target === e.currentTarget
+        },
+        onClick: (e: { target: unknown; currentTarget: unknown }) => {
+          const hit = maskDown.current && e.target === e.currentTarget
+          maskDown.current = false
+          if (hit) props.onBack()
+        },
+      },
+        h('div', {
+          className: 'sw-vc-cmp-loading-card',
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': '正在加载版本对比',
+          onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+        },
+          h('div', { className: 'sw-vc-cmp-loading-info' },
+            h('div', { className: 'sw-vc-cmp-loading-t' }, '正在加载版本对比…'),
+            selDisplayTitle !== ''
+              ? h('div', { className: 'sw-vc-cmp-loading-sub', title: selDisplayTitle }, selDisplayTitle)
+              : null,
+          ),
+          h('button', {
+            type: 'button',
+            className: 'sw-x',
+            title: '取消并关闭',
+            'aria-label': '取消并关闭',
+            onClick: props.onBack,
+          }, '×'),
+        ),
+      )
+      return typeof document !== 'undefined' && document.body != null
+        ? createPortal(loadingOverlayEl, document.body, 'vc-direct-loading')
+        : loadingOverlayEl
+    })()
+    : null
+
+  if (directCompareMode) {
+    return [
+      cmpPortalEl ?? directLoadingPortalEl,
+      h(ImageLightbox, { key: 'vc-img-box', src: artZoom, onClose: () => setArtZoom('') }),
+      h(ImageCompareLightbox, { key: 'vc-img-cmp', pair: cmpImgPair, onClose: () => setCmpImgPair(null) }),
+    ]
+  }
+
+  return h('div', { className: 'sw-vc' + (!isCompactMobile ? ' sw-split-shell' : '') },
+    isCompactMobile
+      ? h('div', { className: 'sw-vc-head' },
+        h('div', { className: 'sw-hdr-titlewrap' },
+          h('span', { className: 'sw-title sw-hdr-title' }, '版本管理'),
+        ),
+        mobilePane === 'list'
+          ? h('div', { className: 'sw-seg sw-vc-tabseg', role: 'tablist', 'aria-label': '版本视图' },
+            h('button', {
+              type: 'button',
+              role: 'tab',
+              'aria-selected': tab === 'nodes',
+              className: tab === 'nodes' ? 'on' : undefined,
+              onClick: () => { setTab('nodes'); setMobilePane('list') },
+            }, '节点版本'),
+            h('button', {
+              type: 'button',
+              role: 'tab',
+              'aria-selected': tab === 'merge',
+              className: tab === 'merge' ? 'on' : undefined,
+              onClick: () => { setTab('merge'); setMobilePane('list') },
+            }, '合稿版本'),
+          )
+          : null,
+        h('div', { className: 'sw-grow' }),
+        h(InfoHelpButton, {
+          title: '内容版本说明',
+          items: [
+            { label: '版本库占用', value: fmtBytes(ov?.totalBytes ?? 0) },
+            { label: '章节总数', value: String(nodes.length) + ' 节' },
+            '每次生成成功、手动保存或回滚都会新建一版；支持任意两版红字对照与一键回滚。',
+          ],
+        }),
+        h('button', { type: 'button', className: 'sw-x', onClick: props.onBack, title: '关闭内容版本', 'aria-label': '关闭弹层' }, '×'),
+      )
       : null,
+    tab === 'nodes' ? nodeTab : mergeTab,
+    cmpPortalEl,
     /** 合稿版本对比宽弹窗：左右两列对照 + 下方「组成变化」折叠区 */
     mcmp == null
       ? null

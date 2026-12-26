@@ -4,6 +4,7 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { Sheet, TemplateEditor, buildDefaultGeneratedNodePrompt } from './ui-shared.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import type { TemplateVarView, UnitTemplateResponse } from '../api.js'
 import { CANONICAL_PRELUDE_MODULE_TITLE, formatDisplayHeadingNum, normalizePreludeModuleTitle } from '../headingnum.js'
 import {
@@ -790,11 +791,19 @@ export function AddUnitModal(props: {
 
   const row = (label: string, el: unknown): unknown => h('label', { className: 'sw-form-row' }, h('span', null, label), el)
 
-  const parentSelectEl = h('select', {
-    className: 'sw-input',
+  const parentSelectEl = h(UiSelectMenu, {
+    block: true,
+    ariaLabel: '挂到哪个模块下',
     value: parent,
-    onChange: (e: { target: { value: string } }) => setParent(e.target.value),
-  }, ...moduleTree.map((m) => h('option', { key: m.id, value: m.id, title: m.id }, '　'.repeat(m.depth) + (m.depth > 0 ? '└ ' : '') + m.title)))
+    searchable: moduleTree.length > 8,
+    searchPlaceholder: '搜索目标模块…',
+    options: moduleTree.map((m) => ({
+      value: m.id,
+      label: '　'.repeat(m.depth) + (m.depth > 0 ? '└ ' : '') + m.title,
+      title: m.title + '（' + m.id + '）',
+    })),
+    onChange: (v: string) => setParent(v),
+  })
 
   const subText = tab === 'module'
     ? (modParent !== '' ? '新建子章（挂在选中的章下，不派写手）' : '新建一级模块（只做分组，不派写手）')
@@ -855,18 +864,21 @@ export function AddUnitModal(props: {
           libAllTags.length > 0
             ? h('label', { className: 'sw-form-row' },
               h('span', null, '按标签筛选'),
-              h('select', {
-                className: 'sw-input',
-                'aria-label': '按自定义标签筛选节点库节点',
+              h(UiSelectMenu, {
+                block: true,
+                ariaLabel: '按自定义标签筛选节点库节点',
                 value: libTagFilter,
-                onChange: (e: { target: { value: string } }) => {
-                  setLibTagFilter(e.target.value)
+                searchable: libAllTags.length + 1 > 8,
+                searchPlaceholder: '搜索标签…',
+                options: [
+                  { value: '', label: '全部标签 (' + String(libAllTags.length) + ')' },
+                  ...libAllTags.map((t) => ({ value: t.name, label: t.name, badge: String(t.count) })),
+                ],
+                onChange: (v: string) => {
+                  setLibTagFilter(v)
                   setComboOpen(true)
                 },
-              },
-                h('option', { value: '' }, '全部标签 (' + String(libAllTags.length) + ')'),
-                ...libAllTags.map((t) => h('option', { key: 'lt-' + t.name, value: t.name }, t.name + ' (' + String(t.count) + ')')),
-              ),
+              }),
             )
             : null,
           h('div', { className: 'sw-form-row' },
@@ -1033,19 +1045,26 @@ export function AddUnitModal(props: {
             ),
           ),
           h('div', { className: 'sw-form-2' },
-            row('节点库分组', h('select', {
-              className: 'sw-input',
-              value: newGroup,
-              onChange: (e: { target: { value: string } }) => {
-                setNewGroupTouched(true)
-                setNewGroup(e.target.value)
-              },
-            },
-              ...groups.map((g) => h('option', { key: g, value: g }, g)),
-              !groups.includes('00-自定义节点') ? h('option', { key: '00-自定义节点', value: '00-自定义节点' }, '00-自定义节点') : null,
-              !groups.includes('00-自定义表单') ? h('option', { key: '00-自定义表单', value: '00-自定义表单' }, '00-自定义表单') : null,
-              h('option', { key: '__custom__', value: '__custom__' }, '+ 自定义分组…'),
-            )),
+            row('节点库分组', (() => {
+              const groupOpts = [
+                ...groups.map((g) => ({ value: g, label: g })),
+                ...(!groups.includes('00-自定义节点') ? [{ value: '00-自定义节点', label: '00-自定义节点' }] : []),
+                ...(!groups.includes('00-自定义表单') ? [{ value: '00-自定义表单', label: '00-自定义表单' }] : []),
+                { value: '__custom__', label: '+ 自定义分组…' },
+              ]
+              return h(UiSelectMenu, {
+                block: true,
+                ariaLabel: '节点库分组',
+                value: newGroup,
+                searchable: groupOpts.length > 8,
+                searchPlaceholder: '搜索分组…',
+                options: groupOpts,
+                onChange: (v: string) => {
+                  setNewGroupTouched(true)
+                  setNewGroup(v)
+                },
+              })
+            })()),
             row('节点名称（必填）', h('input', {
               className: 'sw-input',
               value: newTitle,
@@ -1376,7 +1395,7 @@ export function PauseModal(props: {
         const msg = String(j.error ?? '请求失败')
         // 宿主还没重启时服务端没有这个路由：别把「未知路径 /pause」原样丢给老板
         setErr(msg.includes('未知路径')
-          ? '宿主的服务端还是旧版本（没有 /pause）：重启 DSH 之后这个按钮才生效。'
+          ? '当前服务端还是旧版本（没有 /pause）：重启应用之后这个按钮才生效。'
           : msg)
         return
       }

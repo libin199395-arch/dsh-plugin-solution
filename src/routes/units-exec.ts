@@ -13,6 +13,7 @@ import {
   displayStage, hasFreezeEvidence, isDeliverableNode, isFormUnit, isScriptedUnit,
   type Board, type UnitSnapshot,
 } from '../schema.js'
+import { isGenerateType, resolveNodeType } from '../nodetype.js'
 import {
   appendEvent, boardFile, listRunIds, load, readAllEvents, readRun, readSessions, save,
   tailRuns, withLock,
@@ -242,9 +243,39 @@ export async function rejectProjectUnits(
       const wanted = new Set(r.changed)
       const scriptSet = new Set(pools.script)
       autoRun = [...pools.generate, ...pools.script].filter((id) => wanted.has(id))
+      const autoRunSet = new Set(autoRun)
+      const nodeById = new Map(loaded.board.nodes.map((n) => [n.id, n]))
+      const deferred: string[] = []
+      for (const id of r.changed) {
+        if (autoRunSet.has(id)) continue
+        const n = nodeById.get(id)
+        if (n == null || n.type !== 'task' || n.status !== 'planned') continue
+        if (isDeliverableNode(loaded.board.nodes, n) || isFormUnit(n)) continue
+        const nt = resolveNodeType(n)
+        if (!isGenerateType(nt) && nt !== 'script') continue
+        if (isGenerateType(nt) && (n.output ?? '').trim() === '') continue
+        const depsList = n.deps ?? []
+        let hasWaitingDep = false
+        let blockedByDeadDep = false
+        for (const depId of depsList) {
+          const dep = nodeById.get(depId)
+          if (dep == null || dep.status === 'canceled' || dep.status === 'blocked') {
+            blockedByDeadDep = true
+            break
+          }
+          if (dep.status !== 'done') {
+            if (wanted.has(depId) || dep.status === 'doing') hasWaitingDep = true
+            else { blockedByDeadDep = true; break }
+          }
+        }
+        if (hasWaitingDep && !blockedByDeadDep) deferred.push(id)
+      }
       if (autoRun.length > 0) {
         const hasScript = autoRun.some((id) => scriptSet.has(id))
         if (hasScript || hasWriteCapacity(project, drv)) {
+          if (deferred.length > 0 && !isAutoRunning(project)) {
+            enqueuePendingUnits(project, deferred, drv)
+          }
           const pk = projectKey(project)
           runs?.set(pk, { startedAt: now })
           void runWave(project, Math.max(1, autoRun.length), drv, autoRun)
@@ -260,8 +291,11 @@ export async function rejectProjectUnits(
             })
         } else {
           queued = true
-          if (!isAutoRunning(project)) enqueuePendingUnits(project, autoRun, drv)
+          if (!isAutoRunning(project)) enqueuePendingUnits(project, [...autoRun, ...deferred], drv)
         }
+      } else if (deferred.length > 0) {
+        queued = true
+        if (!isAutoRunning(project)) enqueuePendingUnits(project, deferred, drv)
       }
     }
     return {

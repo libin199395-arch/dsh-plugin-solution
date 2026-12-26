@@ -2099,7 +2099,7 @@ export function parseBodyMarkdown(text: string, opts: { baseLevel?: number } = {
         const tag = cap !== ''
           ? `《${cap}》`
           : `（${headerRow.slice(0, 3).join(' | ')}…）`
-        warnings.push(`表格${tag}共 ${cols} 列，超过 ${TABLE_COLS_WARN} 列（A4 版心放不下，Word 里每列会挤成一条线）；建议拆成多张表或转附表`)
+        warnings.push(`表格${tag}共 ${cols} 列（超过 ${TABLE_COLS_WARN} 列，建议横排或转附表）`)
       }
       for (const w of read.warnings) warnings.push(w)
       // v0.48.2：先解析表格合并标记（【合并上】/【合并左】），再把文字里的 `〖粗〗…〖/粗〗` 归一成 `**…**`

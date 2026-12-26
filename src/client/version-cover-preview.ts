@@ -10,6 +10,8 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { CoverPreview, type CoverPreviewLine } from './cover-render.js'
 import { API, apiGet } from './http.js'
+import { UiSegmented } from './ui-primitives.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import { AlertBanner } from './ui-shared.js'
 import {
   COVER_VERSION_DISPLAY_LABEL,
@@ -52,65 +54,21 @@ interface CoverVersionPreviewResp {
   assetCount?: number
 }
 
-export interface VersionCoverPreviewPanelProps {
-  dir: string
-  selectedRow: CoverVersionRowLite
-  isCurrent: boolean
-  busy: boolean
-  onToggleRestore?: () => void
-  noteEditorBar?: unknown
-  restoreConfirmBar?: unknown
-  /** 移动端详情页模式（顶栏返回条与下拉已在外层展示，此处仅展示模式切换、提示角标与仿真白纸） */
-  compact?: boolean
-}
+const COVER_PREVIEW_MODE_OPTIONS: ReadonlyArray<{ value: CoverVersionPreviewMode; label: string }> = [
+  { value: 'values', label: '实值预览' },
+  { value: 'placeholder', label: '占位符' },
+]
 
-export function VersionCoverPreviewPanel(props: VersionCoverPreviewPanelProps): unknown {
-  const [renderMode, setRenderMode] = useState<CoverVersionPreviewMode>('values')
-  const [loading, setLoading] = useState(true)
-  const [loadErr, setLoadErr] = useState('')
-  const [lines, setLines] = useState<CoverPreviewLine[]>([])
-  const [warnings, setWarnings] = useState<string[]>([])
+/** 封面变量/排版提示轻量角标 + Portal 浮层（供内嵌顶栏与桌面悬浮岛右上轻控条共同复用） */
+export function CoverWarningsButton(props: { warnings: readonly string[] }): unknown {
   const [warnPopOpen, setWarnPopOpen] = useState(false)
   const [warnPopPos, setWarnPopPos] = useState<{ top: number; left: number } | null>(null)
-
-  const seqRef = useRef(0)
   const warnBtnRef = useRef<HTMLButtonElement | null>(null)
   const warnPopRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
-    const seq = ++seqRef.current
-    setLoading(true)
-    setLoadErr('')
-    setLines([])
-    setWarnings([])
-    setWarnPopOpen(false)
-    const url = API + '/unit/version?dialog=' + encodeURIComponent(props.dir)
-      + '&id=' + encodeURIComponent(COVER_VERSION_UNIT_ID)
-      + '&n=' + String(props.selectedRow.n)
-      + '&preview=1&renderMode=' + renderMode
-    void apiGet<CoverVersionPreviewResp>(url)
-      .then((j) => {
-        if (seqRef.current !== seq) return
-        if (j.ok !== true) {
-          setLoadErr(String(j.error ?? '读取封面历史预览失败'))
-          return
-        }
-        setLines(Array.isArray(j.lines) ? j.lines : [])
-        setWarnings(Array.isArray(j.warnings) ? j.warnings : [])
-      })
-      .catch((e: unknown) => {
-        if (seqRef.current === seq) {
-          setLoadErr('读取封面历史预览失败：' + (e instanceof Error ? e.message : String(e)))
-        }
-      })
-      .finally(() => {
-        if (seqRef.current === seq) setLoading(false)
-      })
-  }, [props.dir, props.selectedRow.n, props.selectedRow.sha1, renderMode])
-
-  useEffect(() => {
-    if (warnings.length === 0 && warnPopOpen) setWarnPopOpen(false)
-  }, [warnings.length, warnPopOpen])
+    if (props.warnings.length === 0 && warnPopOpen) setWarnPopOpen(false)
+  }, [props.warnings.length, warnPopOpen])
 
   useEffect(() => {
     if (!warnPopOpen || typeof window === 'undefined') return
@@ -152,23 +110,9 @@ export function VersionCoverPreviewPanel(props: VersionCoverPreviewPanelProps): 
     }
   }, [warnPopOpen])
 
-  const coverTitle = (props.selectedRow.coverName ?? '').trim() || COVER_VERSION_DISPLAY_LABEL
-  const warnPillEl = warnings.length > 0
-    ? h('button', {
-      ref: warnBtnRef,
-      type: 'button',
-      className: 'sw-covpanel-warnpill' + (warnPopOpen ? ' on' : ''),
-      'aria-expanded': warnPopOpen,
-      'aria-haspopup': 'dialog',
-      title: '查看变量与排版提示（不影响预览与回滚）',
-      onClick: (e: { stopPropagation(): void }) => {
-        e.stopPropagation()
-        setWarnPopOpen((v) => !v)
-      },
-    }, '⚠ ' + String(warnings.length) + ' 项提示')
-    : null
+  if (props.warnings.length === 0) return null
 
-  const warnPopEl = warnPopOpen && warnings.length > 0 && warnPopPos != null && typeof document !== 'undefined' && document.body != null
+  const warnPopEl = warnPopOpen && warnPopPos != null && typeof document !== 'undefined' && document.body != null
     ? createPortal(
       h('div', {
         ref: warnPopRef,
@@ -188,48 +132,139 @@ export function VersionCoverPreviewPanel(props: VersionCoverPreviewPanelProps): 
           }, '×'),
         ),
         h('div', { className: 'sw-covpanel-warnpop-list' },
-          ...warnings.map((w, idx) => h('div', { key: idx, className: 'sw-covpanel-warnpop-item' }, '· ' + w)),
+          ...props.warnings.map((w, idx) => h('div', { key: idx, className: 'sw-covpanel-warnpop-item' }, '· ' + w)),
         ),
       ) as any,
       document.body,
     )
     : null
 
-  const modeSegEl = h('div', { className: 'sw-cov-seg', role: 'group', 'aria-label': '封面变量预览模式' },
+  return [
     h('button', {
+      key: 'warn-pill',
+      ref: warnBtnRef,
       type: 'button',
-      className: 'sw-mini' + (renderMode === 'values' ? ' on' : ''),
-      'aria-pressed': renderMode === 'values',
-      onClick: () => setRenderMode(normalizeCoverVersionPreviewMode('values')),
-    }, '实值预览'),
-    h('button', {
-      type: 'button',
-      className: 'sw-mini' + (renderMode === 'placeholder' ? ' on' : ''),
-      'aria-pressed': renderMode === 'placeholder',
-      onClick: () => setRenderMode(normalizeCoverVersionPreviewMode('placeholder')),
-    }, '占位符'),
-  )
+      className: 'sw-covpanel-warnpill' + (warnPopOpen ? ' on' : ''),
+      'aria-expanded': warnPopOpen,
+      'aria-haspopup': 'dialog',
+      title: '查看变量与排版提示（不影响预览与回滚）',
+      onClick: (e: { stopPropagation?: () => void }) => {
+        e?.stopPropagation?.()
+        setWarnPopOpen((v) => !v)
+      },
+    }, '⚠ ' + String(props.warnings.length) + ' 项提示'),
+    warnPopEl,
+  ]
+}
+
+export interface VersionCoverPreviewPanelProps {
+  dir: string
+  selectedRow: CoverVersionRowLite
+  isCurrent: boolean
+  busy: boolean
+  onToggleRestore?: () => void
+  noteEditorBar?: unknown
+  restoreConfirmBar?: unknown
+  /** 移动端详情页模式（顶栏返回条与下拉已在外层展示，此处仅展示模式切换、提示角标与仿真白纸） */
+  compact?: boolean
+  /** 桌面悬浮岛模式由右上轻控条承载「恢复此版本」主按钮，此处隐藏重复按钮 */
+  hideRestoreInHeader?: boolean
+  /** 受控封面变量预览模式（桌面态由外层轻控条托管；未传时走内部状态） */
+  renderMode?: CoverVersionPreviewMode
+  onRenderModeChange?: (mode: CoverVersionPreviewMode) => void
+  /** 桌面悬浮岛模式下隐藏内部重复的 `.sw-vc-reader-h` 标题栏 */
+  hideHeader?: boolean
+  /** 变量/排版提示变更时回传外层控条展示 */
+  onWarningsChange?: (warnings: string[]) => void
+}
+
+export function VersionCoverPreviewPanel(props: VersionCoverPreviewPanelProps): unknown {
+  const [innerRenderMode, setInnerRenderMode] = useState<CoverVersionPreviewMode>('values')
+  const [loading, setLoading] = useState(true)
+  const [loadErr, setLoadErr] = useState('')
+  const [lines, setLines] = useState<CoverPreviewLine[]>([])
+  const [warnings, setWarnings] = useState<string[]>([])
+
+  const seqRef = useRef(0)
+  const onWarningsChangeRef = useRef(props.onWarningsChange)
+  onWarningsChangeRef.current = props.onWarningsChange
+
+  const renderMode: CoverVersionPreviewMode = props.renderMode !== undefined
+    ? normalizeCoverVersionPreviewMode(props.renderMode)
+    : innerRenderMode
+
+  const handleModeChange = (next: CoverVersionPreviewMode): void => {
+    const norm = normalizeCoverVersionPreviewMode(next)
+    props.onRenderModeChange?.(norm)
+    if (props.renderMode === undefined) setInnerRenderMode(norm)
+  }
+
+  useEffect(() => {
+    const seq = ++seqRef.current
+    setLoading(true)
+    setLoadErr('')
+    setLines([])
+    setWarnings([])
+    onWarningsChangeRef.current?.([])
+    const url = API + '/unit/version?dialog=' + encodeURIComponent(props.dir)
+      + '&id=' + encodeURIComponent(COVER_VERSION_UNIT_ID)
+      + '&n=' + String(props.selectedRow.n)
+      + '&preview=1&renderMode=' + renderMode
+    void apiGet<CoverVersionPreviewResp>(url)
+      .then((j) => {
+        if (seqRef.current !== seq) return
+        if (j.ok !== true) {
+          setLoadErr(String(j.error ?? '读取封面历史预览失败'))
+          return
+        }
+        const nextLines = Array.isArray(j.lines) ? j.lines : []
+        const nextWarnings = Array.isArray(j.warnings) ? j.warnings : []
+        setLines(nextLines)
+        setWarnings(nextWarnings)
+        onWarningsChangeRef.current?.(nextWarnings)
+      })
+      .catch((e: unknown) => {
+        if (seqRef.current === seq) {
+          setLoadErr('读取封面历史预览失败：' + (e instanceof Error ? e.message : String(e)))
+        }
+      })
+      .finally(() => {
+        if (seqRef.current === seq) setLoading(false)
+      })
+  }, [props.dir, props.selectedRow.n, props.selectedRow.sha1, renderMode])
+
+  const coverTitle = (props.selectedRow.coverName ?? '').trim() || COVER_VERSION_DISPLAY_LABEL
+  const modeSegEl = h(UiSegmented<CoverVersionPreviewMode>, {
+    size: 'sm',
+    role: 'group',
+    ariaLabel: '封面变量预览模式',
+    value: renderMode,
+    options: COVER_PREVIEW_MODE_OPTIONS,
+    onChange: handleModeChange,
+  })
 
   return h('div', { className: 'sw-vc-reader-in' },
-    h('div', { className: 'sw-vc-reader-h' },
-      h('div', { className: 'sw-vc-reader-hl' },
-        h('b', { title: 'v' + String(props.selectedRow.n) + ' · ' + coverTitle },
-          'v' + String(props.selectedRow.n) + ' · ' + coverTitle),
-        warnPillEl,
+    props.hideHeader === true
+      ? null
+      : h('div', { className: 'sw-vc-reader-h' },
+        h('div', { className: 'sw-vc-reader-hl' },
+          h('b', { title: 'v' + String(props.selectedRow.n) + ' · ' + coverTitle },
+            'v' + String(props.selectedRow.n) + ' · ' + coverTitle),
+          h(CoverWarningsButton, { warnings }),
+        ),
+        h('div', { className: 'sw-vc-reader-acts' },
+          modeSegEl,
+          props.hideRestoreInHeader !== true && props.compact !== true && !props.isCurrent && props.onToggleRestore != null
+            ? h('button', {
+              type: 'button',
+              className: 'sw-mini',
+              disabled: props.busy,
+              title: '回滚到 v' + String(props.selectedRow.n) + '（还原正文与历史图片并生成新版本）',
+              onClick: props.onToggleRestore,
+            }, '回滚到此版')
+            : null,
+        ),
       ),
-      h('div', { className: 'sw-vc-reader-acts' },
-        modeSegEl,
-        props.compact !== true && !props.isCurrent && props.onToggleRestore != null
-          ? h('button', {
-            type: 'button',
-            className: 'sw-mini',
-            disabled: props.busy,
-            title: '回滚到 v' + String(props.selectedRow.n) + '（还原正文与历史图片并生成新版本）',
-            onClick: props.onToggleRestore,
-          }, '回滚到此版')
-          : null,
-      ),
-    ),
     props.noteEditorBar ?? null,
     props.restoreConfirmBar ?? null,
     loadErr !== ''
@@ -246,7 +281,6 @@ export function VersionCoverPreviewPanel(props: VersionCoverPreviewPanelProps): 
               format: null,
             }),
           ),
-    warnPopEl,
   )
 }
 
@@ -264,6 +298,7 @@ export interface VersionCoverComparePanelProps {
   onToggleFullscreen?: () => void
   compact?: boolean
   compareNotice?: string
+  headerExtra?: unknown
 }
 
 /** 封面双版本 A4 仿真白纸并排对比画布（复用主版本管理统一宽弹窗 sw-sheet-cmp） */
@@ -339,45 +374,57 @@ export function VersionCoverComparePanel(props: VersionCoverComparePanelProps): 
     )
   }
 
+  const coverVersionSelectOptions = props.versionOptions.map((o) => ({ value: String(o.n), label: o.label }))
+  const searchableCoverVersions = coverVersionSelectOptions.length > 8
+
   return h('div', { className: 'sw-vc-covcmp' },
     h('div', { className: 'sw-sheet-h sw-rl-compact-h sw-rl-hdr' },
       h('div', { className: 'sw-rl-h-main' },
         h('span', { className: 'sw-sheet-t' }, 'v' + String(props.leftVersion) + ' ⇄ v' + String(props.rightVersion) + ' ' + COVER_VERSION_DISPLAY_LABEL + '对比'),
         h('div', { className: 'sw-vc-covcmp-pickers' },
-          h('select', {
-            className: 'sw-input sw-vc-sel',
-            'aria-label': '左侧基准封面版本',
+          h(UiSelectMenu, {
+            className: 'sw-vc-sel',
+            ariaLabel: '左侧基准封面版本',
             value: String(props.leftVersion),
-            onChange: (e: { target: { value: string } }) => props.onChangeLeft(Number(e.target.value)),
-          }, props.versionOptions.map((o) => h('option', { key: o.n, value: String(o.n) }, o.label))),
+            options: coverVersionSelectOptions,
+            searchable: searchableCoverVersions,
+            searchPlaceholder: '搜索封面版本…',
+            menuMinWidth: 160,
+            onChange: (v: string) => {
+              const n = Number(v)
+              if (Number.isFinite(n) && n > 0) props.onChangeLeft(n)
+            },
+          }),
           h('button', {
             type: 'button',
             className: 'sw-mini',
             title: '对调左右对比版本',
             onClick: props.onSwap,
           }, '⇄'),
-          h('select', {
-            className: 'sw-input sw-vc-sel',
-            'aria-label': '右侧对比封面版本',
+          h(UiSelectMenu, {
+            className: 'sw-vc-sel',
+            ariaLabel: '右侧对比封面版本',
             value: String(props.rightVersion),
-            onChange: (e: { target: { value: string } }) => props.onChangeRight(Number(e.target.value)),
-          }, props.versionOptions.map((o) => h('option', { key: o.n, value: String(o.n) }, o.label))),
+            options: coverVersionSelectOptions,
+            searchable: searchableCoverVersions,
+            searchPlaceholder: '搜索封面版本…',
+            menuMinWidth: 160,
+            onChange: (v: string) => {
+              const n = Number(v)
+              if (Number.isFinite(n) && n > 0) props.onChangeRight(n)
+            },
+          }),
         ),
         h('div', { className: 'sw-rl-h-right' },
-          h('div', { className: 'sw-cov-seg', role: 'group', 'aria-label': '对比视图变量模式' },
-            h('button', {
-              type: 'button',
-              className: 'sw-mini' + (renderMode === 'values' ? ' on' : ''),
-              'aria-pressed': renderMode === 'values',
-              onClick: () => setRenderMode(normalizeCoverVersionPreviewMode('values')),
-            }, '实值预览'),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini' + (renderMode === 'placeholder' ? ' on' : ''),
-              'aria-pressed': renderMode === 'placeholder',
-              onClick: () => setRenderMode(normalizeCoverVersionPreviewMode('placeholder')),
-            }, '占位符'),
-          ),
+          h(UiSegmented<CoverVersionPreviewMode>, {
+            size: 'sm',
+            role: 'group',
+            ariaLabel: '封面变量预览模式',
+            value: renderMode,
+            options: COVER_PREVIEW_MODE_OPTIONS,
+            onChange: (next) => setRenderMode(normalizeCoverVersionPreviewMode(next)),
+          }),
+          props.headerExtra ?? null,
           props.onToggleFullscreen != null
             ? h('button', {
               type: 'button',

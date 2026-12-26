@@ -13,6 +13,7 @@ import {
   InfoHelpButton, PROMPT_CATS, acceptanceItems, promptRows, safeFileBase, splitProductPath,
   type PromptParts,
 } from './ui-shared-base.js'
+import { UiSegmented } from './ui-primitives.js'
 import {
   calcProductStemWidthCh, formatMaterialSourceLabel, productStemMirrorText,
   sanitizeMainOutputStem, trimProductPathStem,
@@ -139,7 +140,7 @@ export function SkillsEditor(props: {
     || s.name.toLowerCase().includes(query)
     || String(s.title ?? '').toLowerCase().includes(query))
   const err = props.error ?? ''
-  return h('div', { className: 'sw-nlm-infrow' },
+  return h('div', { className: 'sw-nlm-infrow sw-nlm-skrow' + (open ? ' is-open is-span2' : '') },
     h('span', {
       className: 'sw-nlm-infk',
       title: '不选择技能默认由 Agent 自由发挥',
@@ -824,7 +825,7 @@ export function ModelEffortPicker(props: ModelEffortPickerProps): unknown {
       rows.push(h('div', {
         key: '__missing_saved__',
         className: 'sw-mep-opt is-saved-missing on',
-        title: '节点当前保存的模型不在宿主返回的可用列表中，已原样保留，切换其他模型可替换',
+        title: '节点当前保存的模型不在当前可用列表中，已原样保留，切换其他模型可替换',
       },
         h('span', { className: 'sw-mep-opt-main' },
           h('span', { className: 'sw-mep-opt-t' }, '当前已保存（未在可用列表中）'),
@@ -1061,6 +1062,7 @@ export function AcceptanceEditor(props: {
   placeholder?: string
   resetKey?: string
   disabled?: boolean
+  hideHelp?: boolean
 }): unknown {
   const [mode, setMode] = useState<'list' | 'raw'>('list')
   const accRefs = useRef<Array<HTMLInputElement | null>>([])
@@ -1076,30 +1078,31 @@ export function AcceptanceEditor(props: {
 
   return h('div', { className: 'sw-block' },
     h('div', { className: 'sw-block-h' },
-      h('span', null, (props.title ?? 'AI审查') + '（' + String(count) + ' 条）'),
-      h(InfoHelpButton, {
-        compact: true,
-        title: 'AI审查说明',
-        items: [
-          '用于 AI 审查阶段逐条核验正文质量，一行一条，保存时自动去编号。',
-          '条目模式下按回车可快速新增下一条，也可随时切换至纯文本批量粘贴。',
-        ],
-      }),
+      h('span', {
+        title: '用于 AI 审查阶段逐条核验正文质量，一行一条，保存时自动去编号；条目模式下按回车可快速新增下一条，也可随时切换至纯文本批量粘贴。',
+      }, (props.title ?? 'AI审查') + '（' + String(count) + ' 条）'),
+      props.hideHelp === true
+        ? null
+        : h(InfoHelpButton, {
+          compact: true,
+          title: 'AI审查说明',
+          items: [
+            '用于 AI 审查阶段逐条核验正文质量，一行一条，保存时自动去编号。',
+            '条目模式下按回车可快速新增下一条，也可随时切换至纯文本批量粘贴。',
+          ],
+        }),
       h('span', { className: 'sw-grow' }),
-      h('div', { className: 'sw-seg sw-acc-modeseg', role: 'group', 'aria-label': 'AI审查编辑模式' },
-        h('button', {
-          type: 'button',
-          className: mode === 'list' ? 'on' : undefined,
-          'aria-pressed': mode === 'list',
-          onClick: () => setMode('list'),
-        }, '条目模式'),
-        h('button', {
-          type: 'button',
-          className: mode === 'raw' ? 'on' : undefined,
-          'aria-pressed': mode === 'raw',
-          onClick: () => setMode('raw'),
-        }, '纯文本'),
-      ),
+      h(UiSegmented<'list' | 'raw'>, {
+        value: mode,
+        size: 'sm',
+        role: 'group',
+        ariaLabel: 'AI审查编辑模式',
+        options: [
+          { value: 'list', label: '条目模式' },
+          { value: 'raw', label: '纯文本' },
+        ],
+        onChange: setMode,
+      }),
     ),
     h('div', { className: 'sw-block-b' },
       mode === 'raw'
@@ -1285,24 +1288,28 @@ export function PromptSectionsEditor(props: PromptSectionsEditorProps): unknown 
         }),
       )
       : null,
-    ...visibleCats.map(([ck, label, hint]) => {
-      const seed = props.seedParts[ck] ?? ''
-      return h('div', { className: 'sw-prompt-cat', key: ck },
-        h('div', { className: 'sw-prompt-h', title: hint },
-          h('span', { className: 'sw-prompt-lbl' }, label)),
-        h('textarea', {
-          key: props.mountKey + ':' + ck,
-          className: 'sw-prompt-ta',
-          'aria-label': '提示词 · ' + label,
-          rows: promptRows(seed),
-          defaultValue: seed,
-          ref: (el: HTMLTextAreaElement | null) => { props.partRefs.current[ck] = el },
-          onInput: () => props.onPartsInput?.(),
-          onBlur: () => props.onPartsBlur?.(),
-          spellCheck: false,
-          placeholder: hint !== '' ? hint : '（这一类暂时没有要求，留空即可）',
-        }))
-    }),
+    visibleCats.length > 0
+      ? h('div', { className: 'sw-nlm-promptgrid' + (visibleCats.length >= 2 ? ' is-multi' : '') },
+        ...visibleCats.map(([ck, label, hint]) => {
+          const seed = props.seedParts[ck] ?? ''
+          return h('div', { className: 'sw-prompt-cat', key: ck },
+            h('div', { className: 'sw-prompt-h', title: hint },
+              h('span', { className: 'sw-prompt-lbl' }, label)),
+            h('textarea', {
+              key: props.mountKey + ':' + ck,
+              className: 'sw-prompt-ta',
+              'aria-label': '提示词 · ' + label,
+              rows: promptRows(seed),
+              defaultValue: seed,
+              ref: (el: HTMLTextAreaElement | null) => { props.partRefs.current[ck] = el },
+              onInput: () => props.onPartsInput?.(),
+              onBlur: () => props.onPartsBlur?.(),
+              spellCheck: false,
+              placeholder: hint !== '' ? hint : '（这一类暂时没有要求，留空即可）',
+            }))
+        }),
+      )
+      : null,
     ((allowAction && !showAction) || collapsedCats.length > 0)
       ? h('div', { className: 'sw-nlm-catpills' },
         allowAction && !showAction

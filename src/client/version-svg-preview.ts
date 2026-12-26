@@ -8,6 +8,9 @@
  */
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { FloatingHoverPill } from './split-modal-shell.js'
+import { UiButton, UiSegmented } from './ui-primitives.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import { AlertBanner } from './ui-shared.js'
 import {
   computeFittedImageSize,
@@ -133,47 +136,60 @@ export function VersionSvgPreview(props: VersionSvgPreviewProps): unknown {
     ? { width: String(zoomPct) + '%', maxWidth: 'none', maxHeight: 'none', cursor: 'zoom-in' }
     : { cursor: 'zoom-in' }
 
+  const zoomControls = [
+    h(UiButton, {
+      key: 'fit',
+      size: 'sm',
+      variant: 'ghost',
+      active: zoomPct === 0,
+      onClick: () => setZoomPct(0),
+    }, '自适应'),
+    h(UiButton, {
+      key: 'out',
+      size: 'sm',
+      variant: 'ghost',
+      title: '缩小',
+      ariaLabel: '缩小预览',
+      onClick: () => setZoomPct((z) => Math.max(25, (z === 0 ? 100 : z) - 25)),
+    }, '−'),
+    h(UiButton, {
+      key: 'pct',
+      size: 'sm',
+      variant: 'ghost',
+      active: zoomPct === 100,
+      onClick: () => setZoomPct(100),
+    }, zoomPct === 0 ? '100%' : String(zoomPct) + '%'),
+    h(UiButton, {
+      key: 'in',
+      size: 'sm',
+      variant: 'ghost',
+      title: '放大',
+      ariaLabel: '放大预览',
+      onClick: () => setZoomPct((z) => Math.min(300, (z === 0 ? 100 : z) + 25)),
+    }, '+'),
+  ]
+
+  const bgSeg = h(UiSegmented<'checker' | 'white'>, {
+    size: 'sm',
+    role: 'group',
+    ariaLabel: '画布背景',
+    value: bgMode,
+    options: [
+      { value: 'checker', label: '棋盘底' },
+      { value: 'white', label: '纯白底' },
+    ],
+    onChange: setBgMode,
+  })
+
   return h('div', { className: 'sw-vc-svg-wrap' + (props.compact === true ? ' is-compact' : '') },
-    h('div', { className: 'sw-vc-svg-bar' },
-      h('span', { className: 'sw-hint' }, isSvg ? 'SVG 单版预览' : '图片单版预览'),
-      h('span', { className: 'sw-grow' }),
-      h('div', { className: 'sw-vc-svg-zoom', role: 'group', 'aria-label': '预览缩放' },
-        h('button', {
-          type: 'button',
-          className: 'sw-mini' + (zoomPct === 0 ? ' pri' : ''),
-          onClick: () => setZoomPct(0),
-        }, '自适应'),
-        h('button', {
-          type: 'button',
-          className: 'sw-mini',
-          title: '缩小',
-          onClick: () => setZoomPct((z) => Math.max(25, (z === 0 ? 100 : z) - 25)),
-        }, '−'),
-        h('button', {
-          type: 'button',
-          className: 'sw-mini' + (zoomPct === 100 ? ' pri' : ''),
-          onClick: () => setZoomPct(100),
-        }, zoomPct === 0 ? '100%' : String(zoomPct) + '%'),
-        h('button', {
-          type: 'button',
-          className: 'sw-mini',
-          title: '放大',
-          onClick: () => setZoomPct((z) => Math.min(300, (z === 0 ? 100 : z) + 25)),
-        }, '+'),
-      ),
-      h('div', { className: 'sw-nlm-vseg sw-vc-svg-bgseg', role: 'group', 'aria-label': '画布背景' },
-        h('button', {
-          type: 'button',
-          className: bgMode === 'checker' ? 'on' : undefined,
-          onClick: () => setBgMode('checker'),
-        }, '棋盘底'),
-        h('button', {
-          type: 'button',
-          className: bgMode === 'white' ? 'on' : undefined,
-          onClick: () => setBgMode('white'),
-        }, '纯白底'),
-      ),
-    ),
+    props.compact === true
+      ? h('div', { className: 'sw-vc-svg-bar' },
+        h('span', { className: 'sw-hint' }, isSvg ? 'SVG 单版预览' : '图片单版预览'),
+        h('span', { className: 'sw-grow' }),
+        h('div', { className: 'sw-vc-svg-zoom', role: 'group', 'aria-label': '预览缩放' }, ...zoomControls),
+        bgSeg,
+      )
+      : null,
     h('div', { className: 'sw-vc-svg-card is-single' },
       h('div', { className: 'sw-vc-svg-stage' + stageBgCls + (zoomPct > 0 ? ' is-zoomed' : '') },
         failed
@@ -188,6 +204,13 @@ export function VersionSvgPreview(props: VersionSvgPreviewProps): unknown {
             onError: () => setFailedUrl(curUrl),
           }),
       ),
+      props.compact !== true
+        ? h(FloatingHoverPill, { ariaLabel: '预览缩放与画布背景' },
+          ...zoomControls,
+          h('span', { className: 'sw-covlib-pillsep', 'aria-hidden': 'true' }),
+          bgSeg,
+        )
+        : null,
       h('div', { className: 'sw-vc-svg-foot' },
         h('span', { className: 'sw-vc-svg-fname', title: props.output }, fileLabel + (isSvg ? '（SVG 矢量图）' : '')),
         h('span', { className: 'sw-hint' }, 'v' + String(curRow.n) + ' · ' + fmtVersionBytes(curRow.bytes) + ' · 点击图像放大'),
@@ -224,6 +247,7 @@ export interface VersionSvgComparePanelProps {
   onToggleFullscreen?: () => void
   compact?: boolean
   compareNotice?: string
+  headerExtra?: unknown
 }
 
 /** 独立 .svg / 图片节点统一宽对比弹窗面板（嵌入 sw-sheet-cmp，与正文 RedlineView 共用同一弹窗与顶栏交互） */
@@ -318,6 +342,7 @@ export function VersionSvgComparePanel(props: VersionSvgComparePanelProps): unkn
           onClick: () => setBgMode('white'),
         }, '纯白底'),
       ),
+      props.headerExtra ?? null,
       props.onToggleFullscreen != null
         ? h('button', {
           type: 'button',
@@ -340,40 +365,54 @@ export function VersionSvgComparePanel(props: VersionSvgComparePanelProps): unkn
       ? h(AlertBanner, { tone: 'warning', className: 'sw-rl-cmp-notice' }, props.compareNotice)
       : null,
     h('div', { className: 'sw-rl-grid sw-vc-svg-cmp-heads' },
-      h('div', { className: 'sw-rl-head left' },
-        h('div', { className: 'sw-rl-head-pick' },
-          h('span', { className: 'sw-rl-head-lbl' }, '基准'),
-          h('select', {
-            className: 'sw-cmp-sel',
-            'aria-label': '基准版（左列）',
-            value: String(props.leftVersion),
-            onChange: (e: { target: { value: string } }) => {
-              const n = Number(e.target.value)
-              if (Number.isFinite(n) && n > 0) props.onChangeLeft(n)
-            },
-          }, props.versionOptions.map((opt) => h('option', { key: 'l-' + String(opt.n), value: String(opt.n) }, opt.label))),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini sw-rl-swap',
-            title: '互换左右两版',
-            onClick: props.onSwap,
-          }, '互换'),
-        ),
-      ),
-      h('div', { className: 'sw-rl-head' },
-        h('div', { className: 'sw-rl-head-pick' },
-          h('span', { className: 'sw-rl-head-lbl' }, '对比'),
-          h('select', {
-            className: 'sw-cmp-sel',
-            'aria-label': '对比版（右列）',
-            value: String(props.rightVersion),
-            onChange: (e: { target: { value: string } }) => {
-              const n = Number(e.target.value)
-              if (Number.isFinite(n) && n > 0) props.onChangeRight(n)
-            },
-          }, props.versionOptions.map((opt) => h('option', { key: 'r-' + String(opt.n), value: String(opt.n) }, opt.label))),
-        ),
-      ),
+      (() => {
+        const versionSelectOptions = props.versionOptions.map((opt) => ({ value: String(opt.n), label: opt.label }))
+        const searchableVersions = versionSelectOptions.length > 8
+        return [
+          h('div', { key: 'left', className: 'sw-rl-head left' },
+            h('div', { className: 'sw-rl-head-pick' },
+              h('span', { className: 'sw-rl-head-lbl' }, '基准'),
+              h(UiSelectMenu, {
+                className: 'sw-cmp-sel',
+                ariaLabel: '基准版（左列）',
+                value: String(props.leftVersion),
+                options: versionSelectOptions,
+                searchable: searchableVersions,
+                searchPlaceholder: '搜索版本…',
+                menuMinWidth: 180,
+                onChange: (v: string) => {
+                  const n = Number(v)
+                  if (Number.isFinite(n) && n > 0) props.onChangeLeft(n)
+                },
+              }),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini sw-rl-swap',
+                title: '互换左右两版',
+                onClick: props.onSwap,
+              }, '互换'),
+            ),
+          ),
+          h('div', { key: 'right', className: 'sw-rl-head' },
+            h('div', { className: 'sw-rl-head-pick' },
+              h('span', { className: 'sw-rl-head-lbl' }, '对比'),
+              h(UiSelectMenu, {
+                className: 'sw-cmp-sel',
+                ariaLabel: '对比版（右列）',
+                value: String(props.rightVersion),
+                options: versionSelectOptions,
+                searchable: searchableVersions,
+                searchPlaceholder: '搜索版本…',
+                menuMinWidth: 180,
+                onChange: (v: string) => {
+                  const n = Number(v)
+                  if (Number.isFinite(n) && n > 0) props.onChangeRight(n)
+                },
+              }),
+            ),
+          ),
+        ]
+      })(),
     ),
     h('div', { className: 'sw-vc-svg-cmp' },
       renderSide(leftRow, leftUrl, '基准版'),

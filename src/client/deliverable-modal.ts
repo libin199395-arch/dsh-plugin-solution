@@ -8,7 +8,7 @@
 import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import { isLatestRequest, shouldCommitSaveResult } from './async-request-guard.js'
-import { SW_LIBRARY_MUTATED_EVENT, getActiveImDockWidth } from './im-dock-state.js'
+import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import {
   DSHM_SHARE_SUCCESS_TOAST,
   hasDshmDirectFileShareBridge,
@@ -26,6 +26,8 @@ import {
 } from './coverblock.js'
 import { contentMediaUrl } from './mdview.js'
 import { ConfirmDialog, SideDrawer, UiIcon, fmtMin, useMobileNarrow } from './ui-shared.js'
+import { SplitAddMenuButton, SplitRowMoreMenu } from './split-modal-shell.js'
+import { UiBadge, UiButton, UiSegmented } from './ui-primitives.js'
 import { TemplateDocWorkbench, type TemplateDocItem } from './template-workbench.js'
 import { PptEditor } from './ppt-editor.js'
 import { PPT_ASPECT_RATIOS, PPT_ASPECT_SPECS, PPT_THEME_LIST, type PptAspectRatio, type PptThemeId } from '../pptschema.js'
@@ -154,48 +156,6 @@ export function DeliverableModal(props: {
   const [generatingAll, setGeneratingAll] = useState(false)
   const [generatingKeys, setGeneratingKeys] = useState<string[]>([])
   const [exporting, setExporting] = useState<'docx' | 'pdf' | ''>('')
-  const [exportMenuOpen, setExportMenuOpen] = useState(false)
-  const [exportMenuPos, setExportMenuPos] = useState<{ top: number; right: number } | null>(null)
-  const exportWrapRef = useRef<HTMLDivElement | null>(null)
-
-  useEffect(() => {
-    if (!exportMenuOpen) return
-    const syncPos = (): void => {
-      const wrap = exportWrapRef.current
-      if (wrap == null) return
-      const rect = wrap.getBoundingClientRect()
-      if (rect.width === 0 && rect.height === 0) return
-      const vw = typeof window !== 'undefined' ? Math.max(320, window.innerWidth - getActiveImDockWidth()) : 1280
-      const vh = typeof window !== 'undefined' ? window.innerHeight : 800
-      const top = Math.max(8, Math.min(rect.bottom + 4, Math.max(8, vh - 110)))
-      const right = Math.max(8, Math.min(vw - rect.right, Math.max(8, vw - 180)))
-      setExportMenuPos({ top: Math.round(top), right: Math.round(right) })
-    }
-    syncPos()
-    const onDocDown = (e: MouseEvent): void => {
-      const wrap = exportWrapRef.current
-      if (wrap != null && e.target instanceof Node && !wrap.contains(e.target)) {
-        setExportMenuOpen(false)
-      }
-    }
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        setExportMenuOpen(false)
-      }
-    }
-    window.addEventListener('resize', syncPos)
-    window.addEventListener('scroll', syncPos, true)
-    document.addEventListener('mousedown', onDocDown)
-    window.addEventListener('keydown', onKey, true)
-    return () => {
-      window.removeEventListener('resize', syncPos)
-      window.removeEventListener('scroll', syncPos, true)
-      document.removeEventListener('mousedown', onDocDown)
-      window.removeEventListener('keydown', onKey, true)
-    }
-  }, [exportMenuOpen])
 
   // 成品文件抽屉（与合稿弹窗一致；<=1199px 改为右侧浮层 SideDrawer 不挤压画布）
   const isCompact = useMobileNarrow(1199)
@@ -218,8 +178,12 @@ export function DeliverableModal(props: {
   const [highlightRel, setHighlightRel] = useState('')
   const [filesBatchMode, setFilesBatchMode] = useState(false)
   const [selectedFileRels, setSelectedFileRels] = useState<string[]>([])
+  const [fileRowMenuRel, setFileRowMenuRel] = useState('')
   const [delFileTargets, setDelFileTargets] = useState<DeliverableFileItem[] | null>(null)
   const [deletingFiles, setDeletingFiles] = useState(false)
+  useEffect(() => {
+    if (!filesOpen || filesBatchMode) setFileRowMenuRel('')
+  }, [filesOpen, filesBatchMode])
 
   // 编辑态
   const [editTitle, setEditTitle] = useState('')
@@ -229,7 +193,7 @@ export function DeliverableModal(props: {
   const [editAiSlots, setEditAiSlots] = useState<Record<string, string>>({})
   const [origAiSlots, setOrigAiSlots] = useState<Record<string, string>>({})
 
-  // 新建表单状态（Word 文档 / PPT 汇报）
+  // 新建表单状态（直达 6 选 1：从模板库选用 / 导入 Word / 空白文档 / AI 全文生成 / 导入 PPT / 选主题新建 PPT）
   const [createOpen, setCreateOpen] = useState(false)
   const [newKind, setNewKind] = useState<'doc' | 'ppt'>('doc')
   const [newPptStarter, setNewPptStarter] = useState<PptStarterChoice>('theme')
@@ -237,6 +201,11 @@ export function DeliverableModal(props: {
   const [newPptAspect, setNewPptAspect] = useState<PptAspectRatio>('16:9')
   const [newTitle, setNewTitle] = useState('')
   const [newStarter, setNewStarter] = useState<StarterChoice>('import-docx')
+  const [newAiPrompt, setNewAiPrompt] = useState('')
+  const [newAiDeps, setNewAiDeps] = useState<string[]>([])
+  const [tplKindFilter, setTplKindFilter] = useState<'all' | 'doc' | 'ppt'>('all')
+  const [tplRowMenuId, setTplRowMenuId] = useState('')
+  const [tplDelConfirmId, setTplDelConfirmId] = useState('')
   const [importFile, setImportFile] = useState<File | null>(null)
   const [importPptxFile, setImportPptxFile] = useState<File | null>(null)
   const [creating, setCreating] = useState(false)
@@ -269,6 +238,10 @@ export function DeliverableModal(props: {
   const pptTemplates = useMemo(
     () => globalTemplates.filter((t) => t.kind === 'ppt'),
     [globalTemplates],
+  )
+  const filteredTemplates = useMemo(
+    () => (tplKindFilter === 'doc' ? docTemplates : (tplKindFilter === 'ppt' ? pptTemplates : globalTemplates)),
+    [tplKindFilter, docTemplates, pptTemplates, globalTemplates],
   )
 
   const selectedItem = items.find((it) => it.id === selId) ?? null
@@ -614,14 +587,19 @@ export function DeliverableModal(props: {
     return () => window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
   }, [props.dir])
 
-  const openCreateForm = (): void => {
+  const openCreateForm = (preset?: { kind?: 'doc' | 'ppt'; starter?: StarterChoice; pptStarter?: 'theme' | 'from-template' | 'import-pptx' }): void => {
     setErr('')
-    setNewKind('doc')
-    setNewPptStarter('theme')
+    setNewKind(preset?.kind ?? 'doc')
+    setNewPptStarter(preset?.pptStarter ?? 'theme')
     setNewPptTheme('gov-blue')
     setNewPptAspect('16:9')
     setNewTitle('')
-    setNewStarter('import-docx')
+    setNewStarter(preset?.starter ?? 'import-docx')
+    setNewAiPrompt('')
+    setNewAiDeps([])
+    setTplKindFilter(preset?.kind === 'ppt' && preset?.pptStarter === 'from-template' ? 'ppt' : 'all')
+    setTplRowMenuId('')
+    setTplDelConfirmId('')
     setImportFile(null)
     setImportPptxFile(null)
     if (fileInputRef.current != null) fileInputRef.current.value = ''
@@ -674,6 +652,8 @@ export function DeliverableModal(props: {
       }
       if (Array.isArray(j.items)) setGlobalTemplates(j.items)
       else setGlobalTemplates((prev) => prev.filter((x) => x.id !== tpl.id))
+      setTplRowMenuId('')
+      setTplDelConfirmId('')
       props.toast('已删除全局模板「' + tpl.name + '」')
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -821,6 +801,8 @@ export function DeliverableModal(props: {
         dialog: props.dir,
         title,
         starter: newStarter === 'full-ai' ? 'full-ai' : 'blank',
+        ...(newStarter === 'full-ai' && newAiPrompt.trim() !== '' ? { prompt: newAiPrompt.trim() } : {}),
+        ...(newStarter === 'full-ai' && newAiDeps.length > 0 ? { deps: newAiDeps } : {}),
       })
       if (j.ok !== true || !j.id) {
         setErr(String(j.error ?? '新建配套材料失败'))
@@ -1020,178 +1002,313 @@ export function DeliverableModal(props: {
     }
   }
 
-  const renderCreateForm = (): unknown => h('div', {
-    style: {
-      maxWidth: '720px',
-      width: '100%',
-      margin: '16px auto',
-      background: '#fff',
-      border: '1px solid #e2e8f0',
-      borderRadius: '10px',
-      padding: '20px 22px',
-      display: 'flex',
-      flexDirection: 'column',
-      gap: '16px',
-      boxShadow: '0 2px 10px rgba(15,23,42,.04)',
-    },
-  },
-    h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
-      h('div', null,
-        h('div', { style: { fontSize: '15px', fontWeight: 700, color: '#0f172a' } }, '新建配套材料'),
-        h('div', { className: 'sw-dim', style: { fontSize: '12px', marginTop: '2px' } },
-          newKind === 'ppt'
-            ? '支持 16:9 / 16:10 / 4:3 画面比例与多套内置及自定义品牌主题，可按关联章节智能拆页生成或导入现有 PPT 在线编辑。'
-            : '默认走「自由排版（沿用文档自身格式）」，支持导入 Word 直编并随时插入表单变量、动态表格与 AI段落。'),
-      ),
-      items.length > 0
-        ? h('button', { type: 'button', className: 'sw-btn', onClick: () => setCreateOpen(false) }, '返回列表')
-        : null,
-    ),
-    // 交付物形态分段切换：Word 文档 | PPT 汇报
-    h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
-      h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '材料类型'),
-      h('div', {
-        role: 'tablist',
-        'aria-label': '配套材料类型',
-        style: {
-          display: 'inline-flex',
-          background: '#f1f5f9',
-          padding: '3px',
-          borderRadius: '8px',
-          border: '1px solid #e2e8f0',
-          gap: '3px',
-        },
+  const renderCreateForm = (): unknown => {
+    const isFromTemplate = (newKind === 'doc' && newStarter === 'from-template')
+      || (newKind === 'ppt' && newPptStarter === 'from-template')
+    const isImportDocx = newKind === 'doc' && newStarter === 'import-docx'
+    const isBlankDoc = newKind === 'doc' && newStarter === 'blank'
+    const isFullAi = newKind === 'doc' && newStarter === 'full-ai'
+    const isImportPptx = newKind === 'ppt' && newPptStarter === 'import-pptx'
+    const isThemePpt = newKind === 'ppt' && newPptStarter === 'theme'
+
+    const headerTitle = isFromTemplate
+      ? '新建配套材料 · 从模板库选用'
+      : isImportDocx
+        ? '新建配套材料 · 导入 Word（.docx）'
+        : isBlankDoc
+          ? '新建配套材料 · 空白文档'
+          : isFullAi
+            ? '新建配套材料 · AI 全文生成'
+            : isImportPptx
+              ? '新建配套材料 · 导入 PPT（.pptx）'
+              : '新建配套材料 · 选主题新建 PPT'
+    const headerSub = isFromTemplate
+      ? '从跨项目全局模板库选用 Word 或 PPT 模板，点击即实例化到本项目。'
+      : isImportDocx
+        ? '保留原文档字体、表格、分页与图片，导入后直接可视化编辑。'
+        : isBlankDoc
+          ? '自由排版起步，可随时插入表单变量、动态表格与 AI段落。'
+          : isFullAi
+            ? '预置覆盖全文的 AI段落，填写提示词并按需勾选依赖章节。'
+            : isImportPptx
+              ? '自动识别画面比例、页面结构、表格与配图，导入后直接在线编辑。'
+              : '选定画面比例与风格主题快速起步，后续可按章节智能拆页生成。'
+
+    const toggleAiDep = (chapId: string): void => {
+      setNewAiDeps((prev) => (prev.includes(chapId) ? prev.filter((x) => x !== chapId) : [...prev, chapId]))
+    }
+
+    return h('div', {
+      className: 'sw-deliv-create-card',
+      style: {
+        maxWidth: '720px',
+        width: '100%',
+        margin: '16px auto',
+        background: 'var(--sw-modal-card, #ffffff)',
+        border: '1px solid var(--sw-hairline, #e2e8f0)',
+        borderRadius: '10px',
+        padding: '20px 22px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '16px',
+        boxShadow: '0 2px 10px rgba(15,23,42,.04)',
       },
-        h('button', {
-          type: 'button',
-          role: 'tab',
-          'aria-selected': newKind === 'doc',
-          onClick: () => { setNewKind('doc'); setErr('') },
-          style: {
-            padding: '5px 14px',
-            borderRadius: '6px',
-            border: 'none',
-            cursor: 'pointer',
-            fontSize: '12.5px',
-            fontWeight: newKind === 'doc' ? 700 : 500,
-            background: newKind === 'doc' ? '#ffffff' : 'transparent',
-            color: newKind === 'doc' ? '#0f172a' : '#64748b',
-            boxShadow: newKind === 'doc' ? '0 1px 2px rgba(15,23,42,0.08)' : 'none',
-          },
-        }, 'Word 文档'),
-        h('button', {
-          type: 'button',
-          role: 'tab',
-          'aria-selected': newKind === 'ppt',
-          onClick: () => { setNewKind('ppt'); setErr('') },
-          style: {
-            padding: '5px 14px',
-            borderRadius: '6px',
-            border: 'none',
-            cursor: 'pointer',
-            fontSize: '12.5px',
-            fontWeight: newKind === 'ppt' ? 700 : 500,
-            background: newKind === 'ppt' ? '#ffffff' : 'transparent',
-            color: newKind === 'ppt' ? '#0f172a' : '#64748b',
-            boxShadow: newKind === 'ppt' ? '0 1px 2px rgba(15,23,42,0.08)' : 'none',
-          },
-        }, 'PPT 汇报'),
-      ),
-    ),
-    newKind === 'ppt'
-      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
-        h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-          h('label', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '起步方式'),
-          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '10px' } },
-            h('button', {
-              type: 'button',
-              onClick: () => { setNewPptStarter('theme'); setErr('') },
-              style: {
-                textAlign: 'left',
-                padding: '12px',
-                borderRadius: '8px',
-                cursor: 'pointer',
-                border: newPptStarter === 'theme' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-                background: newPptStarter === 'theme' ? '#eff6ff' : '#fff',
-              },
-            },
-              h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '选主题新建'),
-              h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '选定画面比例与风格主题快速起步，支持按章节智能拆页与单页 AI 生成。'),
-            ),
-            h('button', {
-              type: 'button',
-              onClick: () => { setNewPptStarter('import-pptx'); setErr('') },
-              style: {
-                textAlign: 'left',
-                padding: '12px',
-                borderRadius: '8px',
-                cursor: 'pointer',
-                border: newPptStarter === 'import-pptx' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-                background: newPptStarter === 'import-pptx' ? '#eff6ff' : '#fff',
-              },
-            },
-              h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '导入 PPT（.pptx）'),
-              h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '导入现有 .pptx 汇报稿，自动识别画面比例、页面结构、表格与配图并直接在线编辑。'),
-            ),
-            h('button', {
-              type: 'button',
-              onClick: () => { setNewPptStarter('from-template'); setErr(''); void loadGlobalTemplates() },
-              style: {
-                textAlign: 'left',
-                padding: '12px',
-                borderRadius: '8px',
-                cursor: 'pointer',
-                border: newPptStarter === 'from-template' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-                background: newPptStarter === 'from-template' ? '#eff6ff' : '#fff',
-              },
-            },
-              h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } },
-                '从模板库选用' + (pptTemplates.length > 0 ? '（' + String(pptTemplates.length) + '）' : '')),
-              h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '从跨项目全局 PPT 模板库一键选用，自动继承模板比例、页面骨架与配图。'),
-            ),
-          ),
+    },
+      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
+        h('div', { style: { minWidth: 0 } },
+          h('div', { style: { fontSize: '15px', fontWeight: 700, color: 'var(--sw-ink, #0f172a)' } }, headerTitle),
+          h('div', { className: 'sw-dim', style: { fontSize: '12px', marginTop: '3px' } }, headerSub),
         ),
-        newPptStarter === 'theme'
-          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
-              h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '画面比例'),
-              h('div', {
-                role: 'radiogroup',
-                'aria-label': 'PPT 画面比例',
-                style: { display: 'inline-flex', background: '#f1f5f9', padding: '3px', borderRadius: '8px', border: '1px solid #e2e8f0', gap: '3px' },
+        items.length > 0
+          ? h(UiButton, {
+            variant: 'soft',
+            size: 'sm',
+            disabled: creating,
+            onClick: () => setCreateOpen(false),
+          }, '返回列表')
+          : null,
+      ),
+
+      // 1) 从模板库选用（统一 Word + PPT 全局模板库 + 筛选）
+      isFromTemplate
+        ? h('div', {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '10px',
+            padding: '12px 14px',
+            border: '1px solid var(--sw-hairline, #cbd5e1)',
+            borderRadius: '8px',
+            background: 'var(--sw-modal-side, #f8fafc)',
+          },
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' } },
+            h(UiSegmented<'all' | 'doc' | 'ppt'>, {
+              ariaLabel: '模板类型筛选',
+              size: 'sm',
+              value: tplKindFilter,
+              options: [
+                { value: 'all', label: '全部' },
+                { value: 'doc', label: 'Word' },
+                { value: 'ppt', label: 'PPT' },
+              ],
+              onChange: (next) => {
+                setTplKindFilter(next)
+                setTplRowMenuId('')
+                setTplDelConfirmId('')
               },
-                ...PPT_ASPECT_RATIOS.map((ar) => {
-                  const on = newPptAspect === ar
-                  const sp = PPT_ASPECT_SPECS[ar]
-                  return h('button', {
-                    key: ar,
-                    type: 'button',
-                    role: 'radio',
-                    'aria-checked': on,
-                    title: sp.desc,
-                    onClick: () => setNewPptAspect(ar),
+            }),
+            h(UiButton, {
+              variant: 'ghost',
+              size: 'sm',
+              disabled: tplLoading,
+              onClick: () => { void loadGlobalTemplates() },
+            }, tplLoading ? '刷新中…' : '刷新'),
+          ),
+          tplLoading && filteredTemplates.length === 0
+            ? h('div', { className: 'sw-dim', style: { fontSize: '12px', padding: '12px 0' } }, '正在读取全局模板库…')
+            : filteredTemplates.length === 0
+              ? h('div', { className: 'sw-dim', style: { fontSize: '12px', lineHeight: 1.6, padding: '8px 0' } },
+                tplKindFilter === 'ppt'
+                  ? '全局模板库暂无 PPT 模板。可在首页「配套材料」导入 .pptx / 新建 PPT 模板，或在项目内 PPT 顶栏点击「存入模板库」。'
+                  : tplKindFilter === 'doc'
+                    ? '全局模板库暂无 Word 模板。可在已有配套材料左侧菜单点击「存入模板库」沉淀模板，或在首页「配套材料」导入 .docx 模板。'
+                    : '全局模板库暂无配套材料模板。可在首页「配套材料」导入或新建模板，或在项目内将已有材料「存入模板库」。')
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '300px', overflow: 'auto' } },
+                ...filteredTemplates.map((tpl) => {
+                  const isPptTpl = tpl.kind === 'ppt'
+                  const menuOpen = tplRowMenuId === tpl.id
+                  const confirmDel = tplDelConfirmId === tpl.id
+                  const isDeleting = deletingTplId === tpl.id
+                  return h('div', {
+                    key: tpl.id,
+                    className: 'sw-deliv-tpl-row',
                     style: {
-                      padding: '4px 12px',
-                      borderRadius: '6px',
-                      border: 'none',
-                      cursor: 'pointer',
-                      fontSize: '12px',
-                      fontWeight: on ? 700 : 500,
-                      background: on ? '#ffffff' : 'transparent',
-                      color: on ? '#0f172a' : '#64748b',
-                      boxShadow: on ? '0 1px 2px rgba(15,23,42,0.08)' : 'none',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '8px 10px',
+                      borderRadius: '8px',
+                      background: 'var(--sw-modal-card, #ffffff)',
+                      border: '1px solid var(--sw-hairline, #e2e8f0)',
                     },
-                  }, sp.label)
+                  },
+                    h('div', {
+                      style: { flex: 1, minWidth: 0, cursor: creating ? 'default' : 'pointer' },
+                      onClick: () => { if (!creating) void doInstantiateTemplate(tpl) },
+                    },
+                      h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                        h('span', { style: { fontSize: '13px', fontWeight: 600, color: 'var(--sw-ink, #0f172a)' } }, tpl.name),
+                        h(UiBadge, { tone: isPptTpl ? 'purple' : 'blue', size: 'xs' }, isPptTpl ? 'PPT' : 'Word'),
+                        isPptTpl && tpl.slideCount != null
+                          ? h(UiBadge, { tone: 'neutral', size: 'xs' }, String(tpl.slideCount) + ' 页')
+                          : null,
+                      ),
+                      tpl.description
+                        ? h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '2px' } }, tpl.description)
+                        : null,
+                    ),
+                    h(UiButton, {
+                      variant: 'soft',
+                      size: 'sm',
+                      disabled: creating,
+                      onClick: () => { void doInstantiateTemplate(tpl) },
+                    }, creating ? '创建中…' : '选用'),
+                    h(SplitRowMoreMenu, {
+                      open: menuOpen,
+                      onToggle: () => {
+                        setTplDelConfirmId('')
+                        setTplRowMenuId((cur) => (cur === tpl.id ? '' : tpl.id))
+                      },
+                      onClose: () => {
+                        setTplRowMenuId('')
+                        setTplDelConfirmId('')
+                      },
+                      ariaLabel: '模板更多操作：' + tpl.name,
+                      title: '更多操作',
+                    },
+                      confirmDel
+                        ? h('div', { className: 'sw-split-more-confirm', role: 'alert' },
+                          h('div', { className: 'sw-split-more-confirm-t' },
+                            '确认从全局模板库删除「' + tpl.name + '」？（不影响已有项目副本）'),
+                          h('div', { className: 'sw-split-more-confirm-acts' },
+                            h(UiButton, {
+                              variant: 'soft',
+                              size: 'sm',
+                              disabled: isDeleting,
+                              onClick: () => setTplDelConfirmId(''),
+                            }, '取消'),
+                            h(UiButton, {
+                              variant: 'danger',
+                              size: 'sm',
+                              active: true,
+                              disabled: isDeleting || creating,
+                              onClick: () => { void doDeleteGlobalTemplate(tpl) },
+                            }, isDeleting ? '删除中…' : '确认删除'),
+                          ),
+                        )
+                        : h('button', {
+                          type: 'button',
+                          role: 'menuitem',
+                          className: 'sw-split-more-item danger',
+                          disabled: isDeleting || creating,
+                          onClick: () => setTplDelConfirmId(tpl.id),
+                        }, '从模板库删除'),
+                    ),
+                  )
                 }),
               ),
-              h('span', { className: 'sw-dim', style: { fontSize: '11.5px' } }, PPT_ASPECT_SPECS[newPptAspect].desc),
+        )
+        : null,
+
+      // 2) 导入 Word（.docx）
+      isImportDocx
+        ? h('div', {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px',
+            padding: '12px 14px',
+            border: '1px dashed var(--sw-btn-on-bd, #93c5fd)',
+            borderRadius: '8px',
+            background: 'var(--sw-modal-side, #f8fafc)',
+          },
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+            h('label', {
+              className: 'sw-btn',
+              style: { cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' },
+            },
+              importFile == null ? '选择 .docx 文件' : '更换 .docx 文件',
+              h('input', {
+                ref: fileInputRef,
+                type: 'file',
+                accept: '.docx',
+                style: { display: 'none' },
+                onChange: (e: { target: { files: FileList | null } }) => {
+                  const f = e.target.files?.[0] ?? null
+                  setImportFile(f)
+                  setErr('')
+                  if (f != null && newTitle.trim() === '') {
+                    setNewTitle(f.name.replace(/\.docx$/i, ''))
+                  }
+                },
+              }),
             ),
-            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-              h('label', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '选择初始风格主题（后续可随时一键换肤）'),
-              h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
+            importFile != null
+              ? h('span', { style: { fontSize: '12.5px', color: 'var(--sw-ink, #0f172a)', fontWeight: 500 } },
+                importFile.name + '（' + fmtBytes(importFile.size) + '）')
+              : h('span', { className: 'sw-dim', style: { fontSize: '12px' } },
+                '选择本地 .docx 文档，将自动用文件名预填材料名称'),
+          ),
+        )
+        : null,
+
+      // 3) 导入 PPT（.pptx）
+      isImportPptx
+        ? h('div', {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px',
+            padding: '12px 14px',
+            border: '1px dashed var(--sw-btn-on-bd, #93c5fd)',
+            borderRadius: '8px',
+            background: 'var(--sw-modal-side, #f8fafc)',
+          },
+        },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+            h('label', {
+              className: 'sw-btn',
+              style: { cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' },
+            },
+              importPptxFile == null ? '选择 .pptx 文件' : '更换 .pptx 文件',
+              h('input', {
+                ref: pptxFileInputRef,
+                type: 'file',
+                accept: '.pptx',
+                style: { display: 'none' },
+                onChange: (e: { target: { files: FileList | null } }) => {
+                  const f = e.target.files?.[0] ?? null
+                  setImportPptxFile(f)
+                  setErr('')
+                  if (f != null && newTitle.trim() === '') {
+                    setNewTitle(f.name.replace(/\.pptx$/i, ''))
+                  }
+                },
+              }),
+            ),
+            importPptxFile != null
+              ? h('span', { style: { fontSize: '12.5px', color: 'var(--sw-ink, #0f172a)', fontWeight: 500 } },
+                importPptxFile.name + '（' + fmtBytes(importPptxFile.size) + '）')
+              : h('span', { className: 'sw-dim', style: { fontSize: '12px' } },
+                '选择本地 .pptx 汇报文件，将自动用文件名预填材料名称'),
+          ),
+        )
+        : null,
+
+      // 4) 选主题新建 PPT
+      isThemePpt
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+          h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #334155)' } }, '画面比例'),
+            h(UiSegmented<PptAspectRatio>, {
+              ariaLabel: 'PPT 画面比例',
+              size: 'sm',
+              role: 'group',
+              value: newPptAspect,
+              options: PPT_ASPECT_RATIOS.map((ar) => ({
+                value: ar,
+                label: PPT_ASPECT_SPECS[ar].label,
+                title: PPT_ASPECT_SPECS[ar].desc,
+              })),
+              onChange: (ar) => setNewPptAspect(ar),
+            }),
+            h('span', { className: 'sw-dim', style: { fontSize: '11.5px' } }, PPT_ASPECT_SPECS[newPptAspect].desc),
+          ),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            h('label', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #334155)' } }, '风格主题（后续可随时换肤）'),
+            h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
               ...PPT_THEME_LIST.map((t) => {
                 const on = newPptTheme === t.id
                 return h('button', {
@@ -1203,350 +1320,132 @@ export function DeliverableModal(props: {
                     padding: '12px',
                     borderRadius: '8px',
                     cursor: 'pointer',
-                    border: on ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-                    background: on ? '#eff6ff' : '#ffffff',
+                    border: on ? '1.5px solid var(--sw-btn-on-bd, #2563eb)' : '1px solid var(--sw-modal-bd, #cbd5e1)',
+                    background: on ? 'var(--sw-btn-on-bg, #eff6ff)' : 'var(--sw-modal-side, #ffffff)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '6px',
                   },
                 },
                   h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-                    h('span', { style: { width: '16px', height: '16px', borderRadius: '4px', background: t.primary, display: 'inline-block' } }),
-                    h('span', { style: { width: '10px', height: '10px', borderRadius: '50%', background: t.accent, display: 'inline-block' } }),
-                    h('span', { style: { fontWeight: 700, fontSize: '13px', color: '#0f172a' } }, t.name),
+                    h('span', { className: 'sw-ppt-dot-lg', style: { width: '16px', height: '16px', borderRadius: '4px', background: t.primary, display: 'inline-block' } }),
+                    h('span', { className: 'sw-ppt-dot-sm', style: { width: '10px', height: '10px', borderRadius: '50%', background: t.accent, display: 'inline-block' } }),
+                    h('span', { style: { fontWeight: 700, fontSize: '13px', color: 'var(--sw-ink, #0f172a)' } }, t.name),
                   ),
                   h('div', { className: 'sw-dim', style: { fontSize: '11.5px', lineHeight: 1.45 } }, t.desc),
                 )
               }),
-              ),
             ),
-          )
-          : newPptStarter === 'import-pptx'
-            ? h('div', {
-              style: {
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-                padding: '12px 14px',
-                border: '1px dashed #93c5fd',
-                borderRadius: '8px',
-                background: '#f8fafc',
-              },
-            },
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
-                h('label', {
-                  className: 'sw-btn',
-                  style: { cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' },
-                },
-                  importPptxFile == null ? '选择 .pptx 文件' : '更换 .pptx 文件',
-                  h('input', {
-                    ref: pptxFileInputRef,
-                    type: 'file',
-                    accept: '.pptx',
-                    style: { display: 'none' },
-                    onChange: (e: { target: { files: FileList | null } }) => {
-                      const f = e.target.files?.[0] ?? null
-                      setImportPptxFile(f)
-                      setErr('')
-                      if (f != null && newTitle.trim() === '') {
-                        setNewTitle(f.name.replace(/\.pptx$/i, ''))
-                      }
-                    },
-                  }),
-                ),
-                importPptxFile != null
-                  ? h('span', { style: { fontSize: '12.5px', color: '#0f172a', fontWeight: 500 } },
-                    importPptxFile.name + '（' + fmtBytes(importPptxFile.size) + '）')
-                  : h('span', { className: 'sw-dim', style: { fontSize: '12px' } },
-                    '选择本地 .pptx 汇报文件，将自动用文件名预填材料名称'),
-              ),
-            )
-            : h('div', {
-              style: {
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '8px',
-                padding: '12px 14px',
-                border: '1px solid #cbd5e1',
-                borderRadius: '8px',
-                background: '#f8fafc',
-              },
-            },
-              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
-                h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } },
-                  '全局 PPT 模板库（点击即实例化到本项目）'),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-mini',
-                  disabled: tplLoading,
-                  onClick: () => { void loadGlobalTemplates() },
-                }, tplLoading ? '刷新中…' : '刷新'),
-              ),
-              tplLoading && pptTemplates.length === 0
-                ? h('div', { className: 'sw-dim', style: { fontSize: '12px', padding: '8px 0' } }, '正在读取全局模板库…')
-                : pptTemplates.length === 0
-                  ? h('div', { className: 'sw-dim', style: { fontSize: '12px', lineHeight: 1.6, padding: '6px 0' } },
-                    '全局模板库暂无 PPT 模板。可在首页「配套材料」导入 .pptx / 新建 PPT 模板，或在项目内 PPT 顶栏点击「存入模板库」。')
-                  : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '220px', overflow: 'auto' } },
-                    ...pptTemplates.map((tpl) => h('div', {
-                      key: tpl.id,
-                      style: {
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '8px',
-                        padding: '8px 10px',
-                        borderRadius: '6px',
-                        background: '#fff',
-                        border: '1px solid #e2e8f0',
-                      },
-                    },
-                      h('div', {
-                        style: { flex: 1, minWidth: 0, cursor: creating ? 'default' : 'pointer' },
-                        onClick: () => { if (!creating) void doInstantiateTemplate(tpl) },
-                      },
-                        h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
-                          h('span', { style: { fontSize: '13px', fontWeight: 600, color: '#0f172a' } }, tpl.name),
-                          h('span', { className: 'sw-badge' }, String(tpl.slideCount ?? 0) + ' 页'),
-                        ),
-                        tpl.description
-                          ? h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '2px' } }, tpl.description)
-                          : null,
-                      ),
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        disabled: creating,
-                        onClick: () => { void doInstantiateTemplate(tpl) },
-                      }, creating ? '创建中…' : '选用'),
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mini danger',
-                        disabled: deletingTplId === tpl.id || creating,
-                        title: '从全局模板库删除此模板（不影响已有项目副本）',
-                        onClick: () => { void doDeleteGlobalTemplate(tpl) },
-                      }, deletingTplId === tpl.id ? '删除中…' : '删除'),
-                    )),
-                  ),
-            ),
-      )
-      : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
-      h('label', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '起步方式'),
-      h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
-        h('button', {
-          type: 'button',
-          onClick: () => setNewStarter('import-docx'),
-          style: {
-            textAlign: 'left',
-            padding: '12px',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            border: newStarter === 'import-docx' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-            background: newStarter === 'import-docx' ? '#eff6ff' : '#fff',
+          ),
+        )
+        : null,
+
+      // 材料名称（所有 6 种模式通用：模板库为可选，其余为必填）
+      h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
+        h('label', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #334155)' } },
+          isFromTemplate ? '材料名称（可选，留空沿用模板名）' : '材料名称 *'),
+        h('input', {
+          className: 'sw-input',
+          value: newTitle,
+          placeholder: isFromTemplate
+            ? '留空则直接使用所选模板名称'
+            : (newKind === 'ppt'
+              ? '例如：专家评审汇报 PPT、立项论证汇报材料'
+              : '例如：专家评审汇报材料、立项申请表、投资概算摘要'),
+          onInput: (e: { target: { value: string } }) => setNewTitle(e.target.value),
+          onKeyDown: (e: KeyboardEvent) => {
+            if (e.key === 'Enter' && isBlankDoc && !creating && newTitle.trim() !== '') {
+              e.preventDefault()
+              void doCreate()
+            }
           },
-        },
-          h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '导入 Word（.docx）'),
-          h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-            '完整保留原文档字体、字号、对齐、表格、分页与图片，导入后直接可视化编辑。'),
-        ),
-        h('button', {
-          type: 'button',
-          onClick: () => { setNewStarter('from-template'); void loadGlobalTemplates() },
-          style: {
-            textAlign: 'left',
-            padding: '12px',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            border: newStarter === 'from-template' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-            background: newStarter === 'from-template' ? '#eff6ff' : '#fff',
-          },
-        },
-          h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } },
-            '从模板库选用' + (docTemplates.length > 0 ? '（' + String(docTemplates.length) + '）' : '')),
-          h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-            '从跨项目全局配套材料模板库一键实例化（自动复制图片与版式）。'),
-        ),
-        h('button', {
-          type: 'button',
-          onClick: () => setNewStarter('blank'),
-          style: {
-            textAlign: 'left',
-            padding: '12px',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            border: newStarter === 'blank' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-            background: newStarter === 'blank' ? '#eff6ff' : '#fff',
-          },
-        },
-          h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '空白文档'),
-          h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-            '从简洁的标题与正文起步，不强套章节编号，随时插入表单变量、表格与 AI段落。'),
-        ),
-        h('button', {
-          type: 'button',
-          onClick: () => setNewStarter('full-ai'),
-          style: {
-            textAlign: 'left',
-            padding: '12px',
-            borderRadius: '8px',
-            cursor: 'pointer',
-            border: newStarter === 'full-ai' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-            background: newStarter === 'full-ai' ? '#eff6ff' : '#fff',
-          },
-        },
-          h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, 'AI 全文生成'),
-          h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-            '预置 1 个覆盖全文的 AI段落，可直接填写提示词与依赖章节并一键生成。'),
-        ),
+        }),
       ),
-    ),
-    newKind === 'doc' && newStarter === 'from-template'
-      ? h('div', {
-        style: {
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '8px',
-          padding: '12px 14px',
-          border: '1px solid #cbd5e1',
-          borderRadius: '8px',
-          background: '#f8fafc',
-        },
-      },
-        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
-          h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } },
-            '全局配套材料模板库（点击即实例化到本项目）'),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
-            disabled: tplLoading,
-            onClick: () => { void loadGlobalTemplates() },
-          }, tplLoading ? '刷新中…' : '刷新'),
-        ),
-        tplLoading && docTemplates.length === 0
-          ? h('div', { className: 'sw-dim', style: { fontSize: '12px', padding: '8px 0' } }, '正在读取全局模板库…')
-          : docTemplates.length === 0
-            ? h('div', { className: 'sw-dim', style: { fontSize: '12px', lineHeight: 1.6, padding: '6px 0' } },
-              '全局模板库暂无 Word 模板。可在已有配套材料顶部点击「存入模板库」沉淀模板，或在首页「配套材料」导入 .docx 模板。')
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '220px', overflow: 'auto' } },
-              ...docTemplates.map((tpl) => {
-                return h('div', {
-                  key: tpl.id,
-                  style: {
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    padding: '8px 10px',
-                    borderRadius: '6px',
-                    background: '#fff',
-                    border: '1px solid #e2e8f0',
-                  },
-                },
-                  h('div', {
-                    style: { flex: 1, minWidth: 0, cursor: creating ? 'default' : 'pointer' },
-                    onClick: () => { if (!creating) void doInstantiateTemplate(tpl) },
-                  },
-                    h('div', { style: { fontSize: '13px', fontWeight: 600, color: '#0f172a' } }, tpl.name),
-                    tpl.description
-                      ? h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '2px' } }, tpl.description)
-                      : null,
-                  ),
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini',
-                    disabled: creating,
-                    onClick: () => { void doInstantiateTemplate(tpl) },
-                  }, creating ? '创建中…' : '选用'),
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini danger',
-                    disabled: deletingTplId === tpl.id || creating,
-                    title: '从全局模板库删除此模板（不影响已有项目副本）',
-                    onClick: () => { void doDeleteGlobalTemplate(tpl) },
-                  }, deletingTplId === tpl.id ? '删除中…' : '删除'),
-                )
-              }),
-            ),
-      )
-      : null,
-    newKind === 'doc' && newStarter === 'import-docx'
-      ? h('div', {
-        style: {
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '8px',
-          padding: '12px 14px',
-          border: '1px dashed #93c5fd',
-          borderRadius: '8px',
-          background: '#f8fafc',
-        },
-      },
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
-          h('label', {
-            className: 'sw-btn',
-            style: { cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' },
-          },
-            importFile == null ? '选择 .docx 文件' : '更换 .docx 文件',
-            h('input', {
-              ref: fileInputRef,
-              type: 'file',
-              accept: '.docx',
-              style: { display: 'none' },
-              onChange: (e: { target: { files: FileList | null } }) => {
-                const f = e.target.files?.[0] ?? null
-                setImportFile(f)
-                setErr('')
-                if (f != null && newTitle.trim() === '') {
-                  setNewTitle(f.name.replace(/\.docx$/i, ''))
-                }
-              },
+
+      // 5) AI 全文生成专属：提示词 + 依赖章节
+      isFullAi
+        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
+            h('label', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #334155)' } }, '生成提示词（可选）'),
+            h('textarea', {
+              className: 'sw-input sw-deliv-ai-prompt',
+              rows: 3,
+              value: newAiPrompt,
+              placeholder: '描述写作目标、受众口径、重点数据或篇幅要求（留空则按默认要求生成全文）',
+              onInput: (e: { target: { value: string } }) => setNewAiPrompt(e.target.value),
             }),
           ),
-          importFile != null
-            ? h('span', { style: { fontSize: '12.5px', color: '#0f172a', fontWeight: 500 } },
-              importFile.name + '（' + fmtBytes(importFile.size) + '）')
-            : h('span', { className: 'sw-dim', style: { fontSize: '12px' } },
-              '选择本地 .docx 文档，将自动用文件名预填材料名称'),
-        ),
-      )
-      : null,
-    h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
-      h('label', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } },
-        ((newKind === 'doc' && newStarter === 'from-template') || (newKind === 'ppt' && newPptStarter === 'from-template'))
-          ? '材料名称（可选，留空沿用模板名）'
-          : '材料名称 *'),
-      h('input', {
-        className: 'sw-input',
-        value: newTitle,
-        placeholder: ((newKind === 'doc' && newStarter === 'from-template') || (newKind === 'ppt' && newPptStarter === 'from-template'))
-          ? '留空则直接使用所选模板名称'
-          : (newKind === 'ppt'
-            ? '例如：专家评审汇报 PPT、立项论证汇报材料'
-            : '例如：专家评审汇报材料、立项申请表、投资概算摘要'),
-        onInput: (e: { target: { value: string } }) => setNewTitle(e.target.value),
-      }),
-    ),
-    h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', paddingTop: '4px' } },
-      items.length > 0
-        ? h('button', { type: 'button', className: 'sw-btn', disabled: creating, onClick: () => setCreateOpen(false) }, '取消')
+          chapters.length > 0
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+                h('label', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #334155)' } },
+                  '依赖章节（可选，已选 ' + String(newAiDeps.length) + ' / ' + String(chapters.length) + '）'),
+                h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                  h(UiButton, {
+                    variant: 'ghost',
+                    size: 'sm',
+                    disabled: creating || newAiDeps.length === chapters.length,
+                    onClick: () => setNewAiDeps(chapters.map((c) => c.id)),
+                  }, '全选'),
+                  h(UiButton, {
+                    variant: 'ghost',
+                    size: 'sm',
+                    disabled: creating || newAiDeps.length === 0,
+                    onClick: () => setNewAiDeps([]),
+                  }, '清空'),
+                ),
+              ),
+              h('div', { className: 'sw-deliv-dep-list' },
+                ...chapters.map((chap) => {
+                  const checked = newAiDeps.includes(chap.id)
+                  const label = (chap.headingNum ? chap.headingNum + ' ' : '') + chap.title
+                  return h('label', {
+                    key: chap.id,
+                    className: 'sw-deliv-dep-chip' + (checked ? ' on' : ''),
+                    title: chap.parentTitle ? chap.parentTitle + ' / ' + label : label,
+                  },
+                    h('input', {
+                      type: 'checkbox',
+                      checked,
+                      disabled: creating,
+                      onChange: () => toggleAiDep(chap.id),
+                    }),
+                    h('span', null, label),
+                  )
+                }),
+              ),
+            )
+            : null,
+        )
         : null,
-      ((newKind === 'doc' && newStarter === 'from-template') || (newKind === 'ppt' && newPptStarter === 'from-template'))
-        ? null
-        : h('button', {
-          type: 'button',
-          className: 'sw-btn pri',
-          disabled: creating
-            || newTitle.trim() === ''
-            || (newKind === 'doc' && newStarter === 'import-docx' && importFile == null)
-            || (newKind === 'ppt' && newPptStarter === 'import-pptx' && importPptxFile == null),
-          onClick: () => { void doCreate() },
-        }, creating
-          ? (newKind === 'ppt'
-            ? (newPptStarter === 'import-pptx' ? '正在解析 PPTX…' : '创建中…')
-            : (newStarter === 'import-docx' ? '正在解析 Word…' : '创建中…'))
-          : (newKind === 'ppt'
-            ? (newPptStarter === 'import-pptx' ? '导入并进入 PPT 编辑' : '创建并进入 PPT 编辑')
-            : (newStarter === 'import-docx' ? '导入并进入编辑' : '创建配套材料'))),
-    ),
-  )
+
+      // 底部操作条
+      h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', paddingTop: '4px' } },
+        items.length > 0
+          ? h('button', { type: 'button', className: 'sw-btn', disabled: creating, onClick: () => setCreateOpen(false) }, '取消')
+          : null,
+        isFromTemplate
+          ? null
+          : h('button', {
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: creating
+              || newTitle.trim() === ''
+              || (isImportDocx && importFile == null)
+              || (isImportPptx && importPptxFile == null),
+            onClick: () => { void doCreate() },
+          }, creating
+            ? (isImportPptx ? '正在解析 PPTX…' : (isImportDocx ? '正在解析 Word…' : '创建中…'))
+            : (isImportPptx
+              ? '导入并进入 PPT 编辑'
+              : isThemePpt
+                ? '创建并进入 PPT 编辑'
+                : isImportDocx
+                  ? '导入并进入编辑'
+                  : '创建配套材料')),
+      ),
+    )
+  }
 
   const renderFilesDrawer = (): unknown => {
     if (!filesOpen) return null
@@ -1653,6 +1552,7 @@ export function DeliverableModal(props: {
               const isHighlighted = highlightRel !== '' && f.rel === highlightRel
               const tag = isHighlighted ? '本次导出' : (idx === 0 ? '最新' : '')
               const checked = filesBatchMode && selectedSet.has(f.rel)
+              const rowMenuOpen = fileRowMenuRel === f.rel
               const rowCls = 'sw-asm-row' + (checked ? ' selected' : (isHighlighted ? ' hl' : ''))
               return h('div', {
                 key: f.abs,
@@ -1677,52 +1577,71 @@ export function DeliverableModal(props: {
                   ),
                   h('div', { className: 'sw-asm-meta' }, fmtMin(f.mtime) + ' · ' + fmtBytes(f.bytes)),
                 ),
-                h('div', { className: 'sw-asm-acts' },
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini',
-                    disabled: openingPath === f.abs,
-                    title: '用系统默认程序打开这份 ' + extLabel,
-                    onClick: () => { void openIt('/unit/open-file', { path: f.abs }) },
-                  }, openingPath === f.abs ? '打开中…' : '打开'),
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini',
-                    title: '下载这份 ' + extLabel + ' 到本地',
-                    onClick: () => {
-                      const url = API + '/unit/download-file?dialog=' + encodeURIComponent(props.dir) + '&rel=' + encodeURIComponent(f.rel.replace(/\\/g, '/'))
-                      const a = document.createElement('a')
-                      a.href = url
-                      a.download = f.name
-                      a.style.display = 'none'
-                      document.body.appendChild(a)
-                      a.click()
-                      a.remove()
+                filesBatchMode
+                  ? null
+                  : h('div', { className: 'sw-asm-acts' },
+                    h(UiButton, {
+                      variant: 'soft',
+                      size: 'sm',
+                      disabled: openingPath === f.abs,
+                      title: '用系统默认程序打开这份 ' + extLabel,
+                      onClick: () => { void openIt('/unit/open-file', { path: f.abs }) },
+                    }, openingPath === f.abs ? '打开中…' : '打开'),
+                    h(SplitRowMoreMenu, {
+                      open: rowMenuOpen,
+                      onToggle: () => setFileRowMenuRel((cur) => (cur === f.rel ? '' : f.rel)),
+                      onClose: () => setFileRowMenuRel(''),
+                      ariaLabel: '更多操作：' + f.name,
+                      title: '更多操作',
                     },
-                  }, '下载'),
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini',
-                    disabled: isShareEnv && openingPath === f.abs,
-                    ...(isShareEnv
-                      ? { title: '调起系统预览窗，点预览窗左下角「分享」即可发送' }
-                      : { title: '在文件夹中显示' }),
-                    onClick: () => {
-                      if (isShareEnv) {
-                        void openIt('/unit/open-file', { path: f.abs, share: true })
-                      } else {
-                        void openIt('/unit/open-dir', { select: f.abs })
-                      }
-                    },
-                  }, isShareEnv ? '分享' : '定位'),
-                  h('button', {
-                    type: 'button',
-                    className: 'sw-mini sw-asm-del',
-                    disabled: deletingFiles,
-                    title: '从磁盘删除这份配套材料成品',
-                    onClick: () => setDelFileTargets([f]),
-                  }, '删除'),
-                ),
+                      h('button', {
+                        type: 'button',
+                        role: 'menuitem',
+                        className: 'sw-split-more-item',
+                        title: '下载这份 ' + extLabel + ' 到本地',
+                        onClick: () => {
+                          setFileRowMenuRel('')
+                          const url = API + '/unit/download-file?dialog=' + encodeURIComponent(props.dir) + '&rel=' + encodeURIComponent(f.rel.replace(/\\/g, '/'))
+                          const a = document.createElement('a')
+                          a.href = url
+                          a.download = f.name
+                          a.style.display = 'none'
+                          document.body.appendChild(a)
+                          a.click()
+                          a.remove()
+                        },
+                      }, '下载'),
+                      h('button', {
+                        type: 'button',
+                        role: 'menuitem',
+                        className: 'sw-split-more-item',
+                        disabled: isShareEnv && openingPath === f.abs,
+                        ...(isShareEnv
+                          ? { title: '调起系统预览窗，点预览窗左下角「分享」即可发送' }
+                          : { title: '在文件夹中显示' }),
+                        onClick: () => {
+                          setFileRowMenuRel('')
+                          if (isShareEnv) {
+                            void openIt('/unit/open-file', { path: f.abs, share: true })
+                          } else {
+                            void openIt('/unit/open-dir', { select: f.abs })
+                          }
+                        },
+                      }, isShareEnv ? '分享' : '定位'),
+                      h('div', { className: 'sw-split-more-sep', role: 'separator' }),
+                      h('button', {
+                        type: 'button',
+                        role: 'menuitem',
+                        className: 'sw-split-more-item danger',
+                        disabled: deletingFiles,
+                        title: '从磁盘删除这份配套材料成品',
+                        onClick: () => {
+                          setFileRowMenuRel('')
+                          setDelFileTargets([f])
+                        },
+                      }, '删除'),
+                    ),
+                  ),
               )
             }),
           ),
@@ -1788,9 +1707,10 @@ export function DeliverableModal(props: {
       : (it.aiSlots.length > 0 ? String(it.aiSlots.length) + ' 个 AI段落' : '自由排版'),
   }))
 
-  const filesBtn = h('button', {
-    type: 'button',
-    className: filesOpen ? 'sw-mini on' : 'sw-mini',
+  const filesBtn = h(UiButton, {
+    variant: 'soft',
+    size: 'sm',
+    active: filesOpen,
     onClick: () => {
       const next = !filesOpen
       setFilesOpen(next)
@@ -1802,9 +1722,10 @@ export function DeliverableModal(props: {
 
   const headerBeforeSaveSlot = isPptSelected
     ? ((pptEditorState.ungeneratedCount > 0 || pptEditorState.generatingAll)
-      ? h('button', {
-        type: 'button',
-        className: 'sw-btn sw-btn-ai',
+      ? h(UiButton, {
+        variant: 'soft',
+        size: 'sm',
+        className: 'sw-btn-ai',
         disabled: pptEditorState.generatingAll || pptEditorState.saving || pptEditorState.exporting,
         title: '并发 AI 生成全部尚未生成的 PPT 内容页',
         onClick: () => { void pptGenerateAllRef.current?.() },
@@ -1813,9 +1734,10 @@ export function DeliverableModal(props: {
         : ('✨ AI 一键生成 (' + String(pptEditorState.ungeneratedCount) + ')'))
       : null)
     : (aiSlotCount > 0
-      ? h('button', {
-        type: 'button',
-        className: 'sw-btn sw-btn-ai',
+      ? h(UiButton, {
+        variant: 'soft',
+        size: 'sm',
+        className: 'sw-btn-ai',
         disabled: generatingAll || saving,
         title: '按块执行 AI 生成并回填到模板（表单变量与动态表格自动实时取数）',
         onClick: () => { void doGenerateAll() },
@@ -1824,51 +1746,32 @@ export function DeliverableModal(props: {
 
   const subbarSuffixSlot = h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
     filesBtn,
-    h('div', { className: 'sw-deliv-expwrap', ref: exportWrapRef },
-      h('button', {
-        type: 'button',
-        className: 'sw-mini' + (exportMenuOpen ? ' on' : ''),
-        disabled: exporting !== '',
-        'aria-haspopup': 'menu',
-        'aria-expanded': exportMenuOpen,
-        onClick: () => setExportMenuOpen((v) => !v),
-      },
-        h(UiIcon, { name: 'export' }),
-        exporting !== '' ? '导出中…' : '导出',
-        h(UiIcon, { name: 'chevronDown', size: 12 }),
-      ),
-      exportMenuOpen
-        ? h('div', {
-          className: 'sw-deliv-expmenu',
-          role: 'menu',
-          style: exportMenuPos == null ? undefined : {
-            top: String(exportMenuPos.top) + 'px',
-            right: String(exportMenuPos.right) + 'px',
-          },
+    h(SplitAddMenuButton, {
+      variant: 'soft',
+      size: 'sm',
+      align: 'right',
+      icon: h(UiIcon, { name: 'export' }),
+      showCaret: true,
+      label: '导出',
+      busyLabel: '导出中…',
+      busy: exporting !== '',
+      ariaLabel: '导出配套材料',
+      menuAriaLabel: '导出格式选择',
+      items: [
+        {
+          key: 'docx',
+          label: '导出 Word (.docx)',
+          disabled: exporting !== '',
+          onSelect: () => { void doExportDocx() },
         },
-          h('button', {
-            type: 'button',
-            role: 'menuitem',
-            className: 'sw-deliv-expitem',
-            disabled: exporting !== '',
-            onClick: () => {
-              setExportMenuOpen(false)
-              void doExportDocx()
-            },
-          }, '导出 Word (.docx)'),
-          h('button', {
-            type: 'button',
-            role: 'menuitem',
-            className: 'sw-deliv-expitem',
-            disabled: exporting !== '',
-            onClick: () => {
-              setExportMenuOpen(false)
-              void doExportPdf()
-            },
-          }, '导出 PDF (.pdf)'),
-        )
-        : null,
-    ),
+        {
+          key: 'pdf',
+          label: '导出 PDF (.pdf)',
+          disabled: exporting !== '',
+          onSelect: () => { void doExportPdf() },
+        },
+      ],
+    }),
   )
 
   return h('div', { style: { display: 'contents' } }, h(TemplateDocWorkbench, {
@@ -1894,9 +1797,82 @@ export function DeliverableModal(props: {
       }
       void loadPreview(id)
     },
-    primaryActionLabel: '+ 新建配套材料',
+    primaryActionLabel: '+ 新增材料',
     primaryActionTitle: '新建 Word 文档、导入 Word（.docx）模板、新建或导入 PPT（.pptx）汇报',
-    onPrimaryAction: openCreateForm,
+    onPrimaryAction: () => openCreateForm(),
+    primaryActionItems: [
+      {
+        key: 'from-template',
+        label: '从模板库选用',
+        desc: '复用跨项目 Word / PPT 模板',
+        icon: h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('rect', { x: 2, y: 2.5, width: 5, height: 5, rx: 1 }),
+          h('rect', { x: 9, y: 2.5, width: 5, height: 5, rx: 1 }),
+          h('rect', { x: 2, y: 9.5, width: 5, height: 4, rx: 1 }),
+          h('rect', { x: 9, y: 9.5, width: 5, height: 4, rx: 1 }),
+        ),
+        onSelect: () => openCreateForm({ kind: 'doc', starter: 'from-template' }),
+      },
+      {
+        key: 'import-docx',
+        groupLabel: 'Word 文档',
+        separatorBefore: true,
+        label: '导入 Word (.docx)',
+        desc: '识别正文、表格与图片直编',
+        icon: h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M9.5 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 2z' }),
+          h('path', { d: 'M9.5 2v3.5H13' }),
+          h('path', { d: 'M8 11.5v-4M6.3 9.2L8 7.5l1.7 1.7' }),
+        ),
+        onSelect: () => openCreateForm({ kind: 'doc', starter: 'import-docx' }),
+      },
+      {
+        key: 'blank-doc',
+        label: '空白新建 Word',
+        desc: '从空白自由排版起步',
+        icon: h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M9.5 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 2z' }),
+          h('path', { d: 'M9.5 2v3.5H13' }),
+          h('path', { d: 'M5.5 8.5h5M5.5 11h3.5' }),
+        ),
+        onSelect: () => openCreateForm({ kind: 'doc', starter: 'blank' }),
+      },
+      {
+        key: 'full-ai',
+        label: 'AI 生成 Word 材料',
+        desc: '结合项目正文与表单一键生成',
+        icon: h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M8 2l1.45 3.85L13.3 7.3l-3.85 1.45L8 12.6l-1.45-3.85L2.7 7.3l3.85-1.45L8 2z' }),
+          h('path', { d: 'M12.5 11.5l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6.6-1.4z' }),
+        ),
+        onSelect: () => openCreateForm({ kind: 'doc', starter: 'full-ai' }),
+      },
+      {
+        key: 'import-pptx',
+        groupLabel: 'PPT 汇报',
+        separatorBefore: true,
+        label: '导入 PPT (.pptx)',
+        desc: '导入既有演示稿在线编辑',
+        icon: h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('rect', { x: 2, y: 2.5, width: 12, height: 8.5, rx: 1.5 }),
+          h('path', { d: 'M8 11v2.5M5.5 13.5h5' }),
+          h('path', { d: 'M8 8.7V5.2M6.4 6.8L8 5.2l1.6 1.6' }),
+        ),
+        onSelect: () => openCreateForm({ kind: 'ppt', pptStarter: 'import-pptx' }),
+      },
+      {
+        key: 'new-ppt',
+        label: '新建 PPT 汇报',
+        desc: '按内置主题与比例快速创建',
+        icon: h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('rect', { x: 2, y: 2.5, width: 12, height: 8.5, rx: 1.5 }),
+          h('path', { d: 'M8 11v2.5M5.5 13.5h5' }),
+          h('path', { d: 'M4.8 5.5h3.4M4.8 8h2.2' }),
+          h('rect', { x: 9.6, y: 5, width: 2.2, height: 3.4, rx: 0.4 }),
+        ),
+        onSelect: () => openCreateForm({ kind: 'ppt', pptStarter: 'theme' }),
+      },
+    ],
     onRename: doRename,
     activeDisplayName: editTitle,
     onDelete: (victim) => doDelete(victim.id),
@@ -1905,8 +1881,8 @@ export function DeliverableModal(props: {
     onSaveToLibrary: (item) => { void doSaveToTemplateLib(item) },
     saveToLibraryBusy: savingToTpl,
     saveToLibraryTitle: '将此配套材料存为跨项目全局模板（自动剥离已生成的项目正文与依赖章节）',
-    emptyListText: '当前项目暂无配套材料，点击上方「+ 新建配套材料」即可导入或新建 Word / PPT。',
-    emptyCanvasText: '还没有配套材料，点击左侧「+ 新建配套材料」即可导入或新建 Word / PPT 配套材料。',
+    emptyListText: '当前项目暂无配套材料，点击上方「+ 新增材料」即可导入或新建 Word / PPT。',
+    emptyCanvasText: '还没有配套材料，点击左侧「+ 新增材料」即可导入或新建 Word / PPT 配套材料。',
     md: editTemplate,
     onMdChange: setEditTemplate,
     dirty: isPptSelected ? pptEditorState.dirty : dirty,

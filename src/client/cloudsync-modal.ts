@@ -25,6 +25,7 @@ import {
 } from './cloudsync-config-logic.js'
 import { API, apiGet, apiPost } from './http.js'
 import { ConfirmDialog, InfoHelpButton, Sheet, fmtLocalFull } from './ui-shared.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 
 export type CloudSyncStatusKey =
   | 'synced'
@@ -1647,15 +1648,18 @@ export function CloudSyncModal(props: CloudSyncModalProps): unknown {
           h('div', { key: 'obs-grid-1', className: 'sw-cs-form-grid' },
             h('label', { className: 'sw-cs-field' },
               h('span', { className: 'sw-cs-lbl' }, '常用区域预设'),
-              h('select', {
-                className: 'sw-in',
+              h(UiSelectMenu, {
+                block: true,
+                ariaLabel: '常用区域预设',
                 value: matchObsPreset(obsEndpoint),
                 disabled: formLocked,
-                onChange: (e: { target: { value: string } }) => {
-                  const val = e.target.value
+                searchable: HUAWEI_OBS_ENDPOINT_PRESETS.length > 8,
+                searchPlaceholder: '搜索区域…',
+                options: HUAWEI_OBS_ENDPOINT_PRESETS.map((p) => ({ value: p.value, label: p.label })),
+                onChange: (val: string) => {
                   if (val !== 'custom') setObsEndpoint(val)
                 },
-              }, HUAWEI_OBS_ENDPOINT_PRESETS.map((p) => h('option', { key: p.value, value: p.value }, p.label))),
+              }),
             ),
             h('label', { className: 'sw-cs-field' },
               h('span', { className: 'sw-cs-lbl' }, '桶名称（Bucket）'),

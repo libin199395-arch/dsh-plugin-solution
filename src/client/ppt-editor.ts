@@ -10,11 +10,12 @@ import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { isImeComposing, isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { UiIcon, useMobileNarrow } from './ui-shared.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import { parseColorInputToHex, recordRecentColor, useRecentColors } from './unified-toolbar.js'
 import { clampPptFontScale, computeAutoSlideFontScale, createBlankSlide, defaultItemsForLayout, getPptTheme, PPT_LAYOUTS, PPT_THEME_LIST, resolvePptAspectSpec, type PptContentLogoAlign, type PptCoverStyle, type PptDeck, type PptLayoutId, type PptSlide, type PptSlideItem, type PptSlideKind, type PptThemeId, type PptThemeSpec } from '../pptschema.js'
 import { buildPptRightInspectorRenderer, nextSlideId, PPT_NOTES_AUTO_MAX_H, PPT_NOTES_AUTO_MIN_H, PPT_NOTES_MANUAL_MIN_H, PPT_ZOOM_MAX, PPT_ZOOM_MIN, type PptChapterCandidate, type PptEditorProps, type PptPlanDensity, type PptPlannedDraftItem, type PptProjectImage, readStoredNotesHeight, resolvePptTemplateText, saveStoredNotesHeight } from './ppt-editor-inspector.js'
 import { renderPptShellChildren } from './ppt-editor-shell.js'
-import { createPptHistory, isPptReorderEffective, PPT_HISTORY_COALESCE_MS, PPT_HISTORY_MAX_STEPS, pushPptHistory, redoPptHistory, reorderPptList, resolvePptDropTarget, undoPptHistory, type PptDropPosition, type PptHistoryEntry, type PptHistoryState, type PptListDragKind, type PptListDragState, type PptPointerDownLike } from './ppt-reorder.js'
+import { createPptHistory, isPptReorderEffective, pushPptHistory, redoPptHistory, reorderPptList, resolvePptDropTarget, undoPptHistory, type PptDropPosition, type PptHistoryEntry, type PptHistoryState, type PptListDragKind, type PptListDragState, type PptPointerDownLike } from './ppt-reorder.js'
 export {
   resolvePptTemplateText,
 } from './ppt-editor-inspector.js'
@@ -2093,27 +2094,24 @@ export function PptEditor(props: PptEditorProps): unknown {
       }, '← 配套材料')
       : null,
     deliverablesList.length > 1 && props.onSelectDeliverable != null
-      ? h('select', {
-        className: 'sw-input',
-        style: { width: 'auto', maxWidth: '160px', fontSize: '12px', padding: '3px 8px', height: '28px' },
+      ? h(UiSelectMenu, {
+        style: { width: 'auto', maxWidth: '168px', height: '28px', minHeight: '28px', fontSize: '12px' },
+        ariaLabel: '切换配套材料',
         value: props.deliverableId,
-        onChange: (e: { target: { value: string } }) => props.onSelectDeliverable?.(e.target.value),
-      },
-        ...deliverablesList.map((d) => h('option', { key: d.id, value: d.id },
-          (d.kind === 'ppt' ? '[PPT] ' : '[Word] ') + d.title)),
-      )
+        searchable: deliverablesList.length > 8,
+        searchPlaceholder: '搜索配套材料…',
+        options: deliverablesList.map((d) => ({
+          value: d.id,
+          label: d.title,
+          badge: d.kind === 'ppt' ? 'PPT' : 'Word',
+          title: (d.kind === 'ppt' ? '[PPT] ' : '[Word] ') + d.title,
+        })),
+        onChange: (v: string) => props.onSelectDeliverable?.(v),
+      })
       : null,
     h('span', {
-      style: {
-        fontSize: '11px',
-        fontWeight: 700,
-        padding: '2px 7px',
-        borderRadius: '999px',
-        background: '#eff6ff',
-        color: '#1d4ed8',
-        border: '1px solid #bfdbfe',
-        flexShrink: 0,
-      },
+      className: 'sw-uip-badge is-sm is-blue',
+      style: { flexShrink: 0 },
     }, isTemplateMode ? 'PPT 模板' : ('PPT ' + (deck?.aspect ?? '16:9'))),
     deck != null
       ? h('input', {
@@ -2123,9 +2121,9 @@ export function PptEditor(props: PptEditorProps): unknown {
         placeholder: isTemplateMode ? 'PPT 模板名称' : '汇报材料名称',
         onInput: (e: { target: { value: string } }) => updateDeck((cur) => ({ ...cur, title: e.target.value }), { coalesceKey: 'text:deck-title' }),
       })
-      : h('span', { style: { fontSize: '13px', fontWeight: 600, color: '#0f172a' } }, '加载中…'),
+      : h('span', { style: { fontSize: '13px', fontWeight: 600, color: 'var(--sw-ink, #0f172a)' } }, '加载中…'),
     dirty
-      ? h('span', { style: { fontSize: '11.5px', color: '#d97706', flexShrink: 0 } }, '未保存')
+      ? h('span', { style: { fontSize: '11.5px', color: 'var(--sw-rework, #d97706)', flexShrink: 0 } }, '未保存')
       : null,
     h('span', { style: { flex: 1, minWidth: '8px' } }),
     ...undoRedoControls,

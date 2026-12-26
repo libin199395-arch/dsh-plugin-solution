@@ -19,6 +19,53 @@ export interface WarningChapterCandidate {
 
 const normSpace = (s: string): string => s.trim().replace(/\s+/g, ' ')
 
+const WIDE_TABLE_WARN_RE =
+  /^(?:【([^】]*)】\s*)?表格\s*(?:《([^》]*)》|[（(](.*?)[）)])?\s*共\s*(\d+)\s*列\s*[（(]超过\s*\d+\s*列.*?[）)]\s*$/
+
+const WIDE_TABLE_POS_RE = /^第\s*(\d+)\s*张(?:表格?)?$/
+
+/**
+ * 格式化合稿提醒的界面展示文案（仅用于展示层精简，不修改原始提醒文本，章节定位仍基于原文）：
+ * - 宽表提醒（带《表名》）：输出单行短句 `《表名》（N 列）建议调整布局`；
+ * - 宽表提醒（无表名）：保留章节前缀与位置/表头线索以便区分多张无名表，
+ *   输出如 `【章节】第 2 张表（10 列）建议调整布局`、`【章节】表格「表头…」（10 列）建议调整布局`
+ *   或 `某表格（10 列）建议调整布局`；
+ * - 其他合稿提醒（缺表注、缺图注、未生成 AI 段落、合并标记异常等）：原样返回。
+ */
+export function formatAssembleWarningDisplay(msg: string): string {
+  const raw = String(msg ?? '')
+  const trimmed = raw.trim()
+  if (trimmed === '') return raw
+  const m = WIDE_TABLE_WARN_RE.exec(trimmed)
+  if (m == null) return raw
+
+  const secRaw = normSpace(m[1] ?? '')
+  const tableName = normSpace(m[2] ?? '')
+  const parenRaw = normSpace(m[3] ?? '')
+  const cols = m[4]
+
+  if (tableName !== '') {
+    return `《${tableName}》（${cols} 列）建议调整布局`
+  }
+
+  const secTag = secRaw === ''
+    ? ''
+    : (secRaw.length > 24 ? `【${secRaw.slice(0, 23)}…】` : `【${secRaw}】`)
+
+  if (parenRaw !== '') {
+    const posMatch = WIDE_TABLE_POS_RE.exec(parenRaw)
+    if (posMatch != null) {
+      return `${secTag}第 ${posMatch[1]} 张表（${cols} 列）建议调整布局`
+    }
+    if (!/^[|｜….\s]+$/.test(parenRaw)) {
+      const hint = parenRaw.length > 20 ? `${parenRaw.slice(0, 19)}…` : parenRaw
+      return `${secTag}表格「${hint}」（${cols} 列）建议调整布局`
+    }
+  }
+
+  return `${secTag}某表格（${cols} 列）建议调整布局`
+}
+
 /**
  * 格式化合稿提醒的章节前缀：
  * - 有章节编号且标题未重复自带该编号时：`【${hNum} ${title}】`

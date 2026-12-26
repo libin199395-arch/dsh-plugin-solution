@@ -23,6 +23,8 @@ import { headingStyleOf } from './blockeditor-inline.js'
 import { parseEditableBlocks, splitEditableBlocksIntoSheets, type SheetSeg } from './blockparse.js'
 import { applyTableEditToNodeMd } from './preview-block-lookup.js'
 import { HScrollBar, InfoHelpButton, MdTableModal, Sheet, UiIcon, useMobileNarrow } from './ui-shared.js'
+import { FloatingHoverPill } from './split-modal-shell.js'
+import { UiButton, UiSegmented } from './ui-primitives.js'
 import { findAllMatchOffsets, replaceAllLiteral } from './search-modal.js'
 import { SvgEditorModal } from './svg-editor.js'
 import { VersionNoteModal } from './version-note.js'
@@ -609,6 +611,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     if (cur == null) return false
     editingTitleRef.current = null
     setEditingTitle(null)
+    if (cur.draft === cur.origTitle) return false
     const nextTitle = normalizeCleanTitle(cur.draft)
     if (nextTitle === '') return false
     const curNodeTitle = draftNodeTitleRef.current
@@ -1214,22 +1217,66 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     ? { zoom: paperZoom }
     : undefined
 
+  const viewModeSeg = h(UiSegmented<ArtifactEditViewMode>, {
+    value: editView,
+    size: 'sm',
+    role: 'group',
+    ariaLabel: '视图模式',
+    options: [
+      {
+        value: 'view',
+        label: '浏览',
+        title: isMobile ? '纯净渲染成品浏览态' : '切换为纯净渲染成品浏览态（隐藏编辑框与悬浮条）',
+      },
+      {
+        value: 'edit',
+        label: '编辑',
+        title: isMobile ? '所见即所得渲染直编' : '在渲染态直接点击段落、标题、题注、表格与图片进行编辑',
+      },
+    ],
+    onChange: (next) => {
+      if (next === 'view') flushEditingTitleSync()
+      setEditView(next)
+    },
+  })
+
+  const desktopZoomPillEl = !isMobile && !loading && loadErr === ''
+    ? h(FloatingHoverPill, { ariaLabel: '纸面缩放控制' },
+      h(UiButton, {
+        variant: 'ghost',
+        size: 'sm',
+        active: fitWidthMode,
+        className: 'sw-artedit-fitbtn',
+        title: '按画布宽度自适应缩放纸面',
+        onClick: () => {
+          setFitWidthMode(true)
+          setPaperZoom(computeFitWidthZoom())
+        },
+      }, '适宽'),
+      h('span', { className: 'sw-covlib-pillsep', 'aria-hidden': 'true' }),
+      h(UnifiedPaperZoomBar, {
+        zoom: paperZoom,
+        fitWidthActive: fitWidthMode,
+        steps: ART_ZOOM_STEPS,
+        min: ART_ZOOM_MIN,
+        max: ART_ZOOM_MAX,
+        onFitWidth: () => {
+          setFitWidthMode(true)
+          setPaperZoom(computeFitWidthZoom())
+        },
+        onChangeZoom: (next) => {
+          setFitWidthMode(false)
+          setPaperZoom(clampArtZoom(next))
+        },
+        ariaLabel: '纸面缩放控制',
+        selectAriaLabel: '纸面缩放比例',
+      }),
+    )
+    : null
+
   const headControls = isMobile
     ? h(HScrollBar, { className: 'sw-edhead-acts-hs', innerClassName: 'sw-edhead-acts is-mobile', size: 'sub', fadeBg: '#ffffff' },
-      h('div', { className: 'sw-edseg', role: 'group', 'aria-label': '视图模式' },
-        h('button', {
-          type: 'button',
-          className: 'sw-edseg-b' + (editView === 'view' ? ' on' : ''),
-          title: '纯净渲染成品浏览态',
-          onClick: () => { flushEditingTitleSync(); setEditView('view') },
-        }, '浏览'),
-        h('button', {
-          type: 'button',
-          className: 'sw-edseg-b' + (editView === 'edit' ? ' on' : ''),
-          title: '所见即所得渲染直编',
-          onClick: () => setEditView('edit'),
-        }, '编辑'),
-      ),
+      viewModeSeg,
       h('button', {
         type: 'button',
         className: 'sw-mini',
@@ -1262,37 +1309,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       helpBtnEl,
     )
     : h('div', { className: 'sw-edhead-acts' },
-      h('div', { className: 'sw-edseg', role: 'group', 'aria-label': '视图模式' },
-        h('button', {
-          type: 'button',
-          className: 'sw-edseg-b' + (editView === 'view' ? ' on' : ''),
-          title: '切换为纯净渲染成品浏览态（隐藏编辑框与悬浮条）',
-          onClick: () => { flushEditingTitleSync(); setEditView('view') },
-        }, '浏览'),
-        h('button', {
-          type: 'button',
-          className: 'sw-edseg-b' + (editView === 'edit' ? ' on' : ''),
-          title: '在渲染态直接点击段落、标题、题注、表格与图片进行编辑',
-          onClick: () => setEditView('edit'),
-        }, '编辑'),
-      ),
-      h(UnifiedPaperZoomBar, {
-        zoom: paperZoom,
-        fitWidthActive: fitWidthMode,
-        steps: ART_ZOOM_STEPS,
-        min: ART_ZOOM_MIN,
-        max: ART_ZOOM_MAX,
-        onFitWidth: () => {
-          setFitWidthMode(true)
-          setPaperZoom(computeFitWidthZoom())
-        },
-        onChangeZoom: (next) => {
-          setFitWidthMode(false)
-          setPaperZoom(clampArtZoom(next))
-        },
-        ariaLabel: '纸面缩放控制',
-        selectAriaLabel: '纸面缩放比例',
-      }),
+      viewModeSeg,
       editView === 'view' && (isDirty || saveErr !== '')
         ? [
           h('button', {
@@ -1680,6 +1697,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
                     })(),
                   ),
             ),
+          desktopZoomPillEl,
         ),
     ribbon.bottomRibbonEl,
     ribbon.floatingCardEl,

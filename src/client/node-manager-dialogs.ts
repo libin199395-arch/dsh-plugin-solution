@@ -197,7 +197,7 @@ export function CompactTagsRow(props: {
           className: 'sw-nlm-tagin',
           value: input,
           maxLength: 20,
-          placeholder: '+ 添加标签（回车确认）',
+          placeholder: '+ 添加标签',
           'aria-label': '添加自定义标签',
           onFocus: () => setOpen(true),
           onInput: (e: { target: { value: string } }) => { setInput(e.target.value); setOpen(true) },
@@ -237,7 +237,7 @@ export function CompactTagsRow(props: {
           : null,
       ),
       scenarios.length > 0
-        ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '4px', paddingLeft: '6px', borderLeft: '1px solid #e2e8f0' } },
+        ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '4px', paddingLeft: '6px', borderLeft: '1px solid var(--sw-hairline, #e2e8f0)' } },
           h('span', { className: 'sw-dim', style: { fontSize: '11px' } }, '所属场景：'),
           ...scenarios.map((sc) => h('span', { key: 'scb-' + sc, className: 'sw-nlm-belong', title: '只读：由场景框架自动归属' }, sc)),
         )
@@ -328,10 +328,6 @@ export function TagManagerModal(props: TagManagerModalProps): unknown {
         '自定义标签仅用于节点库区分与筛选，不进入 Word 成稿。',
       ],
     }),
-    footer: h('div', { className: 'sw-sheet-f' },
-      h('span', { className: 'sw-footl' }, '自定义标签仅用于节点库区分与筛选，不进入 Word 成稿'),
-      h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: props.onClose }, '关闭'),
-    ),
   },
     h('div', { className: 'sw-kb-tmgr-body sw-nlm-tmgr-body' },
       err !== '' ? h('div', { className: 'sw-instr-err', role: 'alert', style: { marginBottom: '4px' } }, err) : null,

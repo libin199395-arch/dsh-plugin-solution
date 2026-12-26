@@ -744,6 +744,7 @@ export function ColorSwatchDropdown(props: {
               height: '12px',
               borderRadius: '3px',
               border: '1px solid #94a3b8',
+              /* 色块预览底色：透明态白底配斜线 */
               backgroundColor: displayHex === 'transparent' ? '#fff' : displayHex,
               backgroundImage: displayHex === 'transparent'
                 ? 'linear-gradient(135deg, transparent 45%, #ef4444 45%, #ef4444 55%, transparent 55%)'
@@ -1553,7 +1554,6 @@ export function HeaderFieldInsertMenu(props: HeaderFieldInsertMenuProps): unknow
             maxWidth: '340px',
             maxHeight: '320px',
             overflowY: 'auto',
-            background: '#ffffff',
             zIndex: 10040,
           },
         },

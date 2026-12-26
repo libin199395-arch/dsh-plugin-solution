@@ -9,8 +9,11 @@ import { HISTORY_PRUNE_KEEP_COUNT, pickPrunableHistoryFiles } from './history-pr
 import { AssembleXlsxTab } from './assemble-xlsx-tab.js'
 import { AssembleChapterPicker, buildAssemblableChapterTree, collectAssemblableLeafIds } from './assemble-chapter-picker.js'
 import { FormatLibraryModal } from './format-manager.js'
+import { SplitRowMoreMenu } from './split-modal-shell.js'
+import { UiBadge, UiEmptyState, UiSectionCard, UiSegmented } from './ui-primitives.js'
 import { ConfirmDialog, Sheet, fmtMin, fmtStamp, type Mod, type RState, type RUnit } from './ui-shared.js'
-import { matchWarningChapter, summarizeAssembleWarnings } from '../warnmatch.js'
+import { UiSelectMenu } from './ui-select-menu.js'
+import { formatAssembleWarningDisplay, matchWarningChapter, summarizeAssembleWarnings } from '../warnmatch.js'
 
 const ASM_WITH_PDF_KEY = 'sw-asm-with-pdf'
 function readAsmWithPdf(): boolean {
@@ -242,6 +245,7 @@ export function AssembleSheet(props: {
   const [renameExt, setRenameExt] = useState('')
   const [renameErr, setRenameErr] = useState('')
   const [renamingBusy, setRenamingBusy] = useState(false)
+  const [rowMenuRel, setRowMenuRel] = useState('')
   const renameInputRef = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
     if (renamingRel === '') return
@@ -256,7 +260,10 @@ export function AssembleSheet(props: {
       setRenamingRel('')
       setRenameErr('')
     }
-  }, [batchMode, props.assembling, pdfJobRunning])
+    if (renamingRel !== '' || props.assembling || activeTab === 'xlsx') {
+      setRowMenuRel('')
+    }
+  }, [batchMode, props.assembling, pdfJobRunning, renamingRel, activeTab])
   const asm = props.asm
   const rel = String(asm?.output ?? '')
   const pdfRel = String(asm?.pdfOutput ?? '')
@@ -854,9 +861,9 @@ export function AssembleSheet(props: {
         ? (asm.ok === true ? { cls: 'ok', text: '合稿成功' } : { cls: 'bad', text: '合稿失败' })
         : null
   const sheetTitle = isHistoryMode ? '历史成稿' : '合稿'
-  const sheetSub = showStatus && status != null
+  const sheetSub = (props.assembling || pdfRunning) && status != null
     ? status.text
-    : (files.length > 0 ? '共 ' + String(files.length) + ' 份' : '')
+    : (!isHistoryMode && asm != null && asm.ok === false ? '合稿失败' : '')
   const curFmtName = formatList.find((f) => f.id === formatId)?.name ?? (formatId !== '' ? formatId : '默认格式')
   const cfgSummaryParts = [curFmtName]
   if (isPartialChapters) cfgSummaryParts.push('选章（' + String(selectedChapterCount) + '/' + String(totalChapters) + '节）')
@@ -910,29 +917,117 @@ export function AssembleSheet(props: {
   const tocDisabled = withPdf || props.busy || props.assembling || confirmingAll
   const tcDisabled = props.busy || props.assembling
   const isXlsxTab = !isHistoryMode && activeTab === 'xlsx'
+  const filterOptions: Array<{ value: 'all' | 'word' | 'pdf' | 'xlsx'; label: string }> = [
+    { value: 'all', label: '全部 (' + String(files.length) + ')' },
+    { value: 'word', label: 'Word (' + String(wordCount) + ')' },
+    { value: 'pdf', label: 'PDF (' + String(pdfCount) + ')' },
+    ...(xlsxCount > 0 ? [{ value: 'xlsx' as const, label: 'Excel (' + String(xlsxCount) + ')' }] : []),
+  ]
+  const filterGroupEl = showFilter
+    ? h(UiSegmented<'all' | 'word' | 'pdf' | 'xlsx'>, {
+      size: 'sm',
+      role: 'group',
+      ariaLabel: '成稿类型筛选',
+      className: 'sw-asm-filter-seg',
+      value: fileFilter,
+      options: filterOptions,
+      onChange: (next) => setFileFilter(next),
+    })
+    : null
+  const historyActionButtons = [
+    h('button', {
+      key: 'refresh',
+      type: 'button',
+      className: 'sw-mini',
+      disabled: loadingFiles,
+      title: '重新扫描成果目录（手动修改或另存 Word / PDF 后点此刷新）',
+      onClick: () => { void loadFiles() },
+    }, loadingFiles ? '扫描中…' : '刷新'),
+    isShareEnv
+      ? null
+      : h('button', {
+        key: 'opendir',
+        type: 'button',
+        className: 'sw-mini',
+        disabled: props.assembling,
+        title: dirExists ? '打开成果目录：' + outDir : '成果目录尚未创建，点击将打开项目根目录：' + outDir,
+        onClick: () => { void openIt('/unit/open-dir', { dir: outDir, fallbackRoot: true }) },
+      }, '打开目录'),
+    prunePlan.files.length > 0
+      ? h('button', {
+        key: 'prune',
+        type: 'button',
+        className: 'sw-mini',
+        disabled: props.assembling || deletingFiles || convertingFile !== '',
+        title: '仅保留最近 5 版历史成稿，清理更早的历史文件释放磁盘空间',
+        onClick: () => {
+          setDelConfirmPruneInfo({ keepCount: HISTORY_PRUNE_KEEP_COUNT, totalBytes: prunePlan.totalBytes })
+          setDelConfirmTargets(prunePlan.files)
+        },
+      }, '清理旧版')
+      : null,
+    files.length > 1
+      ? h('button', {
+        key: 'batch',
+        type: 'button',
+        className: 'sw-mini',
+        disabled: props.assembling || deletingFiles,
+        title: batchMode ? '退出批量管理模式' : '批量勾选并清理旧版历史成稿',
+        onClick: () => {
+          if (batchMode) {
+            setBatchMode(false)
+            setSelectedRels([])
+          } else {
+            setBatchMode(true)
+          }
+        },
+      }, batchMode ? '退出管理' : '批量管理')
+      : null,
+  ]
   return h('div', { style: { display: 'contents' } }, h(Sheet, {
     title: sheetTitle,
     sub: sheetSub,
+    className: 'sw-asm-sheet',
     wrapClassName: props.overPreview ? 'sw-asm-over' : undefined,
+    headAction: isHistoryMode
+      ? h('div', { className: 'sw-asm-headact' }, ...historyActionButtons)
+      : h('div', { className: 'sw-asm-headact sw-asm-mode-wrap' },
+        h(UiSegmented<'doc' | 'xlsx'>, {
+          size: 'sm',
+          role: 'tablist',
+          ariaLabel: '合稿导出类型',
+          className: 'sw-asm-mode-seg',
+          value: activeTab,
+          options: [
+            { value: 'doc', label: '整册文档（Word / PDF）' },
+            { value: 'xlsx', label: '表格合集（Excel）' },
+          ],
+          onChange: (next) => setActiveTab(next),
+        }),
+      ),
     onClose: props.onClose,
     onEscape: () => {
+      if (rowMenuRel !== '') {
+        setRowMenuRel('')
+        return
+      }
       if (renamingRel !== '') {
         cancelRename()
         return
       }
       if (!formatModalOpen) props.onClose()
     },
-    footer: h('div', { className: 'sw-asm-fo' },
-      isXlsxTab ? null : (isHistoryMode ? null : blockerBanner),
-      h('div', { className: 'sw-sheet-f' },
-        isNoneChaptersSelected && !isHistoryMode && !isXlsxTab
-          ? h('span', { className: 'sw-asm-chap-warn', role: 'status' }, '请至少选择 1 个章节')
-          : null,
-        h('span', { className: 'sw-grow' }),
-        h('button', { className: 'sw-btn', onClick: props.onClose }, '关闭'),
-        isHistoryMode || isXlsxTab
-          ? null
-          : h('button', {
+    footer: (isHistoryMode || isXlsxTab)
+      ? undefined
+      : h('div', { className: 'sw-asm-fo' },
+        blockerBanner,
+        h('div', { className: 'sw-sheet-f' },
+          isNoneChaptersSelected
+            ? h('span', { className: 'sw-asm-chap-warn', role: 'status' }, '请至少选择 1 个章节')
+            : null,
+          h('span', { className: 'sw-grow' }),
+          h('button', { className: 'sw-btn', onClick: props.onClose }, '关闭'),
+          h('button', {
             className: 'sw-btn pri',
             disabled: props.busy || props.assembling || confirmingAll || convertingFile !== '' || isNoneChaptersSelected,
             title: isNoneChaptersSelected
@@ -952,28 +1047,10 @@ export function AssembleSheet(props: {
               : (isPartialChapters
                 ? '合稿所选章节（' + String(selectedChapterCount) + ' / ' + String(totalChapters) + ' 节）'
                 : (asm == null && files.length === 0 ? '开始合稿' : '重新合稿')))),
+        ),
       ),
-    ),
   },
     h('div', { className: 'sw-form sw-asm-body' },
-      isHistoryMode
-        ? null
-        : h('div', { className: 'sw-asm-tabs', role: 'tablist', 'aria-label': '合稿导出类型' },
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': activeTab === 'doc',
-            className: 'sw-asm-tab' + (activeTab === 'doc' ? ' on' : ''),
-            onClick: () => setActiveTab('doc'),
-          }, '整册文档（Word / PDF）'),
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': activeTab === 'xlsx',
-            className: 'sw-asm-tab' + (activeTab === 'xlsx' ? ' on' : ''),
-            onClick: () => setActiveTab('xlsx'),
-          }, '表格合集（Excel）'),
-        ),
       isXlsxTab
         ? h(AssembleXlsxTab, {
           dir: props.dir,
@@ -1026,26 +1103,40 @@ export function AssembleSheet(props: {
               onClick: () => setCfgOpen(true),
             }, '展开设置'),
           )
-          : h('div', { className: 'sw-asm-cfg' },
+          : h(UiSectionCard, {
+            title: '合稿设置',
+            className: 'sw-asm-cfg-card',
+            bodyClassName: 'sw-asm-cfg sw-asm-cfg-in',
+            titleRight: isPartialChapters
+              ? h(UiBadge, { tone: 'blue', size: 'xs' }, '选章 ' + String(selectedChapterCount) + '/' + String(totalChapters))
+              : undefined,
+          },
             formatList.length > 0 || (isHistoryMode && !props.assembling)
               ? h('div', { className: 'sw-asm-cfg-row' },
                 formatList.length > 0
                   ? h('span', { className: 'sw-asm-cfg-lbl' }, '排版格式')
                   : null,
                 formatList.length > 0
-                  ? h('select', {
-                    className: 'sw-input sw-asm-sel',
-                    'aria-label': '排版格式',
-                    title: '切换当前项目的正文排版与合稿格式',
-                    value: formatId,
-                    disabled: props.busy || props.assembling || formatBusy,
-                    onChange: (e: { target: { value: string } }) => { void onChangeFormat(e.target.value) },
-                  },
-                    formatId !== '' && !formatList.some((f) => f.id === formatId)
-                      ? h('option', { key: '__cur__', value: formatId }, formatId)
-                      : null,
-                    ...formatList.map((f) => h('option', { key: f.id, value: f.id }, f.name)),
-                  )
+                  ? (() => {
+                    const fmtOpts = [
+                      ...(formatId !== '' && !formatList.some((f) => f.id === formatId)
+                        ? [{ value: formatId, label: formatId }]
+                        : []),
+                      ...formatList.map((f) => ({ value: f.id, label: f.name })),
+                    ]
+                    return h(UiSelectMenu, {
+                      className: 'sw-asm-sel',
+                      block: true,
+                      ariaLabel: '排版格式',
+                      title: '切换当前项目的正文排版与合稿格式',
+                      value: formatId,
+                      disabled: props.busy || props.assembling || formatBusy,
+                      searchable: fmtOpts.length > 8,
+                      searchPlaceholder: '搜索排版格式…',
+                      options: fmtOpts,
+                      onChange: (v: string) => { void onChangeFormat(v) },
+                    })
+                  })()
                   : null,
                 formatList.length > 0
                   ? h('button', {
@@ -1122,115 +1213,60 @@ export function AssembleSheet(props: {
             trackChanges
               ? h('div', { className: 'sw-asm-cfg-row' },
                 h('span', { className: 'sw-asm-cfg-lbl' }, '对比基准'),
-                h('select', {
-                  className: 'sw-input sw-asm-sel sw-asm-sel-base',
-                  'aria-label': '修订对比基准',
-                  title: '将同时生成正常净稿与带 _修订版.docx 后缀的修订留痕版（Word / WPS 审阅模式可直接逐条接受或拒绝）',
-                  value: baseline,
-                  disabled: tcDisabled,
-                  onChange: (e: { target: { value: string } }) => setBaseline(e.target.value),
-                },
-                  h('option', { value: 'last_merge' }, '上一次合稿'),
-                  h('option', { value: 'node_prev' }, '各节点上一版本'),
-                  ...[...mergeVersions].sort((a, b) => b.n - a.n).map((v) => h('option', {
-                    key: 'mv-' + String(v.n),
-                    value: 'merge:' + String(v.n),
-                  }, '历史合稿 v' + String(v.n) + '（' + fmtMin(v.createdAt) + (v.note ? ' · ' + v.note : '') + '）')),
-                ),
+                (() => {
+                  const baseOpts = [
+                    { value: 'last_merge', label: '上一次合稿' },
+                    { value: 'node_prev', label: '各节点上一版本' },
+                    ...[...mergeVersions].sort((a, b) => b.n - a.n).map((v) => {
+                      const lbl = '历史合稿 v' + String(v.n) + '（' + fmtMin(v.createdAt) + (v.note ? ' · ' + v.note : '') + '）'
+                      return { value: 'merge:' + String(v.n), label: lbl, title: lbl }
+                    }),
+                  ]
+                  return h(UiSelectMenu, {
+                    className: 'sw-asm-sel sw-asm-sel-base',
+                    block: true,
+                    ariaLabel: '修订对比基准',
+                    title: '将同时生成正常净稿与带 _修订版.docx 后缀的修订留痕版（Word / WPS 审阅模式可直接逐条接受或拒绝）',
+                    value: baseline,
+                    disabled: tcDisabled,
+                    searchable: baseOpts.length > 8,
+                    searchPlaceholder: '搜索对比基准…',
+                    options: baseOpts,
+                    onChange: (v: string) => setBaseline(v),
+                  })
+                })(),
               )
               : null,
             totalChapters > 0 && Array.isArray(props.mods)
-              ? h(AssembleChapterPicker, {
-                mods: props.mods,
-                canceledModIds,
-                headingNums: props.headingNums,
-                units: props.units,
-                selectedIds: effectiveSelectedIds,
-                onChange: onChangeChapterSelection,
-                includeCover,
-                onIncludeCoverChange: setIncludeCover,
-                includeToc,
-                onIncludeTocChange: setIncludeToc,
-                disabled: props.busy || props.assembling || confirmingAll,
-                toast: props.toast,
-              })
+              ? h('div', { className: 'sw-asm-chap-sec' },
+                h(AssembleChapterPicker, {
+                  mods: props.mods,
+                  canceledModIds,
+                  headingNums: props.headingNums,
+                  units: props.units,
+                  selectedIds: effectiveSelectedIds,
+                  onChange: onChangeChapterSelection,
+                  includeCover,
+                  onIncludeCoverChange: setIncludeCover,
+                  includeToc,
+                  onIncludeTocChange: setIncludeToc,
+                  disabled: props.busy || props.assembling || confirmingAll,
+                  toast: props.toast,
+                }),
+              )
               : null,
           )),
-      h('div', { className: 'sw-field' },
-        h('div', { className: 'sw-asm-head' },
-          isHistoryMode ? null : h('label', null, '历史成稿'),
-          showFilter
-            ? h('div', { className: 'sw-asm-filter', role: 'group', 'aria-label': '成稿类型筛选' },
-              h('button', {
-                type: 'button',
-                className: 'sw-asm-flt-b' + (fileFilter === 'all' ? ' on' : ''),
-                onClick: () => setFileFilter('all'),
-              }, '全部 (' + String(files.length) + ')'),
-              h('button', {
-                type: 'button',
-                className: 'sw-asm-flt-b' + (fileFilter === 'word' ? ' on' : ''),
-                onClick: () => setFileFilter('word'),
-              }, 'Word (' + String(wordCount) + ')'),
-              h('button', {
-                type: 'button',
-                className: 'sw-asm-flt-b' + (fileFilter === 'pdf' ? ' on' : ''),
-                onClick: () => setFileFilter('pdf'),
-              }, 'PDF (' + String(pdfCount) + ')'),
-              xlsxCount > 0
-                ? h('button', {
-                  type: 'button',
-                  className: 'sw-asm-flt-b' + (fileFilter === 'xlsx' ? ' on' : ''),
-                  onClick: () => setFileFilter('xlsx'),
-                }, 'Excel (' + String(xlsxCount) + ')')
-                : null,
-            )
-            : null,
-          h('span', { className: 'sw-grow' }),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
-            disabled: loadingFiles,
-            title: '重新扫描成果目录（手动修改或另存 Word / PDF 后点此刷新）',
-            onClick: () => { void loadFiles() },
-          }, loadingFiles ? '扫描中…' : '刷新'),
-          isShareEnv
-            ? null
-            : h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: props.assembling,
-              title: dirExists ? '打开成果目录：' + outDir : '成果目录尚未创建，点击将打开项目根目录：' + outDir,
-              onClick: () => { void openIt('/unit/open-dir', { dir: outDir, fallbackRoot: true }) },
-            }, '打开目录'),
-          prunePlan.files.length > 0
-            ? h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: props.assembling || deletingFiles || convertingFile !== '',
-              title: '仅保留最近 5 版历史成稿，清理更早的历史文件释放磁盘空间',
-              onClick: () => {
-                setDelConfirmPruneInfo({ keepCount: HISTORY_PRUNE_KEEP_COUNT, totalBytes: prunePlan.totalBytes })
-                setDelConfirmTargets(prunePlan.files)
-              },
-            }, '清理旧版')
-            : null,
-          files.length > 1
-            ? h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: props.assembling || deletingFiles,
-              title: batchMode ? '退出批量管理模式' : '批量勾选并清理旧版历史成稿',
-              onClick: () => {
-                if (batchMode) {
-                  setBatchMode(false)
-                  setSelectedRels([])
-                } else {
-                  setBatchMode(true)
-                }
-              },
-            }, batchMode ? '退出管理' : '批量管理')
-            : null,
-        ),
+      h('div', { className: isHistoryMode ? 'sw-field sw-asm-hist-plain' : 'sw-field sw-uip-card sw-asm-hist-card' },
+        isHistoryMode
+          ? (showFilter
+            ? h('div', { className: 'sw-asm-head sw-asm-filter-bar' }, filterGroupEl)
+            : null)
+          : h('div', { className: 'sw-asm-head sw-asm-hist-head' },
+            h('label', null, '历史成稿'),
+            filterGroupEl,
+            h('span', { className: 'sw-grow' }),
+            h('div', { className: 'sw-asm-hist-acts' }, ...historyActionButtons),
+          ),
         batchMode && files.length > 1
           ? h('div', { className: 'sw-asm-batch' },
             h('span', { className: 'sw-asm-batch-cnt' }, '已选 ' + String(selectedFileItems.length) + ' 份'),
@@ -1261,13 +1297,12 @@ export function AssembleSheet(props: {
           : null,
         pdfJobRunning && pdfJob != null
           ? h('div', {
-            className: 'sw-asm-status sw-asm-running',
+            className: 'sw-asm-status sw-asm-running sw-asm-pdfjob-bar',
             role: 'status',
-            style: { margin: '4px 0 6px', padding: '6px 10px', justifyContent: 'space-between' },
           },
-            h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '7px', minWidth: 0 } },
+            h('span', { className: 'sw-asm-pdfjob-txt' },
               h('span', { className: 'sw-spin', 'aria-hidden': 'true' }),
-              h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+              h('span', { className: 'sw-asm-pdfjob-lbl' },
                 '正在转 PDF（' + pdfJob.fileName + '）：' + (pdfJob.stage || '正在转换') + (pdfJobSecs != null ? `（已用 ${pdfJobSecs} 秒）` : '…'),
               ),
             ),
@@ -1280,18 +1315,22 @@ export function AssembleSheet(props: {
           )
           : null,
         convertErr !== ''
-          ? h('div', { className: 'sw-create-err', role: 'alert', style: { margin: '4px 0 6px' } }, '转为 PDF 失败：' + convertErr)
+          ? h('div', { className: 'sw-create-err sw-asm-inline-err', role: 'alert' }, '转为 PDF 失败：' + convertErr)
           : null,
         filesErr !== ''
-          ? h('div', { className: 'sw-create-err', role: 'alert' }, filesErr)
+          ? h('div', { className: 'sw-create-err sw-asm-inline-err', role: 'alert' }, filesErr)
           : loadingFiles && files.length === 0
-            ? h('div', { className: 'sw-form-hint' }, '正在扫描成果目录…')
+            ? h(UiEmptyState, { compact: true, title: '正在扫描成果目录…' })
             : files.length === 0
-              ? h('div', { className: 'sw-form-hint' }, isHistoryMode
-                ? '暂无成稿文件，请先点击「合稿」生成成品'
-                : (dirExists ? '成果目录下暂无 .docx / .pdf / .xlsx 成品文件。' : '成果目录尚未创建，点击下方「开始合稿」生成 Word 成品。'))
+              ? h(UiEmptyState, {
+                compact: true,
+                title: isHistoryMode ? '暂无成稿文件' : '暂无历史成稿',
+                description: isHistoryMode
+                  ? '请先点击「合稿」生成成品'
+                  : (dirExists ? '成果目录下暂无 .docx / .pdf / .xlsx 成品文件。' : '成果目录尚未创建，点击下方「开始合稿」生成 Word 成品。'),
+              })
               : visibleFiles.length === 0
-                ? h('div', { className: 'sw-form-hint' }, '当前筛选下暂无成稿。')
+                ? h(UiEmptyState, { compact: true, title: '当前筛选下暂无成稿' })
                 : h('div', { className: 'sw-asm-list' },
                   ...visibleFiles.map((f) => {
                     const isPdf = isPdfFile(f)
@@ -1304,6 +1343,7 @@ export function AssembleSheet(props: {
                     const extLabel = isPdf ? 'PDF' : (isXlsx ? 'Excel' : 'Word')
                     const isRenamingThis = renamingRel !== '' && renamingRel === f.rel
                     const canRename = !batchMode && !props.assembling && !pdfJobRunning && !deletingFiles && !renamingBusy
+                    const menuOpen = rowMenuRel === f.rel
                     return h('div', {
                       key: f.abs,
                       className: 'sw-asm-row' + (checked ? ' selected' : '') + (isHighlighted ? ' hl' : '') + (isRenamingThis ? ' sw-asm-row-renaming' : ''),
@@ -1388,7 +1428,7 @@ export function AssembleSheet(props: {
                         : h('div', { className: 'sw-asm-acts' },
                           h('button', {
                             type: 'button',
-                            className: 'sw-mini',
+                            className: 'sw-mini sw-asm-open-btn',
                             disabled: props.assembling || openingPath === f.abs,
                             title: isPdf ? '用系统默认程序打开这份 PDF' : (isXlsx ? '用系统默认程序打开这份 Excel' : '用系统默认程序打开这份 Word'),
                             onClick: () => { void openIt('/unit/open-file', { path: f.abs }) },
@@ -1400,49 +1440,70 @@ export function AssembleSheet(props: {
                             title: isPdf ? '下载这份 PDF 到本地' : (isXlsx ? '下载这份 Excel 到本地' : '下载这份 Word 到本地'),
                             onClick: () => downloadRelFile(f.rel, f.name),
                           }, '下载'),
-                          !isPdf && !isXlsx
-                            ? h('button', {
+                          h(SplitRowMoreMenu, {
+                            open: menuOpen,
+                            ariaLabel: '更多操作：' + f.name,
+                            title: '更多操作',
+                            onToggle: () => setRowMenuRel((cur) => (cur === f.rel ? '' : f.rel)),
+                            onClose: () => setRowMenuRel(''),
+                          },
+                            !isPdf && !isXlsx
+                              ? h('button', {
+                                type: 'button',
+                                role: 'menuitem',
+                                className: 'sw-split-more-item',
+                                disabled: props.assembling || pdfJobRunning,
+                                title: '将这份 Word 成品转为同名 PDF（同步更新目录与图表目录页码）',
+                                onClick: () => {
+                                  setRowMenuRel('')
+                                  void convertToPdf(f)
+                                },
+                              }, convertingFile === f.rel ? '转换中…' : '转 PDF')
+                              : null,
+                            !batchMode
+                              ? h('button', {
+                                type: 'button',
+                                role: 'menuitem',
+                                className: 'sw-split-more-item',
+                                disabled: props.assembling || pdfJobRunning || deletingFiles || renamingBusy,
+                                title: '重命名这份历史成稿（保留原扩展名，不覆盖已有文件）',
+                                onClick: () => {
+                                  setRowMenuRel('')
+                                  startRename(f)
+                                },
+                              }, '重命名')
+                              : null,
+                            h('button', {
                               type: 'button',
-                              className: 'sw-mini',
-                              disabled: props.assembling || pdfJobRunning,
-                              title: '将这份 Word 成品转为同名 PDF（同步更新目录与图表目录页码）',
-                              onClick: () => { void convertToPdf(f) },
-                            }, convertingFile === f.rel ? '转换中…' : '转 PDF')
-                            : null,
-                          !batchMode
-                            ? h('button', {
+                              role: 'menuitem',
+                              className: 'sw-split-more-item',
+                              disabled: props.assembling || (isShareEnv && openingPath === f.abs),
+                              title: isShareEnv
+                                ? '调起系统预览窗，点预览窗左下角「分享」即可发送'
+                                : '在文件夹中显示',
+                              onClick: () => {
+                                setRowMenuRel('')
+                                if (isShareEnv) {
+                                  void openIt('/unit/open-file', { path: f.abs, share: true })
+                                } else {
+                                  void openIt('/unit/open-dir', { select: f.abs })
+                                }
+                              },
+                            }, isShareEnv ? '分享' : '在文件夹中定位'),
+                            h('div', { className: 'sw-split-more-sep', role: 'separator' }),
+                            h('button', {
                               type: 'button',
-                              className: 'sw-mini',
-                              disabled: props.assembling || pdfJobRunning || deletingFiles || renamingBusy,
-                              title: '重命名这份历史成稿（保留原扩展名，不覆盖已有文件）',
-                              onClick: () => startRename(f),
-                            }, '重命名')
-                            : null,
-                          h('button', {
-                            type: 'button',
-                            className: 'sw-mini',
-                            disabled: props.assembling || (isShareEnv && openingPath === f.abs),
-                            ...(isShareEnv
-                              ? { title: '调起系统预览窗，点预览窗左下角「分享」即可发送' }
-                              : { title: '在文件夹中显示' }),
-                            onClick: () => {
-                              if (isShareEnv) {
-                                void openIt('/unit/open-file', { path: f.abs, share: true })
-                              } else {
-                                void openIt('/unit/open-dir', { select: f.abs })
-                              }
-                            },
-                          }, isShareEnv ? '分享' : '定位'),
-                          h('button', {
-                            type: 'button',
-                            className: 'sw-mini sw-asm-del',
-                            disabled: props.assembling || convertingFile !== '' || deletingFiles || renamingBusy,
-                            title: '从磁盘删除这份历史成稿',
-                            onClick: () => {
-                              setDelConfirmPruneInfo(null)
-                              setDelConfirmTargets([f])
-                            },
-                          }, '删除'),
+                              role: 'menuitem',
+                              className: 'sw-split-more-item danger',
+                              disabled: props.assembling || convertingFile !== '' || deletingFiles || renamingBusy,
+                              title: '从磁盘删除这份历史成稿',
+                              onClick: () => {
+                                setRowMenuRel('')
+                                setDelConfirmPruneInfo(null)
+                                setDelConfirmTargets([f])
+                              },
+                            }, '删除'),
+                          ),
                         ),
                     )
                   }),
@@ -1458,7 +1519,7 @@ export function AssembleSheet(props: {
           String(asm?.pdfError ?? ''),
         )
         : null,
-      otherWarnings.length === 0
+      isHistoryMode || otherWarnings.length === 0
         ? null
         : (() => {
           const warnSummary = summarizeAssembleWarnings(otherWarnings)
@@ -1488,7 +1549,7 @@ export function AssembleSheet(props: {
             h('ul', { className: 'sw-asm-warns-list' }, ...otherWarnings.map((w, i) => {
               const hit = props.onJumpToNode != null ? matchWarningChapter(w, warningCandidates) : null
               return h('li', { key: 'w' + String(i), className: 'sw-asm-warn-li' },
-                h('span', { className: 'sw-asm-warn-txt' }, w),
+                h('span', { className: 'sw-asm-warn-txt', title: w }, formatAssembleWarningDisplay(w)),
                 hit != null && props.onJumpToNode != null
                   ? h('button', {
                     type: 'button',
@@ -1501,7 +1562,7 @@ export function AssembleSheet(props: {
             })),
           )
         })(),
-      (asm?.stdout ?? '') === '' && (asm?.stderr ?? '') === ''
+      isHistoryMode || ((asm?.stdout ?? '') === '' && (asm?.stderr ?? '') === '')
         ? null
         : h('details', { className: 'sw-asm-log' },
           h('summary', null, '转换器输出'),
@@ -1739,10 +1800,19 @@ export function MoveUnitModal(props: {
   return h(Sheet, { title: '移动节点', sub: props.unit.title, onClose: props.onClose },
     h('div', { className: 'sw-form' },
       h('label', { className: 'sw-form-row' }, h('span', null, '移到哪个模块下'),
-        h('select', {
-          className: 'sw-input', value: parent,
-          onChange: (e: { target: { value: string } }) => setParent(e.target.value),
-        }, props.modules.map((m) => h('option', { key: m.id, value: m.id }, '　'.repeat(m.depth) + m.title))),
+        h(UiSelectMenu, {
+          block: true,
+          ariaLabel: '移到哪个模块下',
+          value: parent,
+          searchable: props.modules.length > 8,
+          searchPlaceholder: '搜索目标模块…',
+          options: props.modules.map((m) => ({
+            value: m.id,
+            label: '　'.repeat(m.depth) + m.title,
+            title: m.title,
+          })),
+          onChange: (v: string) => setParent(v),
+        }),
       ),
       h('div', { className: 'sw-form-hint' }, '只改归属，不动生成内容路径和依赖；拖放不灵时用这里。'),
       err === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, err),

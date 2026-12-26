@@ -140,7 +140,7 @@ export function enqueuePendingUnits(project: string, ids: string[], deps: Driver
   return [...entry.ids]
 }
 
-/** 槽位释放后尝试从待派队列取出不超过当前可用槽位数的单元立即续跑 */
+/** 槽位释放或上游结算后，按依赖就绪态从待派队列取出可派单元续跑，保留仍在等上游的节点并清理死锁节点 */
 export function drainPendingUnits(project: string): void {
   const pk = projectKey(project)
   const entry = pendingUnitQueue.get(pk)
@@ -150,19 +150,110 @@ export function drainPendingUnits(project: string): void {
   }
   if (isAbortRequested(project) || isPauseRequested(project) || isAutoRunning(project)) return
   const deps = driverWithRunOptions(project, entry.deps)
+  let board: Board
+  try {
+    board = load(project).board
+  } catch {
+    return
+  }
+  const scenario = deps.resolveScenario?.(board) ?? null
+  const cardDir = scenario != null ? cardDirAbs(scenario) : deps.cardDir
+  const figureCardDir = scenario != null ? figureCardDirAbs(scenario) : ''
+  applyCardModes(board, cardDir, figureCardDir)
+
+  const now = new Date().toISOString()
+  const pools = allDispatchIds(board, deps, now)
+  const readyScript = new Set(pools.script)
+  const readyGen = new Set(pools.generate)
+  const nodeById = new Map(board.nodes.map((n) => [n.id, n]))
+  const liveIds = new Set(inflight(project).map((x) => x.id))
+  const resSet = reserving.get(pk)
+
   const slots = slotsOf(project, deps)
   const conc = concurrencyOf(project, deps)
   const cap = writeCapacityFor(slots, conc, shouldUseDirectAgent(deps))
-  if (cap <= 0) return
-  const picked: string[] = []
+
+  const pickedScript: string[] = []
+  const pickedGen: string[] = []
+  const keptPlanned: string[] = []
+  const toRemove: string[] = []
+
   for (const id of entry.ids) {
-    if (picked.length >= cap) break
-    picked.push(id)
+    const node = nodeById.get(id)
+    if (node == null || node.type !== 'task') {
+      toRemove.push(id)
+      continue
+    }
+    if (node.status === 'done' || node.status === 'canceled' || node.status === 'blocked') {
+      toRemove.push(id)
+      continue
+    }
+    if (node.status === 'doing' || liveIds.has(id) || resSet?.has(id) === true) {
+      toRemove.push(id)
+      continue
+    }
+    if (readyScript.has(id)) {
+      pickedScript.push(id)
+      continue
+    }
+    if (readyGen.has(id)) {
+      if (pickedGen.length < cap) {
+        pickedGen.push(id)
+      } else {
+        keptPlanned.push(id)
+      }
+      continue
+    }
+    if (node.status === 'planned' || node.status === 'ready') {
+      keptPlanned.push(id)
+    } else {
+      toRemove.push(id)
+    }
   }
+
+  const picked = [...pickedScript, ...pickedGen]
+  for (const id of toRemove) entry.ids.delete(id)
   for (const id of picked) entry.ids.delete(id)
+
+  const activeWaveCount = activeWaves.get(pk) ?? 0
+  const liveOrRunningIds = new Set<string>([
+    ...liveIds,
+    ...(resSet ?? []),
+    ...picked,
+    ...board.nodes.filter((n) => n.type === 'task' && n.status === 'doing').map((n) => n.id),
+  ])
+  const remainingSet = new Set(entry.ids)
+  const isResolvableUpstream = (depId: string, seen: Set<string>): boolean => {
+    if (seen.has(depId)) return false
+    seen.add(depId)
+    const depNode = nodeById.get(depId)
+    if (depNode == null) return false
+    if (depNode.status === 'done') return true
+    if (depNode.status === 'canceled' || depNode.status === 'blocked') return false
+    if (liveOrRunningIds.has(depId)) return true
+    if (remainingSet.has(depId)) {
+      const subDeps = depNode.deps ?? []
+      return subDeps.length === 0 || subDeps.every((d) => isResolvableUpstream(d, seen))
+    }
+    return false
+  }
+
+  const hasActiveProgress = activeWaveCount > 0 || picked.length > 0 || liveOrRunningIds.size > 0
+  for (const id of keptPlanned) {
+    if (!entry.ids.has(id)) continue
+    if (readyGen.has(id)) continue
+    const node = nodeById.get(id)
+    if (node == null) { entry.ids.delete(id); continue }
+    const depsList = node.deps ?? []
+    const canWait = depsList.length > 0 && depsList.every((d) => isResolvableUpstream(d, new Set([id])))
+    if (!canWait || (!hasActiveProgress && !depsList.some((d) => remainingSet.has(d) && (readyGen.has(d) || readyScript.has(d))))) {
+      entry.ids.delete(id)
+    }
+  }
+
   if (entry.ids.size === 0) pendingUnitQueue.delete(pk)
   if (picked.length === 0) return
-  void runWave(project, picked.length, deps, picked).catch((e: unknown) => {
+  void runWave(project, Math.max(1, picked.length), deps, picked).catch((e: unknown) => {
     deps.log('drain pending units failed', { project, ids: picked, error: e instanceof Error ? e.message : String(e) })
   })
 }
@@ -1670,6 +1761,8 @@ async function wave(
           ? { missingImages: materializedImages.missing }
           : {}),
       })
+      // 落盘结算完成后再触发一次依赖感知排空：同批等待本节产出的链式下游可立即接力启动
+      if (!isPauseRequested(project)) drainPendingUnits(project)
       if (job.childId !== '') {
         try {
           persistSessionHistorySnapshot(projectImHistoryDir(project), {

@@ -10,6 +10,7 @@ import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import type { ProjectFormCatalogLite } from './coverblock.js'
 import type { CoverPreviewLine } from './cover-render.js'
 import { fileDataUrl } from './ui-shared.js'
+import { UiButton, UiSegmented } from './ui-primitives.js'
 import { TemplateDocWorkbench, type TemplateDocItem } from './template-workbench.js'
 import { PptEditor } from './ppt-editor.js'
 import { PPT_ASPECT_RATIOS, PPT_ASPECT_SPECS, PPT_THEME_LIST, type PptAspectRatio, type PptThemeId } from '../pptschema.js'
@@ -537,205 +538,97 @@ export function DeliverableLibraryModal(props: {
       : (it.description != null && it.description !== '' ? it.description : 'Word 自由排版模板'),
   }))
 
+  const createHeaderTitle = createKind === 'doc'
+    ? (panelMode === 'import' ? '新建配套材料模板 · 导入 Word（.docx）' : '新建配套材料模板 · 新建空白模板')
+    : (pptPanelMode === 'import-pptx' ? '新建配套材料模板 · 导入 PPT（.pptx）' : '新建配套材料模板 · 选主题新建 PPT 模板')
+  const createHeaderSub = createKind === 'doc'
+    ? (panelMode === 'import'
+      ? '保留原文档字体、表格、图片与分页，沉淀为跨项目 Word 模板。'
+      : '从空白自由排版文档起步，可随时插入表单变量、动态表格与 AI段落。')
+    : (pptPanelMode === 'import-pptx'
+      ? '自动识别画面比例、页面结构、表格与配图，沉淀为跨项目 PPT 模板。'
+      : '选定画面比例与风格主题创建幻灯片模板，供所有项目一键选用。')
+
   const createOverlayPanel = panelOpen
     ? h('div', {
+      className: 'sw-deliv-create-card',
       style: {
         maxWidth: '720px',
         width: '100%',
         margin: '16px auto',
-        background: '#fff',
-        border: '1px solid #e2e8f0',
+        background: 'var(--sw-modal-card, #ffffff)',
+        border: '1px solid var(--sw-hairline, #e2e8f0)',
         borderRadius: '10px',
         padding: '20px 22px',
         display: 'flex',
         flexDirection: 'column',
-        gap: '14px',
+        gap: '16px',
         boxShadow: '0 2px 10px rgba(15,23,42,.04)',
       },
     },
-      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
-        h('div', null,
-          h('div', { style: { fontSize: '15px', fontWeight: 700, color: '#0f172a' } }, '新建配套材料模板'),
-          h('div', { className: 'sw-dim', style: { fontSize: '12px', marginTop: '2px' } },
-            createKind === 'ppt'
-              ? '沉淀跨项目可复用的 PPT 汇报模板（支持 16:9 / 16:10 / 4:3）：支持导入 .pptx 或选风格主题新建，所有项目可一键选用。'
-              : '沉淀跨项目可复用的 Word 文档模板：纯自由排版，支持导入 .docx 或新建空白模板并插入表单变量与 AI段落。'),
+      h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' } },
+        h('div', { style: { minWidth: 0 } },
+          h('div', { style: { fontSize: '15px', fontWeight: 700, color: 'var(--sw-ink, #0f172a)' } }, createHeaderTitle),
+          h('div', { className: 'sw-dim', style: { fontSize: '12px', marginTop: '3px' } }, createHeaderSub),
         ),
         items.length > 0
-          ? h('button', {
-            type: 'button',
-            className: 'sw-btn',
+          ? h(UiButton, {
+            variant: 'soft',
+            size: 'sm',
             disabled: actionBusy,
             onClick: () => { setPanelOpen(false); setActionErr(''); setActionWarnings([]) },
           }, '返回列表')
           : null,
       ),
-      // 双形态分段切换：Word 文档 | PPT 汇报
-      h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
-        h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '模板类型'),
-        h('div', {
-          role: 'tablist',
-          'aria-label': '配套材料模板类型',
-          style: {
-            display: 'inline-flex',
-            background: '#f1f5f9',
-            padding: '3px',
-            borderRadius: '8px',
-            border: '1px solid #e2e8f0',
-            gap: '3px',
-          },
-        },
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': createKind === 'doc',
-            disabled: actionBusy,
-            onClick: () => { setCreateKind('doc'); setActionErr(''); setActionWarnings([]) },
-            style: {
-              padding: '5px 14px',
-              borderRadius: '6px',
-              border: 'none',
-              cursor: 'pointer',
-              fontSize: '12.5px',
-              fontWeight: createKind === 'doc' ? 700 : 500,
-              background: createKind === 'doc' ? '#ffffff' : 'transparent',
-              color: createKind === 'doc' ? '#0f172a' : '#64748b',
-              boxShadow: createKind === 'doc' ? '0 1px 2px rgba(15,23,42,0.08)' : 'none',
-            },
-          }, 'Word 文档'),
-          h('button', {
-            type: 'button',
-            role: 'tab',
-            'aria-selected': createKind === 'ppt',
-            disabled: actionBusy,
-            onClick: () => { setCreateKind('ppt'); setActionErr(''); setActionWarnings([]) },
-            style: {
-              padding: '5px 14px',
-              borderRadius: '6px',
-              border: 'none',
-              cursor: 'pointer',
-              fontSize: '12.5px',
-              fontWeight: createKind === 'ppt' ? 700 : 500,
-              background: createKind === 'ppt' ? '#ffffff' : 'transparent',
-              color: createKind === 'ppt' ? '#0f172a' : '#64748b',
-              boxShadow: createKind === 'ppt' ? '0 1px 2px rgba(15,23,42,0.08)' : 'none',
-            },
-          }, 'PPT 汇报'),
-        ),
-      ),
 
       createKind === 'doc'
-        ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
-          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
-            h('button', {
-              type: 'button',
-              disabled: actionBusy,
-              onClick: () => { setPanelMode('import'); setActionErr(''); setActionWarnings([]) },
+        ? (panelMode === 'import'
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            h('div', {
               style: {
-                textAlign: 'left',
-                padding: '12px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                flexWrap: 'wrap',
+                padding: '12px 14px',
+                border: '1px dashed var(--sw-btn-on-bd, #93c5fd)',
                 borderRadius: '8px',
-                cursor: 'pointer',
-                border: panelMode === 'import' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-                background: panelMode === 'import' ? '#eff6ff' : '#fff',
+                background: 'var(--sw-modal-side, #f8fafc)',
               },
             },
-              h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '导入 Word（.docx）'),
-              h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '保留原文档字体、字号、对齐、表格、图片与分页，纯自由排版不套主方案样式。'),
-            ),
-            h('button', {
-              type: 'button',
-              disabled: actionBusy,
-              onClick: () => { setPanelMode('blank'); setActionErr(''); setActionWarnings([]) },
-              style: {
-                textAlign: 'left',
-                padding: '12px',
-                borderRadius: '8px',
-                cursor: 'pointer',
-                border: panelMode === 'blank' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-                background: panelMode === 'blank' ? '#eff6ff' : '#fff',
-              },
-            },
-              h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '新建空白模板'),
-              h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '从空白自由排版文档起步，可随时插入表单变量、动态表格与 ✨ AI段落。'),
-            ),
-          ),
-          panelMode === 'import'
-            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-              h('div', {
-                style: {
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '10px',
-                  flexWrap: 'wrap',
-                  padding: '12px 14px',
-                  border: '1px dashed #93c5fd',
-                  borderRadius: '8px',
-                  background: '#f8fafc',
-                },
-              },
-                h('label', { className: 'sw-btn', style: { cursor: 'pointer' } },
-                  importFile == null ? '选择 .docx 文件' : '更换 .docx 文件',
-                  h('input', {
-                    type: 'file',
-                    accept: '.docx',
-                    style: { display: 'none' },
-                    disabled: actionBusy,
-                    onChange: (e: { target: { files: FileList | null; value: string } }) => {
-                      const f = e.target.files == null ? null : e.target.files[0]
-                      setImportFile(f ?? null)
-                      setActionErr('')
-                      if (f != null && importName.trim() === '') setImportName(f.name.replace(/\.docx$/i, ''))
-                      e.target.value = ''
-                    },
-                  }),
-                ),
-                importFile != null
-                  ? h('span', { style: { fontSize: '12.5px', color: '#0f172a', fontWeight: 500 } }, importFile.name)
-                  : h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '选择本地 .docx 文档，将自动用文件名预填模板名称'),
-              ),
-              h('div', { className: 'sw-covimport-row' },
+              h('label', { className: 'sw-btn', style: { cursor: 'pointer' } },
+                importFile == null ? '选择 .docx 文件' : '更换 .docx 文件',
                 h('input', {
-                  className: 'sw-input',
-                  placeholder: '模板名称（如：专家评审汇报模板）',
-                  value: importName,
-                  onInput: (e: { target: { value: string } }) => setImportName(e.target.value),
-                }),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn pri',
-                  disabled: actionBusy || importFile == null,
-                  onClick: () => { void doImportDocx() },
-                }, actionBusy ? '正在解析 Word…' : '导入并进入编辑'),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn',
+                  type: 'file',
+                  accept: '.docx',
+                  style: { display: 'none' },
                   disabled: actionBusy,
-                  onClick: () => { setPanelOpen(false); setActionErr(''); setActionWarnings([]) },
-                }, '取消'),
+                  onChange: (e: { target: { files: FileList | null; value: string } }) => {
+                    const f = e.target.files == null ? null : e.target.files[0]
+                    setImportFile(f ?? null)
+                    setActionErr('')
+                    if (f != null && importName.trim() === '') setImportName(f.name.replace(/\.docx$/i, ''))
+                    e.target.value = ''
+                  },
+                }),
               ),
-            )
-            : h('div', { className: 'sw-covimport-row' },
+              importFile != null
+                ? h('span', { style: { fontSize: '12.5px', color: 'var(--sw-ink, #0f172a)', fontWeight: 500 } }, importFile.name)
+                : h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '选择本地 .docx 文档，将自动用文件名预填模板名称'),
+            ),
+            h('div', { className: 'sw-covimport-row' },
               h('input', {
                 className: 'sw-input',
-                placeholder: '模板名称（如：立项申请简报模板）',
-                value: blankName,
-                onInput: (e: { target: { value: string } }) => setBlankName(e.target.value),
-                onKeyDown: (e: KeyboardEvent) => {
-                  if (e.key === 'Enter' && !actionBusy) {
-                    e.preventDefault()
-                    void doCreateBlank()
-                  }
-                },
+                placeholder: '模板名称（如：专家评审汇报模板）',
+                value: importName,
+                onInput: (e: { target: { value: string } }) => setImportName(e.target.value),
               }),
               h('button', {
                 type: 'button',
                 className: 'sw-btn pri',
-                disabled: actionBusy || blankName.trim() === '',
-                onClick: () => { void doCreateBlank() },
-              }, actionBusy ? '创建中…' : '创建空白模板'),
+                disabled: actionBusy || importFile == null,
+                onClick: () => { void doImportDocx() },
+              }, actionBusy ? '正在解析 Word…' : '导入并进入编辑'),
               h('button', {
                 type: 'button',
                 className: 'sw-btn',
@@ -743,191 +636,162 @@ export function DeliverableLibraryModal(props: {
                 onClick: () => { setPanelOpen(false); setActionErr(''); setActionWarnings([]) },
               }, '取消'),
             ),
-        )
-        : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
-          h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
+          )
+          : h('div', { className: 'sw-covimport-row' },
+            h('input', {
+              className: 'sw-input',
+              placeholder: '模板名称（如：立项申请简报模板）',
+              value: blankName,
+              onInput: (e: { target: { value: string } }) => setBlankName(e.target.value),
+              onKeyDown: (e: KeyboardEvent) => {
+                if (e.key === 'Enter' && !actionBusy) {
+                  e.preventDefault()
+                  void doCreateBlank()
+                }
+              },
+            }),
             h('button', {
               type: 'button',
-              disabled: actionBusy,
-              onClick: () => { setPptPanelMode('import-pptx'); setActionErr(''); setActionWarnings([]) },
-              style: {
-                textAlign: 'left',
-                padding: '12px',
-                borderRadius: '8px',
-                cursor: 'pointer',
-                border: pptPanelMode === 'import-pptx' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-                background: pptPanelMode === 'import-pptx' ? '#eff6ff' : '#fff',
-              },
-            },
-              h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '导入 PPT（.pptx）'),
-              h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '导入现有 .pptx 汇报稿，自动识别画面比例、页面结构、表格与配图，沉淀为全局可复用模板。'),
-            ),
+              className: 'sw-btn pri',
+              disabled: actionBusy || blankName.trim() === '',
+              onClick: () => { void doCreateBlank() },
+            }, actionBusy ? '创建中…' : '创建空白模板'),
             h('button', {
               type: 'button',
+              className: 'sw-btn',
               disabled: actionBusy,
-              onClick: () => { setPptPanelMode('theme'); setActionErr(''); setActionWarnings([]) },
+              onClick: () => { setPanelOpen(false); setActionErr(''); setActionWarnings([]) },
+            }, '取消'),
+          ))
+        : (pptPanelMode === 'import-pptx'
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            h('div', {
               style: {
-                textAlign: 'left',
-                padding: '12px',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '10px',
+                flexWrap: 'wrap',
+                padding: '12px 14px',
+                border: '1px dashed var(--sw-btn-on-bd, #93c5fd)',
                 borderRadius: '8px',
-                cursor: 'pointer',
-                border: pptPanelMode === 'theme' ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-                background: pptPanelMode === 'theme' ? '#eff6ff' : '#fff',
+                background: 'var(--sw-modal-side, #f8fafc)',
               },
             },
-              h('div', { style: { fontWeight: 600, fontSize: '13px', color: '#0f172a' } }, '选主题新建 PPT 模板'),
-              h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '4px', lineHeight: 1.5 } },
-                '选定画面比例与风格主题新建模板，在线微调页面后供所有项目一键复用。'),
-            ),
-          ),
-          pptPanelMode === 'import-pptx'
-            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-              h('div', {
-                style: {
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '10px',
-                  flexWrap: 'wrap',
-                  padding: '12px 14px',
-                  border: '1px dashed #93c5fd',
-                  borderRadius: '8px',
-                  background: '#f8fafc',
-                },
-              },
-                h('label', { className: 'sw-btn', style: { cursor: 'pointer' } },
-                  pptImportFile == null ? '选择 .pptx 文件' : '更换 .pptx 文件',
-                  h('input', {
-                    type: 'file',
-                    accept: '.pptx',
-                    style: { display: 'none' },
-                    disabled: actionBusy,
-                    onChange: (e: { target: { files: FileList | null; value: string } }) => {
-                      const f = e.target.files == null ? null : e.target.files[0]
-                      setPptImportFile(f ?? null)
-                      setActionErr('')
-                      if (f != null && pptImportName.trim() === '') setPptImportName(f.name.replace(/\.pptx$/i, ''))
-                      e.target.value = ''
-                    },
-                  }),
-                ),
-                pptImportFile != null
-                  ? h('span', { style: { fontSize: '12.5px', color: '#0f172a', fontWeight: 500 } }, pptImportFile.name)
-                  : h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '选择本地 .pptx 文件，将自动用文件名预填模板名称'),
-              ),
-              h('div', { className: 'sw-covimport-row' },
+              h('label', { className: 'sw-btn', style: { cursor: 'pointer' } },
+                pptImportFile == null ? '选择 .pptx 文件' : '更换 .pptx 文件',
                 h('input', {
-                  className: 'sw-input',
-                  placeholder: 'PPT 模板名称（如：政务项目立项汇报模板）',
-                  value: pptImportName,
-                  onInput: (e: { target: { value: string } }) => setPptImportName(e.target.value),
-                }),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn pri',
-                  disabled: actionBusy || pptImportFile == null,
-                  onClick: () => { void doImportPptx() },
-                }, actionBusy ? '正在解析 PPTX…' : '导入并进入编辑'),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn',
+                  type: 'file',
+                  accept: '.pptx',
+                  style: { display: 'none' },
                   disabled: actionBusy,
-                  onClick: () => { setPanelOpen(false); setActionErr(''); setActionWarnings([]) },
-                }, '取消'),
-              ),
-            )
-            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
-              h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
-                h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '画面比例'),
-                h('div', {
-                  role: 'radiogroup',
-                  'aria-label': 'PPT 模板画面比例',
-                  style: { display: 'inline-flex', background: '#f1f5f9', padding: '3px', borderRadius: '8px', border: '1px solid #e2e8f0', gap: '3px' },
-                },
-                  ...PPT_ASPECT_RATIOS.map((ar) => {
-                    const on = pptAspect === ar
-                    const sp = PPT_ASPECT_SPECS[ar]
-                    return h('button', {
-                      key: ar,
-                      type: 'button',
-                      role: 'radio',
-                      'aria-checked': on,
-                      disabled: actionBusy,
-                      title: sp.desc,
-                      onClick: () => setPptAspect(ar),
-                      style: {
-                        padding: '4px 12px',
-                        borderRadius: '6px',
-                        border: 'none',
-                        cursor: 'pointer',
-                        fontSize: '12px',
-                        fontWeight: on ? 700 : 500,
-                        background: on ? '#ffffff' : 'transparent',
-                        color: on ? '#0f172a' : '#64748b',
-                        boxShadow: on ? '0 1px 2px rgba(15,23,42,0.08)' : 'none',
-                      },
-                    }, sp.label)
-                  }),
-                ),
-                h('span', { className: 'sw-dim', style: { fontSize: '11.5px' } }, PPT_ASPECT_SPECS[pptAspect].desc),
-              ),
-              h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
-                ...PPT_THEME_LIST.map((t) => {
-                  const on = pptThemeId === t.id
-                  return h('button', {
-                    key: t.id,
-                    type: 'button',
-                    disabled: actionBusy,
-                    onClick: () => setPptThemeId(t.id),
-                    style: {
-                      textAlign: 'left',
-                      padding: '10px 12px',
-                      borderRadius: '8px',
-                      cursor: 'pointer',
-                      border: on ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-                      background: on ? '#eff6ff' : '#ffffff',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '5px',
-                    },
-                  },
-                    h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-                      h('span', { style: { width: '15px', height: '15px', borderRadius: '4px', background: t.primary, display: 'inline-block' } }),
-                      h('span', { style: { width: '9px', height: '9px', borderRadius: '50%', background: t.accent, display: 'inline-block' } }),
-                      h('span', { style: { fontWeight: 700, fontSize: '12.5px', color: '#0f172a' } }, t.name),
-                    ),
-                    h('div', { className: 'sw-dim', style: { fontSize: '11.5px', lineHeight: 1.45 } }, t.desc),
-                  )
-                }),
-              ),
-              h('div', { className: 'sw-covimport-row' },
-                h('input', {
-                  className: 'sw-input',
-                  placeholder: 'PPT 模板名称（如：专家评审汇报 PPT 模板）',
-                  value: pptBlankName,
-                  onInput: (e: { target: { value: string } }) => setPptBlankName(e.target.value),
-                  onKeyDown: (e: KeyboardEvent) => {
-                    if (e.key === 'Enter' && !actionBusy) {
-                      e.preventDefault()
-                      void doCreatePptTemplate()
-                    }
+                  onChange: (e: { target: { files: FileList | null; value: string } }) => {
+                    const f = e.target.files == null ? null : e.target.files[0]
+                    setPptImportFile(f ?? null)
+                    setActionErr('')
+                    if (f != null && pptImportName.trim() === '') setPptImportName(f.name.replace(/\.pptx$/i, ''))
+                    e.target.value = ''
                   },
                 }),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn pri',
-                  disabled: actionBusy || pptBlankName.trim() === '',
-                  onClick: () => { void doCreatePptTemplate() },
-                }, actionBusy ? '创建中…' : '创建 PPT 模板'),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn',
-                  disabled: actionBusy,
-                  onClick: () => { setPanelOpen(false); setActionErr(''); setActionWarnings([]) },
-                }, '取消'),
               ),
+              pptImportFile != null
+                ? h('span', { style: { fontSize: '12.5px', color: 'var(--sw-ink, #0f172a)', fontWeight: 500 } }, pptImportFile.name)
+                : h('span', { className: 'sw-dim', style: { fontSize: '12px' } }, '选择本地 .pptx 文件，将自动用文件名预填模板名称'),
             ),
-        ),
+            h('div', { className: 'sw-covimport-row' },
+              h('input', {
+                className: 'sw-input',
+                placeholder: 'PPT 模板名称（如：政务项目立项汇报模板）',
+                value: pptImportName,
+                onInput: (e: { target: { value: string } }) => setPptImportName(e.target.value),
+              }),
+              h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                disabled: actionBusy || pptImportFile == null,
+                onClick: () => { void doImportPptx() },
+              }, actionBusy ? '正在解析 PPTX…' : '导入并进入编辑'),
+              h('button', {
+                type: 'button',
+                className: 'sw-btn',
+                disabled: actionBusy,
+                onClick: () => { setPanelOpen(false); setActionErr(''); setActionWarnings([]) },
+              }, '取消'),
+            ),
+          )
+          : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
+              h('span', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #334155)' } }, '画面比例'),
+              h(UiSegmented<PptAspectRatio>, {
+                ariaLabel: 'PPT 模板画面比例',
+                size: 'sm',
+                role: 'group',
+                value: pptAspect,
+                options: PPT_ASPECT_RATIOS.map((ar) => ({
+                  value: ar,
+                  label: PPT_ASPECT_SPECS[ar].label,
+                  title: PPT_ASPECT_SPECS[ar].desc,
+                  disabled: actionBusy,
+                })),
+                onChange: (ar) => setPptAspect(ar),
+              }),
+              h('span', { className: 'sw-dim', style: { fontSize: '11.5px' } }, PPT_ASPECT_SPECS[pptAspect].desc),
+            ),
+            h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
+              ...PPT_THEME_LIST.map((t) => {
+                const on = pptThemeId === t.id
+                return h('button', {
+                  key: t.id,
+                  type: 'button',
+                  disabled: actionBusy,
+                  onClick: () => setPptThemeId(t.id),
+                  style: {
+                    textAlign: 'left',
+                    padding: '10px 12px',
+                    borderRadius: '8px',
+                    cursor: 'pointer',
+                    border: on ? '1.5px solid var(--sw-btn-on-bd, #2563eb)' : '1px solid var(--sw-modal-bd, #cbd5e1)',
+                    background: on ? 'var(--sw-btn-on-bg, #eff6ff)' : 'var(--sw-modal-side, #ffffff)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '5px',
+                  },
+                },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                    h('span', { className: 'sw-ppt-dot-lg', style: { width: '15px', height: '15px', borderRadius: '4px', background: t.primary, display: 'inline-block' } }),
+                    h('span', { className: 'sw-ppt-dot-sm', style: { width: '9px', height: '9px', borderRadius: '50%', background: t.accent, display: 'inline-block' } }),
+                    h('span', { style: { fontWeight: 700, fontSize: '12.5px', color: 'var(--sw-ink, #0f172a)' } }, t.name),
+                  ),
+                  h('div', { className: 'sw-dim', style: { fontSize: '11.5px', lineHeight: 1.45 } }, t.desc),
+                )
+              }),
+            ),
+            h('div', { className: 'sw-covimport-row' },
+              h('input', {
+                className: 'sw-input',
+                placeholder: 'PPT 模板名称（如：专家评审汇报 PPT 模板）',
+                value: pptBlankName,
+                onInput: (e: { target: { value: string } }) => setPptBlankName(e.target.value),
+                onKeyDown: (e: KeyboardEvent) => {
+                  if (e.key === 'Enter' && !actionBusy) {
+                    e.preventDefault()
+                    void doCreatePptTemplate()
+                  }
+                },
+              }),
+              h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                disabled: actionBusy || pptBlankName.trim() === '',
+                onClick: () => { void doCreatePptTemplate() },
+              }, actionBusy ? '创建中…' : '创建 PPT 模板'),
+              h('button', {
+                type: 'button',
+                className: 'sw-btn',
+                disabled: actionBusy,
+                onClick: () => { setPanelOpen(false); setActionErr(''); setActionWarnings([]) },
+              }, '取消'),
+            ),
+          )),
       actionErr === '' ? null : h('div', { className: 'sw-ferr', role: 'alert' }, actionErr),
       actionWarnings.length === 0
         ? null
@@ -946,7 +810,7 @@ export function DeliverableLibraryModal(props: {
     listError: listErr,
     onRetryList: () => { void loadList() },
     onSelect: (id) => { selectTemplateItem(id) },
-    primaryActionLabel: '+ 新建配套材料模板',
+    primaryActionLabel: '+ 新增模板',
     primaryActionTitle: '导入 Word（.docx）/ PPT（.pptx）模板或新建空白 Word / PPT 模板',
     primaryActionDisabled: actionBusy,
     onPrimaryAction: () => {
@@ -954,6 +818,84 @@ export function DeliverableLibraryModal(props: {
       setActionErr('')
       setActionWarnings([])
     },
+    primaryActionItems: [
+      {
+        key: 'import-docx',
+        groupLabel: 'Word 模板',
+        label: '导入 Word 模板 (.docx)',
+        desc: '识别正文、表格与图片存为模板',
+        icon: h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M9.5 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 2z' }),
+          h('path', { d: 'M9.5 2v3.5H13' }),
+          h('path', { d: 'M8 11.5v-4M6.3 9.2L8 7.5l1.7 1.7' }),
+        ),
+        disabled: actionBusy,
+        onSelect: () => {
+          setCreateKind('doc')
+          setPanelMode('import')
+          setActionErr('')
+          setActionWarnings([])
+          setPanelOpen(true)
+        },
+      },
+      {
+        key: 'blank-doc',
+        label: '新建空白 Word 模板',
+        desc: '从标准模板与 AI 生成块起步',
+        icon: h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('path', { d: 'M9.5 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 2z' }),
+          h('path', { d: 'M9.5 2v3.5H13' }),
+          h('path', { d: 'M5.5 8.5h5M5.5 11h3.5' }),
+        ),
+        disabled: actionBusy,
+        onSelect: () => {
+          setCreateKind('doc')
+          setPanelMode('blank')
+          setActionErr('')
+          setActionWarnings([])
+          setPanelOpen(true)
+        },
+      },
+      {
+        key: 'import-pptx',
+        groupLabel: 'PPT 模板',
+        separatorBefore: true,
+        label: '导入 PPT 模板 (.pptx)',
+        desc: '导入演示稿沉淀为跨项目母版',
+        icon: h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('rect', { x: 2, y: 2.5, width: 12, height: 8.5, rx: 1.5 }),
+          h('path', { d: 'M8 11v2.5M5.5 13.5h5' }),
+          h('path', { d: 'M8 8.7V5.2M6.4 6.8L8 5.2l1.6 1.6' }),
+        ),
+        disabled: actionBusy,
+        onSelect: () => {
+          setCreateKind('ppt')
+          setPptPanelMode('import-pptx')
+          setActionErr('')
+          setActionWarnings([])
+          setPanelOpen(true)
+        },
+      },
+      {
+        key: 'new-ppt',
+        label: '选主题新建 PPT 模板',
+        desc: '按内置主题与比例创建母版',
+        icon: h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+          h('rect', { x: 2, y: 2.5, width: 12, height: 8.5, rx: 1.5 }),
+          h('path', { d: 'M8 11v2.5M5.5 13.5h5' }),
+          h('path', { d: 'M4.8 5.5h3.4M4.8 8h2.2' }),
+          h('rect', { x: 9.6, y: 5, width: 2.2, height: 3.4, rx: 0.4 }),
+        ),
+        disabled: actionBusy,
+        onSelect: () => {
+          setCreateKind('ppt')
+          setPptPanelMode('theme')
+          setActionErr('')
+          setActionWarnings([])
+          setPanelOpen(true)
+        },
+      },
+    ],
     onRename: doRename,
     activeDisplayName: editName,
     onDelete: doDelete,
@@ -961,7 +903,7 @@ export function DeliverableLibraryModal(props: {
     deleting: delBusy,
     deleteError: delErr,
     emptyListText: '还没有全局配套材料模板',
-    emptyCanvasText: items.length === 0 ? '点击左侧「+ 新建配套材料模板」导入 .docx / .pptx 或新建 Word / PPT 模板' : '从左侧选择一个配套材料模板查看或编辑',
+    emptyCanvasText: items.length === 0 ? '点击左侧「+ 新增模板」导入 .docx / .pptx 或新建 Word / PPT 模板' : '从左侧选择一个配套材料模板查看或编辑',
     md: editMd,
     onMdChange: setEditMd,
     dirty: isPptSelected ? pptEditorState.dirty : dirty,

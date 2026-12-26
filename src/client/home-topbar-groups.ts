@@ -26,7 +26,7 @@ export const HOME_TOPBAR_GROUPS: ReadonlyArray<HomeTopbarGroupDef> = [
   {
     id: 'templates-assets',
     label: '模板与资产',
-    title: '模板与资产：封面管理、格式管理、配套材料、原件管理与技能管理',
+    title: '模板与资产：封面管理、格式管理、配套材料、文件管理与技能管理',
     iconPath: 'M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm-1 4h11M7.5 6.5v7',
     itemIds: ['covers', 'formats', 'deliverables', 'originals', 'skills'],
   },

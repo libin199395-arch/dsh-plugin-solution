@@ -21,6 +21,8 @@ import {
 } from './home-todo-logic.js'
 import { API, apiGet, apiPost } from './http.js'
 import { hasDshmTextShareBridge, invokeDshmTextShare } from './dshm-file.js'
+import { UiEmptyState } from './ui-primitives.js'
+import { UiIcon } from './ui-shared-base.js'
 import { SW_FOCUS_MEMO_EVENT, requestOpenAsrConfig } from './voice-memo-hud.js'
 
 export * from './home-memo-logic.js'
@@ -386,8 +388,8 @@ function memoShareIconSvg(): unknown {
 
 function memoMicIconSvg(): unknown {
   return h('svg', {
-    width: 12,
-    height: 12,
+    width: 13,
+    height: 13,
     viewBox: '0 0 16 16',
     fill: 'none',
     stroke: 'currentColor',
@@ -398,6 +400,25 @@ function memoMicIconSvg(): unknown {
   },
     h('rect', { x: 5.5, y: 2, width: 5, height: 7.5, rx: 2.5 }),
     h('path', { d: 'M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.2M5.8 14.2h4.4' }),
+  )
+}
+
+function memoCollapseIconSvg(side: HomeTodoSide): unknown {
+  return h('svg', {
+    width: 13,
+    height: 13,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.6,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true,
+  },
+    h('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
+    side === 'left'
+      ? h('path', { d: 'M6 2.5v11M10.8 6l-2 2 2 2' })
+      : h('path', { d: 'M10 2.5v11M5.2 6l2 2-2 2' }),
   )
 }
 
@@ -608,38 +629,37 @@ export function HomeMemoColumn(props: HomeMemoColumnProps): unknown {
     })
   }
 
-  const memoStatLabel = props.memos.length > 0 ? `${props.memos.length} 条` : '暂无'
   const canShareText = hasDshmTextShareBridge()
 
   return h('div', { ref: rootRef, className: 'sw-todo-col-in sw-memo-col-in' },
     h('div', { className: 'sw-home-head sw-memo-head' },
       h('div', { className: 'sw-home-head-l' },
         h('h2', { className: 'sw-home-h1' }, '备忘便签'),
-        h('span', { className: 'sw-home-stat' }, memoStatLabel),
       ),
       h('div', { className: 'sw-home-acts' },
         h('button', {
           type: 'button',
           className: 'sw-memo-head-asr',
-          title: '配置 DeepSeek 语音转文字 API Key（仅存本机）',
+          title: '语音与速记设置（配置语音转文字 API Key，仅存本机）',
           'aria-label': '语音设置',
           onClick: () => requestOpenAsrConfig(),
-        }, memoMicIconSvg(), h('span', null, '语音设置')),
+        }, memoMicIconSvg()),
         h('button', {
           type: 'button',
           className: 'sw-todo-swap-btn',
           title: '与待办事项互换左右位置',
           'aria-label': '与待办事项互换左右位置',
           onClick: props.onToggleSide,
-        }, memoSwapIconSvg(), h('span', null, '互换')),
+        }, memoSwapIconSvg()),
         h('button', {
           type: 'button',
           className: 'sw-todo-collapse-btn',
           title: props.mode === 'side'
-            ? `暂时收起${props.memoSide === 'left' ? '左侧' : '右侧'}便签栏（可随时从项目标题栏展开）`
+            ? '收起备忘便签栏（可随时从项目标题栏展开）'
             : '关闭便签抽屉',
+          'aria-label': props.mode === 'side' ? '收起备忘便签栏' : '关闭便签抽屉',
           onClick: props.onCollapseOrClose,
-        }, props.mode === 'side' ? '收起' : '关闭'),
+        }, props.mode === 'side' ? memoCollapseIconSvg(props.memoSide) : h(UiIcon, { name: 'close', size: 13 })),
       ),
     ),
 
@@ -653,7 +673,7 @@ export function HomeMemoColumn(props: HomeMemoColumnProps): unknown {
           maxLength: 4000,
           value: draftContent,
           disabled: submitting,
-          placeholder: '随手记下灵感、口头要点或待查线索…（Ctrl/Cmd+Enter 贴一张）',
+          placeholder: '记一条便签…',
           'aria-label': '新建备忘便签',
           onInput: (e: { target: { value: string } }) => setDraftContent(e.target.value),
           onKeyDown: (e: { key: string; ctrlKey: boolean; metaKey: boolean; preventDefault(): void }) => {
@@ -681,10 +701,15 @@ export function HomeMemoColumn(props: HomeMemoColumnProps): unknown {
               ? h('button', {
                 type: 'button',
                 'data-memo-pop-trig': '1',
-                className: 'sw-memo-proj-btn' + (draftProj != null ? ' has-val' : ''),
-                title: draftProj != null ? ('已关联项目：' + draftProj.name) : '可选关联项目',
+                className: 'sw-memo-proj-btn' + (draftProj != null ? ' has-val' : ' is-icon'),
+                title: draftProj != null ? ('已关联项目：' + draftProj.name) : '关联项目',
+                'aria-label': draftProj != null ? ('已关联项目：' + draftProj.name) : '关联项目',
                 onClick: () => setPopMenu((cur) => (cur === 'draft-proj' ? '' : 'draft-proj')),
-              }, draftProj != null ? ('@' + shortProjectLabel(draftProj.name, 7)) : '@项目')
+              },
+                draftProj != null
+                  ? ('@' + shortProjectLabel(draftProj.name, 7))
+                  : h('span', { className: 'sw-memo-at-ic', 'aria-hidden': true }, '@'),
+              )
               : null,
           ),
           h('div', { className: 'sw-memo-composer-r' },
@@ -695,6 +720,7 @@ export function HomeMemoColumn(props: HomeMemoColumnProps): unknown {
               type: 'button',
               className: 'sw-memo-add-btn',
               disabled: submitting || draftContent.trim() === '',
+              title: '贴一张便签（Ctrl/Cmd+Enter）',
               onClick: () => { void submitDraft() },
             }, '贴一张'),
           ),
@@ -766,23 +792,18 @@ export function HomeMemoColumn(props: HomeMemoColumnProps): unknown {
     /* 实体便签卡片流 */
     h('div', { className: 'sw-memo-list', role: 'list', 'aria-label': '备忘便签列表' },
       visibleMemos.length === 0
-        ? h('div', { className: 'sw-memo-empty' },
-          h('div', { className: 'sw-memo-empty-t' },
-            hasActiveFilter ? '没有匹配的便签' : '还没有备忘便签',
-          ),
-          h('div', { className: 'sw-memo-empty-sub' },
-            hasActiveFilter
-              ? '试试更换关键词或清除颜色筛选'
-              : '随手贴一张实体便签，记录灵感、会议要点或待查线索',
-          ),
-          hasActiveFilter
+        ? h(UiEmptyState, {
+          compact: true,
+          className: 'sw-home-side-empty',
+          title: hasActiveFilter ? '无匹配便签' : '暂无便签',
+          action: hasActiveFilter
             ? h('button', {
               type: 'button',
               className: 'sw-memo-reset-btn',
               onClick: () => { setSearchQ(''); setColorFilter(''); setProjFilterDir('') },
             }, '重置筛选')
             : null,
-        )
+        })
         : visibleMemos.map((item) => {
           const isEditing = editingId === item.id
           const linkedDlg = matchTodoDialog(item, props.dialogs)

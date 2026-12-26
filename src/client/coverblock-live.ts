@@ -55,19 +55,6 @@ export const COVER_FONT_OPTIONS: readonly string[] = WORD_ALL_FONT_OPTIONS
 
 export const COVER_SIZE_OPTIONS: ReadonlyArray<{ pt: number; label: string }> = WORD_FONT_SIZE_OPTIONS
 
-export const ALIGN_OPTIONS: Array<{ align: CoverBlockAlign; label: string; title: string }> = [
-  { align: 'left', label: '左', title: '左对齐 (Ctrl+L)' },
-  { align: 'center', label: '中', title: '居中对齐 (Ctrl+E)' },
-  { align: 'right', label: '右', title: '右对齐 (Ctrl+R)' },
-]
-
-export const TEXT_ALIGN_OPTIONS: Array<{ align: CoverBlockAlign; label: string; title: string }> = [
-  { align: 'left', label: '左', title: '左对齐 (Ctrl+L)' },
-  { align: 'center', label: '中', title: '居中对齐 (Ctrl+E)' },
-  { align: 'right', label: '右', title: '右对齐 (Ctrl+R)' },
-  { align: 'both', label: '齐', title: '两端对齐 (Ctrl+J)' },
-]
-
 export const STD_PAGE_MARGINS = { top: 2.54, bottom: 2.54, left: 3.17, right: 3.17 } as const
 export type ResolvedPageMargins = { top: number; bottom: number; left: number; right: number }
 
@@ -860,7 +847,6 @@ export function CoverLiveEditable(props: {
   const isComposingRef = useRef(false)
   const pendingCaretRef = useRef<number | null>(null)
   const lastSelRef = useRef<{ start: number; end: number }>({ start: props.value.length, end: props.value.length })
-  const lastVarIdxRef = useRef<number | null>(null)
   const lastVarCaretRef = useRef<ActiveVarCaretInfo | null>(null)
   const lastProtectToastRef = useRef<number>(0)
   const propsRef = useRef(props)
@@ -887,7 +873,6 @@ export function CoverLiveEditable(props: {
     if (el == null) return null
     const vc = getActiveVarCaretInfo(el)
     lastVarCaretRef.current = vc
-    if (vc != null && vc.varIdx >= 0) lastVarIdxRef.current = vc.varIdx
     const sel = getDomRawSelection(el)
     if (sel != null) {
       lastSelRef.current = sel
@@ -1258,15 +1243,8 @@ export function CoverLiveEditable(props: {
       onMouseUp: () => { syncSel() },
       onKeyUp: () => { syncSel() },
       onFocus: () => { syncSel() },
-      onClick: (e: MouseEvent) => {
-        const el = elRef.current
-        if (el == null) return
-        const target = e.target as HTMLElement | null
-        const varEl = target?.closest?.('.sw-cov-livevar') as HTMLElement | null
-        if (varEl != null && el.contains(varEl)) {
-          const idxAttr = Number(varEl.getAttribute('data-var-idx'))
-          if (Number.isInteger(idxAttr) && idxAttr >= 0) lastVarIdxRef.current = idxAttr
-        }
+      onClick: () => {
+        if (elRef.current == null) return
         syncSel()
       },
       onContextMenu: (e: MouseEvent) => {
@@ -1281,7 +1259,6 @@ export function CoverLiveEditable(props: {
         if (!Number.isInteger(idxAttr) || idxAttr < 0 || rawAttr === '') return
         e.preventDefault()
         e.stopPropagation()
-        lastVarIdxRef.current = idxAttr
         setCtxMenu({
           x: e.clientX,
           y: e.clientY,

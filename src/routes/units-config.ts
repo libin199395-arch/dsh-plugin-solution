@@ -32,6 +32,7 @@ import {
   templatePromptOf,
 } from '../briefkit.js'
 import { completeHumanUnits } from '../review.js'
+import { upstreamRefsOf } from '../retain.js'
 import { addUnit, applyUnitEdit, batchEditUnitDeps, deriveRenamedOutputRel, removeUnit, removeUnitsBatch, type NewUnit, type UnitPatch } from '../edit.js'
 import {
   INSTRUCTION_MAX_BYTES, instructionPath, isSafeInstructionId,
@@ -1585,7 +1586,16 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           const loaded = load(project)
           if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再批量完成：', { errors: loaded.errors })
           const r = completeHumanUnits(loaded.board, ids, { note: note === '' ? undefined : note })
-          if (r.changed.length > 0) save(project, loaded.board, { actor: 'human:complete' })
+          if (r.changed.length > 0) {
+            for (const id of r.changed) {
+              const node = loaded.board.nodes.find((n) => n.id === id)
+              if (node?.outputVersion != null && Array.isArray(node.outputVersion.upstream)) {
+                node.outputVersion.upstream = upstreamRefsOf(loaded.board, node.deps ?? [])
+              }
+            }
+            save(project, loaded.board, { actor: 'human:complete' })
+            invalidateStateSnapshot(project)
+          }
           appendEvent(project, { kind: 'human_sign', ids: r.changed, skipped: r.skipped, mode: 'complete' })
           return sendJson(res, 200, { ok: true, completed: r.changed, skipped: r.skipped })
         })

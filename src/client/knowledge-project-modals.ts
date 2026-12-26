@@ -31,6 +31,7 @@ import {
   compareTextByPinyin,
 } from './node-manager-dialogs.js'
 import { KnowledgeMultiPickerSheet } from './scenario-knowledge-picker.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import {
   InfoHelpButton,
   SW_LIBRARY_MUTATED_EVENT,
@@ -261,11 +262,19 @@ export function DepositToKnowledgeModal(props: {
       mode === 'update' && existingItems.length > 0
         ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
           h('label', { style: { fontSize: '13px', fontWeight: 600 } }, '选择要更新的知识资料'),
-          h('select', {
-            className: 'sw-input',
+          h(UiSelectMenu, {
+            block: true,
+            ariaLabel: '选择要更新的知识资料',
             value: targetKbId,
-            onChange: (e: { target: { value: string } }) => {
-              const id = e.target.value
+            searchable: existingItems.length > 8,
+            searchPlaceholder: '搜索知识资料…',
+            options: existingItems.map((it) => ({
+              value: it.id,
+              label: it.title,
+              badge: (it.tags ?? []).length > 0 ? (it.tags ?? []).join('/') : undefined,
+              title: it.title + ((it.tags ?? []).length > 0 ? ' [' + (it.tags ?? []).join('/') + ']' : ''),
+            })),
+            onChange: (id: string) => {
               setTargetKbId(id)
               const hit = existingItems.find((x) => x.id === id)
               if (hit != null) {
@@ -273,10 +282,7 @@ export function DepositToKnowledgeModal(props: {
                 setTags(hit.tags ?? [])
               }
             },
-          },
-            ...existingItems.map((it) => h('option', { key: it.id, value: it.id },
-              it.title + ((it.tags ?? []).length > 0 ? ' [' + (it.tags ?? []).join('/') + ']' : ''))),
-          ),
+          }),
         )
         : null,
       h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
@@ -1176,18 +1182,28 @@ export function KnowledgeReplaceUnitModal(props: {
             : h('div', { className: 'sw-kb-rep-target' },
               h('div', { className: 'sw-kb-rep-target-row' },
                 h('label', { className: 'sw-kb-rep-target-lbl', htmlFor: 'sw-kb-rep-unit-sel' }, '目标小节'),
-                h('select', {
+                h(UiSelectMenu, {
                   id: 'sw-kb-rep-unit-sel',
-                  className: 'sw-input sw-kb-rep-select',
+                  className: 'sw-kb-rep-select',
+                  block: true,
+                  ariaLabel: '目标小节',
                   value: selectedUnitId,
                   disabled: submitting,
-                  onChange: (e: { target: { value: string } }) => { setSelectedUnitId(e.target.value); setErr('') },
-                },
-                  ...unitChoices.map((u) => {
-                    const lbl = (u.headingNum ? u.headingNum + ' ' : '') + u.title + '（' + replaceUnitStatusLabel(u) + '）'
-                    return h('option', { key: u.id, value: u.id, disabled: u.status === 'doing' }, lbl)
+                  searchable: unitChoices.length > 8,
+                  searchPlaceholder: '搜索目标小节…',
+                  options: unitChoices.map((u) => {
+                    const lbl = (u.headingNum ? u.headingNum + ' ' : '') + u.title
+                    const st = replaceUnitStatusLabel(u)
+                    return {
+                      value: u.id,
+                      label: lbl,
+                      badge: st,
+                      title: `${lbl}（${st}）`,
+                      disabled: u.status === 'doing',
+                    }
                   }),
-                ),
+                  onChange: (v: string) => { setSelectedUnitId(v); setErr('') },
+                }),
               ),
               activeUnitDoing
                 ? h('div', { className: 'sw-kb-rep-warn is-danger' }, '所选小节正在生成中，请先切换到其他小节或等结算后再替换')

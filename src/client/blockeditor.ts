@@ -232,6 +232,10 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const activeTaRef = useRef<HTMLTextAreaElement | null>(null)
   const activeInputRef = useRef<HTMLInputElement | null>(null)
   const activeRichRef = useRef<HTMLDivElement | null>(null)
+  const activeRichBaselineRef = useRef<{ blockId: string; domMd: string } | null>(null)
+  const syncActiveRichBaseline = (domMd: string, blockId: string): void => {
+    activeRichBaselineRef.current = { blockId, domMd }
+  }
   const activeTableCmdRef = useRef<UnifiedTableGridHandle | null>(null)
   /** 缓存当前富文本块最近一次有效光标前后内容，防止点工具栏瞬间失焦导致段首光标丢失 */
   const lastRichCaretRef = useRef<{ blockId: string; beforeMd: string; afterMd: string } | null>(null)
@@ -321,6 +325,12 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     : (activeIdx != null && activeIdx >= 0 && activeIdx < blocks.length && !(hidePendingTips && blocks[activeIdx]?.kind === 'pendingTip') ? activeIdx : null)
   const safeActiveIdxRef = useRef<number | null>(safeActiveIdx)
   safeActiveIdxRef.current = safeActiveIdx
+  const activeBlockId = safeActiveIdx != null ? (blocks[safeActiveIdx]?.id ?? null) : null
+  useEffect(() => {
+    if (activeBlockId == null || activeRichBaselineRef.current?.blockId !== activeBlockId) {
+      activeRichBaselineRef.current = null
+    }
+  }, [activeBlockId])
 
   const selectActiveIdx = (next: number | null, caretOffset?: number | null): void => {
     if (next != null && caretOffset != null) {
@@ -1015,40 +1025,64 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     selectActiveIdx(res.targetIdx)
   }
 
-  const computeFlushedMarkdown = (): { md: string; changed: boolean } => {
-    if (safeActiveIdx == null) return { md: props.value, changed: false }
+  const resolveActiveBlockFlush = (): {
+    block: EditableBlock
+    nextRaw: string
+    richBaseline?: { blockId: string; domMd: string }
+  } | null => {
+    if (safeActiveIdx == null) return null
     const curB = blocks[safeActiveIdx]
-    if (curB == null) return { md: props.value, changed: false }
+    if (curB == null) return null
     if (activeRichRef.current != null && (curB.kind === 'paragraph' || curB.kind === 'heading' || curB.kind === 'caption' || (curB.kind === 'ai' && curB.text.trim() !== ''))) {
       const raw = domToInlineMd(activeRichRef.current)
+      const normRaw = curB.kind === 'paragraph'
+        ? raw.replace(/\n(?:[ \t]*\n)+/g, '\n')
+        : (curB.kind === 'heading' || curB.kind === 'caption' ? raw.replace(/\r?\n/g, ' ') : raw)
+      const baseline = activeRichBaselineRef.current
+      if (baseline != null && baseline.blockId === curB.id && normRaw === baseline.domMd) {
+        return null
+      }
       let next: string | null = null
       if (curB.kind === 'paragraph') {
-        next = serializeParagraphBlock(raw.replace(/\n(?:[ \t]*\n)+/g, '\n'), { font: curB.font, size: curB.size, align: curB.align, firstLineIndent: curB.firstLineIndent, lineSpacing: curB.lineSpacing, color: curB.color })
+        next = serializeParagraphBlock(normRaw, { font: curB.font, size: curB.size, align: curB.align, firstLineIndent: curB.firstLineIndent, lineSpacing: curB.lineSpacing, color: curB.color })
       } else if (curB.kind === 'heading') {
-        next = '#'.repeat(curB.level) + ' ' + formatBlockWithStyle(raw.replace(/\r?\n/g, ' '), { font: curB.font, size: curB.size, align: curB.align, lineSpacing: curB.lineSpacing, color: curB.color })
+        next = '#'.repeat(curB.level) + ' ' + formatBlockWithStyle(normRaw, { font: curB.font, size: curB.size, align: curB.align, lineSpacing: curB.lineSpacing, color: curB.color })
       } else if (curB.kind === 'caption') {
-        next = '〖' + curB.tag + '〗' + raw.replace(/\r?\n/g, ' ') + '〖/' + curB.tag + '〗'
+        next = '〖' + curB.tag + '〗' + normRaw + '〖/' + curB.tag + '〗'
       } else if (curB.kind === 'ai') {
-        if (raw !== curB.text) next = serializeBodyAiBlock({ ...curB, text: raw })
+        if (normRaw !== curB.text) next = serializeBodyAiBlock({ ...curB, text: normRaw })
       }
       if (next != null && next !== curB.raw) {
-        return { md: replaceBlockSlice(props.value, curB, next), changed: true }
+        return { block: curB, nextRaw: next, richBaseline: { blockId: curB.id, domMd: normRaw } }
       }
-    } else if (activeTaRef.current != null && (curB.kind === 'code' || curB.kind === 'pendingTip')) {
+      return null
+    }
+    if (activeTaRef.current != null && (curB.kind === 'code' || curB.kind === 'pendingTip')) {
       const val = activeTaRef.current.value
-      let next: string | null = null
+      const normVal = val.replace(/\r\n/g, '\n')
+      const eol = props.value.includes('\r\n') ? '\r\n' : '\n'
       if (curB.kind === 'pendingTip') {
-        next = val
-      } else if (curB.kind === 'code') {
-        const eol = props.value.includes('\r\n') ? '\r\n' : '\n'
-        const openLine = curB.fence + (curB.lang !== '' ? curB.lang : '')
-        next = openLine + eol + val + eol + curB.fence
+        if (normVal === curB.raw.replace(/\r\n/g, '\n')) return null
+        const next = eol === '\r\n' ? normVal.replace(/\n/g, '\r\n') : normVal
+        if (next !== curB.raw) return { block: curB, nextRaw: next }
+        return null
       }
-      if (next != null && next !== curB.raw) {
-        return { md: replaceBlockSlice(props.value, curB, next), changed: true }
+      if (curB.kind === 'code') {
+        if (normVal === curB.text.replace(/\r\n/g, '\n')) return null
+        const openLine = curB.fence + (curB.lang !== '' ? curB.lang : '')
+        const bodyWithEol = eol === '\r\n' ? normVal.replace(/\n/g, '\r\n') : normVal
+        const next = openLine + eol + bodyWithEol + eol + curB.fence
+        if (next !== curB.raw) return { block: curB, nextRaw: next }
+        return null
       }
     }
-    return { md: props.value, changed: false }
+    return null
+  }
+
+  const computeFlushedMarkdown = (): { md: string; changed: boolean } => {
+    const flushed = resolveActiveBlockFlush()
+    if (flushed == null) return { md: props.value, changed: false }
+    return { md: replaceBlockSlice(props.value, flushed.block, flushed.nextRaw), changed: true }
   }
 
   const insertAiBlockAfter = (block: EditableBlock | null, idx: number | null): void => {
@@ -1726,37 +1760,20 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     preferFlipBelow: !activeIsTable && barFlipBelow,
   })
 
-  // 暴露同步 flush 句柄：外层点「全部保存」时无需等待 blur，立即将当前聚焦块的最新 DOM 内容刷入 onChange
+  // 暴露同步 flush 句柄：外层点「全部保存」或关闭弹窗前同步刷新当前聚焦块未失焦内容（严格受基线守卫约束，零编辑绝不假脏）
   useEffect(() => {
     if (props.flushRef == null) return
     props.flushRef.current = () => {
       if (safeActiveIdx == null) return
       const b = blocks[safeActiveIdx]
       if (b == null) return
-      if (activeRichRef.current != null && (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption' || (b.kind === 'ai' && b.text.trim() !== ''))) {
-        const raw = domToInlineMd(activeRichRef.current)
-        if (b.kind === 'paragraph') {
-          const next = serializeParagraphBlock(raw.replace(/\n(?:[ \t]*\n)+/g, '\n'), { font: b.font, size: b.size, align: b.align, firstLineIndent: b.firstLineIndent, lineSpacing: b.lineSpacing, color: b.color })
-          if (next !== b.raw) updateBlock(b, next)
-        } else if (b.kind === 'heading') {
-          const next = '#'.repeat(b.level) + ' ' + formatBlockWithStyle(raw.replace(/\r?\n/g, ' '), { font: b.font, size: b.size, align: b.align, lineSpacing: b.lineSpacing, color: b.color })
-          if (next !== b.raw) updateBlock(b, next)
-        } else if (b.kind === 'caption') {
-          const next = '〖' + b.tag + '〗' + raw.replace(/\r?\n/g, ' ') + '〖/' + b.tag + '〗'
-          if (next !== b.raw) updateBlock(b, next)
-        } else if (b.kind === 'ai') {
-          if (raw !== b.text) updateBlock(b, serializeBodyAiBlock({ ...b, text: raw }))
-        }
-      } else if (activeTaRef.current != null && (b.kind === 'code' || b.kind === 'pendingTip')) {
-        const val = activeTaRef.current.value
-        if (b.kind === 'pendingTip' && val !== b.raw) updateBlock(b, val)
-        else if (b.kind === 'code') {
-          const eol = props.value.includes('\r\n') ? '\r\n' : '\n'
-          const openLine = b.fence + (b.lang !== '' ? b.lang : '')
-          const next = openLine + eol + val + eol + b.fence
-          if (next !== b.raw) updateBlock(b, next)
-        }
-      } else if (b.kind === 'table') {
+      const flushed = resolveActiveBlockFlush()
+      if (flushed != null) {
+        if (flushed.richBaseline != null) activeRichBaselineRef.current = flushed.richBaseline
+        updateBlock(flushed.block, flushed.nextRaw)
+        return
+      }
+      if (b.kind === 'table') {
         activeTableCmdRef.current?.flushPendingEdits()
       }
     }
@@ -1988,5 +2005,5 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   if (blocks.length === 0) return renderEmptyBodyView()
   if (isEffectivelyEmpty) return renderEmptyBodyView()
 
-  return renderNonEmptyBlockEditorView({ activateBlock, activeAiAnchorRef, activeInputRef, activeIsTable, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, baseHeadingDepth, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingEffLevels, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pasteParagraphMultiline, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal })
+  return renderNonEmptyBlockEditorView({ activateBlock, activeAiAnchorRef, activeInputRef, activeIsTable, activeRichBaselineRef, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, baseHeadingDepth, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingEffLevels, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pasteParagraphMultiline, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, syncActiveRichBaseline, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal })
 }

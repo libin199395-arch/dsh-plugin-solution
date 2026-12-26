@@ -19,7 +19,7 @@ import { RotatedImage } from './ui-shared-base.js'
 import { ResizableImageFrame } from './resizable-image-frame.js'
 import { stepFontSizePt } from './editor-shortcuts.js'
 import { deleteCoverBlockSlice, findAdjacentCoverFigureCaptionIdx, findCoverTableCaptionAboveIdx, insertCoverBlockAfter, insertCoverBlockBefore, moveCoverBlock, parseCoverBlocks, removeCoverDirectiveBlockSmart, replaceCoverBlockSlice, resolveCoverFigureCaptionAction, resolveCoverTableCaptionAction, serializeAiSlotToken, serializeCoverBlock, type CoverAiBlock, type CoverBlankBlock, type CoverBlock, type CoverBlockAlign, type CoverBlockOrientation, type CoverCaptionBlock, type CoverFormTableBlock, type CoverHeadingBlock, type CoverImageBlock, type CoverMarginsBlock, type CoverPageBreakBlock, type CoverOrientationBlock, type CoverSplitOriginRecord, type CoverTableBlock, type CoverTableStyle, type CoverTextBlock } from './coverparse.js'
-import { COVER_A4_DEFAULT_IMG_CM, COVER_A4_FALLBACK_H_PX, COVER_A4_FALLBACK_W_PX, COVER_A4_H_CM, COVER_A4_W_CM, COVER_OVERFLOW_TOL_PX, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
+import { COVER_A4_DEFAULT_IMG_CM, COVER_OVERFLOW_TOL_PX, coverWordLineHeight, type CoverPreviewLineLite } from './cover-render.js'
 import { clampMarginCm, COVER_FONT_OPTIONS, COVER_SIZE_OPTIONS, CoverAutoTextarea, type CoverChapterOptionLite, CoverLiveEditable, type CoverLiveEditableHandle, type CoverVarResolver, formatMarginsDirective, type InteractivePage, marginsSame, PAGE_MARGIN_PRESETS, type ProjectFormCatalogLite, renderInteractiveTable, renderLiveRichDisplay, type ResolvedPageMargins, STD_PAGE_MARGINS, TABLE_STYLE_LABELS } from './coverblock-live.js'
 
 export function CoverInteractivePage(props: {

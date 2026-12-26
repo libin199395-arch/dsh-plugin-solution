@@ -92,6 +92,7 @@ export function renderProjectLeftSidebar(ctx: {
   busy: boolean
   dirty: boolean
   isMobile: boolean
+  hideTopBar?: boolean
   onResetAll: () => void
   onOpenSaveGlobal: () => void
   onSwitchToLibrary: () => void
@@ -114,22 +115,8 @@ export function renderProjectLeftSidebar(ctx: {
     onSelectMobileParams,
   } = ctx
   const hasCustom = activeCustomSections.length > 0
-  return h('div', {
-    ref: leftRef,
-    className: 'sw-fmt-left sw-fmt-proj-left',
-    style: { borderRight: '1px solid var(--border, #e5e7eb)', display: 'flex', flexDirection: 'column', minHeight: 0 },
-  },
-    h('div', { className: 'sw-fmt-left-top' },
-      h('button', {
-        type: 'button',
-        className: 'sw-btn sw-fmt-createbtn',
-        disabled: busy,
-        title: '原地切换到全局格式库管理（不退回首页）',
-        onClick: onSwitchToLibrary,
-      }, '管理全局格式库 →'),
-    ),
-    h('div', { style: { flex: 1, overflowY: 'auto', padding: '8px', display: 'flex', flexDirection: 'column', gap: '8px' } },
-      h('div', { className: 'sw-fmt-projcard' },
+  const innerEl = h('div', { style: { flex: 1, overflowY: 'auto', padding: '8px', display: 'flex', flexDirection: 'column', gap: '8px' } },
+    h('div', { className: 'sw-fmt-projcard' },
         h('div', { className: 'sw-fmt-projcard-hd' },
           h('span', { className: 'sw-fmt-projcard-t' }, '本项目专属'),
           hasCustom
@@ -199,7 +186,23 @@ export function renderProjectLeftSidebar(ctx: {
           ),
         )
       }),
+    )
+  if (ctx.hideTopBar === true) return innerEl
+  return h('div', {
+    ref: leftRef,
+    className: 'sw-fmt-left sw-fmt-proj-left',
+    style: { borderRight: '1px solid var(--border, #e5e7eb)', display: 'flex', flexDirection: 'column', minHeight: 0 },
+  },
+    h('div', { className: 'sw-fmt-left-top' },
+      h('button', {
+        type: 'button',
+        className: 'sw-btn sw-fmt-createbtn',
+        disabled: busy,
+        title: '原地切换到全局格式库管理（不退回首页）',
+        onClick: onSwitchToLibrary,
+      }, '管理全局格式库 →'),
     ),
+    innerEl,
   )
 }
 

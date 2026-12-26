@@ -10,7 +10,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiPost } from './http.js'
 import type { Mod } from './ui-shared.js'
 
-export type ProjectNodeManagerTab = 'deps' | 'sync'
+export type ProjectNodeManagerTab = 'config' | 'deps' | 'sync'
 
 export interface MatchLibraryPreview {
   scanned: number

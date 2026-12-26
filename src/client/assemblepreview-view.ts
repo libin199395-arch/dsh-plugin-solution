@@ -15,7 +15,7 @@ import { applyTableEditToNodeMd, type NodeBlockIdxLookup } from './preview-block
 import { RibbonPlaceholderBar, ToolbarSelect, renderUnifiedImageFormatControls, type ToolbarSelectOption } from './unified-toolbar.js'
 import { buildMediaDownloadUrl, notifyFormatChanged, suggestMediaDownloadFilename, triggerFileDownload } from './doc-render.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
-import { classifyAssembleWarning, summarizeAssembleWarnings, type AssembleWarningKind } from '../warnmatch.js'
+import { classifyAssembleWarning, formatAssembleWarningDisplay, summarizeAssembleWarnings, type AssembleWarningKind } from '../warnmatch.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import type { CoverPreviewLineLite } from './cover-render.js'
 import { CoverInteractivePreview, replaceCoverBlockSlice, serializeCoverBlock } from './coverblock.js'
@@ -23,6 +23,7 @@ import { requestEditorAiBlockGenerate } from './ai-block-popover.js'
 import { ProjectCoverModal } from './cover-manager.js'
 import { FormatLibraryModal } from './format-manager.js'
 import { ConfirmDialog, HScrollBar, MdTableModal, UiIcon } from './ui-shared.js'
+import { FloatingHoverPill } from './split-modal-shell.js'
 import { replaceAllLiteral } from './search-modal.js'
 import { countLiteralOccurrences, pushBatchHistory, replaceHitInMarkdown, type FigureLayoutState, type HistoryChange, type HistoryEntry } from './preview-find-replace.js'
 import { VersionNoteModal } from './version-note.js'
@@ -490,6 +491,47 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
     })()
     : null
 
+  const layoutSegEl = h('div', { className: 'sw-ap-seg', role: 'group', 'aria-label': '纸页铺排模式' },
+    (['single', 'multi'] as PreviewLayoutMode[]).map((m) => h('button', {
+      key: m,
+      type: 'button',
+      className: 'sw-ap-seg-b' + (effectiveLayout === m ? ' on' : ''),
+      onClick: () => switchLayout(m),
+    }, m === 'single' ? '单页' : '多页')),
+  )
+
+  const zoomBarEl = h(UnifiedPaperZoomBar, {
+    zoom,
+    steps: ZOOM_STEPS,
+    min: PREVIEW_ZOOM_MIN,
+    max: PREVIEW_ZOOM_MAX,
+    onFitWidth: () => fitWidth(layout),
+    onChangeZoom: (next) => {
+      fitWidthModeRef.current = false
+      setZoom(next)
+    },
+    ariaLabel: '缩放控制',
+    selectAriaLabel: '缩放比例',
+  })
+
+  const pageCtrlEl = h('span', { className: 'sw-ap-pgctrl' },
+    h('input', {
+      type: 'text',
+      className: 'sw-ap-pgin',
+      value: pageInput,
+      'aria-label': '当前页码',
+      onInput: (e: { target: { value: string } }) => setPageInput(e.target.value.replace(/[^\d]/g, '')),
+      onKeyDown: (e: { key: string }) => {
+        if (e.key === 'Enter') {
+          const n = Number(pageInput)
+          if (Number.isFinite(n) && n >= 1) jumpToPage(n)
+        }
+      },
+      onBlur: () => setPageInput(String(curPage)),
+    }),
+    ' / ' + String(totalPages),
+  )
+
   return h(UnifiedDocRibbon, {
     active: viewMode === 'edit',
     isMobile: isMobile === true,
@@ -539,7 +581,10 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
       maskDownRef.current = false
     },
   },
-    h('div', { className: 'sw-ap-dialog' + (isFullscreen ? ' is-fullscreen' : ''), ref: dialogRef },
+    h('div', {
+      className: 'sw-ap-dialog sw-ap-modal' + (isFullscreen ? ' is-fullscreen' : '') + (isMobile ? '' : ' is-floating-islands'),
+      ref: dialogRef,
+    },
       // 顶部工具栏（中性灰槽白卡分段 + 幽灵次级按钮 + 唯一主蓝「确认合稿」）
       h('div', { className: 'sw-ap-top' },
         h('div', { className: 'sw-ap-top-l' },
@@ -604,7 +649,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                           ...(warnSummary.other > 0 ? [{ key: 'other' as const, label: '其他', count: warnSummary.other }] : []),
                         ]
                         return [
-                          h('div', { key: 'wh', className: 'sw-ap-warndrop-h' }, '合稿提醒（' + String(warnCount) + '，点击定位章节）'),
+                          h('div', { key: 'wh', className: 'sw-ap-warndrop-h' }, '合稿提醒（' + String(warnCount) + '，点击定位）'),
                           showWarnFilters
                             ? h('div', { key: 'wf', className: 'sw-ap-warn-filters', role: 'group', 'aria-label': '合稿提醒分类筛选' },
                               ...filterTabs.map((tab) => h('button', {
@@ -618,8 +663,9 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                           ...visibleWarns.map((w, wi) => h('div', {
                             key: 'w-' + activeFlt + '-' + String(wi),
                             className: 'sw-ap-warnitem',
+                            title: w,
                             onClick: () => jumpFromWarning(w),
-                          }, String(wi + 1) + '. ' + w)),
+                          }, String(wi + 1) + '. ' + formatAssembleWarningDisplay(w))),
                         ]
                       })()
                       : null,
@@ -726,46 +772,8 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               ),
             ]
             : null,
-          isMobile
-            ? null
-            : h('div', { className: 'sw-ap-seg', role: 'group', 'aria-label': '纸页铺排模式' },
-              (['single', 'multi'] as PreviewLayoutMode[]).map((m) => h('button', {
-                key: m,
-                type: 'button',
-                className: 'sw-ap-seg-b' + (effectiveLayout === m ? ' on' : ''),
-                onClick: () => switchLayout(m),
-              }, m === 'single' ? '单页' : '多页')),
-            ),
-          h(UnifiedPaperZoomBar, {
-            zoom,
-            steps: ZOOM_STEPS,
-            min: PREVIEW_ZOOM_MIN,
-            max: PREVIEW_ZOOM_MAX,
-            onFitWidth: () => fitWidth(layout),
-            onChangeZoom: (next) => {
-              fitWidthModeRef.current = false
-              setZoom(next)
-            },
-            ariaLabel: '缩放控制',
-            selectAriaLabel: '缩放比例',
-          }),
-          h('span', { className: 'sw-ap-pgctrl' },
-            h('input', {
-              type: 'text',
-              className: 'sw-ap-pgin',
-              value: pageInput,
-              'aria-label': '当前页码',
-              onInput: (e: { target: { value: string } }) => setPageInput(e.target.value.replace(/[^\d]/g, '')),
-              onKeyDown: (e: { key: string }) => {
-                if (e.key === 'Enter') {
-                  const n = Number(pageInput)
-                  if (Number.isFinite(n) && n >= 1) jumpToPage(n)
-                }
-              },
-              onBlur: () => setPageInput(String(curPage)),
-            }),
-            ' / ' + String(totalPages),
-          ),
+          isMobile ? zoomBarEl : null,
+          isMobile ? pageCtrlEl : null,
           ),
           h('div', { className: 'sw-ap-top-r-tools' },
             h('button', {
@@ -824,6 +832,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                 if (next) void loadProjectComments(true)
               },
             },
+              h(UiIcon, { name: 'comment' }),
               '批注',
               openCommentCount > 0 ? h('span', { className: 'sw-ap-cmt-cnt' }, String(openCommentCount)) : null,
             ),
@@ -1030,7 +1039,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
       tocOpen
         ? h('aside', { className: 'sw-ap-toc' + (tocDrawerMode ? ' is-drawer' : '') },
           h('div', { className: 'sw-ap-toc-h' },
-            h('span', { className: 'sw-ap-toc-ht' }, '文档目录' + (data != null ? '（' + String(effectiveTocItems.length) + '）' : '')),
+            h('span', { className: 'sw-ap-toc-ht' }, '文档目录'),
             data != null && tocMeta.hasChildrenSet.size > 0
               ? h('div', { className: 'sw-ap-toc-hacts' },
                 h('button', {
@@ -1818,6 +1827,15 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
                 })(),
               ),
         ),
+        !isMobile
+          ? h(FloatingHoverPill, { className: 'sw-ap-floatpill', ariaLabel: '画布视图、缩放与页码控制' },
+            layoutSegEl,
+            h('span', { className: 'sw-covlib-pillsep', 'aria-hidden': 'true' }),
+            zoomBarEl,
+            h('span', { className: 'sw-covlib-pillsep', 'aria-hidden': 'true' }),
+            pageCtrlEl,
+          )
+          : null,
       ),
       h(AssemblePreviewCommentsPane, {
         open: commentsOpen,

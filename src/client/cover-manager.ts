@@ -444,7 +444,7 @@ export function CoverLibraryModal(props: {
     listError: listErr,
     onRetryList: () => { void loadList() },
     onSelect: (id) => { void loadDetail(id) },
-    primaryActionLabel: '+ 导入 Word 封面',
+    primaryActionLabel: '+ 新增封面',
     primaryActionTitle: '导入一份 Word 封面（.docx）：支持文字、对齐、空行、表格、图片、分页与横/纵向',
     primaryActionDisabled: importBusy,
     onPrimaryAction: () => {
@@ -452,6 +452,19 @@ export function CoverLibraryModal(props: {
       setImportErr('')
       setImportWarnings([])
     },
+    primaryActionItems: [
+      {
+        key: 'import-docx',
+        label: '导入 Word 封面 (.docx)',
+        desc: '自动识别标题、正文、表格、图片与横/纵向分节',
+        disabled: importBusy,
+        onSelect: () => {
+          setImportOpen(true)
+          setImportErr('')
+          setImportWarnings([])
+        },
+      },
+    ],
     onRename: doRename,
     activeDisplayName: editName,
     onDelete: doDelete,
@@ -997,8 +1010,8 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       maxWidth: '720px',
       width: '100%',
       margin: '16px auto',
-      background: '#fff',
-      border: '1px solid #e2e8f0',
+      background: 'var(--sw-modal-card, #ffffff)',
+      border: '1px solid var(--sw-hairline, #e2e8f0)',
       borderRadius: '10px',
       padding: '20px 22px',
       display: 'flex',
@@ -1009,7 +1022,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
   },
     h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' } },
       h('div', null,
-        h('div', { style: { fontSize: '15px', fontWeight: 700, color: '#0f172a' } }, '选用 / 切换封面模板'),
+        h('div', { style: { fontSize: '15px', fontWeight: 700, color: 'var(--sw-ink, #0f172a)' } }, '选用 / 切换封面模板'),
         h('div', { className: 'sw-dim', style: { fontSize: '12px', marginTop: '2px' } },
           '从全局封面管理一键预览切换，或直接导入新的 Word（.docx）封面。确认后点右上角「保存到本项目」才会覆盖本项目副本。'),
       ),
@@ -1042,13 +1055,13 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
                 gap: '10px',
                 padding: '10px 12px',
                 borderRadius: '8px',
-                border: isCur ? '1.5px solid #2563eb' : '1px solid #e2e8f0',
-                background: isCur ? '#eff6ff' : '#fff',
+                border: isCur ? '1.5px solid var(--sw-btn-on-bd, #2563eb)' : '1px solid var(--sw-hairline, #e2e8f0)',
+                background: isCur ? 'var(--sw-btn-on-bg, #eff6ff)' : 'var(--sw-modal-side, #ffffff)',
               },
             },
               h('div', { style: { flex: 1, minWidth: 0 } },
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
-                  h('span', { style: { fontSize: '13.5px', fontWeight: 600, color: '#0f172a' } }, tpl.name),
+                  h('span', { style: { fontSize: '13.5px', fontWeight: 600, color: 'var(--sw-ink, #0f172a)' } }, tpl.name),
                   isCur ? h('span', { className: 'sw-badge sw-badge-ok', style: { fontSize: '11px' } }, '当前关联') : null,
                 ),
                 h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '2px' } },
@@ -1150,8 +1163,8 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
                   padding: '9px 11px',
                   borderRadius: '8px',
                   cursor: 'pointer',
-                  border: saveLibMode === 'overwrite' ? '1.5px solid #2563eb' : '1px solid #e2e8f0',
-                  background: saveLibMode === 'overwrite' ? '#eff6ff' : '#fff',
+                  border: saveLibMode === 'overwrite' ? '1.5px solid var(--sw-btn-on-bd, #2563eb)' : '1px solid var(--sw-hairline, #e2e8f0)',
+                  background: saveLibMode === 'overwrite' ? 'var(--sw-btn-on-bg, #eff6ff)' : 'var(--sw-modal-side, #ffffff)',
                 },
               },
                 h('input', {
@@ -1166,7 +1179,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
                   },
                 }),
                 h('div', null,
-                  h('div', { style: { fontSize: '13px', fontWeight: 600, color: '#0f172a' } },
+                  h('div', { style: { fontSize: '13px', fontWeight: 600, color: 'var(--sw-ink, #0f172a)' } },
                     '覆盖更新原封面模板（' + matchedLibCover.name + '）'),
                   h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '2px' } },
                     '保留原模板 ID，更新排版与图片资产，不影响其他项目已保存的副本。'),
@@ -1180,8 +1193,8 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
                   padding: '9px 11px',
                   borderRadius: '8px',
                   cursor: 'pointer',
-                  border: saveLibMode === 'new' ? '1.5px solid #2563eb' : '1px solid #e2e8f0',
-                  background: saveLibMode === 'new' ? '#eff6ff' : '#fff',
+                  border: saveLibMode === 'new' ? '1.5px solid var(--sw-btn-on-bd, #2563eb)' : '1px solid var(--sw-hairline, #e2e8f0)',
+                  background: saveLibMode === 'new' ? 'var(--sw-btn-on-bg, #eff6ff)' : 'var(--sw-modal-side, #ffffff)',
                 },
               },
                 h('input', {
@@ -1198,7 +1211,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
                   },
                 }),
                 h('div', null,
-                  h('div', { style: { fontSize: '13px', fontWeight: 600, color: '#0f172a' } }, '另存为新封面模板'),
+                  h('div', { style: { fontSize: '13px', fontWeight: 600, color: 'var(--sw-ink, #0f172a)' } }, '另存为新封面模板'),
                   h('div', { className: 'sw-dim', style: { fontSize: '11.5px', marginTop: '2px' } },
                     '在封面管理中新建一份独立模板，原模板保持不变。'),
                 ),
@@ -1206,7 +1219,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
             )
             : null,
           h('div', { style: { display: 'flex', flexDirection: 'column', gap: '5px' } },
-            h('label', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '封面模板名称 *'),
+            h('label', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #334155)' } }, '封面模板名称 *'),
             h('input', {
               className: 'sw-input',
               maxLength: 60,
@@ -1261,7 +1274,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
       listError: loadErr,
       onRetryList: () => { void loadInitial() },
       onSelect: () => { setPickerOpen(false) },
-      primaryActionLabel: '选用 / 切换封面模板',
+      primaryActionLabel: '+ 选用封面',
       primaryActionTitle: '从全局封面管理切换模板，或导入新的 Word（.docx）封面',
       primaryActionDisabled: saving || pullBusy,
       onPrimaryAction: () => {
@@ -1269,18 +1282,45 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
         setImportErr('')
         setImportWarnings([])
       },
+      primaryActionItems: [
+        {
+          key: 'from-library',
+          label: '从全局封面库选用',
+          desc: '一键预览并切换全局封面管理中的模板',
+          disabled: saving || pullBusy,
+          onSelect: () => {
+            setPickerTab('library')
+            setPickerOpen(true)
+            setImportErr('')
+            setImportWarnings([])
+          },
+        },
+        {
+          key: 'import-docx',
+          label: '导入 Word 封面 (.docx)',
+          desc: '导入 .docx 封面并载入本项目工作台预览',
+          disabled: saving || pullBusy,
+          onSelect: () => {
+            setPickerTab('import')
+            setPickerOpen(true)
+            setImportErr('')
+            setImportWarnings([])
+          },
+        },
+      ],
       activeDisplayName: coverName !== '' ? coverName : '当前项目封面',
       onSaveToLibrary: () => openSaveToLibrary(),
       saveToLibraryBusy: saveLibBusy,
       saveToLibraryTitle: '将当前项目封面（含图片与变量占位符）回传存入全局封面管理',
-      renderItemExtraActions: () => (matchedLibCover != null
+      renderItemMenuItems: (_item, closeMenu) => (matchedLibCover != null
         ? h('button', {
           type: 'button',
-          className: 'sw-mini sw-covlib-actbtn',
+          role: 'menuitem',
+          className: 'sw-split-more-item',
           disabled: saving || pullBusy,
           title: '从封面管理拉取最新模板「' + matchedLibCover.name + '」到编辑区（确认后再点「保存到本项目」覆盖本项目副本）',
-          onClick: (e: MouseEvent) => {
-            e.stopPropagation()
+          onClick: () => {
+            closeMenu()
             void loadFromLibraryCover(
               matchedLibCover,
               '已从封面管理拉取最新模板「' + matchedLibCover.name + '」，确认后点击「保存到本项目」覆盖本项目副本',
@@ -1289,7 +1329,7 @@ export function ProjectCoverModal(props: ProjectCoverModalProps): unknown {
         }, pullBusy ? '拉取中…' : '拉取最新模板')
         : null),
       emptyListText: '当前项目尚未配置封面',
-      emptyCanvasText: '点击左侧「选用 / 切换封面模板」选用封面或导入 Word 封面',
+      emptyCanvasText: '点击左侧「+ 选用封面」选用封面或导入 Word 封面',
       md: editMd,
       onMdChange: setEditMd,
       dirty,

@@ -40,13 +40,6 @@ export type BillingSummaryResponse = BillingSummary & {
 /** 模块级 Stale-While-Revalidate 客户端缓存：打开账单或切换时间窗零白屏秒开 */
 const billingSummaryClientCache = new Map<BillingRange, BillingSummaryResponse>()
 
-/** 允许首页顶栏或其他入口将已拉取的摘要写入秒开缓存 */
-export function seedBillingSummaryCache(range: BillingRange, summary: BillingSummaryResponse): void {
-  if (summary != null && summary.ok === true) {
-    billingSummaryClientCache.set(range, summary)
-  }
-}
-
 const RANGE_OPTIONS: ReadonlyArray<{ id: BillingRange; label: string }> = [
   { id: 'today', label: '今日' },
   { id: '7d', label: '近 7 天' },
@@ -82,15 +75,6 @@ export function formatBillingCost(v: number): string {
   if (v < 0.01) return '¥' + v.toFixed(4)
   if (v < 1) return '¥' + v.toFixed(3)
   return '¥' + v.toFixed(2)
-}
-
-/** 首页顶栏紧凑金额角标（如 ¥12.4 / ¥0.05；无消耗返回空串） */
-export function formatCompactCost(v: number | null | undefined): string {
-  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return ''
-  if (v < 0.01) return '¥<0.01'
-  if (v < 1) return '¥' + v.toFixed(2)
-  if (v < 100) return '¥' + v.toFixed(1)
-  return '¥' + Math.round(v).toLocaleString('zh-CN')
 }
 
 /** Token 紧凑格式化（K / M） */

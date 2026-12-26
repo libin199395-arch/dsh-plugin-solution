@@ -15,9 +15,12 @@ import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { ArtPreview } from './mdview.js'
 import { HScrollBar, InfoHelpButton, UiIcon, useMobileNarrow } from './ui-shared.js'
+import { SplitModalWinControls, SplitRowMoreMenu } from './split-modal-shell.js'
+import { UiBadge, UiButton, UiEmptyState, UiFilterPills } from './ui-primitives.js'
 import { getWorkspaceAvailWidth } from './im-dock-state.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { RedlineView } from './versions.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import type {
   RevisionItem,
   RevisionMode,
@@ -284,6 +287,8 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
 
   const [filter, setFilter] = useState<'all' | 'open' | 'reviewing' | 'closed'>('all')
   const [selId, setSelId] = useState<string>('')
+  const [rowMenuId, setRowMenuId] = useState<string | null>(null)
+  const [rowDelConfirmId, setRowDelConfirmId] = useState<string | null>(null)
 
   // 导入新意见层
   const [importOpen, setImportOpen] = useState(false)
@@ -427,6 +432,8 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
   }, [props.dir])
 
   useEffect(() => {
+    setRowMenuId(null)
+    setRowDelConfirmId(null)
     if (roundId !== '') void loadRoundDetail(roundId)
   }, [roundId])
 
@@ -705,12 +712,34 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
       ? h('span', { className: 'sw-rev-badge err' }, '拆解失败')
       : null
   const revTitleEl = h('strong', { className: 'sw-rev-title sw-hdr-title' }, '意见修订中心')
-  const statusTabsEl = h(HScrollBar, { className: 'sw-rev-tabs-hs', innerClassName: 'sw-rev-tabs-in', size: 'sub', fadeBg: '#ffffff', 'aria-label': '意见状态筛选' },
+  const statusBadgeTone = (st: string): 'blue' | 'purple' | 'amber' | 'green' => (
+    st === 'closed' ? 'green' : (st === 'reviewing' ? 'amber' : (st === 'revising' ? 'purple' : 'blue'))
+  )
+  const statusCounts = {
+    all: items.length,
+    open: items.filter((x) => x.status === 'open' || x.status === 'revising').length,
+    reviewing: items.filter((x) => x.status === 'reviewing').length,
+    closed: items.filter((x) => x.status === 'closed').length,
+  }
+  const desktopStatusPillsEl = h(UiFilterPills<'all' | 'open' | 'reviewing' | 'closed'>, {
+    value: filter,
+    scrollable: true,
+    fadeBg: 'var(--sw-split-side, var(--sw-card, #ffffff))',
+    ariaLabel: '意见状态筛选',
+    options: [
+      { value: 'all', label: '全部', count: statusCounts.all },
+      { value: 'open', label: '待处理', count: statusCounts.open },
+      { value: 'reviewing', label: '待验收', count: statusCounts.reviewing },
+      { value: 'closed', label: '已闭环', count: statusCounts.closed },
+    ],
+    onChange: setFilter,
+  })
+  const mobileStatusTabsEl = h(HScrollBar, { className: 'sw-rev-tabs-hs', innerClassName: 'sw-rev-tabs-in', size: 'sub', fadeBg: 'var(--sw-card, #ffffff)', 'aria-label': '意见状态筛选' },
     ...([
-      ['all', '全部', items.length],
-      ['open', '待处理', items.filter((x) => x.status === 'open' || x.status === 'revising').length],
-      ['reviewing', '待验收', items.filter((x) => x.status === 'reviewing').length],
-      ['closed', '已闭环', items.filter((x) => x.status === 'closed').length],
+      ['all', '全部', statusCounts.all],
+      ['open', '待处理', statusCounts.open],
+      ['reviewing', '待验收', statusCounts.reviewing],
+      ['closed', '已闭环', statusCounts.closed],
     ] as const).map(([key, label, cnt]) =>
       h('button', {
         key,
@@ -721,6 +750,261 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
     ),
   )
 
+  const revWinControlsEl = h(SplitModalWinControls, {
+    help: h(InfoHelpButton, {
+      compact: true,
+      title: '意见修订说明',
+      items: [
+        '支持上传 .docx（含批注原稿）、.pdf、.md/.txt 或直接粘贴评审意见，AI 自动拆解并关联对应章节。',
+        '拍板统一口径后按依赖顺序定向修订，并支持红线对比与逐节验收闭环。',
+      ],
+    }),
+    fullscreen: isRevFullscreen,
+    onToggleFullscreen: () => setRevFullscreen((v) => !v),
+    onClose: props.onClose,
+  })
+
+  const renderDetailSections = (item: RevisionItem): unknown => h('div', { className: 'sw-rev-dbody' },
+    // 1. 评审意见原文区
+    h('div', { className: 'sw-rev-sec' },
+      h('div', { className: 'sw-rev-sec-title' }, '1. 评审意见原文'),
+      item.anchorQuote
+        ? h('div', { className: 'sw-rev-quote' }, '批注锚点：' + item.anchorQuote)
+        : null,
+      item.currentState
+        ? h('div', { className: 'sw-rev-field' },
+          h('span', { className: 'sw-rev-flabel' }, '初设现状：'),
+          h('span', null, item.currentState),
+        )
+        : null,
+      item.problem
+        ? h('div', { className: 'sw-rev-field' },
+          h('span', { className: 'sw-rev-flabel' }, '存在问题：'),
+          h('span', null, item.problem),
+        )
+        : null,
+      item.suggestion
+        ? h('div', { className: 'sw-rev-field' },
+          h('span', { className: 'sw-rev-flabel' }, '修改建议：'),
+          h('span', null, item.suggestion),
+        )
+        : null,
+      h('div', { className: 'sw-rev-meta-row' },
+        item.chapterRefs.length > 0
+          ? h('span', { className: 'sw-rev-meta-chip' }, '提及章节：' + item.chapterRefs.join('、'))
+          : null,
+        item.watchKeywords.length > 0
+          ? h('span', { className: 'sw-rev-meta-chip' }, '关注词：' + item.watchKeywords.join('、'))
+          : null,
+        item.preNodeIds.length > 0
+          ? h('span', { className: 'sw-rev-meta-chip warn' },
+            '建议先查前置节点：' + item.preNodeIds.map((id) => nodeById.get(id)?.title ?? id).join('、'),
+          )
+          : null,
+      ),
+    ),
+
+    // 2. 关联节点与执行顺序区
+    h('div', { className: 'sw-rev-sec' },
+      h('div', { className: 'sw-rev-sec-title' },
+        h('span', null, '2. 关联节点与 DAG 执行顺序（上游优先）'),
+        (item.mode === 'simple_replace' || item.watchKeywords.length > 0)
+          ? h('button', {
+            type: 'button',
+            className: 'sw-btn sm',
+            onClick: () => props.onOpenGlobalReplace(item.watchKeywords[0] ?? ''),
+          }, '带关键词去全局替换')
+          : null,
+      ),
+      item.targets.length === 0
+        ? h('div', { className: 'sw-rev-muted' }, '暂未匹配到正文节点，可在下方手动补充')
+        : h('div', { className: 'sw-rev-targets' },
+          ...item.targets.map((t, idx) => {
+            const meta = nodeById.get(t.unitId)
+            const num = props.headingNums?.[t.unitId] ?? ''
+            const srcInfo = SOURCE_LABEL[t.source] ?? SOURCE_LABEL.manual
+            const canDiff = t.status === 'done' && t.fromVer != null && t.toVer != null && t.toVer >= 1
+            return h('div', { key: t.unitId, className: 'sw-rev-trow' + (t.selected ? ' sel' : '') },
+              h('div', { className: 'sw-rev-trow-main' },
+                h('label', { className: 'sw-rev-tcheck' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: t.selected,
+                    disabled: isItemApplying,
+                    onChange: () => { void handleToggleTarget(t.unitId) },
+                  }),
+                  h('span', { className: 'sw-rev-ord' }, '#' + String(idx + 1)),
+                  num ? h('span', { className: 'sw-rev-hnum' }, num) : null,
+                  h('span', { className: 'sw-rev-ttitle' }, meta?.title ?? t.unitId),
+                ),
+                h('div', { className: 'sw-rev-trow-acts' },
+                  h('span', { className: 'sw-rev-src ' + srcInfo.cls }, srcInfo.text),
+                  t.status !== 'pending'
+                    ? h('span', { className: 'sw-rev-tst ' + t.status }, TARGET_STATUS_LABEL[t.status] ?? t.status)
+                    : null,
+                  canDiff
+                    ? h('button', {
+                      type: 'button',
+                      className: 'sw-btn sm pri',
+                      onClick: () => { void handleOpenDiff(t.unitId, t.fromVer!, t.toVer!) },
+                    }, '红线对比 v' + String(t.fromVer) + '→v' + String(t.toVer))
+                    : null,
+                  t.status === 'done'
+                    ? h('button', {
+                      type: 'button',
+                      className: 'sw-btn sm',
+                      disabled: signingUnitId === t.unitId || meta?.confirmed === true,
+                      onClick: () => { void handleSignUnit(t.unitId) },
+                    }, meta?.confirmed === true ? '已确认' : (signingUnitId === t.unitId ? '确认中…' : '确认本节'))
+                    : null,
+                  !isItemApplying
+                    ? h('button', {
+                      type: 'button',
+                      className: 'sw-rev-x',
+                      title: '移出关联列表',
+                      onClick: () => { void handleRemoveTarget(t.unitId) },
+                    }, '×')
+                    : null,
+                ),
+              ),
+              t.summary
+                ? h('div', { className: 'sw-rev-tsum' }, '改动说明：' + t.summary)
+                : null,
+              t.error
+                ? h('div', { className: 'sw-rev-terr' }, '失败原因：' + t.error)
+                : null,
+            )
+          }),
+        ),
+      // 手动补充节点
+      h('div', { className: 'sw-rev-addrow' },
+        (() => {
+          const addOpts = [
+            { value: '', label: '选择项目正文节点手动补充…' },
+            ...taskNodes
+              .filter((n) => !item.targets.some((t) => t.unitId === n.id))
+              .map((n) => {
+                const num = props.headingNums?.[n.id] ?? ''
+                const lbl = (num ? num + ' ' : '') + n.title
+                return { value: n.id, label: lbl, badge: n.id, title: lbl + '（' + n.id + '）' }
+              }),
+          ]
+          return h(UiSelectMenu, {
+            className: 'sw-rev-select grow',
+            block: true,
+            ariaLabel: '选择项目正文节点手动补充',
+            value: addNodeId,
+            disabled: isItemApplying,
+            searchable: addOpts.length > 8,
+            searchPlaceholder: '搜索项目正文节点…',
+            options: addOpts,
+            onChange: (v: string) => setAddNodeId(v),
+          })
+        })(),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn sm',
+          disabled: addNodeId === '' || isItemApplying,
+          onClick: () => { void handleAddTarget() },
+        }, '+ 补充节点'),
+      ),
+    ),
+
+    // 3. 修订口径拍板区
+    h('div', { className: 'sw-rev-sec' },
+      h('div', { className: 'sw-rev-sec-title' },
+        h('span', null, '3. 修订口径拍板（AI 执行时的最高优先级硬约束）'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn sm',
+          disabled: diagnosing || isItemApplying,
+          onClick: () => { void handleDiagnose() },
+        }, diagnosing ? 'AI 核对现状中…' : 'AI 核对现状并给口径建议'),
+      ),
+      h('div', {
+        className: 'sw-rev-work'
+          + (item.diagnosis && !diagCollapsed ? ' split' : '')
+          + (decisionFullHeight ? ' has-full' : ''),
+      },
+        item.diagnosis
+          ? h('div', { className: 'sw-rev-diag' + (diagCollapsed ? ' collapsed' : '') },
+            h('div', { className: 'sw-rev-diag-head' },
+              h('strong', null, 'AI 现状诊断与口径建议'),
+              h('div', { className: 'sw-rev-diag-acts' },
+                h('button', {
+                  type: 'button',
+                  className: 'sw-btn sm',
+                  onClick: () => {
+                    setDecisionDraft(extractSuggestedFromDiagnosis(item.diagnosis ?? ''))
+                    setDecisionDirty(true)
+                  },
+                }, '一键采纳到拍板口径'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-btn sm',
+                  onClick: () => setDiagCollapsed((v) => !v),
+                }, diagCollapsed ? '展开' : '收起'),
+              ),
+            ),
+            !diagCollapsed
+              ? h('div', { className: 'sw-rev-diag-body' },
+                h(ArtPreview, { text: item.diagnosis, dir: props.dir }),
+              )
+              : null,
+          )
+          : null,
+        h('div', { className: 'sw-rev-editor' + (decisionFullHeight ? ' full' : '') },
+          h('div', { className: 'sw-rev-editor-head' },
+            h('span', { className: 'sw-rev-editor-title' }, '拍板口径正文'),
+            h('div', { className: 'sw-rev-editor-meta' },
+              h('span', { className: 'sw-rev-editor-cnt' }, '共 ' + String(decisionDraft.length) + ' 字'),
+              h('button', {
+                type: 'button',
+                className: 'sw-btn sm',
+                onClick: () => setDecisionFullHeight((v) => !v),
+              }, decisionFullHeight ? '恢复' : '展开全高'),
+            ),
+          ),
+          h('textarea', {
+            ref: decisionTaRef,
+            className: 'sw-rev-textarea' + (decisionFullHeight ? ' full' : ''),
+            rows: 14,
+            placeholder: '请明确写出拍板后的统一修订口径（如统一后的具体数字、指标、删改范围、前后一致要求）…',
+            value: decisionDraft,
+            disabled: isItemApplying,
+            onChange: (e: { target: { value: string } }) => {
+              setDecisionDraft(e.target.value)
+              setDecisionDirty(true)
+            },
+          }),
+        ),
+      ),
+      h(HScrollBar, { className: 'sw-rev-actbar-hs', innerClassName: 'sw-rev-actbar', size: 'bar', fadeBg: 'var(--sw-modal-card, var(--sw-card, #ffffff))' },
+        h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          disabled: !decisionDirty || savingDecision || isItemApplying,
+          onClick: () => { void handleSaveDecision() },
+        }, savingDecision ? '保存中…' : '保存拍板口径'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn pri',
+          disabled: selectedTargetsCount === 0 || decisionDraft.trim() === '' || startingApply || isItemApplying,
+          onClick: () => { void handleApply() },
+        }, isItemApplying
+          ? '正在按依赖顺序定向修订…'
+          : ('按依赖顺序定向修订已选 ' + String(selectedTargetsCount) + ' 节')),
+      ),
+    ),
+  )
+
+  const desktopActiveDetail = err === ''
+    && !(loading && rounds.length === 0)
+    && rounds.length > 0
+    && curRound?.parseStatus !== 'parsing'
+    && curRound?.parseStatus !== 'failed'
+    && selItem != null
+
   return h('div', {
     className: 'sw-imp-overlay sw-rev-overlay' + (isRevFullscreen ? ' is-fullscreen' : ''),
     onMouseDown: (e: { target: unknown; currentTarget: unknown }) => {
@@ -728,456 +1012,351 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
     },
   },
     h('div', {
-      className: 'sw-rev-modal' + (isRevFullscreen ? ' is-fullscreen' : ''),
+      className: 'sw-rev-modal' + (!isMobile ? ' sw-split-shell' : '') + (isRevFullscreen ? ' is-fullscreen' : ''),
       onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
     },
-      // 顶部栏：桌面单行等高 32px（主标题+副行来源/进度，操作区纯等高控件）；手机拆为清爽两行
+      // 移动端：保留原有紧凑顶栏 + 单栏流式导航；桌面端：无通栏顶栏，直接进入左浮岛 + 右双浮岛
       isMobile
-        ? h('div', { className: 'sw-rev-head is-mobile' },
-          h('div', { className: 'sw-rev-head-r1' },
-            revTitleEl,
-            revParseHint,
-            h('span', { className: 'sw-grow' }),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
-              onClick: () => setImportOpen(true),
-            }, '+ 导入'),
-            h('button', {
-              type: 'button',
-              className: 'sw-x',
-              title: '关闭意见修订中心',
-              'aria-label': '关闭意见修订中心',
-              onClick: props.onClose,
-            }, '×'),
-          ),
-          rounds.length > 0 && mobilePane === 'list'
-            ? h('div', { className: 'sw-rev-head-r2' },
-              h(RevisionRoundDropdown, {
-                rounds,
-                value: roundId,
-                onChange: (rid: string) => {
-                  setRoundId(rid)
-                  setMobilePane('list')
-                },
-              }),
-              statusTabsEl,
-            )
-            : null,
-        )
-        : h('div', { className: 'sw-rev-head' },
-          h('div', { className: 'sw-rev-head-left' },
-            revTitleEl,
-            rounds.length > 0
-              ? h(RevisionRoundDropdown, {
-                rounds,
-                value: roundId,
-                onChange: (rid: string) => setRoundId(rid),
-              })
-              : null,
-            revParseHint,
-          ),
-          h('div', { className: 'sw-rev-head-right' },
-            h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
-              onClick: () => setImportOpen(true),
-            }, h(UiIcon, { name: 'plus' }), '导入新意见'),
-            h(InfoHelpButton, {
-              title: '意见修订说明',
-              items: [
-                '支持上传 .docx（含批注原稿）、.pdf、.md/.txt 或直接粘贴评审意见，AI 自动拆解并关联对应章节。',
-                '拍板统一口径后按依赖顺序定向修订，并支持红线对比与逐节验收闭环。',
-              ],
-            }),
-            h('button', {
-              type: 'button',
-              className: 'sw-imp-fsbtn' + (isRevFullscreen ? ' on' : ''),
-              title: isRevFullscreen ? '退出全屏 (Esc)' : '全屏查看',
-              'aria-label': isRevFullscreen ? '退出全屏 (Esc)' : '全屏查看',
-              'aria-pressed': isRevFullscreen,
-              onClick: () => setRevFullscreen((v) => !v),
-            },
-              isRevFullscreen
-                ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                  h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }),
-                )
-                : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                  h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' }),
-                ),
+        ? [
+          h('div', { key: 'mob-head', className: 'sw-rev-head is-mobile' },
+            h('div', { className: 'sw-rev-head-r1' },
+              revTitleEl,
+              revParseHint,
+              h('span', { className: 'sw-grow' }),
+              h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                onClick: () => setImportOpen(true),
+              }, '+ 导入'),
+              h('button', {
+                type: 'button',
+                className: 'sw-x',
+                title: '关闭意见修订中心',
+                'aria-label': '关闭意见修订中心',
+                onClick: props.onClose,
+              }, '×'),
             ),
-            h('button', {
-              type: 'button',
-              className: 'sw-x',
-              title: '关闭意见修订中心',
-              'aria-label': '关闭意见修订中心',
-              onClick: props.onClose,
-            }, '×'),
-          ),
-        ),
-
-      // 主体两栏
-      err !== ''
-        ? h('div', { className: 'sw-rev-empty' }, err)
-        : loading && rounds.length === 0
-          ? h('div', { className: 'sw-rev-empty' }, '正在加载意见台账…')
-          : rounds.length === 0
-            ? h('div', { className: 'sw-rev-empty' },
-              h('div', { style: { marginBottom: '12px', fontSize: '14px' } }, '还没有导入评审意见。支持上传 .docx（含批注原稿）、.pdf、.md/.txt 或直接粘贴文本。'),
-              h('button', { type: 'button', className: 'sw-btn pri', onClick: () => setImportOpen(true) }, '+ 导入第一轮评审意见'),
-            )
-            : curRound?.parseStatus === 'parsing'
-              ? h('div', { className: 'sw-rev-empty' },
-                h('div', { style: { fontSize: '15px', fontWeight: 600, color: '#1d4ed8', marginBottom: '8px' } }, '正在后台由 AI 拆解意见并映射章节…'),
-                h('div', { style: { maxWidth: '460px', lineHeight: 1.6, marginBottom: '14px' } }, '拆解在服务端后台持续运行，你随时可以关闭弹窗继续处理方案工作台中的其他任务；完成后再次打开「意见修订」即可查看结果，停留在本页也会自动刷新。'),
-                h('button', { type: 'button', className: 'sw-btn', onClick: props.onClose }, '先关闭弹窗，后台继续拆解'),
+            rounds.length > 0 && mobilePane === 'list'
+              ? h('div', { className: 'sw-rev-head-r2' },
+                h(RevisionRoundDropdown, {
+                  rounds,
+                  value: roundId,
+                  onChange: (rid: string) => {
+                    setRoundId(rid)
+                    setMobilePane('list')
+                  },
+                }),
+                mobileStatusTabsEl,
               )
-              : curRound?.parseStatus === 'failed'
-                ? h('div', { className: 'sw-rev-empty' },
-                  h('div', { style: { fontSize: '15px', fontWeight: 600, color: '#b91c1c', marginBottom: '8px' } }, '本轮意见后台拆解失败'),
-                  h('div', { style: { maxWidth: '520px', lineHeight: 1.6, marginBottom: '14px', color: '#991b1b' } }, curRound.parseError || '未知错误'),
-                  h('button', { type: 'button', className: 'sw-btn pri', onClick: () => setImportOpen(true) }, '重新导入意见'),
-                )
-            : h('div', { className: 'sw-rev-body' + (isMobile ? ' sw-mob-single' : '') },
-              // 左栏：筛选 + 台账列表（手机 detail 态隐藏）
-              !isMobile || mobilePane === 'list'
-                ? h('div', { className: 'sw-rev-left' },
-                  !isMobile
-                    ? h('div', { className: 'sw-rev-tabs' }, statusTabsEl)
-                    : null,
-                  h('div', { className: 'sw-rev-list' },
-                    filteredItems.length === 0
-                      ? h('div', { className: 'sw-rev-muted', style: { padding: '18px', textAlign: 'center' } }, '当前筛选下无意见')
-                      : filteredItems.map((it) => {
-                        const modeInfo = MODE_LABEL[it.mode] ?? MODE_LABEL.single_node
-                        const stInfo = ITEM_STATUS_LABEL[it.status] ?? ITEM_STATUS_LABEL.open
-                        const selCnt = it.targets.filter((t) => t.selected).length
-                        return h('div', {
-                          key: it.id,
-                          className: 'sw-rev-card' + (selId === it.id ? ' on' : ''),
-                          onClick: () => {
-                            setSelId(it.id)
-                            if (isMobile) setMobilePane('detail')
-                          },
-                        },
-                          h('div', { className: 'sw-rev-card-top' },
-                            h('span', { className: 'sw-rev-code' }, it.code),
-                            it.category ? h('span', { className: 'sw-rev-cat' }, it.category) : null,
-                            h('span', { className: 'sw-rev-st ' + stInfo.cls }, stInfo.text),
-                          ),
-                          h('div', { className: 'sw-rev-card-title' }, it.title),
-                          h('div', { className: 'sw-rev-card-foot' },
-                            h('span', { className: 'sw-rev-mode ' + modeInfo.cls }, modeInfo.text),
-                            h('span', { className: 'sw-rev-muted' }, '关联 ' + String(selCnt) + '/' + String(it.targets.length) + ' 节'),
+              : null,
+          ),
+          err !== ''
+            ? h('div', { key: 'mob-err', className: 'sw-rev-empty' }, err)
+            : loading && rounds.length === 0
+              ? h('div', { key: 'mob-load', className: 'sw-rev-empty' }, '正在加载意见台账…')
+              : rounds.length === 0
+                ? h(UiEmptyState, {
+                  key: 'mob-empty',
+                  title: '还没有导入评审意见',
+                  description: '支持上传 .docx（含批注原稿）、.pdf、.md/.txt 或直接粘贴文本。',
+                  action: h(UiButton, { variant: 'primary', onClick: () => setImportOpen(true) }, '+ 导入第一轮评审意见'),
+                })
+                : curRound?.parseStatus === 'parsing'
+                  ? h(UiEmptyState, {
+                    key: 'mob-parsing',
+                    title: '正在后台由 AI 拆解意见并映射章节…',
+                    description: '拆解在服务端后台持续运行，随时可关闭弹窗处理其他任务，完成后自动刷新。',
+                    action: h(UiButton, { variant: 'soft', onClick: props.onClose }, '先关闭弹窗，后台继续拆解'),
+                  })
+                  : curRound?.parseStatus === 'failed'
+                    ? h(UiEmptyState, {
+                      key: 'mob-failed',
+                      title: '本轮意见后台拆解失败',
+                      description: curRound.parseError || '未知错误',
+                      action: h(UiButton, { variant: 'primary', onClick: () => setImportOpen(true) }, '重新导入意见'),
+                    })
+                    : h('div', { key: 'mob-body', className: 'sw-rev-body sw-mob-single' },
+                      mobilePane === 'list'
+                        ? h('div', { className: 'sw-rev-left' },
+                          h('div', { className: 'sw-rev-list' },
+                            filteredItems.length === 0
+                              ? h(UiEmptyState, { compact: true, title: '当前筛选下无意见' })
+                              : filteredItems.map((it) => {
+                                const modeInfo = MODE_LABEL[it.mode] ?? MODE_LABEL.single_node
+                                const stInfo = ITEM_STATUS_LABEL[it.status] ?? ITEM_STATUS_LABEL.open
+                                const selCnt = it.targets.filter((t) => t.selected).length
+                                return h('div', {
+                                  key: it.id,
+                                  role: 'button',
+                                  tabIndex: 0,
+                                  className: 'sw-rev-card' + (selId === it.id ? ' on' : ''),
+                                  onClick: () => {
+                                    setSelId(it.id)
+                                    setMobilePane('detail')
+                                  },
+                                  onKeyDown: (e: { key: string; preventDefault(): void }) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault()
+                                      setSelId(it.id)
+                                      setMobilePane('detail')
+                                    }
+                                  },
+                                },
+                                  h('div', { className: 'sw-rev-card-top' },
+                                    h('span', { className: 'sw-rev-code' }, it.code),
+                                    it.category ? h('span', { className: 'sw-rev-cat' }, it.category) : null,
+                                    h('span', { className: 'sw-rev-st ' + stInfo.cls }, stInfo.text),
+                                  ),
+                                  h('div', { className: 'sw-rev-card-title' }, it.title),
+                                  h('div', { className: 'sw-rev-card-foot' },
+                                    h('span', { className: 'sw-rev-mode ' + modeInfo.cls }, modeInfo.text),
+                                    h('span', { className: 'sw-rev-muted' }, '关联 ' + String(selCnt) + '/' + String(it.targets.length) + ' 节'),
+                                  ),
+                                )
+                              }),
                           ),
                         )
-                      }),
-                  ),
-                )
-                : null,
-
-              // 右栏：意见处理工作台（手机 list 态隐藏）
-              !isMobile || mobilePane === 'detail'
-                ? h('div', { className: 'sw-rev-right' },
-                  isMobile
-                    ? h('div', { className: 'sw-mob-backbar' },
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-mob-backbtn',
-                        onClick: () => setMobilePane('list'),
-                      }, '‹ 意见列表'),
-                      h('span', { className: 'sw-mob-backtitle', title: selItem?.title ?? '' },
-                        selItem != null ? (selItem.code + (selItem.title ? ' · ' + selItem.title : '')) : '意见详情'),
-                    )
-                    : null,
-                  isMobile && selItem != null
-                    ? h(HScrollBar, { className: 'sw-rev-mobacts', size: 'sub', fadeBg: '#ffffff', 'aria-label': '意见详情操作条' },
-                      selItem.status !== 'closed'
-                        ? h('button', {
-                          type: 'button',
-                          className: 'sw-btn',
-                          onClick: () => { void updateItemApi(selItem.id, { status: 'closed' }) },
-                        }, '标记本条已闭环')
-                        : h('button', {
-                          type: 'button',
-                          className: 'sw-btn',
-                          onClick: () => { void updateItemApi(selItem.id, { status: 'open' }) },
-                        }, '重新打开'),
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-btn danger',
-                        title: '删除误拆项',
-                        onClick: () => {
-                          if (window.confirm('确认删除「' + selItem.code + ' ' + selItem.title + '」？')) {
-                            void updateItemApi(selItem.id, { delete: true })
-                          }
-                        },
-                      }, h(UiIcon, { name: 'trash' }), '删除'),
-                    )
-                    : null,
-                  selItem == null
-                    ? h('div', { className: 'sw-rev-empty' }, '请在左侧选择一条评审意见')
-                    : h('div', { className: 'sw-rev-detail' },
-                      // 头部信息 + 删除误拆（与左侧筛选头严格 48px 齐平；去重左侧卡片已展示的编号/分类，完整展示主标题）
-                      h('div', { className: 'sw-rev-dhead' },
-                        h('div', { className: 'sw-rev-dhead-main' },
-                          h('strong', { className: 'sw-rev-dhead-title', title: selItem.title }, selItem.title),
-                        ),
-                        !isMobile
-                          ? h('div', { className: 'sw-rev-dhead-acts' },
-                            selItem.status !== 'closed'
-                              ? h('button', {
-                                type: 'button',
-                                className: 'sw-btn',
-                                onClick: () => { void updateItemApi(selItem.id, { status: 'closed' }) },
-                              }, '标记本条已闭环')
-                              : h('button', {
-                                type: 'button',
-                                className: 'sw-btn',
-                                onClick: () => { void updateItemApi(selItem.id, { status: 'open' }) },
-                              }, '重新打开'),
+                        : h('div', { className: 'sw-rev-right' },
+                          h('div', { className: 'sw-mob-backbar' },
                             h('button', {
                               type: 'button',
-                              className: 'sw-btn danger',
-                              title: '删除误拆项',
-                              onClick: () => {
-                                if (window.confirm('确认删除「' + selItem.code + ' ' + selItem.title + '」？')) {
-                                  void updateItemApi(selItem.id, { delete: true })
+                              className: 'sw-mob-backbtn',
+                              onClick: () => setMobilePane('list'),
+                            }, '‹ 意见列表'),
+                            h('span', { className: 'sw-mob-backtitle', title: selItem?.title ?? '' },
+                              selItem != null ? (selItem.code + (selItem.title ? ' · ' + selItem.title : '')) : '意见详情'),
+                          ),
+                          selItem != null
+                            ? h(HScrollBar, { className: 'sw-rev-mobacts', size: 'sub', fadeBg: 'var(--sw-card, #ffffff)', 'aria-label': '意见详情操作条' },
+                              selItem.status !== 'closed'
+                                ? h('button', {
+                                  type: 'button',
+                                  className: 'sw-btn',
+                                  onClick: () => { void updateItemApi(selItem.id, { status: 'closed' }) },
+                                }, '标记本条已闭环')
+                                : h('button', {
+                                  type: 'button',
+                                  className: 'sw-btn',
+                                  onClick: () => { void updateItemApi(selItem.id, { status: 'open' }) },
+                                }, '重新打开'),
+                              rowDelConfirmId === selItem.id
+                                ? h('button', {
+                                  type: 'button',
+                                  className: 'sw-btn danger',
+                                  onClick: () => {
+                                    setRowDelConfirmId(null)
+                                    void updateItemApi(selItem.id, { delete: true })
+                                  },
+                                }, '确认删除')
+                                : h('button', {
+                                  type: 'button',
+                                  className: 'sw-btn danger',
+                                  title: '删除误拆项',
+                                  onClick: () => setRowDelConfirmId(selItem.id),
+                                }, h(UiIcon, { name: 'trash' }), '删除'),
+                            )
+                            : null,
+                          selItem == null
+                            ? h(UiEmptyState, { title: '请在左侧选择一条评审意见' })
+                            : h('div', { className: 'sw-rev-detail' },
+                              h('div', { className: 'sw-rev-dhead' },
+                                h('div', { className: 'sw-rev-dhead-main' },
+                                  h('strong', { className: 'sw-rev-dhead-title', title: selItem.title }, selItem.title),
+                                ),
+                              ),
+                              renderDetailSections(selItem),
+                            ),
+                        ),
+                    ),
+        ]
+        : h('div', { className: 'sw-rev-body' },
+          // 左独立悬浮岛（通顶）
+          h('div', { className: 'sw-rev-left' },
+            h('div', { className: 'sw-split-side-h' },
+              h('div', { className: 'sw-split-side-hl' },
+                h('span', { className: 'sw-split-side-t' }, '评审修改'),
+              ),
+              h('div', { className: 'sw-split-side-acts' },
+                h(UiButton, {
+                  variant: 'primary',
+                  size: 'sm',
+                  onClick: () => setImportOpen(true),
+                }, '+ 导入意见'),
+              ),
+            ),
+            rounds.length > 0
+              ? h('div', { className: 'sw-rev-lround' },
+                h(RevisionRoundDropdown, {
+                  rounds,
+                  value: roundId,
+                  onChange: (rid: string) => setRoundId(rid),
+                }),
+                revParseHint,
+              )
+              : null,
+            rounds.length > 0 && curRound?.parseStatus !== 'parsing' && curRound?.parseStatus !== 'failed'
+              ? h('div', { className: 'sw-rev-tabs' }, desktopStatusPillsEl)
+              : null,
+            h('div', { className: 'sw-rev-list' },
+              err !== ''
+                ? h(UiEmptyState, { compact: true, title: '读取失败', description: err })
+                : loading && rounds.length === 0
+                  ? h(UiEmptyState, { compact: true, title: '正在加载意见台账…' })
+                  : rounds.length === 0
+                    ? h(UiEmptyState, { compact: true, title: '暂无评审轮次', description: '点击上方「+ 导入意见」开始' })
+                    : curRound?.parseStatus === 'parsing'
+                      ? h(UiEmptyState, { compact: true, title: '后台拆解中…' })
+                      : curRound?.parseStatus === 'failed'
+                        ? h(UiEmptyState, { compact: true, title: '本轮拆解失败' })
+                        : filteredItems.length === 0
+                          ? h(UiEmptyState, { compact: true, title: '当前筛选下无意见' })
+                          : filteredItems.map((it) => {
+                            const modeInfo = MODE_LABEL[it.mode] ?? MODE_LABEL.single_node
+                            const stInfo = ITEM_STATUS_LABEL[it.status] ?? ITEM_STATUS_LABEL.open
+                            const selCnt = it.targets.filter((t) => t.selected).length
+                            const menuOpen = rowMenuId === it.id
+                            const confirmDel = rowDelConfirmId === it.id
+                            return h('div', {
+                              key: it.id,
+                              role: 'button',
+                              tabIndex: 0,
+                              className: 'sw-rev-card' + (selId === it.id ? ' on' : ''),
+                              onClick: () => setSelId(it.id),
+                              onKeyDown: (e: { key: string; preventDefault(): void }) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault()
+                                  setSelId(it.id)
                                 }
                               },
-                            }, h(UiIcon, { name: 'trash' }), '删除'),
-                          )
-                          : null,
-                      ),
-                      h('div', { className: 'sw-rev-dbody' },
-
-                    // 1. 业主意见原文区
-                    h('div', { className: 'sw-rev-sec' },
-                      h('div', { className: 'sw-rev-sec-title' }, '1. 评审意见原文'),
-                      selItem.anchorQuote
-                        ? h('div', { className: 'sw-rev-quote' }, '批注锚点：' + selItem.anchorQuote)
-                        : null,
-                      selItem.currentState
-                        ? h('div', { className: 'sw-rev-field' },
-                          h('span', { className: 'sw-rev-flabel' }, '初设现状：'),
-                          h('span', null, selItem.currentState),
-                        )
-                        : null,
-                      selItem.problem
-                        ? h('div', { className: 'sw-rev-field' },
-                          h('span', { className: 'sw-rev-flabel' }, '存在问题：'),
-                          h('span', null, selItem.problem),
-                        )
-                        : null,
-                      selItem.suggestion
-                        ? h('div', { className: 'sw-rev-field' },
-                          h('span', { className: 'sw-rev-flabel' }, '修改建议：'),
-                          h('span', null, selItem.suggestion),
-                        )
-                        : null,
-                      h('div', { className: 'sw-rev-meta-row' },
-                        selItem.chapterRefs.length > 0
-                          ? h('span', { className: 'sw-rev-meta-chip' }, '提及章节：' + selItem.chapterRefs.join('、'))
-                          : null,
-                        selItem.watchKeywords.length > 0
-                          ? h('span', { className: 'sw-rev-meta-chip' }, '关注词：' + selItem.watchKeywords.join('、'))
-                          : null,
-                        selItem.preNodeIds.length > 0
-                          ? h('span', { className: 'sw-rev-meta-chip warn' },
-                            '建议先查前置节点：' + selItem.preNodeIds.map((id) => nodeById.get(id)?.title ?? id).join('、'),
-                          )
-                          : null,
-                      ),
-                    ),
-
-                    // 2. 关联节点与执行顺序区
-                    h('div', { className: 'sw-rev-sec' },
-                      h('div', { className: 'sw-rev-sec-title' },
-                        h('span', null, '2. 关联节点与 DAG 执行顺序（上游优先）'),
-                        (selItem.mode === 'simple_replace' || selItem.watchKeywords.length > 0)
-                          ? h('button', {
-                            type: 'button',
-                            className: 'sw-btn sm',
-                            onClick: () => props.onOpenGlobalReplace(selItem.watchKeywords[0] ?? ''),
-                          }, '带关键词去全局替换')
-                          : null,
-                      ),
-                      selItem.targets.length === 0
-                        ? h('div', { className: 'sw-rev-muted' }, '暂未匹配到正文节点，可在下方手动补充')
-                        : h('div', { className: 'sw-rev-targets' },
-                          ...selItem.targets.map((t, idx) => {
-                            const meta = nodeById.get(t.unitId)
-                            const num = props.headingNums?.[t.unitId] ?? ''
-                            const srcInfo = SOURCE_LABEL[t.source] ?? SOURCE_LABEL.manual
-                            const canDiff = t.status === 'done' && t.fromVer != null && t.toVer != null && t.toVer >= 1
-                            return h('div', { key: t.unitId, className: 'sw-rev-trow' + (t.selected ? ' sel' : '') },
-                              h('div', { className: 'sw-rev-trow-main' },
-                                h('label', { className: 'sw-rev-tcheck' },
-                                  h('input', {
-                                    type: 'checkbox',
-                                    checked: t.selected,
-                                    disabled: isItemApplying,
-                                    onChange: () => { void handleToggleTarget(t.unitId) },
-                                  }),
-                                  h('span', { className: 'sw-rev-ord' }, '#' + String(idx + 1)),
-                                  num ? h('span', { className: 'sw-rev-hnum' }, num) : null,
-                                  h('span', { className: 'sw-rev-ttitle' }, meta?.title ?? t.unitId),
-                                ),
-                                h('div', { className: 'sw-rev-trow-acts' },
-                                  h('span', { className: 'sw-rev-src ' + srcInfo.cls }, srcInfo.text),
-                                  t.status !== 'pending'
-                                    ? h('span', { className: 'sw-rev-tst ' + t.status }, TARGET_STATUS_LABEL[t.status] ?? t.status)
-                                    : null,
-                                  canDiff
-                                    ? h('button', {
+                            },
+                              h('div', { className: 'sw-rev-card-top' },
+                                h('span', { className: 'sw-rev-code' }, it.code),
+                                it.category ? h('span', { className: 'sw-rev-cat' }, it.category) : null,
+                                h('span', { className: 'sw-rev-card-tail' },
+                                  h(UiBadge, { tone: statusBadgeTone(it.status), size: 'xs' }, stInfo.text),
+                                  h(SplitRowMoreMenu, {
+                                    open: menuOpen,
+                                    ariaLabel: it.code + ' 更多操作',
+                                    onToggle: () => {
+                                      setRowDelConfirmId(null)
+                                      setRowMenuId((cur) => (cur === it.id ? null : it.id))
+                                    },
+                                    onClose: () => {
+                                      setRowDelConfirmId(null)
+                                      setRowMenuId((cur) => (cur === it.id ? null : cur))
+                                    },
+                                  },
+                                    h('button', {
                                       type: 'button',
-                                      className: 'sw-btn sm pri',
-                                      onClick: () => { void handleOpenDiff(t.unitId, t.fromVer!, t.toVer!) },
-                                    }, '红线对比 v' + String(t.fromVer) + '→v' + String(t.toVer))
-                                    : null,
-                                  t.status === 'done'
-                                    ? h('button', {
-                                      type: 'button',
-                                      className: 'sw-btn sm',
-                                      disabled: signingUnitId === t.unitId || meta?.confirmed === true,
-                                      onClick: () => { void handleSignUnit(t.unitId) },
-                                    }, meta?.confirmed === true ? '已确认' : (signingUnitId === t.unitId ? '确认中…' : '确认本节'))
-                                    : null,
-                                  !isItemApplying
-                                    ? h('button', {
-                                      type: 'button',
-                                      className: 'sw-rev-x',
-                                      title: '移出关联列表',
-                                      onClick: () => { void handleRemoveTarget(t.unitId) },
-                                    }, '×')
-                                    : null,
+                                      className: 'sw-split-more-item',
+                                      onClick: () => {
+                                        setRowMenuId(null)
+                                        setRowDelConfirmId(null)
+                                        void updateItemApi(it.id, { status: it.status !== 'closed' ? 'closed' : 'open' })
+                                      },
+                                    }, it.status !== 'closed' ? '标记已闭环' : '重新打开'),
+                                    h('div', { className: 'sw-split-more-sep' }),
+                                    confirmDel
+                                      ? h('div', { className: 'sw-split-more-confirm' },
+                                        h('div', { className: 'sw-split-more-confirm-t' }, '确认删除「' + it.code + '」？此操作不可撤销。'),
+                                        h('div', { className: 'sw-split-more-confirm-acts' },
+                                          h('button', {
+                                            type: 'button',
+                                            className: 'sw-mini',
+                                            onClick: () => setRowDelConfirmId(null),
+                                          }, '取消'),
+                                          h('button', {
+                                            type: 'button',
+                                            className: 'sw-mini danger',
+                                            onClick: () => {
+                                              setRowMenuId(null)
+                                              setRowDelConfirmId(null)
+                                              void updateItemApi(it.id, { delete: true })
+                                            },
+                                          }, '确认删除'),
+                                        ),
+                                      )
+                                      : h('button', {
+                                        type: 'button',
+                                        className: 'sw-split-more-item danger',
+                                        onClick: () => setRowDelConfirmId(it.id),
+                                      }, '删除此意见'),
+                                  ),
                                 ),
                               ),
-                              t.summary
-                                ? h('div', { className: 'sw-rev-tsum' }, '改动说明：' + t.summary)
-                                : null,
-                              t.error
-                                ? h('div', { className: 'sw-rev-terr' }, '失败原因：' + t.error)
-                                : null,
+                              h('div', { className: 'sw-rev-card-title' }, it.title),
+                              h('div', { className: 'sw-rev-card-foot' },
+                                h('span', { className: 'sw-rev-mode ' + modeInfo.cls }, modeInfo.text),
+                                h('span', { className: 'sw-rev-muted' }, '关联 ' + String(selCnt) + '/' + String(it.targets.length) + ' 节'),
+                              ),
                             )
                           }),
-                        ),
-                      // 手动补充节点
-                      h('div', { className: 'sw-rev-addrow' },
-                        h('select', {
-                          className: 'sw-rev-select grow',
-                          value: addNodeId,
-                          disabled: isItemApplying,
-                          onChange: (e: { target: { value: string } }) => setAddNodeId(e.target.value),
-                        },
-                          h('option', { value: '' }, '选择项目正文节点手动补充…'),
-                          ...taskNodes
-                            .filter((n) => !selItem.targets.some((t) => t.unitId === n.id))
-                            .map((n) => {
-                              const num = props.headingNums?.[n.id] ?? ''
-                              return h('option', { key: n.id, value: n.id }, (num ? num + ' ' : '') + n.title + '（' + n.id + '）')
-                            }),
-                        ),
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-btn sm',
-                          disabled: addNodeId === '' || isItemApplying,
-                          onClick: () => { void handleAddTarget() },
-                        }, '+ 补充节点'),
-                      ),
-                    ),
+            ),
+          ),
 
-                    // 3. 修订口径拍板区
-                    h('div', { className: 'sw-rev-sec' },
-                      h('div', { className: 'sw-rev-sec-title' },
-                        h('span', null, '3. 修订口径拍板（AI 执行时的最高优先级硬约束）'),
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-btn sm',
-                          disabled: diagnosing || isItemApplying,
-                          onClick: () => { void handleDiagnose() },
-                        }, diagnosing ? 'AI 核对现状中…' : 'AI 核对现状并给口径建议'),
-                      ),
-                      h('div', {
-                        className: 'sw-rev-work'
-                          + (selItem.diagnosis && !diagCollapsed ? ' split' : '')
-                          + (decisionFullHeight ? ' has-full' : ''),
-                      },
-                        selItem.diagnosis
-                          ? h('div', { className: 'sw-rev-diag' + (diagCollapsed ? ' collapsed' : '') },
-                            h('div', { className: 'sw-rev-diag-head' },
-                              h('strong', null, 'AI 现状诊断与口径建议'),
-                              h('div', { className: 'sw-rev-diag-acts' },
-                                h('button', {
-                                  type: 'button',
-                                  className: 'sw-btn sm',
-                                  onClick: () => {
-                                    setDecisionDraft(extractSuggestedFromDiagnosis(selItem.diagnosis ?? ''))
-                                    setDecisionDirty(true)
-                                  },
-                                }, '一键采纳到拍板口径'),
-                                h('button', {
-                                  type: 'button',
-                                  className: 'sw-btn sm',
-                                  onClick: () => setDiagCollapsed((v) => !v),
-                                }, diagCollapsed ? '展开' : '收起'),
-                              ),
-                            ),
-                            !diagCollapsed
-                              ? h('div', { className: 'sw-rev-diag-body' },
-                                h(ArtPreview, { text: selItem.diagnosis, dir: props.dir }),
-                              )
-                              : null,
-                          )
-                          : null,
-                        h('div', { className: 'sw-rev-editor' + (decisionFullHeight ? ' full' : '') },
-                          h('div', { className: 'sw-rev-editor-head' },
-                            h('span', { className: 'sw-rev-editor-title' }, '拍板口径正文'),
-                            h('div', { className: 'sw-rev-editor-meta' },
-                              h('span', { className: 'sw-rev-editor-cnt' }, '共 ' + String(decisionDraft.length) + ' 字'),
-                              h('button', {
-                                type: 'button',
-                                className: 'sw-btn sm',
-                                onClick: () => setDecisionFullHeight((v) => !v),
-                              }, decisionFullHeight ? '恢复' : '展开全高'),
-                            ),
-                          ),
-                          h('textarea', {
-                            ref: decisionTaRef,
-                            className: 'sw-rev-textarea' + (decisionFullHeight ? ' full' : ''),
-                            rows: 14,
-                            placeholder: '请明确写出拍板后的统一修订口径（如统一后的具体数字、指标、删改范围、前后一致要求）…',
-                            value: decisionDraft,
-                            disabled: isItemApplying,
-                            onChange: (e: { target: { value: string } }) => {
-                              setDecisionDraft(e.target.value)
-                              setDecisionDirty(true)
-                            },
-                          }),
-                        ),
-                      ),
-                      h(HScrollBar, { className: 'sw-rev-actbar-hs', innerClassName: 'sw-rev-actbar', size: 'bar', fadeBg: '#ffffff' },
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-btn',
-                          disabled: !decisionDirty || savingDecision || isItemApplying,
-                          onClick: () => { void handleSaveDecision() },
-                        }, savingDecision ? '保存中…' : '保存拍板口径'),
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-btn pri',
-                          disabled: selectedTargetsCount === 0 || decisionDraft.trim() === '' || startingApply || isItemApplying,
-                          onClick: () => { void handleApply() },
-                        }, isItemApplying
-                          ? '正在按依赖顺序定向修订…'
-                          : ('按依赖顺序定向修订已选 ' + String(selectedTargetsCount) + ' 节')),
-                      ),
-                    ),
-                    ),
+          // 右双悬浮岛：上方轻控条浮岛（空态同样保持完整 44px 圆角浮岛不隐身）+ 下方纯净内容浮岛
+          h('div', { className: 'sw-rev-right' },
+            desktopActiveDetail && selItem != null
+              ? (() => {
+                const stInfo = ITEM_STATUS_LABEL[selItem.status] ?? ITEM_STATUS_LABEL.open
+                return h('div', { className: 'sw-split-main-h' },
+                  h('div', { className: 'sw-split-main-hl sw-rev-main-hl' },
+                    h(UiBadge, { tone: 'neutral', size: 'xs' }, selItem.code),
+                    h('span', { className: 'sw-rev-main-title', title: selItem.title }, selItem.title),
+                    h(UiBadge, { tone: statusBadgeTone(selItem.status), size: 'xs' }, stInfo.text),
+                  ),
+                  h('div', { className: 'sw-split-main-hr' },
+                    h(UiButton, {
+                      size: 'sm',
+                      variant: 'soft',
+                      disabled: diagnosing || isItemApplying,
+                      onClick: () => { void handleDiagnose() },
+                    }, diagnosing ? 'AI 诊断中…' : 'AI 诊断'),
+                    h(UiButton, {
+                      size: 'sm',
+                      variant: 'primary',
+                      disabled: selectedTargetsCount === 0 || decisionDraft.trim() === '' || startingApply || isItemApplying,
+                      onClick: () => { void handleApply() },
+                    }, isItemApplying ? '修订中…' : '执行修改'),
+                    h(UiButton, {
+                      size: 'sm',
+                      variant: 'soft',
+                      onClick: () => { void updateItemApi(selItem.id, { status: selItem.status !== 'closed' ? 'closed' : 'open' }) },
+                    }, selItem.status !== 'closed' ? '标记完成' : '重新打开'),
+                    revWinControlsEl,
                   ),
                 )
-                : null,
+              })()
+              : h('div', { className: 'sw-split-main-h is-empty' }, revWinControlsEl),
+            h('div', { className: 'sw-split-body-island' },
+              err !== ''
+                ? h(UiEmptyState, { title: '加载意见台账失败', description: err })
+                : loading && rounds.length === 0
+                  ? h(UiEmptyState, { title: '正在加载意见台账…' })
+                  : rounds.length === 0
+                    ? h(UiEmptyState, {
+                      title: '还没有导入评审意见',
+                      description: '支持上传 .docx（含批注原稿）、.pdf、.md/.txt 或直接粘贴文本。',
+                      action: h(UiButton, { variant: 'primary', onClick: () => setImportOpen(true) }, '+ 导入第一轮评审意见'),
+                    })
+                    : curRound?.parseStatus === 'parsing'
+                      ? h(UiEmptyState, {
+                        title: '正在后台由 AI 拆解意见并映射章节…',
+                        description: '拆解在服务端后台持续运行，随时可以关闭弹窗继续处理其他任务；完成后再次打开即可查看，停留在本页也会自动刷新。',
+                        action: h(UiButton, { variant: 'soft', onClick: props.onClose }, '先关闭弹窗，后台继续拆解'),
+                      })
+                      : curRound?.parseStatus === 'failed'
+                        ? h(UiEmptyState, {
+                          title: '本轮意见后台拆解失败',
+                          description: curRound.parseError || '未知错误',
+                          action: h(UiButton, { variant: 'primary', onClick: () => setImportOpen(true) }, '重新导入意见'),
+                        })
+                        : selItem == null
+                          ? h(UiEmptyState, { title: '请在左侧选择一条评审意见' })
+                          : renderDetailSections(selItem),
             ),
+          ),
+        ),
     ),
 
     // 导入新意见子弹窗
@@ -1203,71 +1382,73 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
               onClick: () => setImportOpen(false),
             }, '×'),
           ),
-          h('div', { className: 'sw-rev-form-row' },
-            h('label', null, '轮次名称（可选）'),
-            h('input', {
-              type: 'text',
-              className: 'sw-rev-input',
-              placeholder: '如：第1轮 业主初审 / 第2轮 专家评审',
-              value: importName,
-              disabled: importing,
-              onChange: (e: { target: { value: string } }) => setImportName(e.target.value),
-            }),
-          ),
-          h('div', {
-            className: 'sw-rev-dropzone' + (dragOver ? ' over' : ''),
-            onDragOver: (e: { preventDefault(): void }) => { e.preventDefault(); setDragOver(true) },
-            onDragLeave: () => setDragOver(false),
-            onDrop: (e: { preventDefault(): void; dataTransfer?: { files?: FileList } }) => {
-              e.preventDefault()
-              setDragOver(false)
-              const f = e.dataTransfer?.files?.[0]
-              if (f != null) setImportFile(f)
-            },
-            onClick: () => { if (!importing) fileInputRef.current?.click() },
-          },
-            h('input', {
-              ref: fileInputRef,
-              type: 'file',
-              accept: '.docx,.pdf,.md,.txt',
-              style: { display: 'none' },
-              onChange: (e: { target: { files?: FileList | null } }) => {
-                const f = e.target.files?.[0] ?? null
-                setImportFile(f)
+          h('div', { className: 'sw-rev-import-body' },
+            h('div', { className: 'sw-rev-form-row' },
+              h('label', null, '轮次名称（可选）'),
+              h('input', {
+                type: 'text',
+                className: 'sw-rev-input',
+                placeholder: '如：第1轮 业主初审 / 第2轮 专家评审',
+                value: importName,
+                disabled: importing,
+                onChange: (e: { target: { value: string } }) => setImportName(e.target.value),
+              }),
+            ),
+            h('div', {
+              className: 'sw-rev-dropzone' + (dragOver ? ' over' : ''),
+              onDragOver: (e: { preventDefault(): void }) => { e.preventDefault(); setDragOver(true) },
+              onDragLeave: () => setDragOver(false),
+              onDrop: (e: { preventDefault(): void; dataTransfer?: { files?: FileList } }) => {
+                e.preventDefault()
+                setDragOver(false)
+                const f = e.dataTransfer?.files?.[0]
+                if (f != null) setImportFile(f)
               },
-            }),
-            importFile != null
-              ? h('div', null,
-                h('strong', null, '已选文件：' + importFile.name),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn sm',
-                  style: { marginLeft: '10px' },
-                  disabled: importing,
-                  onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); setImportFile(null) },
-                }, '清除'),
-              )
-              : h('div', null, '点击选择或拖拽上传 .docx（含批注原稿）/ .pdf / .md / .txt 文件'),
-          ),
-          h('div', { className: 'sw-rev-form-row' },
-            h('label', null, '或直接粘贴意见全文'),
-            h('textarea', {
-              className: 'sw-rev-textarea',
-              rows: 8,
-              placeholder: '将业主/专家发来的评审修改意见直接粘贴在此处…',
-              value: importText,
-              disabled: importing || importFile != null,
-              onChange: (e: { target: { value: string } }) => setImportText(e.target.value),
-            }),
-          ),
-          h('div', { className: 'sw-rev-actbar' },
-            h('span', { className: 'sw-rev-muted' }, importing ? '正在提取文本并由 AI 拆解映射章节，请稍候…' : '导入后将自动完成 AI 拆解、章节编号反查、关键词补漏与依赖排序'),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
-              disabled: importing || (importFile == null && importText.trim() === ''),
-              onClick: () => { void handleImportSubmit() },
-            }, importing ? '正在拆解映射…' : '开始导入并拆解'),
+              onClick: () => { if (!importing) fileInputRef.current?.click() },
+            },
+              h('input', {
+                ref: fileInputRef,
+                type: 'file',
+                accept: '.docx,.pdf,.md,.txt',
+                style: { display: 'none' },
+                onChange: (e: { target: { files?: FileList | null } }) => {
+                  const f = e.target.files?.[0] ?? null
+                  setImportFile(f)
+                },
+              }),
+              importFile != null
+                ? h('div', null,
+                  h('strong', null, '已选文件：' + importFile.name),
+                  h('button', {
+                    type: 'button',
+                    className: 'sw-btn sm',
+                    style: { marginLeft: '10px' },
+                    disabled: importing,
+                    onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); setImportFile(null) },
+                  }, '清除'),
+                )
+                : h('div', null, '点击选择或拖拽上传 .docx（含批注原稿）/ .pdf / .md / .txt 文件'),
+            ),
+            h('div', { className: 'sw-rev-form-row' },
+              h('label', null, '或直接粘贴意见全文'),
+              h('textarea', {
+                className: 'sw-rev-textarea',
+                rows: 8,
+                placeholder: '将业主/专家发来的评审修改意见直接粘贴在此处…',
+                value: importText,
+                disabled: importing || importFile != null,
+                onChange: (e: { target: { value: string } }) => setImportText(e.target.value),
+              }),
+            ),
+            h('div', { className: 'sw-rev-actbar' },
+              h('span', { className: 'sw-rev-muted' }, importing ? '正在提取文本并由 AI 拆解映射章节，请稍候…' : '导入后将自动完成 AI 拆解、章节编号反查、关键词补漏与依赖排序'),
+              h('button', {
+                type: 'button',
+                className: 'sw-btn pri',
+                disabled: importing || (importFile == null && importText.trim() === ''),
+                onClick: () => { void handleImportSubmit() },
+              }, importing ? '正在拆解映射…' : '开始导入并拆解'),
+            ),
           ),
         ),
       )

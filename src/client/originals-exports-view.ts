@@ -22,8 +22,11 @@ import {
   originalKindBadgeMeta,
   originalKindLabel,
 } from './originals-logic.js'
-import { HScrollBar, fmtLocalFull } from './ui-shared.js'
+import { fmtLocalFull } from './ui-shared.js'
+import { SplitModalAzRail, SplitModalFrame, SplitModalSearchInput, SplitRowMoreMenu, groupItemsByInitial } from './split-modal-shell.js'
 import { SpreadsheetPreview } from './spreadsheet-preview.js'
+import { UiEmptyState, UiFilterPills } from './ui-primitives.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 
 type ExportFilterKey = 'all' | 'assemble' | 'deliverable' | 'doc' | 'pdf' | 'sheet' | 'slide'
 
@@ -61,6 +64,11 @@ export function OriginalsExportsView(props: {
   isCompactMobile: boolean
   mobilePane: 'list' | 'detail'
   onMobilePaneChange: (pane: 'list' | 'detail') => void
+  desktopSideTitle?: unknown
+  desktopSideActions?: unknown
+  desktopSideSeg?: unknown
+  desktopSideTop?: unknown
+  desktopWinControls?: unknown
   toast: (s: string) => void
   onReloadExports: () => Promise<void>
   onArchivedToOriginals: (item: OriginalItemMeta) => void
@@ -77,11 +85,18 @@ export function OriginalsExportsView(props: {
   const [archiving, setArchiving] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [confirmDel, setConfirmDel] = useState(false)
+  const [rowMenuKey, setRowMenuKey] = useState('')
+  const [rowDeleteConfirmKey, setRowDeleteConfirmKey] = useState('')
+  const [activeLetter, setActiveLetter] = useState('')
+  const [azHudLetter, setAzHudLetter] = useState('')
   const [openingSystem, setOpeningSystem] = useState(false)
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const azHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const openCoolTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => () => {
     if (openCoolTimerRef.current != null) clearTimeout(openCoolTimerRef.current)
+    if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
   }, [])
 
   const terms = useMemo(() => splitKnowledgeSearchTerms(q), [q])
@@ -92,6 +107,26 @@ export function OriginalsExportsView(props: {
       return matchesExportSearch(it, terms)
     })
   }, [props.items, projFilter, filterKey, terms])
+
+  const letterBuckets = useMemo(
+    () => groupItemsByInitial(filteredItems, (it) => it.fileName),
+    [filteredItems],
+  )
+  const availableLetterSet = useMemo(() => new Set(letterBuckets.map((b) => b.letter)), [letterBuckets])
+
+  const jumpToLetter = (letter: string, showHud = false): void => {
+    if (!availableLetterSet.has(letter)) return
+    setActiveLetter(letter)
+    if (showHud) {
+      setAzHudLetter(letter)
+      if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
+      azHudTimerRef.current = setTimeout(() => setAzHudLetter(''), 520)
+    }
+    const container = listRef.current
+    if (container == null) return
+    const sec = container.querySelector(`[data-exp-az="${letter}"]`) as HTMLElement | null
+    if (sec != null) container.scrollTop = sec.offsetTop
+  }
 
   useEffect(() => {
     if (filteredItems.length === 0) {
@@ -153,14 +188,14 @@ export function OriginalsExportsView(props: {
         rel: activeItem.rel,
       })
       if (j.ok !== true || j.item == null) {
-        props.toast(String(j.error ?? '归档到原件库失败'))
+        props.toast(String(j.error ?? '归档到文件库失败'))
         return
       }
       props.onArchivedToOriginals(j.item)
       props.toast(
         j.duplicateOf != null
-          ? `已归档至原件库（提示：原件库中已有相同内容文件「${j.duplicateOf.title}」）`
-          : `已归档至原件库：「${j.item.title}」`,
+          ? `已归档至文件库（提示：文件库中已有相同内容文件「${j.duplicateOf.title}」）`
+          : `已归档至文件库：「${j.item.title}」`,
       )
     } catch (e) {
       props.toast('归档失败：' + (e instanceof Error ? e.message : String(e)))
@@ -169,11 +204,19 @@ export function OriginalsExportsView(props: {
     }
   }
 
-  const handleDelete = async (): Promise<void> => {
-    if (activeItem == null || deleting) return
+  const handleDeleteItem = async (victim: ProjectExportedFileItem): Promise<void> => {
+    if (deleting) return
     setDeleting(true)
     try {
-      const victim = activeItem
+      const deletingSelected = victim.key === activeKey
+      let nextKey = deletingSelected ? '' : activeKey
+      if (deletingSelected) {
+        const idx = filteredItems.findIndex((x) => x.key === victim.key)
+        if (idx >= 0) {
+          const adjacent = filteredItems[idx + 1] ?? filteredItems[idx - 1]
+          if (adjacent != null) nextKey = adjacent.key
+        }
+      }
       const j = await apiPost<{ ok?: boolean; deleted?: string; error?: string }>(
         API + '/originals/export-delete',
         { dialog: victim.projectDir, rel: victim.rel },
@@ -183,14 +226,22 @@ export function OriginalsExportsView(props: {
         return
       }
       setConfirmDel(false)
+      setRowMenuKey('')
+      setRowDeleteConfirmKey('')
+      if (deletingSelected) setActiveKey(nextKey)
       await props.onReloadExports()
-      if (props.isCompactMobile) props.onMobilePaneChange('list')
+      if (props.isCompactMobile && deletingSelected) props.onMobilePaneChange('list')
       props.toast(`已删除项目成稿「${victim.fileName}」`)
     } catch (e) {
       props.toast('删除成稿失败：' + (e instanceof Error ? e.message : String(e)))
     } finally {
       setDeleting(false)
     }
+  }
+
+  const handleDelete = async (): Promise<void> => {
+    if (activeItem == null) return
+    await handleDeleteItem(activeItem)
   }
 
   const openExportWithSystem = async (mode: 'preview' | 'share'): Promise<void> => {
@@ -270,10 +321,13 @@ export function OriginalsExportsView(props: {
 
   const renderPreviewArea = (): unknown => {
     if (activeItem == null) {
-      return h('div', { className: 'sw-nlm-empty' }, '从左侧选择一份项目成稿即可在线预览、下载或一键归档到原件库')
+      return h(UiEmptyState, {
+        title: '未选择项目成稿',
+        description: '从左侧选择一份项目成稿即可在线预览、下载或一键归档到文件库',
+      })
     }
     if (previewLoading) {
-      return h('div', { className: 'sw-nlm-empty' }, '正在加载成稿在线预览…')
+      return h(UiEmptyState, { title: '正在加载成稿在线预览…' })
     }
     if (previewErr !== '') {
       return h('div', { className: 'sw-orig-prev-wrap' },
@@ -365,209 +419,277 @@ export function OriginalsExportsView(props: {
     )
   }
 
-  return h('div', { className: 'sw-nlm' },
-    props.err !== '' ? h('div', { className: 'sw-err', style: { margin: '8px 14px' } }, props.err) : null,
-    h('div', { className: 'sw-nlm-body' + (props.isCompactMobile ? ' sw-mob-single' : '') },
-      (!props.isCompactMobile || props.mobilePane === 'list')
-        ? h('div', { className: 'sw-nlm-left' },
-          h('div', { className: 'sw-orig-ltop' },
-            h('div', { className: 'sw-orig-exp-toprow' },
-              h('div', { className: 'sw-orig-search-box' },
-                h('svg', {
-                  className: 'sw-orig-search-ico',
-                  width: 14,
-                  height: 14,
-                  viewBox: '0 0 16 16',
-                  fill: 'none',
-                  stroke: 'currentColor',
-                  strokeWidth: 1.6,
-                  strokeLinecap: 'round',
-                  strokeLinejoin: 'round',
-                  'aria-hidden': 'true',
-                },
-                  h('circle', { cx: 7, cy: 7, r: 4.75 }),
-                  h('path', { d: 'M10.6 10.6L14 14' }),
-                ),
-                h('input', {
-                  className: 'sw-orig-search-in',
-                  value: q,
-                  placeholder: '搜索成稿名或项目名…',
-                  'aria-label': '搜索项目成稿',
-                  onChange: (e: { target: { value: string } }) => setQ(e.target.value),
-                }),
-                q !== ''
-                  ? h('button', {
-                    type: 'button',
-                    className: 'sw-orig-search-clr',
-                    title: '清空搜索',
-                    'aria-label': '清空搜索',
-                    onClick: () => setQ(''),
-                  }, '×')
-                  : null,
-              ),
-              h('select', {
-                className: 'sw-orig-exp-sel',
-                value: projFilter,
-                'aria-label': '按项目筛选成稿',
-                onChange: (e: { target: { value: string } }) => setProjFilter(e.target.value),
-              },
-                h('option', { value: '' }, `全部项目 (${String(props.projects.length)})`),
-                ...props.projects.map((p) => h('option', { key: p.dir, value: p.dir }, `${p.name} (${String(p.count)})`)),
-              ),
-            ),
-            h(HScrollBar, {
-              className: 'sw-orig-kinds-hs',
-              innerClassName: 'sw-orig-kinds-in',
-              size: 'none',
-              fadeBg: 'var(--sw-card, #ffffff)',
-              role: 'tablist',
-              'aria-label': '按成稿来源与格式筛选',
-            },
-              ...EXPORT_FILTER_OPTIONS.map((opt) => h('button', {
-                key: 'ef-' + opt.key,
-                type: 'button',
-                role: 'tab',
-                'aria-selected': filterKey === opt.key,
-                className: 'sw-orig-kind-pill' + (filterKey === opt.key ? ' on' : ''),
-                onClick: () => setFilterKey(opt.key),
-              }, opt.label)),
-            ),
-          ),
-          h('div', { className: 'sw-nlm-list' },
-            props.loading
-              ? h('div', { className: 'sw-dim', style: { padding: '24px', textAlign: 'center' } }, '正在汇总各项目导出成稿…')
-              : filteredItems.length === 0
-                ? h('div', { className: 'sw-dim', style: { padding: '24px 14px', textAlign: 'center', lineHeight: 1.6 } },
-                  props.items.length === 0
-                    ? '暂无项目导出成稿。在任意项目执行合稿导出或生成配套材料后，成品会自动汇总于此。'
-                    : '暂无匹配筛选条件的项目成稿',
-                )
-                : filteredItems.map((it) => {
-                  const badge = originalKindBadgeMeta(it.kind)
-                  const catLabel = it.category === 'assemble' ? '合稿' : '配套材料'
-                  return h('button', {
-                    key: it.key,
-                    type: 'button',
-                    className: 'sw-nlm-row sw-orig-row' + (activeKey === it.key ? ' on' : ''),
-                    onClick: () => {
-                      setActiveKey(it.key)
-                      if (props.isCompactMobile) props.onMobilePaneChange('detail')
-                    },
-                  },
-                    h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
-                    h('span', { className: 'sw-orig-row-body' },
-                      h('span', { className: 'sw-orig-row-top' },
-                        h('span', { className: 'sw-orig-row-title', title: it.fileName }, it.fileName),
-                      ),
-                      h('span', { className: 'sw-orig-row-sub' },
-                        h('span', { className: 'sw-orig-proj-pill', title: it.projectName }, it.projectName),
-                        h('span', { className: 'sw-orig-cat-pill' + (it.category === 'deliverable' ? ' is-deliv' : '') }, catLabel),
-                        h('span', null, formatOriginalBytes(it.bytes)),
-                        h('span', null, fmtLocalFull(it.mtime)),
-                      ),
-                    ),
-                  )
-                }),
-          ),
-        )
-        : null,
+  const renderExportTitleMetaContent = (): unknown => activeItem == null
+    ? null
+    : [
+      h('div', { key: 'exp-tline', className: 'sw-orig-title-line' },
+        h('span', { className: 'sw-orig-badge ' + originalKindBadgeMeta(activeItem.kind).cls }, originalKindBadgeMeta(activeItem.kind).label),
+        h('span', { className: 'sw-orig-exp-title', title: activeItem.rel }, activeItem.fileName),
+      ),
+      h('div', { key: 'exp-tmeta', className: 'sw-orig-tags-meta' },
+        h('span', { className: 'sw-orig-proj-pill', title: activeItem.projectName }, activeItem.projectName),
+        h('span', { className: 'sw-orig-cat-pill' + (activeItem.category === 'deliverable' ? ' is-deliv' : '') },
+          activeItem.category === 'assemble' ? '方案合稿' : '配套材料'),
+        h('span', {
+          className: 'sw-orig-meta-txt',
+          title: `${activeItem.rel} · ${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)} · 导出于 ${fmtLocalFull(activeItem.mtime)}`,
+        }, `${formatOriginalBytes(activeItem.bytes)} · ${fmtLocalFull(activeItem.mtime)}`),
+      ),
+    ]
 
-      (!props.isCompactMobile || props.mobilePane === 'detail')
-        ? h('div', { className: 'sw-nlm-edit' },
-          activeItem != null
-            ? h('div', { className: 'sw-nlm-sticky sw-orig-sticky' },
-              h('div', { className: 'sw-nlm-sticky-l' },
-                h('div', { className: 'sw-orig-title-line' },
-                  h('span', { className: 'sw-orig-badge ' + originalKindBadgeMeta(activeItem.kind).cls }, originalKindBadgeMeta(activeItem.kind).label),
-                  h('span', { className: 'sw-orig-exp-title', title: activeItem.rel }, activeItem.fileName),
+  const renderExportPrimaryActs = (): unknown => activeItem == null
+    ? null
+    : [
+      hasDirectShare && hasPreviewBridge
+        ? [
+          h('button', {
+            key: 'exp-sys-share',
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: openingSystem,
+            title: '通过系统分享面板转发该成稿',
+            onClick: () => { void openExportWithSystem('share') },
+          }, '分享'),
+          h('button', {
+            key: 'exp-sys-preview',
+            type: 'button',
+            className: 'sw-btn',
+            disabled: openingSystem,
+            title: '使用系统文档预览打开完整成稿',
+            onClick: () => { void openExportWithSystem('preview') },
+          }, openingSystem ? '打开中…' : '系统预览'),
+        ]
+        : (hasAnyBridge
+          ? h('button', {
+            key: 'exp-sys-any',
+            type: 'button',
+            className: 'sw-btn pri',
+            disabled: openingSystem,
+            title: '使用系统文档预览查看完整成稿，并可在预览窗左下角直接分享',
+            onClick: () => { void openExportWithSystem('share') },
+          }, openingSystem ? '打开中…' : '预览 / 分享')
+          : (!isMobileShareEnv
+            ? h('button', {
+              key: 'exp-sys-open',
+              type: 'button',
+              className: 'sw-btn',
+              disabled: openingSystem,
+              title: '使用本机默认程序打开成稿',
+              onClick: () => { void openExportWithSystem('preview') },
+            }, openingSystem ? '打开中…' : '打开')
+            : null)),
+      h('a', {
+        key: 'exp-dl',
+        className: 'sw-btn',
+        href: downloadUrl,
+        download: activeItem.fileName,
+      }, '下载'),
+      h('button', {
+        key: 'exp-archive',
+        type: 'button',
+        className: 'sw-btn',
+        disabled: archiving,
+        title: '将该导出成稿复制一份归档到文件库，便于跨项目节点挂载与工作台助手引用',
+        onClick: () => { void handleArchive() },
+      }, archiving ? '归档中…' : (props.isCompactMobile ? '归档文件' : '归档到文件库')),
+    ]
+
+  const expFiltersEl = h('div', { key: 'exp-ltop', className: 'sw-orig-ltop' },
+    h('div', { className: 'sw-orig-exp-toprow' },
+      h(SplitModalSearchInput, {
+        value: q,
+        onChange: setQ,
+        placeholder: '搜索成稿名或项目名…',
+        ariaLabel: '搜索项目成稿',
+        className: 'sw-orig-search-box',
+        inputClassName: 'sw-orig-search-in',
+        clearLabel: '清空搜索',
+      }),
+      h(UiSelectMenu, {
+        className: 'sw-orig-exp-sel',
+        block: true,
+        value: projFilter,
+        ariaLabel: '按项目筛选成稿',
+        searchable: props.projects.length > 6,
+        searchPlaceholder: '搜索项目名称…',
+        options: [
+          { value: '', label: `全部项目 (${String(props.projects.length)})` },
+          ...props.projects.map((p) => ({
+            value: p.dir,
+            label: p.name,
+            title: `${p.name}（${String(p.count)} 份成稿）`,
+            badge: String(p.count),
+          })),
+        ],
+        onChange: (v: string) => setProjFilter(v),
+      }),
+    ),
+    h(UiFilterPills<ExportFilterKey>, {
+      value: filterKey,
+      scrollable: true,
+      ariaLabel: '按成稿来源与格式筛选',
+      className: 'sw-orig-kinds-hs',
+      options: EXPORT_FILTER_OPTIONS.map((opt) => ({
+        value: opt.key,
+        label: opt.label,
+      })),
+      onChange: setFilterKey,
+    }),
+  )
+
+  const expListWrapEl = h('div', { className: 'sw-nlm-listwrap' },
+    h('div', { ref: listRef, className: 'sw-nlm-list' },
+      props.loading
+        ? h(UiEmptyState, { compact: true, title: '正在汇总各项目导出成稿…' })
+        : filteredItems.length === 0
+          ? h(UiEmptyState, {
+            compact: true,
+            title: props.items.length === 0 ? '暂无项目导出成稿' : '暂无匹配筛选条件的项目成稿',
+            description: props.items.length === 0
+              ? '在任意项目执行合稿导出或生成配套材料后，成品会自动汇总于此。'
+              : undefined,
+          })
+          : letterBuckets.map((b) => h('div', { key: 'expaz-' + b.letter, className: 'sw-nlm-azsec' },
+            h('div', { className: 'sw-nlm-azsec-h', 'data-exp-az': b.letter },
+              h('span', { className: 'sw-nlm-azsec-l' }, b.letter),
+              h('span', { className: 'sw-nlm-azsec-c' }, String(b.items.length)),
+            ),
+            ...b.items.map((it) => {
+              const badge = originalKindBadgeMeta(it.kind)
+              const catLabel = it.category === 'assemble' ? '合稿' : '配套材料'
+              const rowMenuOpen = rowMenuKey === it.key
+              const rowConfirmDel = rowDeleteConfirmKey === it.key
+              const selectRow = (): void => {
+                setActiveKey(it.key)
+                if (props.isCompactMobile) props.onMobilePaneChange('detail')
+              }
+              return h('div', {
+                key: it.key,
+                role: 'button',
+                tabIndex: 0,
+                className: 'sw-nlm-row sw-orig-row' + (activeKey === it.key ? ' on' : ''),
+                onClick: selectRow,
+                onKeyDown: (e: { key: string; preventDefault: () => void }) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault()
+                    selectRow()
+                  }
+                },
+              },
+                h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
+                h('span', { className: 'sw-orig-row-body' },
+                  h('span', { className: 'sw-orig-row-top' },
+                    h('span', { className: 'sw-orig-row-title', title: it.fileName }, it.fileName),
+                  ),
+                  h('span', { className: 'sw-orig-row-sub' },
+                    h('span', { className: 'sw-orig-proj-pill', title: it.projectName }, it.projectName),
+                    h('span', { className: 'sw-orig-cat-pill' + (it.category === 'deliverable' ? ' is-deliv' : '') }, catLabel),
+                    h('span', null, formatOriginalBytes(it.bytes)),
+                    h('span', null, fmtLocalFull(it.mtime)),
+                  ),
                 ),
-                h('div', { className: 'sw-orig-tags-meta' },
-                  h('span', { className: 'sw-orig-proj-pill', title: activeItem.projectName }, activeItem.projectName),
-                  h('span', { className: 'sw-orig-cat-pill' + (activeItem.category === 'deliverable' ? ' is-deliv' : '') },
-                    activeItem.category === 'assemble' ? '方案合稿' : '配套材料'),
-                  h('span', {
-                    className: 'sw-orig-meta-txt',
-                    title: `${activeItem.rel} · ${originalKindLabel(activeItem.kind)} · ${formatOriginalBytes(activeItem.bytes)} · 导出于 ${fmtLocalFull(activeItem.mtime)}`,
-                  }, `${formatOriginalBytes(activeItem.bytes)} · ${fmtLocalFull(activeItem.mtime)}`),
-                ),
-              ),
-              h('div', { className: 'sw-orig-det-acts' },
-                hasDirectShare && hasPreviewBridge
-                  ? [
-                    h('button', {
-                      key: 'exp-sys-share',
-                      type: 'button',
-                      className: 'sw-btn pri',
-                      disabled: openingSystem,
-                      title: '通过系统分享面板转发该成稿',
-                      onClick: () => { void openExportWithSystem('share') },
-                    }, '分享'),
-                    h('button', {
-                      key: 'exp-sys-preview',
-                      type: 'button',
-                      className: 'sw-btn',
-                      disabled: openingSystem,
-                      title: '使用系统文档预览打开完整成稿',
-                      onClick: () => { void openExportWithSystem('preview') },
-                    }, openingSystem ? '打开中…' : '系统预览'),
-                  ]
-                  : (hasAnyBridge
+                h(SplitRowMoreMenu, {
+                  open: rowMenuOpen,
+                  onToggle: () => {
+                    setRowDeleteConfirmKey('')
+                    setRowMenuKey((cur) => (cur === it.key ? '' : it.key))
+                  },
+                  onClose: () => { setRowMenuKey(''); setRowDeleteConfirmKey('') },
+                  ariaLabel: '更多成稿操作',
+                  title: '更多操作',
+                },
+                  !rowConfirmDel
                     ? h('button', {
                       type: 'button',
-                      className: 'sw-btn pri',
-                      disabled: openingSystem,
-                      title: '使用系统文档预览查看完整成稿，并可在预览窗左下角直接分享',
-                      onClick: () => { void openExportWithSystem('share') },
-                    }, openingSystem ? '打开中…' : '预览 / 分享')
-                    : (!isMobileShareEnv
-                      ? h('button', {
-                        type: 'button',
-                        className: 'sw-btn',
-                        disabled: openingSystem,
-                        title: '使用本机默认程序打开成稿',
-                        onClick: () => { void openExportWithSystem('preview') },
-                      }, openingSystem ? '打开中…' : '打开')
-                      : null)),
-                h('a', {
-                  className: 'sw-btn',
-                  href: downloadUrl,
-                  download: activeItem.fileName,
-                }, '下载'),
-                h('button', {
-                  type: 'button',
-                  className: 'sw-btn',
-                  disabled: archiving,
-                  title: '将该导出成稿复制一份归档到全局原件库，便于跨项目节点挂载与工作台助手引用',
-                  onClick: () => { void handleArchive() },
-                }, archiving ? '归档中…' : (props.isCompactMobile ? '归档原件' : '归档到原件库')),
-                confirmDel
-                  ? h('span', { className: 'sw-inline-confirm' },
-                    h('button', {
-                      type: 'button',
-                      className: 'sw-mini danger',
+                      role: 'menuitem',
+                      className: 'sw-split-more-item danger',
                       disabled: deleting,
-                      onClick: () => { void handleDelete() },
-                    }, deleting ? '删除中…' : '确认'),
-                    h('button', {
-                      type: 'button',
-                      className: 'sw-mini',
-                      disabled: deleting,
-                      onClick: () => setConfirmDel(false),
-                    }, '取消'),
-                  )
-                  : h('button', {
-                    type: 'button',
-                    className: 'sw-btn',
-                    disabled: deleting,
-                    onClick: () => setConfirmDel(true),
-                  }, '删除'),
-              ),
-            )
-            : null,
-
-          renderPreviewArea(),
-        )
-        : null,
+                      onClick: () => setRowDeleteConfirmKey(it.key),
+                    }, '删除成稿')
+                    : h('div', { className: 'sw-split-more-confirm', role: 'alert' },
+                      h('div', { className: 'sw-split-more-confirm-t' }, '确认删除该导出成稿？'),
+                      h('div', { className: 'sw-split-more-confirm-acts' },
+                        h('button', {
+                          type: 'button',
+                          className: 'sw-mini danger',
+                          disabled: deleting,
+                          onClick: () => { void handleDeleteItem(it) },
+                        }, deleting ? '删除中…' : '确认'),
+                        h('button', {
+                          type: 'button',
+                          className: 'sw-mini',
+                          disabled: deleting,
+                          onClick: () => setRowDeleteConfirmKey(''),
+                        }, '取消'),
+                      ),
+                    ),
+                ),
+              )
+            }),
+          )),
     ),
+    filteredItems.length > 0 && !props.loading
+      ? h(SplitModalAzRail, {
+        availableLetters: availableLetterSet,
+        activeLetter,
+        hudLetter: azHudLetter,
+        ariaLabel: '项目成稿首字母快速索引',
+        onSelectLetter: jumpToLetter,
+      })
+      : null,
+  )
+
+  return h('div', { className: 'sw-nlm' },
+    props.err !== '' ? h('div', { className: 'sw-err', style: { margin: props.isCompactMobile ? '8px 14px' : '0' } }, props.err) : null,
+    !props.isCompactMobile
+      ? h(SplitModalFrame, {
+        sideTitle: props.desktopSideTitle,
+        sideActions: props.desktopSideActions,
+        sideTop: [props.desktopSideSeg ?? props.desktopSideTop, expFiltersEl],
+        sideBody: expListWrapEl,
+        mainEmpty: activeItem == null,
+        mainHeaderLeft: activeItem != null ? renderExportTitleMetaContent() : undefined,
+        mainHeaderLeftClassName: 'sw-nlm-sticky-l',
+        mainHeaderActions: activeItem != null ? renderExportPrimaryActs() : undefined,
+        mainHeaderActionsClassName: 'sw-orig-det-acts',
+        winControls: props.desktopWinControls,
+        body: renderPreviewArea(),
+      })
+      : h('div', { className: 'sw-nlm-body' + (props.isCompactMobile ? ' sw-mob-single' : '') },
+        props.mobilePane === 'list'
+          ? h('div', { className: 'sw-nlm-left' }, expFiltersEl, expListWrapEl)
+          : h('div', { className: 'sw-nlm-edit' },
+            activeItem != null
+              ? h('div', { key: 'sticky', className: 'sw-nlm-sticky sw-orig-sticky' },
+                h('div', { className: 'sw-nlm-sticky-l' }, renderExportTitleMetaContent()),
+                h('div', { className: 'sw-orig-det-acts' },
+                  renderExportPrimaryActs(),
+                  confirmDel
+                    ? h('span', { className: 'sw-inline-confirm' },
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini danger',
+                        disabled: deleting,
+                        onClick: () => { void handleDelete() },
+                      }, deleting ? '删除中…' : '确认'),
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        disabled: deleting,
+                        onClick: () => setConfirmDel(false),
+                      }, '取消'),
+                    )
+                    : h('button', {
+                      type: 'button',
+                      className: 'sw-btn',
+                      disabled: deleting,
+                      onClick: () => setConfirmDel(true),
+                    }, '删除'),
+                ),
+              )
+              : null,
+            renderPreviewArea(),
+          ),
+      ),
   )
 }

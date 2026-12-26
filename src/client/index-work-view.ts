@@ -9,7 +9,8 @@ import { DeliverableModal } from './deliverable-modal.js'
 import { TransferModal } from './transfer-modal.js'
 import { CloudSyncModal } from './cloudsync-modal.js'
 import { DepView, OutlineDrawer, Tree, clampCtxMenuPos, countSubtree, findModById, hasDoingInMod, stepCollapseModTree, stepExpandModTree, type CtxMenuState } from './work-tree.js'
-import { findParentModuleId } from './project-node-sync-pane.js'
+import { buildBatchRegenTree, flattenBatchRegenTree, toggleBatchModSelection } from './batch-regen-tree.js'
+import { findParentModuleId, type ProjectNodeManagerTab } from './project-node-sync-pane.js'
 import { ProjectSearchModal, type ActiveSearch } from './search-modal.js'
 import { LogSheet, SEL_KEY, writeSel } from './log-sheet.js'
 import { Drawer, nodeKindOf } from './unit-panel.js'
@@ -21,7 +22,7 @@ import type { SearchResult, SearchResultItem } from '../search.js'
 import type { UnitPatch } from '../api.js'
 import type { SwThemeMode, SwThemePref, WorkImBridge } from './index-theme-host.js'
 
-export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; changedUpstreamMap: Record<string, Record<string, string>>; closeSel: () => void; collapsed: Record<string, boolean>; complete: (id: string) => void; costSummaryText: string; costTitle: string; coverRevSeq?: number; docFormat: DocFormatRecord | null; editUnit: (id: string, fields: UnitPatch, opts?: { syncMergedParent?: boolean }) => Promise<boolean>; gen: (id: string) => void; hasDeps: any; inlineDirtyRef: { current: boolean }; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mobilePane: 'tree' | 'detail'; mode: 'module' | 'dep'; mods: Mod[]; narrow: boolean; nodes: any; onBackToTree: any; openIm: any; openOne: (id: string) => void; openOutlineDrawer: () => void; openPick: (id: string, pasteHint?: boolean) => void; openVersionsModal: any; outlineOpen: boolean; path: any; pickSel: (id: string | null) => void; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
+export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; changedUpstreamMap: Record<string, Record<string, string>>; closeSel: () => void; collapsed: Record<string, boolean>; complete: (id: string) => void; costSummaryText: string; costTitle: string; coverRevSeq?: number; depsBar?: unknown; docFormat: DocFormatRecord | null; editUnit: (id: string, fields: UnitPatch, opts?: { syncMergedParent?: boolean }) => Promise<boolean>; gen: (id: string) => void; hasDeps: any; inlineDirtyRef: { current: boolean }; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mobilePane: 'tree' | 'detail'; mode: 'module' | 'dep'; mods: Mod[]; narrow: boolean; nodes: any; onBackToTree: any; openIm: any; openOne: (id: string) => void; openOutlineDrawer: () => void; openPick: (id: string, pasteHint?: boolean) => void; openVersionsModal: any; outlineOpen: boolean; path: any; pickSel: (id: string | null) => void; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
   dir: string
   name: string
   toast: (s: string) => void
@@ -37,10 +38,11 @@ export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearc
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; removeInput: (libKey: string) => Promise<boolean>; renameReq: { kind: 'module' | 'unit'; id: string; tick: number } | null; sel: string | null; selNode: any; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setAdding: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; shownMods: any; shownNodes: any; sign: (id: string) => void; state: RState | null; titleById: any; units: any; filter?: string; projectCoverSummary?: ProjectCoverSummary | null; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string) => void }): any {
-  const { activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, coverRevSeq, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged, onOpenAssemblePreview, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setAdding, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units, onManageChapterKnowledge, onOpenDepsConfig } = ctx
+}; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; removeInput: (libKey: string) => Promise<boolean>; renameReq: { kind: 'module' | 'unit'; id: string; tick: number } | null; sel: string | null; selNode: any; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setAdding: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; showOutlineDrawerBtn: any; shownMods: any; shownNodes: any; sign: (id: string) => void; state: RState | null; titleById: any; units: any; filter?: string; projectCoverSummary?: ProjectCoverSummary | null; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string, tab?: ProjectNodeManagerTab) => void; projectRunActions?: unknown }): any {
+  const { activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, coverRevSeq, depsBar, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged, onOpenAssemblePreview, openIm, openOne, openOutlineDrawer, openPick, openVersionsModal, outlineOpen, path, pickSel, post, projectCoverSummary, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, removeInput, renameReq, sel, selNode, setActiveSearch, setAdding, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, onManageChapterKnowledge, onOpenDepsConfig, projectRunActions } = ctx
   return [
     h('div', { className: 'sw-left-tree-island' },
+      depsBar ?? null,
       h('div', { className: 'sw-scroll' },
               h('div', { className: 'sw-canvas' },
                 // T-05：加载中 / 真空项目给明确空态 —— 不再拿 MOCK 画一套假进度；空项目顶部仍保留专属「文档封面」入口
@@ -146,8 +148,9 @@ export function renderWorkCanvasAndMobileDrawer(ctx: { activeSearch: ActiveSearc
                   outlineOpen,
                   overlay: true,
                   onClose: closeSel,
+                  projectRunActions,
                 })
-                : h(Drawer, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, onClose: closeSel }))
+                : h(Drawer, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, onClose: closeSel, projectRunActions }))
               : null
   ]
 }
@@ -172,7 +175,7 @@ outlineOpen && showOutlineDrawerBtn
   ]
 }
 
-export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null; adding: boolean; affectedIds: any; all: any; allModules: any; audit: AuditData | null; batchQ: string; batchSel: Record<string, boolean>; batching: boolean; blockingIds: any; cloudOpen: boolean; ctxMenu: CtxMenuState | null; ctxMenuRef: { current: HTMLDivElement | null }; delivInitId: any; delivOpen: any; doBatchRegen: (ids: string[]) => Promise<void>; doBatchRegenPicked: (ids: string[]) => Promise<void>; doBatchSign: (ids: string[]) => Promise<void>; mods: Mod[]; moduleOptions: any; moving: string | null; path: any; pausedUnits: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; pickUnit: any; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; pollCloudAutoState: () => Promise<void>; props: {
+export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null; adding: boolean; affectedIds: any; all: any; allModules: any; audit: AuditData | null; batchCollapsed?: Record<string, boolean>; batchQ: string; batchSel: Record<string, boolean>; batching: boolean; blockingIds: any; cloudOpen: boolean; ctxMenu: CtxMenuState | null; ctxMenuRef: { current: HTMLDivElement | null }; delivInitId: any; delivOpen: any; doBatchRegen: (ids: string[]) => Promise<void>; doBatchRegenPicked: (ids: string[]) => Promise<void>; doBatchSign: (ids: string[]) => Promise<void>; mods: Mod[]; moduleOptions: any; moving: string | null; path: any; pausedUnits: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; pickUnit: any; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; pollCloudAutoState: () => Promise<void>; props: {
   dir: string
   name: string
   toast: (s: string) => void
@@ -188,58 +191,86 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; reclaiming: boolean; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; removeEmptyMod: (id: string, title: string) => Promise<void>; removeInit: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null; removing: boolean; retrying: boolean; running: boolean; selNode: any; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setAddInit: (value: ({ kind?: 'task' | 'unit' | 'module'; parent?: string } | null) | ((prev: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null) => { kind?: 'task' | 'unit' | 'module'; parent?: string } | null)) => void; setAdding: (value: (boolean) | ((prev: boolean) => boolean)) => void; setBatchQ: (value: (string) | ((prev: string) => string)) => void; setBatchSel: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setBatching: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCloudOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setMoving: (value: (string | null) | ((prev: string | null) => string | null)) => void; setPicking: (value: ({ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) | ((prev: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) => { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null)) => void; setReclaiming: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRemoveInit: (value: ({ kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) | ((prev: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) => { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null)) => void; setRemoving: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenameReq: (value: ({ kind: 'module' | 'unit'; id: string; tick: number } | null) | ((prev: { kind: 'module' | 'unit'; id: string; tick: number } | null) => { kind: 'module' | 'unit'; id: string; tick: number } | null)) => void; setRetrying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setSheet: (value: ('none' | 'log') | ((prev: 'none' | 'log') => 'none' | 'log')) => void; setSheetFocusWarn: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTransferOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; sheet: 'none' | 'log'; sheetFocusWarn: boolean; state: RState | null; transferOpen: boolean; units: any; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceChapterFromKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceUnitFromKnowledge?: (unitId: string) => void }): any {
-  const { aborting, addInit, adding, affectedIds, all, allModules, audit, batchQ, batchSel, batching, blockingIds, cloudOpen, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, mods, moduleOptions, moving, path, pausedUnits, pending, pickSel, pickUnit, picking, pollCloudAutoState, props, reclaiming, refresh, refreshAfterLocalMutation, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchQ, setBatchSel, setBatching, setCloudOpen, setCtxMenu, setDelivInitId, setDelivOpen, setMoving, setPicking, setReclaiming, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units, onManageChapterKnowledge, onReplaceChapterFromKnowledge, onReplaceUnitFromKnowledge } = ctx
+}; reclaiming: boolean; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; removeEmptyMod: (id: string, title: string) => Promise<void>; removeInit: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null; removing: boolean; retrying: boolean; running: boolean; selNode: any; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setAddInit: (value: ({ kind?: 'task' | 'unit' | 'module'; parent?: string } | null) | ((prev: { kind?: 'task' | 'unit' | 'module'; parent?: string } | null) => { kind?: 'task' | 'unit' | 'module'; parent?: string } | null)) => void; setAdding: (value: (boolean) | ((prev: boolean) => boolean)) => void; setBatchCollapsed?: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setBatchQ: (value: (string) | ((prev: string) => string)) => void; setBatchSel: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setBatching: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCloudOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setCtxMenu: (value: (CtxMenuState | null) | ((prev: CtxMenuState | null) => CtxMenuState | null)) => void; setDelivInitId: any; setDelivOpen: any; setMoving: (value: (string | null) | ((prev: string | null) => string | null)) => void; setPicking: (value: ({ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) | ((prev: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) => { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null)) => void; setReclaiming: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRemoveInit: (value: ({ kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) | ((prev: { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null) => { kind?: 'unit' | 'module'; unitId?: string; modId?: string } | null)) => void; setRemoving: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenameReq: (value: ({ kind: 'module' | 'unit'; id: string; tick: number } | null) | ((prev: { kind: 'module' | 'unit'; id: string; tick: number } | null) => { kind: 'module' | 'unit'; id: string; tick: number } | null)) => void; setRetrying: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setSheet: (value: ('none' | 'log') | ((prev: 'none' | 'log') => 'none' | 'log')) => void; setSheetFocusWarn: (value: (boolean) | ((prev: boolean) => boolean)) => void; setTransferOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; sheet: 'none' | 'log'; sheetFocusWarn: boolean; state: RState | null; transferOpen: boolean; units: any; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string, tab?: ProjectNodeManagerTab) => void; onReplaceChapterFromKnowledge?: (chapterId: string, chapterTitle: string) => void; onReplaceUnitFromKnowledge?: (unitId: string) => void }): any {
+  const { aborting, addInit, adding, affectedIds, all, allModules, audit, batchCollapsed = {}, batchQ, batchSel, batching, blockingIds, cloudOpen, ctxMenu, ctxMenuRef, delivInitId, delivOpen, doBatchRegen, doBatchRegenPicked, doBatchSign, mods, moduleOptions, moving, path, pausedUnits, pending, pickSel, pickUnit, picking, pollCloudAutoState, props, reclaiming, refresh, refreshAfterLocalMutation, removeEmptyMod, removeInit, removing, retrying, running, selNode, setAborting, setAddInit, setAdding, setBatchCollapsed, setBatchQ, setBatchSel, setBatching, setCloudOpen, setCtxMenu, setDelivInitId, setDelivOpen, setMoving, setPicking, setReclaiming, setRemoveInit, setRemoving, setRenameReq, setRetrying, setSel, setSheet, setSheetFocusWarn, setTransferOpen, sheet, sheetFocusWarn, state, transferOpen, units, onManageChapterKnowledge, onOpenDepsConfig, onReplaceChapterFromKnowledge, onReplaceUnitFromKnowledge } = ctx
   return [
     // v0.24.8 批处理：批量确认「待确认」 / 批量重生成「依赖发生变化」
     batching
       ? (() => {
-        const signIds = units.filter((u) => u.status !== 'doing' && u.status !== 'canceled' && (u.confirmed !== true || (u.reconfirm != null && u.reconfirm !== 'none'))).map((u) => u.id)
+        const signIds = units.filter((u: Node) => u.status !== 'doing' && u.status !== 'canceled' && (u.confirmed !== true || (u.reconfirm != null && u.reconfirm !== 'none'))).map((u: Node) => u.id)
         // ② 依赖发生变化：用外层 `affectedIds`（v0.33.3 起 = depsActionOf.changed，排除"上游至今仍没版本"）
         const blockingList = [...blockingIds]
         const blockingN = blockingList.length
         const recordedN = affectedIds.length - blockingN
         /**
-         * ③ v0.48.0：可重新生成的节 = 已生成的正文 / 脚本段（含已确认的）。
+         * ③ v0.48.0 / Prompt 616：可重新生成的节 = 已生成的正文 / 脚本段（含已确认的）。
          * 人工 / 表单节点不进这个名单（打回接口对它们只会置 blocked，救不回来）；图类节点已下线。
          */
-        const regenCand = all.filter((n) => n.status === 'done'
+        const regenCand: Node[] = all.filter((n: Node) => n.status === 'done'
           && (nodeKindOf(n) === 'text' || nodeKindOf(n) === 'script'))
-        const q = batchQ.trim().toLowerCase()
-        const hit = (n: Node): boolean => q === '' || (n.id + ' ' + n.title).toLowerCase().includes(q)
         const candIds = new Set(regenCand.map((n) => n.id))
-        const visible = regenCand.filter(hit)
+        const hasSearch = batchQ.trim() !== ''
+        const treeRes = buildBatchRegenTree(mods, candIds, batchQ, state?.headingNums?.tree)
+        const flatTree = flattenBatchRegenTree(treeRes.items, batchCollapsed, hasSearch)
+        const visibleIds = treeRes.visibleIds
         const pickedIds = regenCand.filter((n) => batchSel[n.id] === true).map((n) => n.id)
-        const allPicked = visible.length > 0 && visible.every((n) => batchSel[n.id] === true)
-        /** 一行一个节：勾选框 + 标题 + 当前状态（已确认的会写"会撤回确认"） */
-        const row = (n: Node): unknown => h('label', {
-          key: 'br-' + n.id, className: 'sw-batch-row',
-          title: n.title + ' · ' + (n.stageText ?? STAGE_TEXT[n.stage]) + (n.confirmed === true ? ' · 会撤回确认' : ''),
-        },
-          h('input', {
-            type: 'checkbox', checked: batchSel[n.id] === true, disabled: pending['regenAny'],
-            onChange: () => setBatchSel((s) => ({ ...s, [n.id]: !(s[n.id] === true) })),
-          }),
-          h('span', { className: 'sw-batch-t' }, n.title),
-          h('span', { className: 'sw-batch-s' }, n.stageText ?? STAGE_TEXT[n.stage]),
-        )
-        /** 按模块树渲染（老板要「按章节树勾选」）：空组不出，节点按筛选命中 */
-        const walk = (ms: Mod[], depth: number): unknown[] => {
-          const out: unknown[] = []
-          for (const m of ms) {
-            const kids = m.nodes.filter((x) => candIds.has(x.id) && hit(x))
-            const sub = walk(m.children, depth + 1)
-            if (kids.length === 0 && sub.length === 0) continue
-            out.push(h('div', {
-              key: 'bm-' + m.id, className: 'sw-batch-mod',
-              style: { paddingLeft: String(depth * 12) + 'px' },
-            }, m.title))
-            for (const x of kids) out.push(row(x))
-            out.push(...sub)
+        const allPicked = visibleIds.length > 0 && visibleIds.every((id) => batchSel[id] === true)
+        const canFold = !hasSearch && treeRes.collapsibleModIds.length > 0
+        const anyCollapsed = treeRes.collapsibleModIds.some((id) => batchCollapsed[id] === true)
+        const allCollapsed = treeRes.collapsibleModIds.length > 0 && treeRes.collapsibleModIds.every((id) => batchCollapsed[id] === true)
+
+        const tree = flatTree.map((item) => {
+          if (item.kind === 'mod') {
+            const isCollapsed = !hasSearch && batchCollapsed[item.id] === true
+            const modPickedN = item.leafIds.filter((id) => batchSel[id] === true).length
+            const modAllPicked = item.leafIds.length > 0 && modPickedN === item.leafIds.length
+            const modPartial = modPickedN > 0 && !modAllPicked
+            return h('div', {
+              key: 'bm-' + item.id,
+              className: 'sw-batch-mod' + (isCollapsed ? ' is-collapsed' : '') + (modPartial ? ' is-partial' : ''),
+              style: { paddingLeft: String(4 + item.depth * 14) + 'px' },
+              title: (item.displayNum !== '' ? item.displayNum + ' ' : '') + item.title + '（点击' + (isCollapsed ? '展开' : '折叠') + '）',
+              onClick: () => {
+                if (hasSearch || setBatchCollapsed == null) return
+                setBatchCollapsed((c) => ({ ...c, [item.id]: !isCollapsed }))
+              },
+            },
+              h('span', { className: 'sw-batch-caret', 'aria-hidden': 'true' }, isCollapsed ? '▸' : '▾'),
+              h('input', {
+                type: 'checkbox',
+                className: 'sw-batch-mod-chk',
+                checked: modAllPicked,
+                disabled: pending['regenAny'] || item.leafIds.length === 0,
+                'aria-label': (modAllPicked ? '取消勾选本章：' : '全选本章：') + item.title,
+                title: modAllPicked ? '取消勾选本章全部节' : '勾选本章全部 ' + String(item.leafIds.length) + ' 节',
+                onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
+                onChange: () => setBatchSel((s) => toggleBatchModSelection(s, item.leafIds)),
+              }),
+              item.displayNum !== '' ? h('span', { className: 'sw-batch-num is-mod' }, item.displayNum) : null,
+              h('span', { className: 'sw-batch-mod-t' }, item.title),
+              h('span', { className: 'sw-batch-mod-cnt' + (modPickedN > 0 ? ' has-sel' : '') },
+                String(modPickedN) + '/' + String(item.leafIds.length),
+              ),
+            )
           }
-          return out
-        }
-        const tree = walk(mods, 0)
+          const n = item.node
+          const fullTitle = (item.displayNum !== '' ? item.displayNum + ' ' : '') + n.title
+          return h('label', {
+            key: 'br-' + n.id,
+            className: 'sw-batch-row' + (item.merged ? ' is-merged' : ''),
+            style: { paddingLeft: String(8 + item.depth * 14) + 'px' },
+            title: fullTitle + ' · ' + (n.stageText ?? STAGE_TEXT[n.stage]) + (n.confirmed === true ? ' · 会撤回确认' : ''),
+          },
+            h('input', {
+              type: 'checkbox', checked: batchSel[n.id] === true, disabled: pending['regenAny'],
+              onChange: () => setBatchSel((s) => ({ ...s, [n.id]: !(s[n.id] === true) })),
+            }),
+            item.displayNum !== '' ? h('span', { className: 'sw-batch-num' }, item.displayNum) : null,
+            h('span', { className: 'sw-batch-t' }, n.title),
+            h('span', { className: 'sw-batch-s' }, n.stageText ?? STAGE_TEXT[n.stage]),
+          )
+        })
+
         return h(Sheet, {
           key: 'batch',
           title: '批处理',
@@ -263,7 +294,6 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
                 ? '已选 ' + String(pickedIds.length) + ' 个节点，旧版将保留在版本记录中'
                 : '勾选需要重做的节后即可执行',
             ),
-            h('button', { type: 'button', className: 'sw-btn', onClick: () => setBatching(false) }, '关闭'),
             h('button', {
               type: 'button',
               className: 'sw-btn danger',
@@ -329,23 +359,45 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
               h('div', { className: 'sw-block-b sw-batch-sec' },
                 h('div', { className: 'sw-batch-tools' },
                   h('input', {
-                    className: 'sw-input sw-batch-q', value: batchQ, placeholder: '按标题 / 编号筛选',
+                    className: 'sw-input sw-batch-q', value: batchQ, placeholder: '按章节编号或标题筛选',
                     onInput: (e: { target: { value: string } }) => setBatchQ(e.target.value),
                   }),
+                  treeRes.collapsibleModIds.length > 0
+                    ? h('div', { className: 'sw-batch-foldgrp', role: 'group', 'aria-label': '展开或收起章节' },
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-btn',
+                        disabled: !canFold || !anyCollapsed,
+                        title: '展开全部章节',
+                        onClick: () => setBatchCollapsed?.({}),
+                      }, '展开'),
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-btn',
+                        disabled: !canFold || allCollapsed,
+                        title: '收起全部章节',
+                        onClick: () => {
+                          const next: Record<string, boolean> = {}
+                          for (const id of treeRes.collapsibleModIds) next[id] = true
+                          setBatchCollapsed?.(next)
+                        },
+                      }, '收起'),
+                    )
+                    : null,
                   h('button', {
                     type: 'button',
                     className: 'sw-btn',
-                    disabled: pending['regenAny'] || visible.length === 0,
-                    title: '勾选当前筛选出来的 ' + String(visible.length) + ' 个',
-                    onClick: () => setBatchSel((s) => { const next = { ...s }; for (const x of visible) next[x.id] = true; return next }),
-                  }, h(UiIcon, { name: 'check' }), allPicked ? '当前已全选' : '全选当前 (' + String(visible.length) + ')'),
+                    disabled: pending['regenAny'] || visibleIds.length === 0,
+                    title: '勾选当前筛选出来的 ' + String(visibleIds.length) + ' 个',
+                    onClick: () => setBatchSel((s) => { const next = { ...s }; for (const id of visibleIds) next[id] = true; return next }),
+                  }, h(UiIcon, { name: 'check' }), allPicked ? '当前已全选' : '全选当前 (' + String(visibleIds.length) + ')'),
                   h('button', {
                     type: 'button',
                     className: 'sw-btn',
                     disabled: pending['regenAny'] || pickedIds.length === 0,
                     onClick: () => setBatchSel({}),
                   }, h(UiIcon, { name: 'close' }), '清空'),
-                  h('span', { className: 'sw-batch-cnt' }, '已选 ' + String(pickedIds.length) + ' / ' + String(visible.length)),
+                  h('span', { className: 'sw-batch-cnt' }, '已选 ' + String(pickedIds.length) + ' / ' + String(visibleIds.length)),
                 ),
                 h('div', { className: 'sw-batch-list' },
                   tree.length === 0
@@ -367,6 +419,7 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
           dir: path,
           warnings: state?.warnings ?? [],
           nodes: state?.nodes ?? [],
+          headingNums: state?.headingNums?.detail,
           focusWarn: sheetFocusWarn,
           audit: audit?.units ?? {},
           onSelectNode: (id: string) => {
@@ -490,6 +543,17 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
             : ctxMenu.mergedModId != null
               ? [
                 h('button', {
+                  key: 'node-config',
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'sw-ctxitem',
+                  onClick: () => {
+                    const unitId = ctxMenu.id
+                    closeCtx()
+                    onOpenDepsConfig?.(unitId, 'config')
+                  },
+                }, '节点配置…'),
+                h('button', {
                   key: 'rename',
                   type: 'button',
                   role: 'menuitem',
@@ -596,6 +660,17 @@ export function renderWorkOverlaysPart1(ctx: { aborting: boolean; addInit: { kin
                 }, ctxMenu.doing === true ? '删除此节（生成中不可删）' : '删除此节'),
               ]
               : [
+                h('button', {
+                  key: 'node-config',
+                  type: 'button',
+                  role: 'menuitem',
+                  className: 'sw-ctxitem',
+                  onClick: () => {
+                    const unitId = ctxMenu.id
+                    closeCtx()
+                    onOpenDepsConfig?.(unitId, 'config')
+                  },
+                }, '节点配置…'),
                 h('button', {
                   key: 'rename',
                   type: 'button',
@@ -814,8 +889,8 @@ export function renderWorkOverlaysPart2(ctx: { closedRef: { current: boolean }; 
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; refreshAfterLocalMutation: () => Promise<void>; revisionOpen: boolean; searchBusy: boolean; searchCase: boolean; searchContentOnly: boolean; searchErr: string; searchFocusTrigger: { mode: 'search' | 'replace'; seq: number }; searchIncludeSvg: boolean; searchOpen: boolean; searchQuery: string; searchReplaceMode: boolean; searchRes: SearchResult | null; setPendingSwitchSel: (value: ({ kind: 'sel'; id: string | null } | { kind: 'back' } | null) | ((prev: { kind: 'sel'; id: string | null } | { kind: 'back' } | null) => { kind: 'sel'; id: string | null } | { kind: 'back' } | null)) => void; setRevisionOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRevisionOpenCount: (value: (number) | ((prev: number) => number)) => void; setSearchBusy: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchCase: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchContentOnly: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchErr: (value: (string) | ((prev: string) => string)) => void; setSearchFocusTrigger: (value: ({ mode: 'search' | 'replace'; seq: number }) | ((prev: { mode: 'search' | 'replace'; seq: number }) => { mode: 'search' | 'replace'; seq: number })) => void; setSearchIncludeSvg: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchQuery: (value: (string) | ((prev: string) => string)) => void; setSearchReplaceMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchRes: (value: (SearchResult | null) | ((prev: SearchResult | null) => SearchResult | null)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setVersionsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; state: RState | null; toggleVersionsFullscreen: () => void; units: any; versionsCompareReq: VersionsInitialCompareReq | null; versionsFullscreen: boolean; versionsInitialNodeId: string; versionsOpen: boolean }): any {
-  const { closedRef, docFormat, inlineDirtyRef, mods, nodeById, path, pendingSwitchSel, pickSearchHit, props, refreshAfterLocalMutation, revisionOpen, searchBusy, searchCase, searchContentOnly, searchErr, searchFocusTrigger, searchIncludeSvg, searchOpen, searchQuery, searchReplaceMode, searchRes, setPendingSwitchSel, setRevisionOpen, setRevisionOpenCount, setSearchBusy, setSearchCase, setSearchContentOnly, setSearchErr, setSearchFocusTrigger, setSearchIncludeSvg, setSearchOpen, setSearchQuery, setSearchReplaceMode, setSearchRes, setSel, setVersionsOpen, state, toggleVersionsFullscreen, units, versionsCompareReq, versionsFullscreen, versionsInitialNodeId, versionsOpen } = ctx
+}; refreshAfterLocalMutation: () => Promise<void>; revisionOpen: boolean; searchBusy: boolean; searchCase: boolean; searchContentOnly: boolean; searchErr: string; searchFocusTrigger: { mode: 'search' | 'replace'; seq: number }; searchIncludeSvg: boolean; searchOpen: boolean; searchQuery: string; searchReplaceMode: boolean; searchRes: SearchResult | null; setPendingSwitchSel: (value: ({ kind: 'sel'; id: string | null } | { kind: 'back' } | null) | ((prev: { kind: 'sel'; id: string | null } | { kind: 'back' } | null) => { kind: 'sel'; id: string | null } | { kind: 'back' } | null)) => void; setRevisionOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRevisionOpenCount: (value: (number) | ((prev: number) => number)) => void; setSearchBusy: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchCase: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchContentOnly: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchErr: (value: (string) | ((prev: string) => string)) => void; setSearchFocusTrigger: (value: ({ mode: 'search' | 'replace'; seq: number }) | ((prev: { mode: 'search' | 'replace'; seq: number }) => { mode: 'search' | 'replace'; seq: number })) => void; setSearchIncludeSvg: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchQuery: (value: (string) | ((prev: string) => string)) => void; setSearchReplaceMode: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchRes: (value: (SearchResult | null) | ((prev: SearchResult | null) => SearchResult | null)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; setVersionsDirectCompare?: (value: boolean | ((prev: boolean) => boolean)) => void; setVersionsOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; closeVersionsModal?: () => void; state: RState | null; toggleVersionsFullscreen: () => void; units: any; versionsCompareReq: VersionsInitialCompareReq | null; versionsDirectCompare?: boolean; versionsFullscreen: boolean; versionsInitialNodeId: string; versionsOpen: boolean }): any {
+  const { closeVersionsModal, closedRef, docFormat, inlineDirtyRef, mods, nodeById, path, pendingSwitchSel, pickSearchHit, props, refreshAfterLocalMutation, revisionOpen, searchBusy, searchCase, searchContentOnly, searchErr, searchFocusTrigger, searchIncludeSvg, searchOpen, searchQuery, searchReplaceMode, searchRes, setPendingSwitchSel, setRevisionOpen, setRevisionOpenCount, setSearchBusy, setSearchCase, setSearchContentOnly, setSearchErr, setSearchFocusTrigger, setSearchIncludeSvg, setSearchOpen, setSearchQuery, setSearchReplaceMode, setSearchRes, setSel, setVersionsDirectCompare, setVersionsOpen, state, toggleVersionsFullscreen, units, versionsCompareReq, versionsDirectCompare, versionsFullscreen, versionsInitialNodeId, versionsOpen } = ctx
   return [
 pendingSwitchSel != null
       ? h('div', {
@@ -924,13 +999,24 @@ pendingSwitchSel != null
       : null,
     versionsOpen
       ? (() => {
+        const handleCloseVersions = (): void => {
+          if (closeVersionsModal != null) closeVersionsModal()
+          else setVersionsOpen(false)
+        }
+        const directMode = versionsDirectCompare ?? (versionsCompareReq != null && (versionsCompareReq.nodeId ?? '').trim() !== '')
         const overlayEl = h('div', {
-          className: 'sw-imp-overlay sw-vc-overlay' + (versionsFullscreen ? ' is-fullscreen' : ''),
-          onMouseDown: (e: { target: unknown; currentTarget: unknown }) => { if (e.target === e.currentTarget) setVersionsOpen(false) },
+          className: directMode
+            ? 'sw-vc-direct-host'
+            : ('sw-imp-overlay sw-vc-overlay' + (versionsFullscreen ? ' is-fullscreen' : '')),
+          onMouseDown: directMode
+            ? undefined
+            : (e: { target: unknown; currentTarget: unknown }) => { if (e.target === e.currentTarget) handleCloseVersions() },
         },
           h('div', {
-            className: 'sw-vc-modal' + (versionsFullscreen ? ' is-fullscreen' : ''),
-            onMouseDown: (e: { stopPropagation(): void }) => e.stopPropagation(),
+            className: directMode
+              ? 'sw-vc-direct-slot'
+              : ('sw-vc-modal sw-split-shell' + (versionsFullscreen ? ' is-fullscreen' : '')),
+            onMouseDown: directMode ? undefined : (e: { stopPropagation(): void }) => e.stopPropagation(),
           },
             h(VersionsPage, {
               key: 'versions-modal',
@@ -944,7 +1030,8 @@ pendingSwitchSel != null
               onToggleFullscreen: toggleVersionsFullscreen,
               toast: props.toast,
               onContentChanged: () => { void refreshAfterLocalMutation() },
-              onBack: () => setVersionsOpen(false),
+              onDirectCompareChange: setVersionsDirectCompare,
+              onBack: handleCloseVersions,
             }),
           ),
         )

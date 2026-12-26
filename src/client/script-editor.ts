@@ -11,6 +11,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import type { UnitLibraryPresetResponse } from '../api.js'
 import { API, apiGet, apiPost } from './http.js'
 import { InfoHelpButton } from './ui-shared.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import { UnitLibraryPresetActions, UnitLibraryPresetComparePanel } from './unit-library-preset.js'
 
 export const SW_OPEN_IM_SCRIPT_ASSIST_EVENT = 'sw-open-im-script-assist'
@@ -223,16 +224,20 @@ export function UnitScriptEditor(props: UnitScriptEditorProps): ReturnType<typeo
       }),
       h('span', { className: 'sw-grow' }),
       props.scope === 'library' && samples.length > 0
-        ? h('select', {
+        ? h(UiSelectMenu, {
           className: 'sw-script-sample',
-          'aria-label': '试运行样本项目',
+          ariaLabel: '试运行样本项目',
           title: '可选：选择一个已有项目作为试运行数据样本（只读内存干跑，绝不改动样本项目）',
+          align: 'right',
+          menuMinWidth: 200,
+          searchable: samples.length > 8,
           value: sampleDialog,
-          onChange: (e: { target: { value: string } }) => setSampleDialog(e.target.value),
-        },
-          h('option', { value: '' }, '样本：空依赖干跑'),
-          samples.map((p) => h('option', { key: p.dir, value: p.dir }, '样本：' + p.name)),
-        )
+          options: [
+            { value: '', label: '样本：空依赖干跑' },
+            ...samples.map((p) => ({ value: p.dir, label: '样本：' + p.name })),
+          ],
+          onChange: (val: string) => setSampleDialog(val),
+        })
         : null,
       props.scope === 'project' && props.onConfirmReset != null && props.onToggleCompare != null && props.onSetAskReset != null
         ? h(UnitLibraryPresetActions, {

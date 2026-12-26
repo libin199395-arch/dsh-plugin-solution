@@ -9,13 +9,36 @@ import { dialogName, writeCurrent, type FilterKey } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { SEL_KEY, readSel, writeSel } from './log-sheet.js'
 import { DetailEmpty, UnitPanel } from './unit-panel.js'
+import type { ProjectNodeManagerTab } from './project-node-sync-pane.js'
 import { ProjectCoverPanel, resolveCoverTreePlacement, WORK_COVER_SEL_ID, type ProjectCoverSummary } from './project-cover-panel.js'
 import type { DocFormatRecord } from '../formatlib.js'
-import { Sheet, fmtCny, fmtNum, fmtTok, type AuditData, type ImDockSide, type MaterialCard, type Mod, type Node, type RState, type TokUsage } from './ui-shared.js'
+import { fmtCny, fmtNum, fmtTok, type AuditData, type ImDockSide, type MaterialCard, type Mod, type Node, type RState, type TokUsage } from './ui-shared.js'
 import type { SearchResult, SearchResultItem } from '../search.js'
 import type { UnitPatch } from '../api.js'
 import { depsActionOf, REGEN_REASON_MANUAL } from '../gatelogic.js'
 import { type SlotsCtx, type SwThemeMode, type SwThemePref, TAB_KIND, type WorkImBridge } from './index-theme-host.js'
+
+/**
+ * 计算影响 `/audit` 上游依赖判定结果的稳定签名：
+ * 汇总每节 `id`、`status`、`outputVersion.n/sha1`、`deps` 及项目 `running` 态；
+ * 仅当上述字段真实变动时签名才变化，供 `Work` 精准联动刷新 `/audit`（空闲轮询零额外请求）。
+ */
+export function auditSyncSignatureOf(state: RState | null): string {
+  if (state == null) return ''
+  const runFlag = state.running === true ? '1' : '0'
+  const units = Array.isArray(state.units) ? state.units : []
+  const parts = units.map((u) => {
+    const deps = Array.isArray(u.deps) ? u.deps.join(',') : ''
+    return [
+      u.id,
+      u.status,
+      String(u.outputVersion?.n ?? 0),
+      String(u.outputVersion?.sha1 ?? ''),
+      deps,
+    ].join(':')
+  })
+  return runFlag + '|' + parts.join(';')
+}
 
 export function buildWorkActionsBlock1(ctx: { lastStateTextRef: { current: string }; path: any; props: {
   dir: string
@@ -514,8 +537,8 @@ export function buildWorkDerivedViewState(ctx: { activeSearch: ActiveSearch | nu
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; run: any; sel: string | null; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setDelivInitId: any; setDelivOpen: any; setDetailExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobilePane: (value: ('tree' | 'detail') | ((prev: 'tree' | 'detail') => 'tree' | 'detail')) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; sign: (id: string) => void; state: RState | null; units: any; usage: Record<string, TokUsage>; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string) => void; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void }) {
-  const { activeSearch, all, audit, auditErr, busyAny, complete, coverRevSeq, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockSide, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, picking, post, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, setSel, sign, state, units, usage, onManageChapterKnowledge, onOpenDepsConfig, onCoverChanged, onOpenAssemblePreview } = ctx
+}; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; run: any; sel: string | null; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setDelivInitId: any; setDelivOpen: any; setDetailExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobilePane: (value: ('tree' | 'detail') | ((prev: 'tree' | 'detail') => 'tree' | 'detail')) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; sign: (id: string) => void; state: RState | null; units: any; usage: Record<string, TokUsage>; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string, tab?: ProjectNodeManagerTab) => void; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void; projectRunActions?: unknown }) {
+  const { activeSearch, all, audit, auditErr, busyAny, complete, coverRevSeq, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockSide, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pickSel, picking, post, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, sign, state, usage, onManageChapterKnowledge, onOpenDepsConfig, onCoverChanged, onOpenAssemblePreview, projectRunActions } = ctx
 const selNode = all.find((n) => n.id === sel) ?? null
   /**
    * 会挡合稿的受影响节（只算 content/missing，按节去重）。
@@ -670,10 +693,13 @@ const selNode = all.find((n) => n.id === sel) ?? null
     setOutlineOpen(true)
   }
 
+  const isDualIslands = sel !== WORK_COVER_SEL_ID && selNode != null
   const detailEl = narrow
     ? null
     : h('div', {
-      className: 'sw-detail' + (detailExpanded || detailW == null || detailW >= 620 ? ' wide' : ''),
+      className: 'sw-detail'
+        + (detailExpanded || detailW == null || detailW >= 620 ? ' wide' : '')
+        + (isDualIslands ? ' is-dual-islands' : ''),
       ref: detailRef,
       style: detailW != null ? { width: String(detailW) + 'px' } : undefined,
     },
@@ -692,10 +718,11 @@ const selNode = all.find((n) => n.id === sel) ?? null
           onBackToTree,
           onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined,
           outlineOpen,
+          projectRunActions,
         })
         : selNode == null
-          ? h(DetailEmpty, { nodes: all, last: lastSelId, onPick: pickSel })
-          : h(UnitPanel, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, tabletExpandBtn, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen }),
+          ? h(DetailEmpty, { nodes: all, last: lastSelId, onPick: pickSel, projectRunActions, tabletExpandBtn })
+          : h(UnitPanel, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, tabletExpandBtn, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, projectRunActions }),
     )
 
   const navIcon = (paths: string[]): unknown => h('svg', {

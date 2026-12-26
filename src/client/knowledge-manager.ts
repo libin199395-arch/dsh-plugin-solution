@@ -33,6 +33,9 @@ import {
 } from './dshm-file.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { UnifiedDocRibbon, UnifiedPaperZoomBar, a4PaperClassName, clampPaperZoom, usePaperWheelZoom } from './unified-doc-shell.js'
+import { FloatingHoverPill, SplitAddMenuButton, SplitModalAzRail, SplitModalFrame, SplitModalSearchInput, SplitModalWinControls, SplitRowMoreMenu, groupItemsByInitial } from './split-modal-shell.js'
+import { UiBadge, UiButton, UiEmptyState, UiFilterPills, UiSegmented } from './ui-primitives.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { API, apiGet, apiPost } from './http.js'
 import { isLatestRequest, shouldCommitSaveResult } from './async-request-guard.js'
@@ -51,12 +54,10 @@ export {
 import { createEmptyMdTable, serializeMdTable, type MdTable } from './mdtable.js'
 import { ArtPreview } from './mdview.js'
 import {
-  AZ_INDEX_LETTERS,
   CompactTagsRow,
   UNTAGGED_FILTER_KEY,
   UNTAGGED_NODE_GROUP,
   compareTextByPinyin,
-  pinyinInitialOf,
 } from './node-manager-dialogs.js'
 import {
   ImageLightbox,
@@ -341,10 +342,6 @@ function KnowledgeTagManagerModal(props: {
         '支持增删快捷分类、重命名合并与彻底移除。',
       ],
     }),
-    footer: h('div', { className: 'sw-sheet-f' },
-      h('span', { className: 'sw-grow' }),
-      h('button', { type: 'button', className: 'sw-btn pri', onClick: props.onClose }, '完成'),
-    ),
   },
     h('div', { className: 'sw-kb-tmgr-body' },
       err !== '' ? h('div', { className: 'sw-err', role: 'alert' }, err) : null,
@@ -572,16 +569,13 @@ export function KnowledgeBaseModal(props: {
 
   // 搜索、标签与拼音 A-Z 索引状态
   const [q, setQ] = useState('')
-  const [searchFullText, setSearchFullText] = useState(true)
   const [fullTextHits, setFullTextHits] = useState<Record<string, boolean>>({})
-  const [ftSearching, setFtSearching] = useState(false)
   const [tagFilter, setTagFilter] = useState('')
   const [viewMode, setViewMode] = useState<'flat' | 'group'>('flat')
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [activeLetter, setActiveLetter] = useState('')
   const [azHudLetter, setAzHudLetter] = useState('')
   const azHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const azScrubbingRef = useRef(false)
   const listRef = useRef<HTMLDivElement | null>(null)
 
   // 新建知识内联栏状态（先填真实名称与分类标签再创建，避免产生无名“新建知识条目”）
@@ -604,6 +598,7 @@ export function KnowledgeBaseModal(props: {
       mountedRef.current = false
       detailReqSeqRef.current += 1
       listReqSeqRef.current += 1
+      if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
     }
   }, [])
   const [detail, setDetail] = useState<KnowledgeItemDetail | null>(null)
@@ -643,6 +638,8 @@ export function KnowledgeBaseModal(props: {
   } | null>(null)
   const [tagMgrOpen, setTagMgrOpen] = useState(false)
   const [askDelete, setAskDelete] = useState(false)
+  const [rowMenuId, setRowMenuId] = useState('')
+  const [rowDeleteConfirmId, setRowDeleteConfirmId] = useState('')
   const [pendingSelectId, setPendingSelectId] = useState<string | null>(null)
   const [askClose, setAskClose] = useState(false)
 
@@ -740,6 +737,8 @@ export function KnowledgeBaseModal(props: {
         redoStackRef.current = []
         setHistTick((t) => t + 1)
         setAskDelete(false)
+        setRowMenuId('')
+        setRowDeleteConfirmId('')
         setEditingTitle(false)
         if (nextAutoEditIdRef.current === id) {
           nextAutoEditIdRef.current = ''
@@ -777,16 +776,14 @@ export function KnowledgeBaseModal(props: {
     }
   }, [createBarOpen])
 
-  // 全文防抖检索
+  // 全文防抖检索（始终启用，输入关键词即同步检索标题、标签与正文）
   useEffect(() => {
     const trimmed = q.trim()
-    if (!searchFullText || trimmed === '') {
+    if (trimmed === '') {
       setFullTextHits({})
-      setFtSearching(false)
       return
     }
     let alive = true
-    setFtSearching(true)
     const timer = setTimeout(() => {
       void apiGet<{ ok?: boolean; fullTextHitIds?: string[] }>(
         API + '/knowledge/list?q=' + encodeURIComponent(trimmed),
@@ -797,12 +794,10 @@ export function KnowledgeBaseModal(props: {
         setFullTextHits(next)
       }).catch(() => {
         if (alive) setFullTextHits({})
-      }).finally(() => {
-        if (alive) setFtSearching(false)
       })
     }, 240)
     return () => { alive = false; clearTimeout(timer) }
-  }, [q, searchFullText])
+  }, [q])
 
   const isDirty = useMemo(() => {
     if (detail == null) return false
@@ -916,9 +911,9 @@ export function KnowledgeBaseModal(props: {
   const preTagFiltered = useMemo(() => {
     return items.filter((it) => {
       if (inProject && onlyProjUsed && !projUsedIdSet.has(it.id)) return false
-      return matchesKnowledgeSearchTerms(it, searchTerms, searchFullText && fullTextHits[it.id] === true)
+      return matchesKnowledgeSearchTerms(it, searchTerms, fullTextHits[it.id] === true)
     })
-  }, [items, inProject, onlyProjUsed, projUsedIdSet, searchTerms, searchFullText, fullTextHits])
+  }, [items, inProject, onlyProjUsed, projUsedIdSet, searchTerms, fullTextHits])
 
   const tagCategoryPills = useMemo(() => {
     const counts = new Map<string, number>()
@@ -947,18 +942,10 @@ export function KnowledgeBaseModal(props: {
     return [...base].sort(compareKnowledgeItemsByPinyin)
   }, [preTagFiltered, tagFilter])
 
-  const letterBuckets = useMemo(() => {
-    const map = new Map<string, KnowledgeItemMeta[]>()
-    for (const it of filtered) {
-      const L = pinyinInitialOf(it.title)
-      const list = map.get(L) ?? []
-      list.push(it)
-      map.set(L, list)
-    }
-    return AZ_INDEX_LETTERS
-      .filter((L) => (map.get(L)?.length ?? 0) > 0)
-      .map((L) => ({ letter: L, items: map.get(L)! }))
-  }, [filtered])
+  const letterBuckets = useMemo(
+    () => groupItemsByInitial(filtered, (it) => it.title),
+    [filtered],
+  )
 
   const availableLetterSet = useMemo(() => new Set(letterBuckets.map((b) => b.letter)), [letterBuckets])
 
@@ -1254,18 +1241,29 @@ export function KnowledgeBaseModal(props: {
     }
   }
 
-  const doDeleteCurrent = async (): Promise<void> => {
-    if (detail == null) return
+  const doDeleteItem = async (target: KnowledgeItemMeta): Promise<void> => {
+    if (saving) return
     setSaving(true)
     try {
-      const victimTitle = detail.meta.title
-      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/knowledge/delete', { id: detail.meta.id })
+      const victimTitle = target.title
+      const deletingSelected = target.id === selIdRef.current
+      let nextKeepId = deletingSelected ? '' : selIdRef.current
+      if (deletingSelected) {
+        const idx = filtered.findIndex((x) => x.id === target.id)
+        if (idx >= 0) {
+          const adjacent = filtered[idx + 1] ?? filtered[idx - 1]
+          if (adjacent != null) nextKeepId = adjacent.id
+        }
+      }
+      const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/knowledge/delete', { id: target.id })
       if (j.ok !== true) {
         props.toast(String(j.error ?? '删除失败'))
         return
       }
       setAskDelete(false)
-      await loadList('')
+      setRowMenuId('')
+      setRowDeleteConfirmId('')
+      await loadList(nextKeepId)
       kbBroadcastMutated()
       props.toast('已删除知识「' + victimTitle + '」')
     } catch (e) {
@@ -1273,6 +1271,11 @@ export function KnowledgeBaseModal(props: {
     } finally {
       setSaving(false)
     }
+  }
+
+  const doDeleteCurrent = async (): Promise<void> => {
+    if (detail == null) return
+    await doDeleteItem(detail.meta)
   }
 
   const requestSelect = (nextId: string): void => {
@@ -1312,15 +1315,15 @@ export function KnowledgeBaseModal(props: {
 
     let rightBadge: unknown = null
     if (inProject && hasRevised) {
-      rightBadge = h('span', { className: 'sw-kb-row-badge is-rev', title: '全局知识库有新修订，点击右侧可查看对比' }, '有更新')
+      rightBadge = h(UiBadge, { tone: 'amber', size: 'xs', title: '全局知识库有新修订，点击右侧可查看对比' }, '有更新')
     } else if (inProject && baseRef != null) {
-      rightBadge = h('span', { className: 'sw-kb-row-badge is-proj', title: '已设为本项目通用参考（全项目章节自动引用）' }, '通用参考')
+      rightBadge = h(UiBadge, { tone: 'green', size: 'xs', title: '已设为本项目通用参考（全项目章节自动引用）' }, '通用参考')
     } else if (inProject && cRefs.length > 0) {
-      rightBadge = h('span', { className: 'sw-kb-row-badge is-chap', title: `已按章绑定到本项目 ${String(cRefs.length)} 个章（章下子节自动继承）` }, `${String(cRefs.length)}章关联`)
+      rightBadge = h(UiBadge, { tone: 'purple', size: 'xs', title: `已按章绑定到本项目 ${String(cRefs.length)} 个章（章下子节自动继承）` }, `${String(cRefs.length)}章关联`)
     } else if (inProject && uRefs.length > 0) {
-      rightBadge = h('span', { className: 'sw-kb-row-badge is-unit', title: `已关联到本项目 ${String(uRefs.length)} 个章节` }, `${String(uRefs.length)}节关联`)
+      rightBadge = h(UiBadge, { tone: 'blue', size: 'xs', title: `已关联到本项目 ${String(uRefs.length)} 个章节` }, `${String(uRefs.length)}节关联`)
     } else if (visibleTags.length > 0) {
-      rightBadge = h('span', { className: 'sw-nlm-tag', title: visibleTags.join('、') }, visibleTags[0])
+      rightBadge = h(UiBadge, { tone: 'blue', size: 'xs', title: visibleTags.join('、') }, visibleTags[0])
     }
 
     const tipLines = [
@@ -1330,18 +1333,64 @@ export function KnowledgeBaseModal(props: {
     ]
     if (it.summary) tipLines.push('摘要：' + it.summary)
 
-    return h('button', {
+    const rowMenuOpen = rowMenuId === it.id
+    const rowConfirmDel = rowDeleteConfirmId === it.id
+    return h('div', {
       key: opts?.reactKey ?? ('kbr-' + it.id),
-      type: 'button',
+      role: 'button',
+      tabIndex: 0,
       'data-kb-az': opts?.azAnchor,
       className: 'sw-nlm-row' + (active ? ' on' : ''),
       title: tipLines.join('\n'),
       onClick: () => requestSelect(it.id),
+      onKeyDown: (e: { key: string; preventDefault: () => void }) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          requestSelect(it.id)
+        }
+      },
     },
       h('span', { className: 'sw-nlm-rowmain' },
         h('span', { className: 'sw-nlm-rowt' }, it.title),
       ),
       rightBadge,
+      h(SplitRowMoreMenu, {
+        open: rowMenuOpen,
+        onToggle: () => {
+          setRowDeleteConfirmId('')
+          setRowMenuId((cur) => (cur === it.id ? '' : it.id))
+        },
+        onClose: () => { setRowMenuId(''); setRowDeleteConfirmId('') },
+        ariaLabel: '更多资料操作',
+        title: '更多操作',
+      },
+        !rowConfirmDel
+          ? h('button', {
+            type: 'button',
+            role: 'menuitem',
+            className: 'sw-split-more-item danger',
+            disabled: saving,
+            title: '从全局知识库删除该资料',
+            onClick: () => setRowDeleteConfirmId(it.id),
+          }, h(UiIcon, { name: 'trash' }), '删除')
+          : h('div', { className: 'sw-split-more-confirm', role: 'alert' },
+            h('div', { className: 'sw-split-more-confirm-t' }, '确认从全局知识库删除该资料？'),
+            h('div', { className: 'sw-split-more-confirm-acts' },
+              h('button', {
+                type: 'button',
+                className: 'sw-mini danger',
+                disabled: saving,
+                onClick: () => { void doDeleteItem(it) },
+              }, saving ? '删除中…' : '确认'),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                disabled: saving,
+                onClick: () => setRowDeleteConfirmId(''),
+              }, '取消'),
+            ),
+          ),
+      ),
     )
   }
 
@@ -1357,11 +1406,11 @@ export function KnowledgeBaseModal(props: {
       h('div', { className: 'sw-kb-onboard-grid' },
         h('div', { className: 'sw-kb-onboard-card' },
           h('b', null, '1. 导入既有文档'),
-          h('span', null, '点右上角「导入文档」，自动提取 Word、PDF 或 Excel 中的正文、表格与内嵌配图供编辑复用；如需归档、下载或挂载原始文件请使用「原件管理」。'),
+          h('span', null, '点击左上角「+ 新增知识 → 导入文档」，自动提取 Word、PDF、Excel 或 Markdown 中的正文、表格与内嵌配图供编辑复用；如需归档、下载或挂载原始文件请使用「文件管理」。'),
         ),
         h('div', { className: 'sw-kb-onboard-card' },
           h('b', null, '2. 直接新建编写'),
-          h('span', null, '点右上角「+ 新建知识」，在标准 A4 纸面上像全局预览一样所见即所得编写标题、段落、表格与图片。'),
+          h('span', null, '点击左上角「+ 新增知识 → 新建空白知识」，在标准 A4 纸面上像全局预览一样所见即所得编写标题、段落、表格与图片。'),
         ),
         h('div', { className: 'sw-kb-onboard-card' },
           h('b', null, '3. 从项目章节存入'),
@@ -1387,8 +1436,8 @@ export function KnowledgeBaseModal(props: {
       ),
     ),
     h('div', { className: 'sw-kb-onboard-acts' },
-      h('button', { type: 'button', className: 'sw-btn pri', onClick: openCreateBar }, '+ 新建第一条知识'),
-      h('button', { type: 'button', className: 'sw-btn', onClick: () => docInputRef.current?.click() }, '导入 Word / PDF / Excel 文档'),
+      h(UiButton, { variant: 'primary', size: 'md', onClick: openCreateBar }, '+ 新建第一条知识'),
+      h(UiButton, { variant: 'soft', size: 'md', onClick: () => docInputRef.current?.click() }, '导入 Word / PDF / Excel 文档'),
     ),
   )
 
@@ -1403,9 +1452,336 @@ export function KnowledgeBaseModal(props: {
       ? 'chapter:' + curRevisedChapter.chapterId
       : curUnitRefs.find((u) => u.status.status === 'revised')?.unitId)
 
+  const kbHelpButton = h(InfoHelpButton, {
+    title: '知识库怎么存、怎么用？',
+    align: 'right',
+    items: [
+      { label: '1. 导入与自动云同步', value: '导入文档自动提取正文、表格与内嵌配图供编辑复用（支持自动云同步）；如需归档、下载或挂载原始文件请使用「文件管理」。也可直接在纸面新建编写，或在项目写好的章节右上角点「存入知识库」。' },
+      { label: '2. 全项目共用', value: '在项目内打开「知识库」，点击右上角「设为本项目通用参考」，该项目生成所有章节时 AI 都会自动参考这份资料。' },
+      { label: '3. 按章/单节与写稿引用', value: '可在项目目录树右键某章配置「本章知识库」（整章自动继承），或在某节「节点配置 → 本地文件」单独关联；也可在正文编辑器点「引用知识库」截取段落直插 / AI 按本项目改写后插入。' },
+    ],
+  })
+
+  const createBarEl = createBarOpen
+    ? h('div', { key: 'kb-createbar', className: 'sw-fdes-sub', style: { margin: isCompactMobile ? '10px 14px 4px' : '10px 14px 6px' } },
+      h('div', { className: 'sw-fdes-row', style: { flexWrap: 'wrap' } },
+        h('b', { style: { fontSize: '13.5px' } }, '新建知识资料'),
+        h(UiSelectMenu, {
+          block: true,
+          style: { flex: '0 1 180px', minWidth: '140px', width: 'auto' },
+          ariaLabel: '选择分类标签',
+          value: createTag,
+          searchable: suggestedTagPool.length + 2 > 8,
+          searchPlaceholder: '搜索分类标签…',
+          options: [
+            { value: '', label: '暂不设分类标签' },
+            ...suggestedTagPool.map((tg) => ({ value: tg, label: '分类：' + tg })),
+            { value: '__custom__', label: '+ 自定义新分类…' },
+          ],
+          onChange: (v: string) => setCreateTag(v),
+        }),
+        createTag === '__custom__'
+          ? h('input', {
+            className: 'sw-input',
+            style: { flex: '0 1 160px', minWidth: '120px' },
+            value: createCustomTag,
+            placeholder: '输入新分类名称',
+            onChange: (e: { target: { value: string } }) => setCreateCustomTag(e.target.value),
+          })
+          : null,
+        h('input', {
+          ref: createTitleInRef,
+          className: 'sw-input',
+          style: { flex: '1 1 240px', minWidth: '180px' },
+          value: createTitle,
+          placeholder: '输入知识标题（如：政务云资源现状、单位职责概述）',
+          onChange: (e: { target: { value: string } }) => setCreateTitle(e.target.value),
+          onKeyDown: (e: { key: string }) => {
+            if (e.key === 'Enter' && createTitle.trim() !== '') void submitCreateManual()
+            if (e.key === 'Escape') setCreateBarOpen(false)
+          },
+        }),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn pri',
+          disabled: saving || createTitle.trim() === '',
+          onClick: () => { void submitCreateManual() },
+        }, saving ? '创建中…' : '创建并开始编辑'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn',
+          disabled: saving,
+          onClick: () => setCreateBarOpen(false),
+        }, '取消'),
+      ),
+    )
+    : null
+
+  const askCloseBannerEl = askClose
+    ? h('div', { key: 'kb-askclose', className: 'sw-closeguard', role: 'alert' },
+      h('span', null, '当前知识内容有未保存的修改，是否保存后再关闭？'),
+      h('span', { className: 'sw-grow' }),
+      h('button', { type: 'button', className: 'sw-btn pri', disabled: saving, onClick: () => { void doSave().then((ok) => { if (ok) props.onClose() }) } }, '保存并关闭'),
+      h('button', { type: 'button', className: 'sw-btn', onClick: () => { setAskClose(false); props.onClose() } }, '放弃修改'),
+      h('button', { type: 'button', className: 'sw-btn', onClick: () => setAskClose(false) }, '取消'),
+    )
+    : null
+
+  const pendingSelectBannerEl = pendingSelectId != null
+    ? h('div', { key: 'kb-pendsel', className: 'sw-closeguard', role: 'alert' },
+      h('span', null, '当前知识内容有改动尚未保存，切换条目将丢失未保存修改。'),
+      h('span', { className: 'sw-grow' }),
+      h('button', {
+        type: 'button',
+        className: 'sw-btn pri',
+        disabled: saving,
+        onClick: () => {
+          const target = pendingSelectId
+          void doSave().then((ok) => {
+            if (ok && target != null) {
+              setPendingSelectId(null)
+              setSelId(target)
+              if (isCompactMobile) setMobilePane('detail')
+            }
+          })
+        },
+      }, '保存并切换'),
+      h('button', {
+        type: 'button',
+        className: 'sw-btn',
+        onClick: () => {
+          const target = pendingSelectId
+          setPendingSelectId(null)
+          if (target != null) {
+            setSelId(target)
+            if (isCompactMobile) setMobilePane('detail')
+          }
+        },
+      }, '放弃并切换'),
+      h('button', { type: 'button', className: 'sw-btn', onClick: () => setPendingSelectId(null) }, '取消'),
+    )
+    : null
+
+  const addKnowledgeMenuBtnEl = h(SplitAddMenuButton, {
+    label: '+ 新增知识',
+    busyLabel: '导入中…',
+    busy: uploadingDoc,
+    disabled: saving,
+    ariaLabel: '新增知识',
+    title: '新建空白知识或导入文档解析入库',
+    menuAriaLabel: '新增知识方式',
+    items: [
+      {
+        key: 'create-blank',
+        label: '新建空白知识',
+        desc: '进入所见即所得纸面新建编写',
+        disabled: saving,
+        onSelect: openCreateBar,
+      },
+      {
+        key: 'import-doc',
+        label: '导入文档',
+        desc: '自动提取 Word / PDF / Excel / Markdown 正文与配图',
+        disabled: uploadingDoc,
+        onSelect: () => { docInputRef.current?.click() },
+      },
+    ],
+  })
+
+  const desktopWinControlsEl = !isCompactMobile
+    ? h(SplitModalWinControls, {
+      help: kbHelpButton,
+      fullscreen: isFullscreen,
+      onToggleFullscreen: () => setFullscreen((v) => !v),
+      onClose: requestClose,
+    })
+    : null
+
+  const renderDetailTitleMetaContent = (): unknown => detail == null
+    ? null
+    : [
+      h('div', { key: 'kb-sticky-top', className: 'sw-nlm-sticky-top' },
+        editingTitle
+          ? h('input', {
+            className: 'sw-input sw-nlm-title-in',
+            value: editTitle,
+            autoFocus: true,
+            'aria-label': '知识标题',
+            placeholder: '输入知识标题',
+            onInput: (e: { target: { value: string } }) => setEditTitle(e.target.value),
+            onBlur: () => {
+              if (editTitle.trim() === '') setEditTitle(titleBeforeRef.current)
+              setEditingTitle(false)
+            },
+            onKeyDown: (e: KeyboardEvent) => {
+              e.stopPropagation()
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                if (editTitle.trim() === '') setEditTitle(titleBeforeRef.current)
+                setEditingTitle(false)
+              } else if (e.key === 'Escape') {
+                e.preventDefault()
+                setEditTitle(titleBeforeRef.current)
+                setEditingTitle(false)
+              }
+            },
+          })
+          : h('button', {
+            type: 'button',
+            className: 'sw-nlm-title-btn',
+            title: '点击修改知识标题',
+            onClick: () => {
+              titleBeforeRef.current = editTitle
+              setEditingTitle(true)
+            },
+          }, editTitle.trim() || detail.meta.title),
+        ...editTags.slice(0, 3).map((tg) => h(UiBadge, {
+          key: 'htg-' + tg,
+          tone: 'blue',
+          size: 'xs',
+          title: '点击调整或管理标签',
+          onClick: () => setTagMgrOpen(true),
+        }, tg)),
+        editTags.length === 0
+          ? h(UiBadge, {
+            tone: 'neutral',
+            size: 'xs',
+            title: '点击为当前知识添加或管理标签',
+            onClick: () => setTagMgrOpen(true),
+          }, '+ 标签')
+          : null,
+        editTags.length > 3
+          ? h(UiBadge, {
+            tone: 'neutral',
+            size: 'xs',
+            title: '点击调整或管理标签',
+            onClick: () => setTagMgrOpen(true),
+          }, `+${String(editTags.length - 3)}`)
+          : null,
+      ),
+      h('div', { key: 'kb-meta-row', className: 'sw-nlm-sticky-path sw-kb-meta-row' },
+        h('span', {
+          className: 'sw-kb-meta-prov',
+          title: kbProvenanceTextOf(detail.meta, editContent.length),
+        }, kbProvenanceTextOf(detail.meta, editContent.length)),
+        inProject && curChapterRefs.length > 0
+          ? h('span', { className: 'sw-kb-meta-sep', 'aria-hidden': 'true' }, '·')
+          : null,
+        inProject && curChapterRefs.length > 0
+          ? h('span', { className: 'sw-kb-meta-chap' },
+            '按章绑定（向下穿透）：' + curChapterRefs.map((c) => chapterTitleById.get(c.chapterId) ?? c.chapterId).join('、'))
+          : null,
+        inProject && curUnitRefs.length > 0
+          ? h('span', { className: 'sw-kb-meta-sep', 'aria-hidden': 'true' }, '·')
+          : null,
+        inProject && curUnitRefs.length > 0
+          ? h('span', { className: 'sw-kb-meta-unit' },
+            '章节单独关联：' + curUnitRefs.map((u) => unitTitleById.get(u.unitId) ?? u.unitId).join('、'))
+          : null,
+      ),
+    ]
+
+  const renderDetailContent = (): unknown => detail == null
+    ? h('div', { style: { flex: 1, overflow: 'auto', padding: '12px 18px' } },
+      detailBusy
+        ? h(UiEmptyState, { title: '正在加载知识内容…' })
+        : renderOnboardingCard(),
+    )
+    : h(UnifiedDocRibbon, {
+      key: 'kb-doc-ribbon',
+      active: editView === 'edit',
+      isMobile: isCompactMobile,
+      variant: 'editor',
+      canUndo: undoStackRef.current.length > 0,
+      canRedo: redoStackRef.current.length > 0,
+      onUndo: undoEdit,
+      onRedo: redoEdit,
+      ariaLabel: '正文与表格格式工具栏',
+      slotAriaLabel: '正文与表格格式按钮区',
+      floatAriaLabel: '自由悬浮格式工具栏',
+      render: (ribbon) => [
+        ribbon.topRibbonEl,
+        h('div', { key: 'work', className: 'sw-edwork' },
+          editView === 'edit'
+            ? h('div', { className: 'sw-edpane-prev is-paper-canvas', ref: paperCanvasRef },
+              h('div', { style: paperZoomStyle },
+                h(RenderedBlockEditor, {
+                  value: editContent,
+                  onChange: applyContentEdit,
+                  flushRef: editorFlushRef,
+                  dir: 'kb:' + detail.meta.id,
+                  rev: assetRev,
+                  format: docFormat,
+                  toolbarPortalTarget: ribbon.portalTarget,
+                  ...(isCompactMobile
+                    ? {}
+                    : {
+                      paperVisual: {
+                        enabled: true,
+                        initialPaperSize: docFormat?.page?.size === 'A3' ? 'A3' : 'A4',
+                        initialOrientation: docFormat?.page?.orientation === 'landscape' ? 'landscape' : 'portrait',
+                        alwaysSheet: true,
+                        standalone: true,
+                        padStyle,
+                      },
+                    }),
+                  toast: props.toast,
+                  onSave: () => { void doSave() },
+                  onPreview: setZoomSrc,
+                  onEditTable: (tbl: MdTable, range: { start: number; end: number }) => {
+                    setTableModal({ initial: tbl, range })
+                  },
+                  onInsertTableAfter: (block: EditableBlock | null) => {
+                    setTableModal({ initial: createEmptyMdTable(3, 4), range: null, insertAfterBlock: block })
+                  },
+                  onUploadImage: (file: File, target: BlockImageUploadTarget) => uploadBlockImage(file, target),
+                  imgBusy: uploadingImg,
+                }),
+              ),
+            )
+            : h('div', {
+              className: 'sw-edpane-prev' + (isCompactMobile ? '' : ' is-paper-canvas'),
+              ref: paperCanvasRef,
+              onDoubleClick: () => setEditView('edit'),
+              title: '提示：点右上角「编辑」或双击纸面即可直接修改内容',
+            },
+              editContent.trim() === ''
+                ? h(UiEmptyState, {
+                  className: 'sw-edpane-prev-empty',
+                  title: '当前知识内容为空',
+                  description: '点击右上角「编辑」开始撰写',
+                })
+                : isCompactMobile
+                  ? h(ArtPreview, {
+                    text: editContent,
+                    dir: 'kb:' + detail.meta.id,
+                    rev: assetRev,
+                    docFormat,
+                    onPreview: setZoomSrc,
+                  })
+                  : h('div', { className: 'sw-be-sheets standalone', style: paperZoomStyle },
+                    h('div', { className: a4PaperClassName('sw-be-sheet'), style: padStyle },
+                      h(ArtPreview, {
+                        text: editContent,
+                        dir: 'kb:' + detail.meta.id,
+                        rev: assetRev,
+                        docFormat,
+                        density: 'paper',
+                        onPreview: setZoomSrc,
+                      }),
+                    ),
+                  ),
+            ),
+        ),
+        ribbon.bottomRibbonEl,
+        ribbon.floatingCardEl,
+      ],
+    })
+
   return h(Sheet, {
     title: inMobileDetail ? '知识详情' : (inProject ? '知识库' : '全局知识库'),
-    sub: inMobileDetail
+    bare: !isCompactMobile,
+    sub: !isCompactMobile || inMobileDetail
       ? undefined
       : (inProject
         ? `已启用 ${String(projStatus?.baseline.length ?? 0)} 条通用参考`
@@ -1419,642 +1795,332 @@ export function KnowledgeBaseModal(props: {
       }, '‹ 知识列表')
       : undefined,
     wide: true,
-    className: 'sw-nlm-sheet sw-kb-sheet' + (isFullscreen ? ' is-fullscreen' : '') + (inMobileDetail ? ' is-mob-detail' : ''),
+    className: 'sw-nlm-sheet sw-kb-sheet' + (isFullscreen ? ' is-fullscreen' : '') + (inMobileDetail ? ' is-mob-detail' : '') + (!isCompactMobile ? ' sw-split-sheet' : ''),
     wrapClassName: 'sw-mgr-fullwrap' + (props.overSheet === true ? ' sw-asm-over' : '') + (isFullscreen ? ' is-fullscreen' : ''),
     onClose: requestClose,
     onEscape: () => {
       if (tableModal != null || tagMgrOpen || diffTarget != null || zoomSrc !== '' || askDelete || askClose || pendingSelectId != null) return
+      if (rowMenuId !== '') { setRowMenuId(''); setRowDeleteConfirmId(''); return }
       if (isFullscreen) { setFullscreen(false); return }
       requestClose()
     },
-    headAction: h('div', { className: 'sw-nlm-hacts sw-kb-headacts' },
-      inMobileDetail
-        ? null
-        : h('div', { className: 'sw-kb-headtools', 'data-sw-no-swipe-back': '1' },
-          h('input', {
-            ref: docInputRef,
-            type: 'file',
-            multiple: true,
-            accept: '.docx,.doc,.pdf,.xlsx,.md,.markdown,.txt,.csv',
-            style: { display: 'none' },
-            onChange: (e: { target: { files: FileList | null } }) => { void onUploadDocuments(e.target.files) },
-          }),
-          h('button', {
-            type: 'button',
-            className: 'sw-btn sw-kb-head-tagbtn' + (tagMgrOpen ? ' on' : ''),
-            title: detail != null ? '为当前知识打标签或管理全部分类标签' : '管理知识库全部分类标签',
-            onClick: () => setTagMgrOpen(true),
-          }, '标签管理'),
-          h('button', {
-            type: 'button',
-            className: 'sw-btn',
-            disabled: uploadingDoc,
-            title: '导入文档自动提取正文、表格与内嵌配图供编辑复用；如需归档、下载或挂载原始文件请使用「原件管理」',
-            onClick: () => docInputRef.current?.click(),
-          }, uploadingDoc ? '导入解析中…' : '导入文档'),
-          h('button', {
-            type: 'button',
-            className: 'sw-btn pri',
-            disabled: saving,
-            title: '新建一条空白知识资料，进入所见即所得纸面编辑',
-            onClick: openCreateBar,
-          }, '+ 新建知识'),
-        ),
-      h(InfoHelpButton, {
-        title: '知识库怎么存、怎么用？',
-        items: [
-          { label: '1. 导入与自动云同步', value: '导入文档自动提取正文、表格与内嵌配图供编辑复用（支持自动云同步）；如需归档、下载或挂载原始文件请使用「原件管理」。也可直接在纸面新建编写，或在项目写好的章节右上角点「存入知识库」。' },
-          { label: '2. 全项目共用', value: '在项目内打开「知识库」，点击右上角「设为本项目通用参考」，该项目生成所有章节时 AI 都会自动参考这份资料。' },
-          { label: '3. 按章/单节与写稿引用', value: '可在项目目录树右键某章配置「本章知识库」（整章自动继承），或在某节「节点配置 → 本地文件」单独关联；也可在正文编辑器点「引用知识库」截取段落直插 / AI 按本项目改写后插入。' },
-        ],
-      }),
-      !isCompactMobile
-        ? h('button', {
-          type: 'button',
-          className: 'sw-imp-fsbtn' + (isFullscreen ? ' on' : ''),
-          title: isFullscreen ? '退出全屏' : '全屏展开',
-          onClick: () => setFullscreen((v) => !v),
-        },
-          isFullscreen
-            ? h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
-              h('path', { d: 'M6 2.5v3.5H2.5M10 2.5v3.5h3.5M6 13.5V10H2.5M10 13.5V10h3.5' }))
-            : h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 },
-              h('path', { d: 'M2.5 6V2.5H6M13.5 6V2.5H10M2.5 10v3.5H6M13.5 10v3.5H10' })),
-        )
-        : null,
-    ),
+    headAction: isCompactMobile
+      ? h('div', { className: 'sw-nlm-hacts sw-kb-headacts' },
+        inMobileDetail
+          ? null
+          : h('div', { className: 'sw-kb-headtools', 'data-sw-no-swipe-back': '1' },
+            h('button', {
+              type: 'button',
+              className: 'sw-btn sw-kb-head-tagbtn' + (tagMgrOpen ? ' on' : ''),
+              title: detail != null ? '为当前知识打标签或管理全部分类标签' : '管理知识库全部分类标签',
+              onClick: () => setTagMgrOpen(true),
+            }, '标签管理'),
+            addKnowledgeMenuBtnEl,
+          ),
+        kbHelpButton,
+      )
+      : undefined,
   },
     h('div', { className: 'sw-nlm' },
-      listErr !== '' ? h('div', { className: 'sw-err', style: { margin: '8px 14px' } }, listErr) : null,
+      h('input', {
+        ref: docInputRef,
+        type: 'file',
+        multiple: true,
+        accept: '.docx,.doc,.pdf,.xlsx,.md,.markdown,.txt,.csv',
+        style: { display: 'none' },
+        onChange: (e: { target: { files: FileList | null } }) => { void onUploadDocuments(e.target.files) },
+      }),
+      listErr !== '' ? h('div', { className: 'sw-err', style: { margin: isCompactMobile ? '8px 14px' : '0' } }, listErr) : null,
 
-      // 内联新建条（与节点管理新建节点一致：先填真实标题与分类标签，回车即创建并进入编辑态）
-      createBarOpen
-        ? h('div', { className: 'sw-fdes-sub', style: { margin: '10px 14px 4px' } },
-          h('div', { className: 'sw-fdes-row', style: { flexWrap: 'wrap' } },
-            h('b', { style: { fontSize: '13.5px' } }, '新建知识资料'),
-            h('select', {
-              className: 'sw-input',
-              style: { flex: '0 1 180px', minWidth: '140px' },
-              'aria-label': '选择分类标签',
-              value: createTag,
-              onChange: (e: { target: { value: string } }) => setCreateTag(e.target.value),
-            },
-              h('option', { value: '' }, '暂不设分类标签'),
-              ...suggestedTagPool.map((tg) => h('option', { key: tg, value: tg }, '分类：' + tg)),
-              h('option', { value: '__custom__' }, '+ 自定义新分类…'),
-            ),
-            createTag === '__custom__'
-              ? h('input', {
-                className: 'sw-input',
-                style: { flex: '0 1 160px', minWidth: '120px' },
-                value: createCustomTag,
-                placeholder: '输入新分类名称',
-                onChange: (e: { target: { value: string } }) => setCreateCustomTag(e.target.value),
-              })
-              : null,
-            h('input', {
-              ref: createTitleInRef,
-              className: 'sw-input',
-              style: { flex: '1 1 240px', minWidth: '180px' },
-              value: createTitle,
-              placeholder: '输入知识标题（如：福州市政务云资源现状、市大数据委单位职责）',
-              onChange: (e: { target: { value: string } }) => setCreateTitle(e.target.value),
-              onKeyDown: (e: { key: string }) => {
-                if (e.key === 'Enter' && createTitle.trim() !== '') void submitCreateManual()
-                if (e.key === 'Escape') setCreateBarOpen(false)
-              },
+      isCompactMobile ? createBarEl : null,
+      isCompactMobile ? askCloseBannerEl : null,
+      isCompactMobile ? pendingSelectBannerEl : null,
+
+      (() => {
+        const showGroupSwitch = items.length > 5 && tagCategoryPills.length > 0
+        const effectiveViewMode: 'flat' | 'group' = showGroupSwitch ? viewMode : 'flat'
+        const showAzIndex = effectiveViewMode === 'flat' && filtered.length > 0 && !loading
+        const showTagRow = inProject || (items.length > 0 && tagCategoryPills.length > 0)
+        const hideTagFlat = tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : undefined
+
+        const kbSideTopEl = h('div', { className: 'sw-kb-ltop' },
+          h('div', { className: 'sw-kb-lsearch' },
+            h(SplitModalSearchInput, {
+              value: q,
+              onChange: setQ,
+              placeholder: '搜索标题、标签或正文…',
+              ariaLabel: '搜索知识库',
+              inputClassName: 'sw-nlm-q',
+              clearLabel: '清空搜索词',
             }),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn pri',
-              disabled: saving || createTitle.trim() === '',
-              onClick: () => { void submitCreateManual() },
-            }, saving ? '创建中…' : '创建并开始编辑'),
-            h('button', {
-              type: 'button',
-              className: 'sw-btn',
-              disabled: saving,
-              onClick: () => setCreateBarOpen(false),
-            }, '取消'),
           ),
-        )
-        : null,
-
-      askClose
-        ? h('div', { className: 'sw-closeguard', role: 'alert' },
-          h('span', null, '当前知识内容有未保存的修改，是否保存后再关闭？'),
-          h('span', { className: 'sw-grow' }),
-          h('button', { type: 'button', className: 'sw-btn pri', disabled: saving, onClick: () => { void doSave().then((ok) => { if (ok) props.onClose() }) } }, '保存并关闭'),
-          h('button', { type: 'button', className: 'sw-btn', onClick: () => { setAskClose(false); props.onClose() } }, '放弃修改'),
-          h('button', { type: 'button', className: 'sw-btn', onClick: () => setAskClose(false) }, '取消'),
-        )
-        : null,
-
-      pendingSelectId != null
-        ? h('div', { className: 'sw-closeguard', role: 'alert' },
-          h('span', null, '当前知识内容有改动尚未保存，切换条目将丢失未保存修改。'),
-          h('span', { className: 'sw-grow' }),
-          h('button', {
-            type: 'button',
-            className: 'sw-btn pri',
-            disabled: saving,
-            onClick: () => {
-              const target = pendingSelectId
-              void doSave().then((ok) => {
-                if (ok && target != null) {
-                  setPendingSelectId(null)
-                  setSelId(target)
-                  if (isCompactMobile) setMobilePane('detail')
-                }
-              })
-            },
-          }, '保存并切换'),
-          h('button', {
-            type: 'button',
-            className: 'sw-btn',
-            onClick: () => {
-              const target = pendingSelectId
-              setPendingSelectId(null)
-              if (target != null) {
-                setSelId(target)
-                if (isCompactMobile) setMobilePane('detail')
-              }
-            },
-          }, '放弃并切换'),
-          h('button', { type: 'button', className: 'sw-btn', onClick: () => setPendingSelectId(null) }, '取消'),
-        )
-        : null,
-
-      h('div', { className: 'sw-nlm-body' + (isCompactMobile ? ' sw-mob-single' : '') },
-        /* ---- 左栏：完全对齐节点管理（搜索 + 标签管理 + 多标签分类条 + A-Z 列表与索引条） ---- */
-        !isCompactMobile || mobilePane === 'list'
-          ? h('div', { className: 'sw-nlm-left' },
-            h('div', { className: 'sw-nlm-lsearch' },
-              h('div', { className: 'sw-nlm-qwrap' },
-                h('input', {
-                  className: 'sw-input sw-nlm-q',
-                  value: q,
-                  placeholder: '搜索标题 / 标签 / 拼音首字母…',
-                  'aria-label': '搜索知识库',
-                  onChange: (e: { target: { value: string } }) => setQ(e.target.value),
-                }),
-                q !== ''
-                  ? h('button', {
-                    type: 'button',
-                    className: 'sw-nlm-qclr',
-                    title: '清空搜索词',
-                    onClick: () => setQ(''),
-                  }, '×')
-                  : null,
-              ),
-              h('button', {
-                type: 'button',
-                className: 'sw-nlm-promptpill' + (searchFullText ? ' on' : ''),
-                'aria-pressed': searchFullText,
-                title: '开启后同步检索所有知识条目的正文与表格文字',
-                onClick: () => setSearchFullText((v) => !v),
-              }, ftSearching ? '检索中…' : '含正文'),
-            ),
-            h('div', { className: 'sw-nlm-lfilters', role: 'group', 'aria-label': '筛选与视图切换' },
+          showTagRow
+            ? h('div', { className: 'sw-kb-ltags', role: 'tablist', 'aria-label': '按分类标签筛选', 'data-sw-no-swipe-back': '1' },
               inProject
                 ? h('button', {
+                  key: 'kbtc-proj-used',
                   type: 'button',
-                  className: 'sw-nlm-fltbtn' + (onlyProjUsed ? ' on' : ''),
+                  role: 'tab',
+                  'aria-selected': onlyProjUsed,
+                  className: 'sw-uip-pill is-proj' + (onlyProjUsed ? ' on' : ''),
                   title: '只看当前项目已启用或章节已关联的知识资料',
                   onClick: () => setOnlyProjUsed((v) => !v),
-                }, `本项目已用 (${String(projUsedIdSet.size)})`)
-                : null,
-              h('span', { className: 'sw-grow' }),
-              h('div', { className: 'sw-nlm-vseg', role: 'group', 'aria-label': '列表排序分组' },
-                h('button', {
-                  type: 'button',
-                  className: viewMode === 'flat' ? 'on' : undefined,
-                  onClick: () => setViewMode('flat'),
-                }, '首字母'),
-                h('button', {
-                  type: 'button',
-                  className: viewMode === 'group' ? 'on' : undefined,
-                  onClick: () => setViewMode('group'),
-                }, '标签组'),
-              ),
-            ),
-            items.length > 0 && tagCategoryPills.length > 0
-              ? h('div', { className: 'sw-nlm-tagcats', role: 'tablist', 'aria-label': '按分类标签筛选', 'data-sw-no-swipe-back': '1' },
-                h('button', {
-                  key: 'kbtc-all',
-                  type: 'button',
-                  role: 'tab',
-                  'aria-selected': tagFilter === '',
-                  className: 'sw-nlm-tagcat' + (tagFilter === '' ? ' on' : ''),
-                  onClick: () => setTagFilter(''),
                 },
-                  h('span', { className: 'sw-nlm-tagcat-t' }, '全部'),
-                  h('span', { className: 'sw-nlm-tagcat-c' }, String(preTagFiltered.length)),
-                ),
-                ...tagCategoryPills.map((tc) => h('button', {
-                  key: 'kbtc-' + tc.key,
-                  type: 'button',
-                  role: 'tab',
-                  'aria-selected': tagFilter === tc.key,
-                  className: 'sw-nlm-tagcat' + (tagFilter === tc.key ? ' on' : '') + (tc.key === UNTAGGED_FILTER_KEY ? ' is-untagged' : ''),
-                  onClick: () => setTagFilter(tagFilter === tc.key ? '' : tc.key),
-                },
-                  h('span', { className: 'sw-nlm-tagcat-t' }, tc.label),
-                  h('span', { className: 'sw-nlm-tagcat-c' }, String(tc.count)),
-                )),
-              )
-              : null,
-            h('div', { className: 'sw-nlm-listwrap' },
-              h('div', {
-                ref: listRef,
-                className: 'sw-nlm-list',
-              },
-                loading
-                  ? h('div', { className: 'sw-nlm-empty' }, '正在读取知识库…')
-                  : items.length === 0
-                    ? h('div', { className: 'sw-nlm-empty' },
-                      '知识库暂无资料',
-                      h('br'),
-                      '点击右上角「导入文档」或「+ 新建知识」即可沉淀常用资料。',
-                    )
-                    : filtered.length === 0
-                      ? h('div', { className: 'sw-nlm-empty' },
-                        h('div', null, onlyProjUsed ? '本项目尚未启用任何知识资料' : '没有匹配当前筛选条件的知识'),
-                        h('button', {
-                          type: 'button',
-                          className: 'sw-mini pri',
-                          style: { marginTop: '10px' },
-                          onClick: () => { setQ(''); setTagFilter(''); setOnlyProjUsed(false) },
-                        }, '查看全部知识'),
-                      )
-                      : viewMode === 'flat'
-                        ? letterBuckets.map((b) => {
-                          const hideTag = tagFilter !== '' && tagFilter !== UNTAGGED_FILTER_KEY ? tagFilter : undefined
-                          return h('div', { key: 'kbaz-' + b.letter, className: 'sw-nlm-azsec' },
-                            h('div', { className: 'sw-nlm-azsec-h', 'data-kb-az': b.letter },
-                              h('span', { className: 'sw-nlm-azsec-l' }, b.letter),
-                              h('span', { className: 'sw-nlm-azsec-c' }, String(b.items.length)),
-                            ),
-                            ...b.items.map((it) => renderRow(it, { hideTag })),
-                          )
-                        })
-                        : tagGroups.map((grp) => {
-                          const opened = collapsedGroups[grp.key] !== true
-                          const hasSelected = selId !== '' && grp.items.some((x) => x.id === selId)
-                          const hideTag = grp.key === UNTAGGED_FILTER_KEY ? undefined : grp.key
-                          return h('div', { key: 'kbgrp-' + grp.key, className: 'sw-nlm-grp' },
-                            h('div', {
-                              className: 'sw-nlm-grp-h' + (opened ? ' is-open' : '') + (hasSelected ? ' is-active' : ''),
-                              onClick: () => setCollapsedGroups((prev) => ({ ...prev, [grp.key]: opened })),
-                            },
-                              h('span', { className: 'sw-nlm-grp-caret', 'aria-hidden': 'true' }, opened ? '▾' : '▸'),
-                              h('span', { className: 'sw-nlm-grp-t' }, grp.label),
-                              h('span', { className: 'sw-nlm-grp-cnt' }, String(grp.items.length)),
-                            ),
-                            opened
-                              ? h('div', { className: 'sw-nlm-grp-kids' },
-                                ...grp.items.map((it) => renderRow(it, {
-                                  hideTag,
-                                  reactKey: grp.key + '::' + it.id,
-                                })),
-                              )
-                              : null,
-                          )
-                        }),
-              ),
-              filtered.length > 0 && !loading
-                ? h('nav', {
-                  className: 'sw-nlm-azrail',
-                  'aria-label': '首字母快速索引',
-                  onPointerDown: (e: PointerEvent & { currentTarget: HTMLElement; target: EventTarget | null }) => {
-                    const btn = (e.target as HTMLElement | null)?.closest?.('[data-az-btn]') as HTMLElement | null
-                    const L = btn?.getAttribute('data-az-btn') ?? ''
-                    azScrubbingRef.current = true
-                    try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* ignore */ }
-                    if (L !== '') jumpToLetter(L, true)
-                  },
-                  onPointerMove: (e: PointerEvent) => {
-                    if (!azScrubbingRef.current || typeof document === 'undefined') return
-                    const hit = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null
-                    const L = hit?.getAttribute?.('data-az-btn') ?? ''
-                    if (L !== '') jumpToLetter(L, true)
-                  },
-                  onPointerUp: (e: PointerEvent & { currentTarget: HTMLElement }) => {
-                    azScrubbingRef.current = false
-                    try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* ignore */ }
-                  },
-                  onPointerCancel: () => { azScrubbingRef.current = false },
-                },
-                  ...AZ_INDEX_LETTERS.map((L) => {
-                    const has = availableLetterSet.has(L)
-                    return h('button', {
-                      key: 'az-' + L,
-                      type: 'button',
-                      tabIndex: has ? 0 : -1,
-                      'data-az-btn': L,
-                      'aria-disabled': !has,
-                      className: 'sw-nlm-azbtn' + (has ? '' : ' is-empty') + (has && activeLetter === L ? ' on' : ''),
-                      onClick: () => jumpToLetter(L, true),
-                    }, L)
-                  }),
+                  h('span', { className: 'sw-uip-pill-lbl' }, '本项目已用'),
+                  h('span', { className: 'sw-uip-pill-cnt' }, String(projUsedIdSet.size)),
                 )
                 : null,
-              azHudLetter !== '' ? h('div', { className: 'sw-nlm-azhud', 'aria-hidden': 'true' }, azHudLetter) : null,
-            ),
-          )
-          : null,
-
-        /* ---- 右栏：严格 [浏览 | 编辑] 双态 + Word 格式工具栏 + A4 白纸所见即所得画布 ---- */
-        !isCompactMobile || mobilePane === 'detail'
-          ? h('div', { className: 'sw-nlm-edit' },
-            detail == null
-              ? h('div', { style: { flex: 1, overflow: 'auto', padding: '12px 18px' } },
-                detailBusy
-                  ? h('div', { className: 'sw-nlm-empty' }, '正在加载知识内容…')
-                  : renderOnboardingCard(),
-              )
-              : [
-                /* 1. 详情吸顶标题栏（点击标题就地改名 + 胶囊标签 + 副行元数据 + 等高操作组） */
-                h('div', { key: 'sticky', className: 'sw-nlm-sticky sw-kb-det-head' },
-                  h('div', { className: 'sw-hdr-titlewrap sw-nlm-sticky-l' },
-                    h('div', { className: 'sw-nlm-sticky-top' },
-                      editingTitle
-                        ? h('input', {
-                          className: 'sw-input sw-nlm-title-in',
-                          value: editTitle,
-                          autoFocus: true,
-                          'aria-label': '知识标题',
-                          placeholder: '输入知识标题',
-                          onInput: (e: { target: { value: string } }) => setEditTitle(e.target.value),
-                          onBlur: () => {
-                            if (editTitle.trim() === '') setEditTitle(titleBeforeRef.current)
-                            setEditingTitle(false)
-                          },
-                          onKeyDown: (e: KeyboardEvent) => {
-                            e.stopPropagation()
-                            if (e.key === 'Enter') {
-                              e.preventDefault()
-                              if (editTitle.trim() === '') setEditTitle(titleBeforeRef.current)
-                              setEditingTitle(false)
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault()
-                              setEditTitle(titleBeforeRef.current)
-                              setEditingTitle(false)
-                            }
-                          },
-                        })
-                        : h('button', {
-                          type: 'button',
-                          className: 'sw-nlm-title-btn',
-                          title: '点击修改知识标题',
-                          onClick: () => {
-                            titleBeforeRef.current = editTitle
-                            setEditingTitle(true)
-                          },
-                        }, editTitle.trim() || detail.meta.title),
-                      ...editTags.slice(0, 3).map((tg) => h('button', {
-                        key: 'htg-' + tg,
-                        type: 'button',
-                        className: 'sw-nlm-tag sw-kb-tag-pill',
-                        title: '点击调整或管理标签',
-                        onClick: () => setTagMgrOpen(true),
-                      }, tg)),
-                      editTags.length === 0
-                        ? h('button', {
-                          type: 'button',
-                          className: 'sw-nlm-belong sw-kb-tag-pill',
-                          title: '点击为当前知识添加或管理标签',
-                          onClick: () => setTagMgrOpen(true),
-                        }, '+ 标签')
-                        : null,
-                      editTags.length > 3
-                        ? h('button', {
-                          type: 'button',
-                          className: 'sw-nlm-belong sw-kb-tag-pill',
-                          title: '点击调整或管理标签',
-                          onClick: () => setTagMgrOpen(true),
-                        }, `+${String(editTags.length - 3)}`)
-                        : null,
-                    ),
-                    h('div', { className: 'sw-nlm-sticky-path sw-kb-meta-row' },
-                      h('span', {
-                        className: 'sw-kb-meta-prov',
-                        title: kbProvenanceTextOf(detail.meta, editContent.length),
-                      }, kbProvenanceTextOf(detail.meta, editContent.length)),
-                      inProject && curChapterRefs.length > 0
-                        ? h('span', { className: 'sw-kb-meta-sep', 'aria-hidden': 'true' }, '·')
-                        : null,
-                      inProject && curChapterRefs.length > 0
-                        ? h('span', { className: 'sw-kb-meta-chap' },
-                          '按章绑定（向下穿透）：' + curChapterRefs.map((c) => chapterTitleById.get(c.chapterId) ?? c.chapterId).join('、'))
-                        : null,
-                      inProject && curUnitRefs.length > 0
-                        ? h('span', { className: 'sw-kb-meta-sep', 'aria-hidden': 'true' }, '·')
-                        : null,
-                      inProject && curUnitRefs.length > 0
-                        ? h('span', { className: 'sw-kb-meta-unit' },
-                          '章节单独关联：' + curUnitRefs.map((u) => unitTitleById.get(u.unitId) ?? u.unitId).join('、'))
-                        : null,
-                    ),
-                  ),
-
-                  h('div', { className: 'sw-kb-det-acts' },
-                    // 项目内：直接一键「设为本项目通用参考」+ 修订对比按钮
-                    inProject && curRevisedUnitId != null
-                      ? h('button', {
-                        type: 'button',
-                        className: 'sw-kb-rev-pill',
-                        title: '全局知识库中这篇资料有新修改，点击查看新增/删减对比',
-                        onClick: () => setDiffTarget({ kbId: detail.meta.id, unitId: curRevisedUnitId }),
-                      }, '查看更新对比')
-                      : null,
-                    inProject
-                      ? h('button', {
-                        type: 'button',
-                        disabled: projBindBusy,
-                        className: 'sw-kb-proj-toggle' + (curIsBaseline ? ' is-on' : ''),
-                        title: curIsBaseline
-                          ? '当前已作为本项目通用参考（AI 写各章节时自动参考），点击可取消'
-                          : '开启后，本项目生成所有章节时 AI 都会自动参考这篇资料，无需逐节传附件',
-                        onClick: () => { void toggleCurrentProjectBaseline(detail.meta.id, editTitle.trim() || detail.meta.title) },
-                      }, curIsBaseline ? '✓ 已设为本项目通用参考' : '+ 设为本项目通用参考')
-                      : null,
-
-                    // 标准 [浏览 | 编辑] 双态分段切换（与全局预览、编辑生成内容完全一致）
-                    h('div', { className: 'sw-edseg', role: 'group', 'aria-label': '视图模式' },
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-edseg-b' + (editView === 'view' ? ' on' : ''),
-                        title: '纯净 A4 纸面浏览态',
-                        onClick: () => {
-                          editorFlushRef.current?.()
-                          setEditView('view')
-                        },
-                      }, '浏览'),
-                      h('button', {
-                        type: 'button',
-                        className: 'sw-edseg-b' + (editView === 'edit' ? ' on' : ''),
-                        title: '在 A4 纸面上直接点击标题、段落、表格与图片进行所见即所得编辑',
-                        onClick: () => setEditView('edit'),
-                      }, '编辑'),
-                    ),
-
-                    !isCompactMobile
-                      ? h(UnifiedPaperZoomBar, {
-                        zoom: paperZoom,
-                        onChangeZoom: (next) => setPaperZoom(clampPaperZoom(next)),
-                        ariaLabel: '纸面缩放控制',
-                        selectAriaLabel: '纸面缩放比例',
-                      })
-                      : null,
-
-                    editView === 'view' && editContent.trim() !== '' && hasDshmReadAloudBridge()
-                      ? h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        title: '使用系统语音朗读当前知识正文',
-                        onClick: () => {
-                          const r = invokeDshmReadAloud(stripMarkdownForSpeech(editContent))
-                          props.toast(r.ok ? '已开始系统朗读' : r.error)
-                        },
-                      }, '朗读')
-                      : null,
-
-                    editView === 'view' && editContent.trim() !== '' && hasDshmTextShareBridge()
-                      ? h('button', {
-                        type: 'button',
-                        className: 'sw-mini',
-                        title: '通过系统分享发送当前知识纯文本',
-                        onClick: () => {
-                          const cleaned = stripMarkdownForSpeech(editContent)
-                          const title = editTitle.trim() || detail.meta.title.trim()
-                          const payload = title !== '' && cleaned !== '' ? `${title}\n\n${cleaned}` : (cleaned || title)
-                          const r = invokeDshmTextShare(payload)
-                          props.toast(r.ok ? '已调起系统分享' : r.error)
-                        },
-                      }, '分享')
-                      : null,
-
-                    (editView === 'edit' || isDirty)
-                      ? h('button', {
-                        type: 'button',
-                        className: 'sw-btn pri',
-                        disabled: saving || !isDirty,
-                        title: '保存对当前知识资料的修改（Ctrl+S）',
-                        onClick: () => { void doSave() },
-                      },
-                        h(UiIcon, { name: 'save' }),
-                        saving ? '保存中…' : (isDirty ? '保存' : '已保存'),
-                      )
-                      : null,
-
-                    !askDelete
-                      ? h('button', {
-                        type: 'button',
-                        className: 'sw-mini sw-kb-del-btn',
-                        disabled: saving,
-                        title: '从全局知识库删除该资料',
-                        onClick: () => setAskDelete(true),
-                      }, h(UiIcon, { name: 'trash' }), '删除')
-                      : h('span', { className: 'sw-inline-confirm', role: 'alert' },
-                        h('span', { className: 'sw-inline-txt' }, '确认删除？'),
-                        h('button', { type: 'button', className: 'sw-mini danger', disabled: saving, onClick: () => { void doDeleteCurrent() } }, '确认'),
-                        h('button', { type: 'button', className: 'sw-mini', onClick: () => setAskDelete(false) }, '取消'),
-                      ),
-                  ),
-                ),
-
-                /* 2. 编辑态专属：统一文档功能区（支持 4 档工具栏位置 + 水平拖滚箭头 + 清爽悬浮格式卡）与标准 A4 纸面 */
-                h(UnifiedDocRibbon, {
-                  key: 'kb-doc-ribbon',
-                  active: editView === 'edit',
-                  isMobile: isCompactMobile,
-                  variant: 'editor',
-                  canUndo: undoStackRef.current.length > 0,
-                  canRedo: redoStackRef.current.length > 0,
-                  onUndo: undoEdit,
-                  onRedo: redoEdit,
-                  ariaLabel: '正文与表格格式工具栏',
-                  slotAriaLabel: '正文与表格格式按钮区',
-                  floatAriaLabel: '自由悬浮格式工具栏',
-                  render: (ribbon) => [
-                  ribbon.topRibbonEl,
-                  h('div', { key: 'work', className: 'sw-edwork' },
-                    editView === 'edit'
-                      ? h('div', { className: 'sw-edpane-prev is-paper-canvas', ref: paperCanvasRef },
-                        h('div', { style: paperZoomStyle },
-                          h(RenderedBlockEditor, {
-                            value: editContent,
-                            onChange: applyContentEdit,
-                            flushRef: editorFlushRef,
-                            dir: 'kb:' + detail.meta.id,
-                            rev: assetRev,
-                            format: docFormat,
-                            toolbarPortalTarget: ribbon.portalTarget,
-                            ...(isCompactMobile
-                              ? {}
-                              : {
-                                paperVisual: {
-                                  enabled: true,
-                                  initialPaperSize: docFormat?.page?.size === 'A3' ? 'A3' : 'A4',
-                                  initialOrientation: docFormat?.page?.orientation === 'landscape' ? 'landscape' : 'portrait',
-                                  alwaysSheet: true,
-                                  standalone: true,
-                                  padStyle,
-                                },
-                              }),
-                            toast: props.toast,
-                            onSave: () => { void doSave() },
-                            onPreview: setZoomSrc,
-                            onEditTable: (tbl: MdTable, range: { start: number; end: number }) => {
-                              setTableModal({ initial: tbl, range })
-                            },
-                            onInsertTableAfter: (block: EditableBlock | null) => {
-                              setTableModal({ initial: createEmptyMdTable(3, 4), range: null, insertAfterBlock: block })
-                            },
-                            onUploadImage: (file: File, target: BlockImageUploadTarget) => uploadBlockImage(file, target),
-                            imgBusy: uploadingImg,
-                          }),
-                        ),
-                      )
-                      : h('div', {
-                        className: 'sw-edpane-prev' + (isCompactMobile ? '' : ' is-paper-canvas'),
-                        ref: paperCanvasRef,
-                        onDoubleClick: () => setEditView('edit'),
-                        title: '提示：点右上角「编辑」或双击纸面即可直接修改内容',
-                      },
-                        editContent.trim() === ''
-                          ? h('div', { className: 'sw-edpane-prev-empty' }, '当前知识内容为空，点击右上角「编辑」开始撰写')
-                          : isCompactMobile
-                            ? h(ArtPreview, {
-                              text: editContent,
-                              dir: 'kb:' + detail.meta.id,
-                              rev: assetRev,
-                              docFormat,
-                              onPreview: setZoomSrc,
-                            })
-                            : h('div', { className: 'sw-be-sheets standalone', style: paperZoomStyle },
-                              h('div', { className: a4PaperClassName('sw-be-sheet'), style: padStyle },
-                                h(ArtPreview, {
-                                  text: editContent,
-                                  dir: 'kb:' + detail.meta.id,
-                                  rev: assetRev,
-                                  docFormat,
-                                  density: 'paper',
-                                  onPreview: setZoomSrc,
-                                }),
-                              ),
-                            ),
-                      ),
-                  ),
-                  ribbon.bottomRibbonEl,
-                  ribbon.floatingCardEl,
+              items.length > 0 && tagCategoryPills.length > 0
+                ? h(UiFilterPills<string>, {
+                  value: tagFilter,
+                  ariaLabel: '按分类标签筛选',
+                  options: [
+                    { value: '', label: '全部', count: preTagFiltered.length },
+                    ...tagCategoryPills.map((tc) => ({
+                      value: tc.key,
+                      label: tc.label,
+                      count: tc.count,
+                      tone: tc.key === UNTAGGED_FILTER_KEY ? ('muted' as const) : ('default' as const),
+                    })),
+                  ],
+                  onChange: (next) => setTagFilter(next !== '' && next === tagFilter ? '' : next),
+                })
+                : null,
+            )
+            : null,
+          showGroupSwitch
+            ? h('div', { className: 'sw-kb-lmode', role: 'group', 'aria-label': '列表排序分组' },
+              h('span', { className: 'sw-kb-lmode-cnt' }, `共 ${String(filtered.length)} 条`),
+              h(UiSegmented<'flat' | 'group'>, {
+                value: viewMode,
+                size: 'sm',
+                role: 'group',
+                ariaLabel: '列表排序分组',
+                options: [
+                  { value: 'flat', label: '首字母' },
+                  { value: 'group', label: '标签组' },
                 ],
-                }),
+                onChange: setViewMode,
+              }),
+            )
+            : null,
+        )
+
+        const kbSideBodyEl = h('div', { className: 'sw-nlm-listwrap' },
+          h('div', {
+            ref: listRef,
+            className: 'sw-nlm-list',
+          },
+            loading
+              ? h(UiEmptyState, { compact: true, title: '正在读取知识库…' })
+              : items.length === 0
+                ? h(UiEmptyState, {
+                  compact: true,
+                  title: '知识库暂无资料',
+                  description: '点击左上角「+ 新增知识」即可新建或导入常用资料。',
+                })
+                : filtered.length === 0
+                  ? h(UiEmptyState, {
+                    compact: true,
+                    title: onlyProjUsed ? '本项目尚未启用任何知识资料' : '没有匹配当前筛选条件的知识',
+                    action: h(UiButton, {
+                      variant: 'primary',
+                      size: 'sm',
+                      onClick: () => { setQ(''); setTagFilter(''); setOnlyProjUsed(false) },
+                    }, '查看全部知识'),
+                  })
+                  : effectiveViewMode === 'flat'
+                    ? (showAzIndex
+                      ? letterBuckets.map((b) => h('div', { key: 'kbaz-' + b.letter, className: 'sw-nlm-azsec' },
+                        h('div', { className: 'sw-nlm-azsec-h', 'data-kb-az': b.letter },
+                          h('span', { className: 'sw-nlm-azsec-l' }, b.letter),
+                          h('span', { className: 'sw-nlm-azsec-c' }, String(b.items.length)),
+                        ),
+                        ...b.items.map((it) => renderRow(it, { hideTag: hideTagFlat })),
+                      ))
+                      : filtered.map((it) => renderRow(it, { hideTag: hideTagFlat })))
+                    : tagGroups.map((grp) => {
+                      const opened = collapsedGroups[grp.key] !== true
+                      const hasSelected = selId !== '' && grp.items.some((x) => x.id === selId)
+                      const hideTag = grp.key === UNTAGGED_FILTER_KEY ? undefined : grp.key
+                      return h('div', { key: 'kbgrp-' + grp.key, className: 'sw-nlm-grp' },
+                        h('div', {
+                          className: 'sw-nlm-grp-h' + (opened ? ' is-open' : '') + (hasSelected ? ' is-active' : ''),
+                          onClick: () => setCollapsedGroups((prev) => ({ ...prev, [grp.key]: opened })),
+                        },
+                          h('span', { className: 'sw-nlm-grp-caret', 'aria-hidden': 'true' }, opened ? '▾' : '▸'),
+                          h('span', { className: 'sw-nlm-grp-t' }, grp.label),
+                          h('span', { className: 'sw-nlm-grp-cnt' }, String(grp.items.length)),
+                        ),
+                        opened
+                          ? h('div', { className: 'sw-nlm-grp-kids' },
+                            ...grp.items.map((it) => renderRow(it, {
+                              hideTag,
+                              reactKey: grp.key + '::' + it.id,
+                            })),
+                          )
+                          : null,
+                      )
+                    }),
+          ),
+          showAzIndex
+            ? h(SplitModalAzRail, {
+              availableLetters: availableLetterSet,
+              activeLetter,
+              hudLetter: azHudLetter,
+              ariaLabel: '首字母快速索引',
+              onSelectLetter: jumpToLetter,
+            })
+            : null,
+        )
+
+        const renderDetailActs = (includeMobileDelete: boolean): unknown => detail == null
+          ? null
+          : [
+            inProject && curRevisedUnitId != null
+              ? h(UiBadge, {
+                key: 'kb-act-rev',
+                tone: 'amber',
+                size: 'sm',
+                title: '全局知识库中这篇资料有新修改，点击查看新增/删减对比',
+                onClick: () => setDiffTarget({ kbId: detail.meta.id, unitId: curRevisedUnitId }),
+              }, '查看更新对比')
+              : null,
+            inProject
+              ? h('button', {
+                key: 'kb-act-base',
+                type: 'button',
+                disabled: projBindBusy,
+                className: 'sw-kb-proj-toggle' + (curIsBaseline ? ' is-on' : ''),
+                title: curIsBaseline
+                  ? '当前已作为本项目通用参考（AI 写各章节时自动参考），点击可取消'
+                  : '开启后，本项目生成所有章节时 AI 都会自动参考这篇资料，无需逐节传附件',
+                onClick: () => { void toggleCurrentProjectBaseline(detail.meta.id, editTitle.trim() || detail.meta.title) },
+              }, curIsBaseline ? '✓ 已设为本项目通用参考' : '+ 设为本项目通用参考')
+              : null,
+
+            h(UiSegmented<'view' | 'edit'>, {
+              key: 'kb-act-seg',
+              value: editView,
+              size: 'sm',
+              role: 'tablist',
+              ariaLabel: '视图模式',
+              options: [
+                { value: 'view', label: '浏览', title: '纯净 A4 纸面浏览态' },
+                { value: 'edit', label: '编辑', title: '在 A4 纸面上直接点击标题、段落、表格与图片进行所见即所得编辑' },
               ],
-          )
-          : null,
-      ),
+              onChange: (next) => {
+                if (next === 'view') editorFlushRef.current?.()
+                setEditView(next)
+              },
+            }),
+
+            editView === 'view' && editContent.trim() !== '' && hasDshmReadAloudBridge()
+              ? h(UiButton, {
+                key: 'kb-act-aloud',
+                variant: 'soft',
+                size: 'sm',
+                title: '使用系统语音朗读当前知识正文',
+                onClick: () => {
+                  const r = invokeDshmReadAloud(stripMarkdownForSpeech(editContent))
+                  props.toast(r.ok ? '已开始系统朗读' : r.error)
+                },
+              }, '朗读')
+              : null,
+
+            editView === 'view' && editContent.trim() !== '' && hasDshmTextShareBridge()
+              ? h(UiButton, {
+                key: 'kb-act-share',
+                variant: 'soft',
+                size: 'sm',
+                title: '通过系统分享发送当前知识纯文本',
+                onClick: () => {
+                  const cleaned = stripMarkdownForSpeech(editContent)
+                  const title = editTitle.trim() || detail.meta.title.trim()
+                  const payload = title !== '' && cleaned !== '' ? `${title}\n\n${cleaned}` : (cleaned || title)
+                  const r = invokeDshmTextShare(payload)
+                  props.toast(r.ok ? '已调起系统分享' : r.error)
+                },
+              }, '分享')
+              : null,
+
+            (editView === 'edit' || isDirty)
+              ? h(UiButton, {
+                key: 'kb-act-save',
+                variant: 'primary',
+                size: 'sm',
+                disabled: saving || !isDirty,
+                title: '保存对当前知识资料的修改（Ctrl+S）',
+                onClick: () => { void doSave() },
+              },
+                h(UiIcon, { name: 'save' }),
+                saving ? '保存中…' : (isDirty ? '保存' : '已保存'),
+              )
+              : null,
+
+            includeMobileDelete
+              ? (!askDelete
+                ? h('button', {
+                  key: 'kb-act-del',
+                  type: 'button',
+                  className: 'sw-mini sw-kb-del-btn',
+                  disabled: saving,
+                  title: '从全局知识库删除该资料',
+                  onClick: () => setAskDelete(true),
+                }, h(UiIcon, { name: 'trash' }), '删除')
+                : h('span', { key: 'kb-act-delcf', className: 'sw-inline-confirm', role: 'alert' },
+                  h('span', { className: 'sw-inline-txt' }, '确认删除？'),
+                  h('button', { type: 'button', className: 'sw-mini danger', disabled: saving, onClick: () => { void doDeleteCurrent() } }, '确认'),
+                  h('button', { type: 'button', className: 'sw-mini', onClick: () => setAskDelete(false) }, '取消'),
+                ))
+              : null,
+          ]
+
+        return h(SplitModalFrame, {
+          isMobile: isCompactMobile,
+          mobilePane,
+          sideTitle: inProject ? '知识库' : '全局知识库',
+          sideActions: [
+            h(UiButton, {
+              key: 'kb-side-tag',
+              variant: 'soft',
+              size: 'sm',
+              active: tagMgrOpen,
+              className: 'sw-kb-head-tagbtn',
+              title: detail != null ? '为当前知识打标签或管理全部分类标签' : '管理知识库全部分类标签',
+              onClick: () => setTagMgrOpen(true),
+            }, '标签管理'),
+            addKnowledgeMenuBtnEl,
+          ],
+          sideTop: kbSideTopEl,
+          sideBody: kbSideBodyEl,
+          mainEmpty: detail == null,
+          mainHeaderClassName: detail != null ? 'sw-kb-det-head' : undefined,
+          mainHeaderLeft: detail != null ? renderDetailTitleMetaContent() : undefined,
+          mainHeaderLeftClassName: 'sw-hdr-titlewrap sw-nlm-sticky-l',
+          mainHeaderActions: detail != null ? renderDetailActs(isCompactMobile) : undefined,
+          mainHeaderActionsClassName: 'sw-kb-det-acts',
+          winControls: desktopWinControlsEl,
+          body: !isCompactMobile
+            ? [
+              createBarEl,
+              askCloseBannerEl,
+              pendingSelectBannerEl,
+              renderDetailContent(),
+            ]
+            : renderDetailContent(),
+          bodyOverlay: !isCompactMobile && detail != null
+            ? h(FloatingHoverPill, { key: 'kb-zoom-pill', ariaLabel: '纸面缩放控制' },
+              h(UnifiedPaperZoomBar, {
+                zoom: paperZoom,
+                onChangeZoom: (next) => setPaperZoom(clampPaperZoom(next)),
+                ariaLabel: '纸面缩放控制',
+                selectAriaLabel: '纸面缩放比例',
+              }),
+            )
+            : undefined,
+        })
+      })(),
     ),
 
     h(ImageLightbox, { src: zoomSrc, onClose: () => setZoomSrc('') }),

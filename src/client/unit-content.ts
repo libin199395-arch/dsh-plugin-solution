@@ -64,15 +64,27 @@ export function stampName(now = new Date()): string {
 export type UnitVersion = { n: number; sha1: string; bytes: number; at: string; attempt: number; outcome: string; note?: string }
 export type VersionList = { ok: boolean; current: number; confirmed: number | null; versions: UnitVersion[]; output?: string; isFile?: boolean; error?: string }
 
-/** 版本结果中文（老板要的四个词：通过/退稿/回滚/人工） */
-export const VERSION_OUTCOME_TEXT: Record<string, string> = { ok: '通过', check: '退稿', restore: '回滚', manual: '人工' }
-
 /** 版本书时间：本地 `MM-DD HH:mm`（解析不了就原样显示，不编时间） */
 export function verTime(iso: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
   const p = (x: number): string => String(x).padStart(2, '0')
   return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+}
+
+/** Prompt 595：融合头模式下向父组件（UnitPanel）暴露的正文区操作句柄 */
+export type UnitContentActionHandle = {
+  startEdit: () => void
+  openDepositKb: () => void
+  readAloud: () => void
+  shareText: () => void
+  readonly editing: boolean
+  readonly artBad: boolean
+  readonly canEdit: boolean
+  readonly canDepositKb: boolean
+  readonly canReadAloud: boolean
+  readonly canShareText: boolean
+  readonly bodyLength: number | null
 }
 
 /** 生成内容 + 版本历史（v0.26.4：从 UnitPanel 搬出，纯搬运 —— 历史弹层的 state 一并搬进组件） */
@@ -118,6 +130,12 @@ export type UnitContentProps = {
   tableOffset?: number
   /** 可选：图表编号模式（'seq' 全文顺序编号；其余按章编号） */
   captionNumbering?: 'seq' | 'chapter' | 'field'
+  /** Prompt 595：融合头模式下隐藏冗余「节点内容」子标题栏，正文直出（默认 false 保持独立调用向后兼容） */
+  hideHeader?: boolean
+  /** Prompt 595：向父组件暴露编辑 / 存入知识库 / 朗读 / 分享等动作句柄 */
+  actionRef?: { current: UnitContentActionHandle | null }
+  /** Prompt 595：正文编辑弹层开关态变更回传（供外层按钮禁用态同步） */
+  onEditingChange?: (editing: boolean) => void
 }
 
 export function UnitContent(p: UnitContentProps): unknown {
@@ -255,9 +273,56 @@ export function UnitContent(p: UnitContentProps): unknown {
   const [depositKbOpen, setDepositKbOpen] = useState(false)
   useEffect(() => { setXlsxEditing(false); setDepositKbOpen(false) }, [n.id])
 
-  const startEdit = (): void => {
-    setEditing(true)
+  const updateEditing = (next: boolean): void => {
+    setEditing(next)
+    p.onEditingChange?.(next)
   }
+
+  const canEdit = !isForm && n.output !== ''
+  const canDepositKb = !isForm && outIsPlainText && body != null && body.trim() !== ''
+  const canReadAloudAction = canDepositKb && canReadAloud
+  const canShareTextAction = canDepositKb && canShareText
+
+  const startEdit = (): void => {
+    if (!canEdit || artBad) return
+    updateEditing(true)
+  }
+  const openDepositKb = (): void => {
+    if (!canDepositKb) return
+    setDepositKbOpen(true)
+  }
+  const readAloud = (): void => {
+    if (!canReadAloudAction || body == null) return
+    const r = invokeDshmReadAloud(stripMarkdownForSpeech(body))
+    p.toast(r.ok ? '已开始系统朗读' : r.error)
+  }
+  const shareText = (): void => {
+    if (!canShareTextAction || body == null) return
+    const cleaned = stripMarkdownForSpeech(body)
+    const title = (n.title ?? '').trim()
+    const payload = title !== '' && cleaned !== '' ? `${title}\n\n${cleaned}` : (cleaned || title)
+    const r = invokeDshmTextShare(payload)
+    p.toast(r.ok ? '已调起系统分享' : r.error)
+  }
+
+  if (p.actionRef != null) {
+    p.actionRef.current = {
+      startEdit,
+      openDepositKb,
+      readAloud,
+      shareText,
+      editing,
+      artBad,
+      canEdit,
+      canDepositKb,
+      canReadAloud: canReadAloudAction,
+      canShareText: canShareTextAction,
+      bodyLength: body == null ? null : body.length,
+    }
+  }
+  useEffect(() => () => {
+    if (p.actionRef != null) p.actionRef.current = null
+  }, [p.actionRef])
   /**
    * 图片产物统一渲染。**不看能不能读出文本**：PNG 是二进制（读文本会撞 NUL 被拒），
    * 但图本身还在磁盘上，走 /content/media 就能显示；SVG 则可读文本、也能当图渲染。
@@ -285,112 +350,105 @@ export function UnitContent(p: UnitContentProps): unknown {
     h('figcaption', { className: 'sw-md-cap' }, n.title))
 
   return (
-    // Prompt 118 / Prompt 575：「节点内容」区始终渲染视图，卡片头仅保留带图标+文字的「编辑」「版本管理」
-    h('div', { className: 'sw-block sw-block-art' },
-      h('div', { className: 'sw-block-h' },
-        h('div', { className: 'sw-hdr-titlewrap sw-art-titlewrap' },
-          h('span', { className: 'sw-art-title' }, resolveUnitContentHeading(isForm)),
-          h('div', { className: 'sw-hdr-submeta sw-art-submeta' },
-            body == null ? null : h('span', { className: 'sw-art-cnt' }, String(body.length) + ' 字'),
-            body == null ? null : h('span', { className: 'sw-art-dot', 'aria-hidden': 'true' }, '·'),
-            h('span', {
-              className: 'sw-vbd',
-              title: n.outputVersion == null
-                ? '还没有版本：第一次生成成功 / 面板保存 / 打开「版本记录」时，会把现有节点内容补登为 v1'
-                : '当前节点内容是 v' + String(n.outputVersion.n) + '（' + verTime(n.outputVersion.at) + ' · ' + String(n.outputVersion.bytes) + ' 字节）\n每次成功生成、面板保存、回滚都会新建一版',
-            }, 'v' + String(n.outputVersion?.n ?? 0)),
-            n.outputVersion != null && n.outputVersion.at !== ''
-              ? h('span', { className: 'sw-art-dot', 'aria-hidden': 'true' }, '·')
+    // Prompt 118 / Prompt 575 / Prompt 595：融合头模式隐藏冗余「节点内容」子标题栏，正文直出；独立调用保持向后兼容
+    h('div', { className: 'sw-block sw-block-art' + (p.hideHeader === true ? ' sw-block-art-headless' : '') },
+      p.hideHeader === true
+        ? null
+        : h('div', { className: 'sw-block-h' },
+          h('div', { className: 'sw-hdr-titlewrap sw-art-titlewrap' },
+            h('span', { className: 'sw-art-title' }, resolveUnitContentHeading(isForm)),
+            h('div', { className: 'sw-hdr-submeta sw-art-submeta' },
+              body == null ? null : h('span', { className: 'sw-art-cnt' }, String(body.length) + ' 字'),
+              body == null ? null : h('span', { className: 'sw-art-dot', 'aria-hidden': 'true' }, '·'),
+              h('span', {
+                className: 'sw-vbd',
+                title: n.outputVersion == null
+                  ? '还没有版本：第一次生成成功 / 面板保存 / 打开「版本记录」时，会把现有节点内容补登为 v1'
+                  : '当前节点内容是 v' + String(n.outputVersion.n) + '（' + verTime(n.outputVersion.at) + ' · ' + String(n.outputVersion.bytes) + ' 字节）\n每次成功生成、面板保存、回滚都会新建一版',
+              }, 'v' + String(n.outputVersion?.n ?? 0)),
+              n.outputVersion != null && n.outputVersion.at !== ''
+                ? h('span', { className: 'sw-art-dot', 'aria-hidden': 'true' }, '·')
+                : null,
+              n.outputVersion != null && n.outputVersion.at !== ''
+                ? h('span', {
+                  className: 'sw-art-at',
+                  title: '更新时间：' + new Date(n.outputVersion.at).toLocaleString('zh-CN')
+                    + ' · 来源：' + (n.outputVersion.attempt === 0 ? '人工编辑 / 回滚' : 'AI 生成（第 ' + String(n.outputVersion.attempt) + ' 次）'),
+                }, verTime(n.outputVersion.at))
+                : null,
+            ),
+          ),
+          h(HScrollBar, { className: 'sw-art-acts-scroll', innerClassName: 'sw-art-acts', size: 'sub', fadeBg: 'var(--sw-pane-main, #ffffff)' },
+            canEdit
+              ? h('button', {
+                className: 'sw-art-btn',
+                disabled: editing || artBad,
+                title: artBad
+                  ? '节点内容读取异常（或超长被截断），先处理读取问题再编辑'
+                  : '编辑节点内容（所见即所得渲染编辑）；保存会新建一个版本（manual）并取消确认',
+                onClick: startEdit,
+              },
+                h(UiIcon, { name: 'edit' }),
+                editing ? '编辑中…' : '编辑',
+              )
               : null,
-            n.outputVersion != null && n.outputVersion.at !== ''
-              ? h('span', {
-                className: 'sw-art-at',
-                title: '更新时间：' + new Date(n.outputVersion.at).toLocaleString('zh-CN')
-                  + ' · 来源：' + (n.outputVersion.attempt === 0 ? '人工编辑 / 回滚' : 'AI 生成（第 ' + String(n.outputVersion.attempt) + ' 次）'),
-              }, verTime(n.outputVersion.at))
+            h('button', {
+              className: 'sw-art-btn',
+              disabled: n.output === '' || p.onOpenVersions == null,
+              title: n.output === ''
+                ? '这个节点没有节点内容路径，没有可看的版本历史'
+                : '打开版本管理（内容版本中心），自动定位到本节点进行查看、任意两版对比、编辑或回滚',
+              onClick: () => p.onOpenVersions?.(),
+            },
+              h(UiIcon, { name: 'history' }),
+              isMobile ? '版本' : '版本管理',
+            ),
+            canDepositKb
+              ? h('button', {
+                type: 'button',
+                className: 'sw-art-btn',
+                title: '将本节已撰写的现状、架构或规范正文一键沉淀至跨项目全局知识库（自动归档配图并剔除待确认标记）',
+                onClick: openDepositKb,
+              },
+                h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                  h('path', { d: 'M3.5 2.5h9v11h-9zM6 5.5h4M8 4.2v4.6M5.8 7l2.2 2.2L10.2 7M5.5 11.2h5' }),
+                ),
+                isMobile ? '存知识' : '存入知识库',
+              )
               : null,
+            canReadAloudAction
+              ? h('button', {
+                type: 'button',
+                className: 'sw-art-btn',
+                title: '使用系统语音朗读本节正文',
+                onClick: readAloud,
+              },
+                h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                  h('path', { d: 'M2.5 6h2.6l3.2-2.6v9.2L5.1 10H2.5z' }),
+                  h('path', { d: 'M10.8 5.6a3.4 3.4 0 0 1 0 4.8M12.6 3.8a6 6 0 0 1 0 8.4' }),
+                ),
+                '朗读',
+              )
+              : null,
+            canShareTextAction
+              ? h('button', {
+                type: 'button',
+                className: 'sw-art-btn',
+                title: '通过系统分享发送本节纯文本正文',
+                onClick: shareText,
+              },
+                h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+                  h('circle', { cx: 12, cy: 3.5, r: 1.8 }),
+                  h('circle', { cx: 4, cy: 8, r: 1.8 }),
+                  h('circle', { cx: 12, cy: 12.5, r: 1.8 }),
+                  h('path', { d: 'M5.6 7.1l4.8-2.7M5.6 8.9l4.8 2.7' }),
+                ),
+                '分享',
+              )
+              : null,
+            p.artifactBtn ?? null,
           ),
         ),
-        h(HScrollBar, { className: 'sw-art-acts-scroll', innerClassName: 'sw-art-acts', size: 'sub', fadeBg: 'var(--sw-pane-main, #ffffff)' },
-          !isForm && n.output !== ''
-            ? h('button', {
-              className: 'sw-art-btn',
-              disabled: editing || artBad,
-              title: artBad
-                ? '节点内容读取异常（或超长被截断），先处理读取问题再编辑'
-                : '编辑节点内容（所见即所得渲染编辑）；保存会新建一个版本（manual）并取消确认',
-              onClick: startEdit,
-            },
-              h(UiIcon, { name: 'edit' }),
-              editing ? '编辑中…' : '编辑',
-            )
-            : null,
-          h('button', {
-            className: 'sw-art-btn',
-            disabled: n.output === '' || p.onOpenVersions == null,
-            title: n.output === ''
-              ? '这个节点没有节点内容路径，没有可看的版本历史'
-              : '打开版本管理（内容版本中心），自动定位到本节点进行查看、任意两版对比、编辑或回滚',
-            onClick: () => p.onOpenVersions?.(),
-          },
-            h(UiIcon, { name: 'history' }),
-            isMobile ? '版本' : '版本管理',
-          ),
-          !isForm && outIsPlainText && body != null && body.trim() !== ''
-            ? h('button', {
-              type: 'button',
-              className: 'sw-art-btn',
-              title: '将本节已撰写的现状、架构或规范正文一键沉淀至跨项目全局知识库（自动归档配图并剔除待确认标记）',
-              onClick: () => setDepositKbOpen(true),
-            },
-              h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                h('path', { d: 'M3.5 2.5h9v11h-9zM6 5.5h4M8 4.2v4.6M5.8 7l2.2 2.2L10.2 7M5.5 11.2h5' }),
-              ),
-              isMobile ? '存知识' : '存入知识库',
-            )
-            : null,
-          !isForm && outIsPlainText && body != null && body.trim() !== '' && canReadAloud
-            ? h('button', {
-              type: 'button',
-              className: 'sw-art-btn',
-              title: '使用系统语音朗读本节正文',
-              onClick: () => {
-                const r = invokeDshmReadAloud(stripMarkdownForSpeech(body))
-                p.toast(r.ok ? '已开始系统朗读' : r.error)
-              },
-            },
-              h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                h('path', { d: 'M2.5 6h2.6l3.2-2.6v9.2L5.1 10H2.5z' }),
-                h('path', { d: 'M10.8 5.6a3.4 3.4 0 0 1 0 4.8M12.6 3.8a6 6 0 0 1 0 8.4' }),
-              ),
-              '朗读',
-            )
-            : null,
-          !isForm && outIsPlainText && body != null && body.trim() !== '' && canShareText
-            ? h('button', {
-              type: 'button',
-              className: 'sw-art-btn',
-              title: '通过系统分享发送本节纯文本正文',
-              onClick: () => {
-                const cleaned = stripMarkdownForSpeech(body)
-                const title = (n.title ?? '').trim()
-                const payload = title !== '' && cleaned !== '' ? `${title}\n\n${cleaned}` : (cleaned || title)
-                const r = invokeDshmTextShare(payload)
-                p.toast(r.ok ? '已调起系统分享' : r.error)
-              },
-            },
-              h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.55, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
-                h('circle', { cx: 12, cy: 3.5, r: 1.8 }),
-                h('circle', { cx: 4, cy: 8, r: 1.8 }),
-                h('circle', { cx: 12, cy: 12.5, r: 1.8 }),
-                h('path', { d: 'M5.6 7.1l4.8-2.7M5.6 8.9l4.8 2.7' }),
-              ),
-              '分享',
-            )
-            : null,
-          p.artifactBtn ?? null,
-        ),
-      ),
       h('div', { className: 'sw-block-b sw-art' },
         activeSearch != null && !editing
           ? h('div', { className: 'sw-hit-bar', role: 'status' },
@@ -537,10 +595,10 @@ export function UnitContent(p: UnitContentProps): unknown {
         onPreviewImage: setArtZoom,
         toast: p.toast,
         onSaved: () => {
-          setEditing(false)
+          updateEditing(false)
           p.onContentChanged()
         },
-        onClose: () => setEditing(false),
+        onClose: () => updateEditing(false),
       }) : null,
       // Prompt 266：.xlsx 产物 0 Token 在线多 Sheet 表格编辑弹窗
       depositKbOpen ? h(DepositToKnowledgeModal, {

@@ -13,6 +13,7 @@ import {
   type HomeCategoryDropPosition,
   type HomeCategoryGroup,
 } from './home-filter.js'
+import { SplitRowMoreMenu } from './split-modal-shell.js'
 import { Sheet, UiIcon, fmtMin } from './ui-shared.js'
 import type { DialogView } from '../api.js'
 
@@ -392,6 +393,9 @@ export interface RenderHomeCategorySectionsContext {
   dropTargetCatKey: string
   starBusyMap: Readonly<Record<string, boolean>>
   cardMenuDir: string
+  openCatMenuKey?: string
+  onToggleCatMenu?: (catKey: string) => void
+  onCloseCatMenu?: () => void
   todoCountByDir?: ReadonlyMap<string, number>
   onQuickAddTodo?: (dlg: DialogView) => void
   busy: boolean
@@ -601,6 +605,99 @@ function renderHomeDialogCard(
   )
 }
 
+interface HomeCategorySectionActionsProps {
+  group: HomeCategoryGroup<DialogView>
+  busy: boolean
+  open?: boolean
+  onToggle?: () => void
+  onClose?: () => void
+  onOpenCreateInCategory: (catName: string) => void
+  onOpenManageCategory: (catName: string) => void
+  onOpenRenameCategory: (catName: string) => void
+  onRemoveOrDissolveCategory: (group: HomeCategoryGroup<DialogView>) => void
+}
+
+/** 首页自定义分类分栏行尾悬停操作组（紧凑 `+` 图标微钮 + 全站共享 `SplitRowMoreMenu` Portal 菜单） */
+function HomeCategorySectionActions(props: HomeCategorySectionActionsProps): unknown {
+  const { group, busy } = props
+  const [localOpen, setLocalOpen] = useState(false)
+  const isControlled = props.open !== undefined && props.onToggle != null && props.onClose != null
+  const menuOpen = isControlled ? props.open === true : localOpen
+  const toggleMenu = (): void => {
+    if (isControlled) props.onToggle?.()
+    else setLocalOpen((v) => !v)
+  }
+  const closeMenu = (): void => {
+    if (isControlled) props.onClose?.()
+    else setLocalOpen(false)
+  }
+
+  return h('div', {
+    className: 'sw-home-catsec-acts sw-split-row-hoveracts' + (menuOpen ? ' is-open' : ''),
+  },
+    h('button', {
+      key: 'add-proj',
+      type: 'button',
+      className: 'sw-home-catsec-addbtn',
+      disabled: busy,
+      title: `在「${group.label}」分类下新建项目`,
+      'aria-label': `在「${group.label}」分类下新建项目`,
+      onClick: (e: { stopPropagation?: () => void }) => {
+        e.stopPropagation?.()
+        closeMenu()
+        props.onOpenCreateInCategory(group.key)
+      },
+    }, h(UiIcon, { name: 'plus', size: 13 })),
+    h(SplitRowMoreMenu, {
+      open: menuOpen,
+      onToggle: toggleMenu,
+      onClose: closeMenu,
+      ariaLabel: `「${group.label}」分类更多操作`,
+      title: `「${group.label}」分类更多操作`,
+    },
+      h('button', {
+        key: 'manage',
+        type: 'button',
+        role: 'menuitem',
+        className: 'sw-split-more-item',
+        disabled: busy,
+        title: `批量勾选移入或移出「${group.label}」分栏的项目`,
+        onClick: () => {
+          closeMenu()
+          props.onOpenManageCategory(group.key)
+        },
+      }, '管理项目'),
+      h('button', {
+        key: 'rename',
+        type: 'button',
+        role: 'menuitem',
+        className: 'sw-split-more-item',
+        disabled: busy,
+        title: `重命名「${group.label}」分类分栏`,
+        onClick: () => {
+          closeMenu()
+          props.onOpenRenameCategory(group.key)
+        },
+      }, '重命名'),
+      h('div', { key: 'sep', className: 'sw-split-more-sep', role: 'separator' }),
+      h('button', {
+        key: 'dissolve',
+        type: 'button',
+        role: 'menuitem',
+        className: 'sw-split-more-item danger',
+        disabled: busy,
+        title: group.dialogs.length > 0
+          ? `解散「${group.label}」分栏（项目安全退回未分类，不删项目）`
+          : `移除空分类分栏「${group.label}」`,
+        onClick: () => {
+          closeMenu()
+          props.onRemoveOrDissolveCategory(group)
+        },
+      }, group.dialogs.length > 0 ? '解散分栏' : '移除空分栏'),
+    ),
+  )
+}
+
 /** 渲染首页「我的项目」全部分类独立分栏区块 + 底部「+ 新建分类分栏」拖放区（纯渲染函数，零 Hook） */
 export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContext): unknown {
   const {
@@ -805,54 +902,30 @@ export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContex
             h('span', { className: 'sw-home-catsec-title' }, grp.label),
             h('span', { className: 'sw-home-catsec-cnt' }, String(grp.dialogs.length)),
           ),
-          h('div', { className: 'sw-home-catsec-acts' },
-            grp.isUncategorized
-              ? (grp.dialogs.length > 0
-                ? h('button', {
+          grp.isUncategorized
+            ? (grp.dialogs.length > 0
+              ? h('div', { className: 'sw-home-catsec-acts sw-split-row-hoveracts' },
+                h('button', {
                   type: 'button',
                   className: 'sw-home-catsec-btn',
                   disabled: busy,
                   title: '勾选未分类项目批量移入新分类或已有分类分栏',
                   onClick: () => ctx.onOpenBatchClassifyUncat(),
-                }, '批量归类')
-                : null)
-              : [
-                h('button', {
-                  key: 'add-proj',
-                  type: 'button',
-                  className: 'sw-home-catsec-btn',
-                  disabled: busy,
-                  title: `在「${grp.label}」分类下新建项目`,
-                  onClick: () => ctx.onOpenCreateInCategory(grp.key),
-                }, '+ 新建项目'),
-                h('button', {
-                  key: 'manage',
-                  type: 'button',
-                  className: 'sw-home-catsec-btn',
-                  disabled: busy,
-                  title: `批量勾选移入或移出「${grp.label}」分栏的项目`,
-                  onClick: () => ctx.onOpenManageCategory(grp.key),
-                }, '管理'),
-                h('button', {
-                  key: 'rename',
-                  type: 'button',
-                  className: 'sw-home-catsec-btn',
-                  disabled: busy,
-                  title: `重命名「${grp.label}」分类分栏`,
-                  onClick: () => ctx.onOpenRenameCategory(grp.key),
-                }, '重命名'),
-                h('button', {
-                  key: 'dissolve',
-                  type: 'button',
-                  className: 'sw-home-catsec-btn is-muted',
-                  disabled: busy,
-                  title: grp.dialogs.length > 0
-                    ? `解散「${grp.label}」分栏（项目安全退回未分类，不删项目）`
-                    : `移除空分类分栏「${grp.label}」`,
-                  onClick: () => ctx.onRemoveOrDissolveCategory(grp),
-                }, grp.dialogs.length > 0 ? '解散' : '移除'),
-              ],
-          ),
+                }, '批量归类'),
+              )
+              : null)
+            : h(HomeCategorySectionActions, {
+              key: 'acts-' + grp.key,
+              group: grp,
+              busy,
+              open: ctx.openCatMenuKey !== undefined ? ctx.openCatMenuKey === grp.key : undefined,
+              onToggle: ctx.onToggleCatMenu != null ? () => ctx.onToggleCatMenu?.(grp.key) : undefined,
+              onClose: ctx.onCloseCatMenu,
+              onOpenCreateInCategory: ctx.onOpenCreateInCategory,
+              onOpenManageCategory: ctx.onOpenManageCategory,
+              onOpenRenameCategory: ctx.onOpenRenameCategory,
+              onRemoveOrDissolveCategory: ctx.onRemoveOrDissolveCategory,
+            }),
         ),
         collapsed
           ? null
@@ -908,9 +981,9 @@ export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContex
       },
         h(UiIcon, { name: 'plus' }),
         h('span', { className: 'sw-home-cat-dropnew-t' }, '新建分类'),
-        h('span', { className: 'sw-home-cat-dropnew-sub' },
-          draggingDlgDir !== '' && draggingCatKey === '' ? '松开鼠标，用此项目创建新分类' : '· 点击创建，或将上方项目卡片直接拖入此处',
-        ),
+        draggingDlgDir !== '' && draggingCatKey === ''
+          ? h('span', { className: 'sw-home-cat-dropnew-sub' }, '· 松开鼠标，用此项目创建新分类')
+          : null,
       )
       : null,
   )

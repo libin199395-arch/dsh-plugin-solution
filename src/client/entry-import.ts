@@ -4,6 +4,7 @@
 import { createElement as h, useMemo, useRef, useState } from 'react'
 import { API } from './http.js'
 import { InfoHelpButton, Sheet, UiIcon, fileDataUrl } from './ui-shared.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import {
   DEFAULT_IMPORT_MAX_TREE_DEPTH,
   foldImportSections,
@@ -266,10 +267,7 @@ export function ImportProjectModal(props: {
     wide: true,
     onClose: () => { if (!parsing && !creating) props.onClose() },
     footer: step === 1
-      ? h('div', { className: 'sw-sheet-f' },
-        h('span', { className: 'sw-grow' }),
-        h('button', { type: 'button', className: 'sw-btn', disabled: parsing, onClick: props.onClose }, '取消'),
-      )
+      ? undefined
       : h('div', { className: 'sw-sheet-f' },
         h('label', { className: 'sw-pi-lib', style: { fontSize: '12.5px' } },
           h('input', {
@@ -382,17 +380,27 @@ export function ImportProjectModal(props: {
             includePrereqs
               ? [
                 prereqScList.length > 0
-                  ? h('select', {
+                  ? h(UiSelectMenu, {
                     key: 'sel',
                     className: 'sw-pi-prereq-sel',
+                    block: true,
+                    style: { width: 'auto', minWidth: '190px', maxWidth: '340px', height: '30px', minHeight: '30px' },
                     value: prereqScenario,
                     disabled: creating,
-                    'aria-label': '选择前置环节来源',
-                    onChange: (e: { target: { value: string } }) => setPrereqScenario(e.target.value),
-                  },
-                    ...prereqScList.map((s) => h('option', { key: s.name, value: s.name }, `${s.name}（${s.count} 项）`)),
-                    h('option', { key: DEFAULT_PREREQ_VALUE, value: DEFAULT_PREREQ_VALUE }, '内置通用前置环节（项目关键信息确认）'),
-                  )
+                    ariaLabel: '选择前置环节来源',
+                    searchable: prereqScList.length + 1 > 8,
+                    searchPlaceholder: '搜索场景…',
+                    options: [
+                      ...prereqScList.map((s) => ({
+                        value: s.name,
+                        label: s.name,
+                        badge: `${String(s.count)} 项`,
+                        title: `${s.name}（${String(s.count)} 项）`,
+                      })),
+                      { value: DEFAULT_PREREQ_VALUE, label: '内置通用前置环节（项目关键信息确认）' },
+                    ],
+                    onChange: (v: string) => setPrereqScenario(v),
+                  })
                   : null,
                 h('span', { key: 'hint', className: 'sw-pi-depth-lbl' },
                   prereqScList.length === 0

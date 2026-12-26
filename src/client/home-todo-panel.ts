@@ -25,6 +25,8 @@ import {
   type HomeTodoSide,
 } from './home-todo-logic.js'
 import { API, apiGet, apiPost } from './http.js'
+import { UiEmptyState } from './ui-primitives.js'
+import { UiIcon } from './ui-shared-base.js'
 import { SW_TODO_MUTATED_EVENT } from './voice-memo-hud.js'
 
 export * from './home-todo-logic.js'
@@ -315,6 +317,25 @@ function swapSideIconSvg(): unknown {
     h('path', { d: 'M10.5 2.4l3 2.8-3 2.8' }),
     h('path', { d: 'M13.5 10.8h-11' }),
     h('path', { d: 'M5.5 8l-3 2.8 3 2.8' }),
+  )
+}
+
+function collapsePanelIconSvg(side: HomeTodoSide): unknown {
+  return h('svg', {
+    width: 13,
+    height: 13,
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.6,
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round',
+    'aria-hidden': true,
+  },
+    h('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
+    side === 'left'
+      ? h('path', { d: 'M6 2.5v11M10.8 6l-2 2 2 2' })
+      : h('path', { d: 'M10 2.5v11M5.2 6l2 2-2 2' }),
   )
 }
 
@@ -703,15 +724,11 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
   const showingDone = tab === 'done'
   const visibleList = showingDone ? doneTodos : activeTodos
   const draftDueLabel = formatDueBadge(draftDueDate, draftDueTime, todayIso)
-  const statLabel = activeTodos.length > 0
-    ? `${activeTodos.length} 项`
-    : (doneTodos.length > 0 ? '已清零' : '暂无')
 
   return h('div', { ref: rootRef, className: 'sw-todo-col-in' },
     h('div', { className: 'sw-home-head sw-todo-head' },
       h('div', { className: 'sw-home-head-l' },
         h('h2', { className: 'sw-home-h1' }, '待办事项'),
-        h('span', { className: 'sw-home-stat' }, statLabel),
       ),
       h('div', { className: 'sw-home-acts' },
         h('button', {
@@ -720,18 +737,16 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
           title: '与备忘便签互换左右位置',
           'aria-label': '与备忘便签互换左右位置',
           onClick: props.onToggleSide,
-        },
-          swapSideIconSvg(),
-          h('span', null, '互换'),
-        ),
+        }, swapSideIconSvg()),
         h('button', {
           type: 'button',
           className: 'sw-todo-collapse-btn',
           title: props.mode === 'side'
-            ? `暂时收起${props.todoSide === 'left' ? '左侧' : '右侧'}待办栏（可随时从项目标题栏展开）`
+            ? '收起待办事项栏（可随时从项目标题栏展开）'
             : '关闭待办抽屉',
+          'aria-label': props.mode === 'side' ? '收起待办事项栏' : '关闭待办抽屉',
           onClick: props.onCollapseOrClose,
-        }, props.mode === 'side' ? '收起' : '关闭'),
+        }, props.mode === 'side' ? collapsePanelIconSvg(props.todoSide) : h(UiIcon, { name: 'close', size: 13 })),
       ),
     ),
 
@@ -748,7 +763,8 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
           className: 'sw-todo-in',
           value: draftText,
           disabled: submitting,
-          placeholder: '添加待办，回车即建…',
+          placeholder: '添加待办…',
+          title: '添加待办，回车即建',
           'aria-label': '添加待办事项',
           onInput: (e: { target: { value: string } }) => setDraftText(e.target.value),
           onKeyDown: (e: { key: string; preventDefault(): void }) => {
@@ -762,18 +778,29 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
           ? h('button', {
             type: 'button',
             'data-todo-pop-trig': '1',
-            className: 'sw-todo-opt-pill' + (draftProj != null ? ' has-val' : ''),
+            className: 'sw-todo-opt-pill' + (draftProj != null ? ' has-val' : ' is-icon'),
             title: draftProj != null ? ('已关联项目：' + draftProj.name) : '选择关联项目',
+            'aria-label': draftProj != null ? ('已关联项目：' + draftProj.name) : '选择关联项目',
             onClick: () => setPopMenu((cur) => (cur === 'draft-proj' ? '' : 'draft-proj')),
-          }, h('span', { className: 'sw-todo-chip-txt' }, draftProj != null ? ('@' + shortProjectLabel(draftProj.name, 7)) : '@项目'))
+          },
+            draftProj != null
+              ? h('span', { className: 'sw-todo-chip-txt' }, '@' + shortProjectLabel(draftProj.name, 7))
+              : h('span', { className: 'sw-todo-at-ic', 'aria-hidden': true }, '@'),
+          )
           : null,
         h('button', {
           type: 'button',
           'data-todo-pop-trig': '1',
-          className: 'sw-todo-opt-pill' + (draftDueLabel !== '' ? ' has-val' : ''),
-          title: draftDueLabel !== '' ? ('截止时间：' + draftDueLabel) : '选择截止日期与具体时刻',
+          className: 'sw-todo-opt-pill' + (draftDueLabel !== '' ? ' has-val' : ' is-icon'),
+          title: draftDueLabel !== '' ? ('截止时间：' + draftDueLabel) : '设置截止时间',
+          'aria-label': draftDueLabel !== '' ? ('截止时间：' + draftDueLabel) : '设置截止时间',
           onClick: () => setPopMenu((cur) => (cur === 'draft-due' ? '' : 'draft-due')),
-        }, calIconSvg(), h('span', { className: 'sw-todo-chip-txt' }, draftDueLabel !== '' ? draftDueLabel : '时间')),
+        },
+          calIconSvg(),
+          draftDueLabel !== ''
+            ? h('span', { className: 'sw-todo-chip-txt' }, draftDueLabel)
+            : null,
+        ),
         draftText.trim() !== ''
           ? h('button', {
             type: 'button',
@@ -844,21 +871,24 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
             ]
             : h('button', {
               type: 'button',
-              className: 'sw-home-catsec-btn',
+              className: 'sw-todo-done-tog' + (doneTodos.length === 0 ? ' is-zero' : ''),
+              title: doneTodos.length > 0 ? '查看已完成事项' : '暂无已完成事项',
               onClick: () => setTab('done'),
             }, `已完成 ${doneTodos.length}`),
         ),
       ),
 
       h('div', { className: 'sw-home-catsec-body' },
-        h('div', { className: 'sw-todo-card' },
-          visibleList.length === 0
-            ? h('div', { className: 'sw-todo-empty' },
-              showingDone
-                ? '暂无已完成事项'
-                : (doneTodos.length > 0 ? '近期事项已全部处理完毕' : '随手记下项目收尾、核对或跨项目跟进事项'),
-            )
-            : visibleList.map((item) => {
+        visibleList.length === 0
+          ? h(UiEmptyState, {
+            compact: true,
+            className: 'sw-home-side-empty',
+            title: showingDone ? '暂无已完成' : (doneTodos.length > 0 ? '待办已清零' : '暂无待办'),
+          })
+          : null,
+        visibleList.length > 0 || (!showingDone && almostDoneProj != null)
+          ? h('div', { className: 'sw-todo-card' + (visibleList.length === 0 ? ' is-foot-only' : '') },
+            ...visibleList.map((item) => {
               const linkedDlg = matchTodoDialog(item, props.dialogs)
               const fallbackProjName = linkedDlg?.name ?? (item.projectName ?? '')
               const dueText = formatDueBadge(item.dueDate, item.dueTime, todayIso)
@@ -1108,7 +1138,8 @@ export function HomeTodoColumn(props: HomeTodoColumnProps): unknown {
               ),
             )
             : null,
-        ),
+        )
+        : null,
       ),
     ),
   )

@@ -31,7 +31,7 @@ import { autoResizeTextarea, type BlockImageUploadTarget, bodyParaStyleOf, capti
 import type { BlockEditorSelBarState, BlockSelectionSpec } from './block-selection-delete.js'
 import { buildMultiSelectionSummary } from './selection-ribbon-helpers.js'
 
-export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: EditableBlock, idx: number, tableCell?: { r: number; c: number }) => void; activeAiAnchorRef: { current: HTMLDivElement | null }; activeInputRef: { current: HTMLInputElement | null }; activeIsTable: any; activeRichRef: { current: HTMLDivElement | null }; activeTaRef: { current: HTMLTextAreaElement | null }; activeTableCmdRef: { current: UnifiedTableGridHandle | null }; addOrFocusFigureCaption: (idx: number) => void; addOrFocusTableCaption: (idx: number) => void; aiConfigOpenId: string | null; aiGeneratingId: string | null; applyCtxDirective: (ctx: {
+export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: EditableBlock, idx: number, tableCell?: { r: number; c: number }) => void; activeAiAnchorRef: { current: HTMLDivElement | null }; activeInputRef: { current: HTMLInputElement | null }; activeIsTable: any; activeRichBaselineRef: { current: { blockId: string; domMd: string } | null }; activeRichRef: { current: HTMLDivElement | null }; activeTaRef: { current: HTMLTextAreaElement | null }; activeTableCmdRef: { current: UnifiedTableGridHandle | null }; addOrFocusFigureCaption: (idx: number) => void; addOrFocusTableCaption: (idx: number) => void; aiConfigOpenId: string | null; aiGeneratingId: string | null; applyCtxDirective: (ctx: {
       block: EditableBlock
       idx: number
       selectedText: string
@@ -104,11 +104,17 @@ export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: Edit
     block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock
     selectedText: string
     isPartial?: boolean
-  } | null)) => void; snapshotSelectionForBlock: (blockId: string) => void; splitParagraphBlock: (idx: number, beforeMd: string, afterMd: string) => void; standaloneImageRuleByIdx: any; triggerBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock, anchorEl?: HTMLElement | null) => void; triggerUpload: (target: BlockImageUploadTarget) => void; updateBlock: (block: EditableBlock, nextMarkdown: string) => void; useFixedBar: any; useRibbonPortal: boolean }): any {
-  const { activateBlock, activeAiAnchorRef, activeInputRef, activeIsTable, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, baseHeadingDepth, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingEffLevels, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pasteParagraphMultiline, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal } = ctx
+  } | null)) => void; snapshotSelectionForBlock: (blockId: string) => void; splitParagraphBlock: (idx: number, beforeMd: string, afterMd: string) => void; standaloneImageRuleByIdx: any; syncActiveRichBaseline: (domMd: string, blockId: string) => void; triggerBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock, anchorEl?: HTMLElement | null) => void; triggerUpload: (target: BlockImageUploadTarget) => void; updateBlock: (block: EditableBlock, nextMarkdown: string) => void; useFixedBar: any; useRibbonPortal: boolean }): any {
+  const { activateBlock, activeAiAnchorRef, activeIsTable, activeRichBaselineRef, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, baseHeadingDepth, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingEffLevels, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pasteParagraphMultiline, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, syncActiveRichBaseline, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal } = ctx
 const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     if (el != null) blockElsRef.current.set(id, el)
     else blockElsRef.current.delete(id)
+  }
+  const bindRichEditorRef = (blockId: string) => (el: HTMLDivElement | null): void => {
+    activeRichRef.current = el
+    if (el == null && activeRichBaselineRef.current?.blockId === blockId) {
+      activeRichBaselineRef.current = null
+    }
   }
 
   const effBasePaperSize = normalizeDocPaperSize(props.paperVisual?.initialPaperSize ?? effFormat?.page?.size)
@@ -940,7 +946,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             className: 'sw-be-rich sw-md-p',
             style: pStyle,
             placeholder: '输入段落内容',
-            editorRef: (el) => { activeRichRef.current = el },
+            editorRef: bindRichEditorRef(b.id),
+            onBaselineSync: syncActiveRichBaseline,
             onChangeMd: (nextMd) => { if (!isFrozen) savePara(nextMd) },
             onSplitAtCaret: (beforeMd, afterMd) => { if (!isFrozen) splitParagraphBlock(idx, beforeMd, afterMd) },
             onPasteMultiline: (beforeMd, pastedText, afterMd) => { if (!isFrozen) pasteParagraphMultiline(idx, beforeMd, pastedText, afterMd) },
@@ -1004,7 +1011,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               className: 'sw-be-rich sw-md-h sw-md-h' + String(Math.min(6, effLv)),
               style: hInnerStyle,
               placeholder: '输入标题文字',
-              editorRef: (el) => { activeRichRef.current = el },
+              editorRef: bindRichEditorRef(b.id),
+              onBaselineSync: syncActiveRichBaseline,
               onChangeMd: (nextMd) => saveHeading(nextMd),
               onKeyDown: handleCommonKeyDown,
               onSelectionSync: refreshFmtState,
@@ -1060,7 +1068,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               className: 'sw-be-rich sw-md-cap',
               style: captionStyleOf(effFormat, b.tag),
               placeholder: '输入题注文字',
-              editorRef: (el) => { activeRichRef.current = el },
+              editorRef: bindRichEditorRef(b.id),
+              onBaselineSync: syncActiveRichBaseline,
               onChangeMd: saveCaption,
               onKeyDown: handleCommonKeyDown,
               onSelectionSync: refreshFmtState,
@@ -1134,7 +1143,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             className: 'sw-be-rich sw-md-p',
             style: aiStyle,
             placeholder: '输入正文内容',
-            editorRef: (el) => { activeRichRef.current = el },
+            editorRef: bindRichEditorRef(b.id),
+            onBaselineSync: syncActiveRichBaseline,
             onChangeMd: (nextMd) => saveAi({ text: nextMd }),
             onSelectionSync: refreshFmtState,
             onKeyDown: handleCommonKeyDown,
@@ -1279,7 +1289,10 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           value: b.text,
           onChange: (e: { target: HTMLTextAreaElement }) => {
             autoResizeTextarea(e.target)
-            updateBlock(b, openLine + eol + e.target.value + eol + b.fence)
+            const normVal = e.target.value.replace(/\r\n/g, '\n')
+            if (normVal === b.text.replace(/\r\n/g, '\n')) return
+            const bodyWithEol = eol === '\r\n' ? normVal.replace(/\n/g, '\r\n') : normVal
+            updateBlock(b, openLine + eol + bodyWithEol + eol + b.fence)
           },
           onKeyDown: handleCommonKeyDown,
         }),
@@ -1298,7 +1311,10 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           value: b.text,
           onChange: (e: { target: HTMLTextAreaElement }) => {
             autoResizeTextarea(e.target)
-            updateBlock(b, e.target.value)
+            const normVal = e.target.value.replace(/\r\n/g, '\n')
+            if (normVal === b.raw.replace(/\r\n/g, '\n')) return
+            const eol = props.value.includes('\r\n') ? '\r\n' : '\n'
+            updateBlock(b, eol === '\r\n' ? normVal.replace(/\n/g, '\r\n') : normVal)
           },
           onKeyDown: handleCommonKeyDown,
         }),

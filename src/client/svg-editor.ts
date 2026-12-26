@@ -22,6 +22,7 @@ import {
   useRecentColors,
 } from './unified-toolbar.js'
 import { ImageLightbox, Sheet } from './ui-shared.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 import { getWorkspaceAvailWidth } from './im-dock-state.js'
 import { cssFontFamily, suggestMediaDownloadFilename, triggerFileDownload } from './doc-render.js'
 import { isModKey, shortcutKeyOf, WORD_ALL_FONT_OPTIONS } from './editor-shortcuts.js'
@@ -2158,7 +2159,7 @@ export function SvgEditorModal(props: {
         ? h('div', { className: 'sw-svge-ctx' },
           selInfos.length >= 2
             ? [
-              h('strong', { key: 'mc', style: { color: '#0f172a', whiteSpace: 'nowrap' } }, '已选 ' + String(selInfos.length) + ' 项'),
+              h('strong', { key: 'mc', style: { color: 'var(--sw-ink, #0f172a)', whiteSpace: 'nowrap' } }, '已选 ' + String(selInfos.length) + ' 项'),
               h('span', { key: 's1', className: 'sw-edbar-sep' }),
               ...([
                 ['left', '左对齐'],
@@ -2213,8 +2214,8 @@ export function SvgEditorModal(props: {
                   key: 'lbl',
                   style: {
                     fontWeight: 600,
-                    color: '#0f172a',
-                    background: '#f1f5f9',
+                    color: 'var(--sw-ink, #0f172a)',
+                    background: 'var(--sw-seg-bg, #f1f5f9)',
                     padding: '2px 8px',
                     borderRadius: '4px',
                     whiteSpace: 'nowrap',
@@ -2282,33 +2283,43 @@ export function SvgEditorModal(props: {
                   )
                   : null,
                 primarySel.tag === 'text'
-                  ? h('select', {
+                  ? h(UiSelectMenu, {
                     key: 'ff',
-                    className: 'sw-mini',
+                    className: 'sw-svge-sel',
+                    ariaLabel: '替换字体',
                     title: '替换字体',
                     value: matchFontPreset(primarySel.fontFamily),
-                    onChange: (e: { target: { value: string } }) => {
-                      if (e.target.value !== '') mutateSelectedStyle({ fontFamily: e.target.value })
+                    options: [
+                      { value: '', label: '字体:默认' },
+                      ...SVG_FONT_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label })),
+                    ],
+                    searchable: SVG_FONT_OPTIONS.length + 1 > 8,
+                    searchPlaceholder: '搜索字体…',
+                    menuMinWidth: 152,
+                    onChange: (v: string) => {
+                      if (v !== '') mutateSelectedStyle({ fontFamily: v })
                     },
-                  },
-                    h('option', { value: '' }, '字体:默认'),
-                    ...SVG_FONT_OPTIONS.map((opt) => h('option', { key: opt.label, value: opt.value }, opt.label)),
-                  )
+                  })
                   : null,
                 primarySel.tag === 'text'
                   ? h('span', { key: 'fs', style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
-                    h('select', {
-                      className: 'sw-mini',
+                    h(UiSelectMenu, {
+                      className: 'sw-svge-sel',
+                      ariaLabel: '中文字号',
                       title: '中文字号对照（复用 COMMON_SIZE_OPTIONS）',
                       value: COMMON_SIZE_OPTIONS.some((o) => o.pt === primarySel.fontSize) ? String(primarySel.fontSize) : '',
-                      onChange: (e: { target: { value: string } }) => {
-                        const n = Number(e.target.value)
+                      options: [
+                        { value: '', label: '中文字号' },
+                        ...COMMON_SIZE_OPTIONS.map((opt) => ({ value: String(opt.pt), label: opt.label })),
+                      ],
+                      searchable: COMMON_SIZE_OPTIONS.length + 1 > 8,
+                      searchPlaceholder: '搜索字号…',
+                      menuMinWidth: 140,
+                      onChange: (v: string) => {
+                        const n = Number(v)
                         if (Number.isFinite(n) && n > 0) mutateSelectedStyle({ fontSize: n })
                       },
-                    },
-                      h('option', { value: '' }, '中文字号'),
-                      ...COMMON_SIZE_OPTIONS.map((opt) => h('option', { key: opt.pt, value: String(opt.pt) }, opt.label)),
-                    ),
+                    }),
                     h('input', {
                       type: 'number',
                       min: 8,
@@ -2365,7 +2376,6 @@ export function SvgEditorModal(props: {
           flex: 1,
           position: 'relative',
           overflow: 'hidden',
-          background: 'repeating-conic-gradient(#f1f5f9 0% 25%, #fff 0% 50%) 50% / 20px 20px',
           cursor: isPanning ? 'grabbing' : (placingKind != null || navTool === 'multiselect' ? 'crosshair' : 'grab'),
           userSelect: 'none',
           touchAction: 'none',
@@ -2486,6 +2496,7 @@ export function SvgEditorModal(props: {
         loading
           ? h('div', { className: 'sw-dim', style: { padding: '64px', textAlign: 'center' } }, '正在加载 SVG 画布…')
           : h('div', {
+            className: 'sw-svge-artboard',
             style: {
               position: 'absolute',
               left: String(pan.x) + 'px',
@@ -2494,8 +2505,6 @@ export function SvgEditorModal(props: {
               height: String(metrics.height) + 'px',
               transform: `scale(${zoom})`,
               transformOrigin: '0 0',
-              background: '#fff',
-              boxShadow: '0 4px 18px rgba(15,23,42,.15)',
               cursor: isPanning ? 'grabbing' : ((navTool === 'pan' || spacePressed) ? 'grab' : (placingKind != null || navTool === 'multiselect' ? 'crosshair' : 'default')),
             },
             onPointerDown: (e: PointerEvent) => {

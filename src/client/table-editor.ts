@@ -1420,7 +1420,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
       },
         // 行高区
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          h('div', { style: { fontSize: '11px', color: '#475569', fontWeight: 600 } },
+          h('div', { style: { fontSize: '11px', color: 'var(--sw-ink2, #475569)', fontWeight: 600 } },
             multiRow ? ('统一所选 ' + String(selRowIndices.length) + ' 行行高 (pt)') : '当前行高 (pt)',
           ),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px' } },
@@ -1460,10 +1460,10 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
             }, '平均分布所选行高')
             : null,
         ),
-        h('div', { style: { height: '1px', background: '#e2e8f0' } }),
+        h('div', { style: { height: '1px', background: 'var(--sw-hairline, #e2e8f0)' } }),
         // 列宽区
         h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-          h('div', { style: { fontSize: '11px', color: '#475569', fontWeight: 600 } },
+          h('div', { style: { fontSize: '11px', color: 'var(--sw-ink2, #475569)', fontWeight: 600 } },
             multiCol ? ('统一所选 ' + String(selColIndices.length) + ' 列列宽 (cm)') : '当前列宽 (cm)',
           ),
           h('div', { style: { display: 'flex', alignItems: 'center', gap: '4px' } },

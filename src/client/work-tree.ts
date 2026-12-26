@@ -1351,7 +1351,19 @@ export function TabBar(props: {
     }
   }, [props.active, props.tabs.length])
 
-  // 下拉菜单打开时自动聚焦搜索框，点击外部或按 Esc 关闭
+  const recalcDropPos = (): void => {
+    const rect = allBtnRef.current?.getBoundingClientRect()
+    if (rect != null) {
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+      const dropW = Math.min(330, Math.floor(vw * 0.9))
+      setDropPos({
+        top: Math.round(rect.bottom + 6),
+        left: Math.max(10, Math.min(Math.round(rect.right - dropW), vw - dropW - 10)),
+      })
+    }
+  }
+
+  // 下拉菜单打开时自动聚焦搜索框，点击外部或按 Esc 关闭，窗口缩放同步定位
   useEffect(() => {
     if (!allOpen || typeof document === 'undefined') return
     if (typeof requestAnimationFrame === 'function') {
@@ -1370,11 +1382,14 @@ export function TabBar(props: {
         setAllOpen(false)
       }
     }
+    const onResize = (): void => recalcDropPos()
     document.addEventListener('mousedown', onDown)
     document.addEventListener('keydown', onKey, true)
+    if (typeof window !== 'undefined') window.addEventListener('resize', onResize)
     return () => {
       document.removeEventListener('mousedown', onDown)
       document.removeEventListener('keydown', onKey, true)
+      if (typeof window !== 'undefined') window.removeEventListener('resize', onResize)
     }
   }, [allOpen])
 
@@ -1383,15 +1398,7 @@ export function TabBar(props: {
       const next = !prev
       if (next) {
         setQ('')
-        const rect = allBtnRef.current?.getBoundingClientRect()
-        if (rect != null) {
-          const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-          const dropW = Math.min(330, Math.floor(vw * 0.9))
-          setDropPos({
-            top: Math.round(rect.bottom + 6),
-            left: Math.max(10, Math.min(Math.round(rect.right - dropW), vw - dropW - 10)),
-          })
-        }
+        recalcDropPos()
       }
       return next
     })

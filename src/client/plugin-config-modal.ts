@@ -34,6 +34,7 @@ import {
 } from './plugin-config-logic.js'
 import { PluginConfigModelsTab, usePluginConfigAiModels } from './plugin-config-models-tab.js'
 import { Sheet } from './ui-shared.js'
+import { UiSelectMenu } from './ui-select-menu.js'
 
 export interface PluginConfigModalProps {
   onClose: () => void
@@ -690,25 +691,31 @@ export function PluginConfigModal(props: PluginConfigModalProps): unknown {
       ),
     ),
     h('div', { className: 'sw-pcfg-toolbar' },
-      h('select', {
+      h(UiSelectMenu, {
         className: 'sw-pcfg-select',
-        'aria-label': '按分类筛选',
+        style: { minWidth: '112px' },
+        ariaLabel: '按分类筛选',
         value: categoryFilter,
-        onChange: (e: { target: { value: string } }) => setCategoryFilter(e.target.value as HostToolCategory | 'all'),
-      },
-        h('option', { value: 'all' }, '全部分类'),
-        ...HOST_TOOL_CATEGORY_META.map((m) => h('option', { key: m.category, value: m.category }, m.label)),
-      ),
-      h('select', {
+        searchable: HOST_TOOL_CATEGORY_META.length + 1 > 8,
+        searchPlaceholder: '搜索工具分类…',
+        options: [
+          { value: 'all', label: '全部分类' },
+          ...HOST_TOOL_CATEGORY_META.map((m) => ({ value: m.category, label: m.label })),
+        ],
+        onChange: (v: string) => setCategoryFilter(v as HostToolCategory | 'all'),
+      }),
+      h(UiSelectMenu, {
         className: 'sw-pcfg-select',
-        'aria-label': '按启用状态筛选',
+        style: { minWidth: '104px' },
+        ariaLabel: '按启用状态筛选',
         value: statusFilter,
-        onChange: (e: { target: { value: string } }) => setStatusFilter(e.target.value as 'all' | 'enabled' | 'disabled'),
-      },
-        h('option', { value: 'all' }, '全部状态'),
-        h('option', { value: 'enabled' }, '已启用'),
-        h('option', { value: 'disabled' }, '已停用'),
-      ),
+        options: [
+          { value: 'all', label: '全部状态' },
+          { value: 'enabled', label: '已启用' },
+          { value: 'disabled', label: '已停用' },
+        ],
+        onChange: (v: string) => setStatusFilter(v as 'all' | 'enabled' | 'disabled'),
+      }),
       h('div', { className: 'sw-pcfg-search-wrap' },
         h('span', { className: 'sw-pcfg-search-ic' }, renderSearchIcon()),
         h('input', {

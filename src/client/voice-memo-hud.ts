@@ -25,10 +25,6 @@ import {
   type VoiceRecordingResult,
 } from './voice-recorder.js'
 
-export const VOICE_LONG_PRESS_MS = 380
-export const VOICE_MOVE_CANCEL_PX = 6
-export const VOICE_SLIDE_UP_CANCEL_PX = 48
-
 export const SW_OPEN_ASR_CONFIG_EVENT = 'sw-open-asr-config'
 export const SW_FOCUS_MEMO_EVENT = 'sw-focus-memo'
 export { SW_TODO_MUTATED_EVENT, notifyTodoMutated }
@@ -625,7 +621,7 @@ function AsrConfigModal(props: {
 
         status != null && !hostSttAvailable && inDshmShell
           ? h('div', { className: 'sw-asr-note', role: 'status' },
-            `端侧语音诊断：${status.hostSttDiag || '未检测到宿主 speechToText'} · 原生录音桥：${hasNativeCapture ? '已就绪' : '未注入'}`,
+            `端侧语音诊断：${status.hostSttDiag || '未检测到系统 speechToText'} · 原生录音桥：${hasNativeCapture ? '已就绪' : '未注入'}`,
           )
           : null,
 

@@ -3,6 +3,7 @@
  */
 import { createElement as h } from 'react'
 import { ConfirmDialog } from './ui-shared.js'
+import { UiSegmented } from './ui-primitives.js'
 import { clearRecentColors, formatHexWithRgbTitle, parseColorInputToHex, recordRecentColor } from './unified-toolbar.js'
 import { PptCanvas } from './ppt-canvas.js'
 import { PPT_ASPECT_RATIOS, PPT_ASPECT_SPECS, PPT_FONT_SCALE_MAX, PPT_FONT_SCALE_MIN, PPT_LAYOUTS, type PptContentLogoAlign, type PptCoverStyle, type PptDeck, type PptLayoutId, type PptSlide, type PptSlideKind, type PptThemeId, type PptThemeSpec } from '../pptschema.js'
@@ -51,7 +52,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
 
       // 三栏主工作区
       loading || deck == null
-        ? h('div', { style: { flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b', fontSize: '13px' } },
+        ? h('div', { style: { flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--sw-mut, #64748b)', fontSize: '13px' } },
           loading ? '正在读取 PPT 汇报数据…' : '无法读取 PPT 数据')
         : h('div', { style: { flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' } },
           // 左栏：汇报页目录树
@@ -59,7 +60,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
             ? h('div', { className: 'sw-ppt-nav' + (isMobile ? ' is-mobile' : '') },
             h('div', { className: 'sw-ppt-nav-hd' },
               h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px' } },
-                h('span', { style: { fontSize: '12px', fontWeight: 700, color: '#334155' } },
+                h('span', { style: { fontSize: '12px', fontWeight: 700, color: 'var(--sw-ink, #334155)' } },
                   '汇报页目录（' + String(deck.slides.length) + '）'),
               ),
               !isEmbedded
@@ -202,15 +203,8 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
           !isMobile || mobileTab === 'canvas'
             ? h('div', {
               ref: stageColRef,
-            style: {
-              flex: 1,
-              minWidth: 0,
-              display: 'flex',
-              flexDirection: 'column',
-              background: '#f1f5f9',
-              overflow: 'hidden',
+              className: 'sw-ppt-stage-col',
             },
-          },
             // 画布上方工具条（.sw-ppt-canvasbar）
             activeSlide != null
               ? h('div', { className: 'sw-ppt-canvasbar' },
@@ -331,13 +325,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                       : [
                         h('span', {
                           key: 'kind-badge',
-                          style: {
-                            fontSize: '11.5px',
-                            color: '#64748b',
-                            background: '#f1f5f9',
-                            padding: '2px 8px',
-                            borderRadius: '999px',
-                          },
+                          className: 'sw-uip-badge is-sm is-neutral',
                         }, KIND_LABELS[activeSlide.kind] + '页'),
                         activeSlide.kind === 'toc'
                           ? h('div', {
@@ -535,11 +523,11 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                       h('span', { className: 'sw-ppt-cont-badge' },
                         String(idx + 1).padStart(2, '0') + ' · ' + KIND_LABELS[s.kind],
                         s.kind === 'content'
-                          ? h('span', { style: { fontWeight: 500, color: '#64748b' } },
+                          ? h('span', { style: { fontWeight: 500, color: 'var(--sw-mut, #64748b)' } },
                             '· ' + (PPT_LAYOUTS.find((l) => l.id === s.layout)?.label ?? '卡片'))
                           : null,
                       ),
-                      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '65%', color: '#64748b' } },
+                      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '65%', color: 'var(--sw-mut, #64748b)' } },
                         displayTitle),
                     ),
                     h(PptCanvas, {
@@ -557,15 +545,9 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
             // 底部可折叠演讲备注（默认按内容自动调高，顶部全宽分隔条支持上下拖拽固定高度与双击恢复自动高度）
             activeSlide != null
               ? h('div', {
+                className: 'sw-ppt-notes',
                 style: {
-                  background: '#ffffff',
-                  borderTop: '1px solid #e2e8f0',
-                  flexShrink: 0,
-                  display: 'flex',
-                  flexDirection: 'column',
                   height: notesOpen ? (String(resolvedNotesH) + 'px') : undefined,
-                  boxSizing: 'border-box',
-                  overflow: 'hidden',
                 },
               },
                 h('div', {
@@ -592,12 +574,12 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                     cursor: 'pointer',
                     fontSize: '12px',
                     fontWeight: 600,
-                    color: '#334155',
+                    color: 'var(--sw-ink, #334155)',
                     flexShrink: 0,
                   },
                 },
                   h('span', null, '演讲备注（Speaker Notes）'),
-                  h('span', { style: { fontSize: '11px', color: '#64748b' } }, notesOpen ? '收起 ▾' : '展开 ▴'),
+                  h('span', { style: { fontSize: '11px', color: 'var(--sw-mut, #64748b)' } }, notesOpen ? '收起 ▾' : '展开 ▴'),
                 ),
                 notesOpen
                   ? h('div', {
@@ -658,40 +640,24 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
         },
       },
         h('div', {
+          className: 'sw-ppt-dialog',
           style: {
             width: 'min(680px, 100%)',
             maxHeight: '86vh',
-            background: '#ffffff',
-            borderRadius: '12px',
-            border: '1px solid #e2e8f0',
-            boxShadow: '0 20px 50px rgba(15,23,42,0.18)',
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
           },
         },
           // 弹层顶栏
           h('div', {
+            className: 'sw-ppt-dialog-hd',
             style: {
               padding: '14px 18px',
-              borderBottom: '1px solid #e2e8f0',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
               gap: '10px',
-              flexShrink: 0,
             },
           },
             h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-              h('span', { style: { fontSize: '15px', fontWeight: 700, color: '#0f172a' } }, '✨ 按章节智能拆页规划'),
+              h('span', { style: { fontSize: '15px', fontWeight: 700, color: 'var(--sw-ink, #0f172a)' } }, '✨ 按章节智能拆页规划'),
               h('span', {
-                style: {
-                  fontSize: '11px',
-                  padding: '2px 7px',
-                  borderRadius: '999px',
-                  background: '#f1f5f9',
-                  color: '#475569',
-                },
+                className: 'sw-uip-badge is-sm is-neutral',
               }, planStep === 1 ? '步骤 1/2 · 选章节与密度' : '步骤 2/2 · 确认分镜草案'),
             ),
             h('button', {
@@ -709,7 +675,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
           // 弹层主体
           planStep === 1
             ? h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '12px' } },
-              h('div', { style: { fontSize: '12px', color: '#475569', lineHeight: 1.5 } },
+              h('div', { style: { fontSize: '12px', color: 'var(--sw-mut, #475569)', lineHeight: 1.5 } },
                 '勾选 1 个或多个方案章节（或整章模块），AI 将根据真实正文体量、小节条目数与已有图件，自动规划合理的页数、推荐版式与页间不重复的分工。'),
               h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
                 h('input', {
@@ -719,7 +685,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                   value: planSearch,
                   onInput: (e: { target: { value: string } }) => setPlanSearch(e.target.value),
                 }),
-                h('span', { style: { fontSize: '12px', color: '#475569', flexShrink: 0 } },
+                h('span', { style: { fontSize: '12px', color: 'var(--sw-mut, #475569)', flexShrink: 0 } },
                   '已选 ' + String(planUnitIds.length) + ' 节'),
                 planUnitIds.length > 0
                   ? h('button', { type: 'button', className: 'sw-mini', onClick: () => setPlanUnitIds([]) }, '清空')
@@ -728,7 +694,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
               // 方案目录树
               h('div', {
                 style: {
-                  border: '1px solid #e2e8f0',
+                  border: '1px solid var(--sw-hairline, #e2e8f0)',
                   borderRadius: '8px',
                   maxHeight: '260px',
                   overflow: 'auto',
@@ -736,7 +702,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                   display: 'flex',
                   flexDirection: 'column',
                   gap: '8px',
-                  background: '#f8fafc',
+                  background: 'var(--sw-modal-side, #f8fafc)',
                 },
               },
                 planChapterGroups.length === 0
@@ -748,8 +714,8 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                     return h('div', {
                       key: g.groupKey,
                       style: {
-                        background: '#ffffff',
-                        border: '1px solid #e2e8f0',
+                        background: 'var(--sw-modal-card, #ffffff)',
+                        border: '1px solid var(--sw-hairline, #e2e8f0)',
                         borderRadius: '7px',
                         padding: '7px 9px',
                         display: 'flex',
@@ -765,9 +731,9 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                           cursor: 'pointer',
                           fontSize: '12.5px',
                           fontWeight: 700,
-                          color: '#0f172a',
+                          color: 'var(--sw-ink, #0f172a)',
                           paddingBottom: '4px',
-                          borderBottom: '1px solid #f1f5f9',
+                          borderBottom: '1px solid var(--sw-hairline, #f1f5f9)',
                         },
                       },
                         h('input', {
@@ -777,19 +743,12 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                           onChange: () => togglePlanGroup(ids),
                         }),
                         h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, g.groupTitle),
-                        h('span', { style: { fontSize: '10.5px', fontWeight: 500, color: '#059669', flexShrink: 0 } },
+                        h('span', { style: { fontSize: '10.5px', fontWeight: 500, color: 'var(--sw-done, #059669)', flexShrink: 0 } },
                           `有稿 ${g.contentCount}/${g.items.length}`),
                         g.imageCount > 0
                           ? h('span', {
-                            style: {
-                              fontSize: '10.5px',
-                              fontWeight: 600,
-                              padding: '1px 6px',
-                              borderRadius: '999px',
-                              background: '#eff6ff',
-                              color: '#1d4ed8',
-                              flexShrink: 0,
-                            },
+                            className: 'sw-uip-badge is-xs is-blue',
+                            style: { flexShrink: 0 },
                           }, `含图 ${g.imageCount}`)
                           : null,
                       ),
@@ -806,7 +765,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                             borderRadius: '5px',
                             cursor: 'pointer',
                             fontSize: '12px',
-                            background: checked ? '#eff6ff' : 'transparent',
+                            background: checked ? 'var(--sw-btn-on-bg, #eff6ff)' : 'transparent',
                           },
                         },
                           h('input', {
@@ -814,23 +773,17 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                             checked,
                             onChange: () => togglePlanUnit(c.id),
                           }),
-                          h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: '#1e293b' } },
+                          h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--sw-ink, #1e293b)' } },
                             (c.headingNum ? c.headingNum + ' ' : '') + c.title),
                           imgCnt > 0
                             ? h('span', {
-                              style: {
-                                fontSize: '10px',
-                                padding: '1px 5px',
-                                borderRadius: '4px',
-                                background: '#fef3c7',
-                                color: '#92400e',
-                                flexShrink: 0,
-                              },
+                              className: 'sw-uip-badge is-xs is-amber',
+                              style: { flexShrink: 0 },
                             }, `含图 ${imgCnt}`)
                             : null,
                           c.hasContent
-                            ? h('span', { style: { fontSize: '10.5px', color: '#059669', flexShrink: 0 } }, '有稿')
-                            : h('span', { style: { fontSize: '10.5px', color: '#94a3b8', flexShrink: 0 } }, '空'),
+                            ? h('span', { style: { fontSize: '10.5px', color: 'var(--sw-done, #059669)', flexShrink: 0 } }, '有稿')
+                            : h('span', { style: { fontSize: '10.5px', color: 'var(--sw-mut, #94a3b8)', flexShrink: 0 } }, '空'),
                         )
                       }),
                     )
@@ -838,7 +791,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
               ),
               // 密度偏好 + 章首过渡页
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-                h('div', { style: { fontSize: '12px', fontWeight: 700, color: '#334155' } }, '拆页密度'),
+                h('div', { style: { fontSize: '12px', fontWeight: 700, color: 'var(--sw-ink, #334155)' } }, '拆页密度'),
                 h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '8px' } },
                   ...([
                     { id: 'auto' as const, label: '自动按体量', desc: '推荐 · 按字数与图件拆 2–6 页' },
@@ -855,19 +808,19 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                         padding: '8px 10px',
                         borderRadius: '7px',
                         cursor: 'pointer',
-                        border: on ? '1.5px solid #2563eb' : '1px solid #cbd5e1',
-                        background: on ? '#eff6ff' : '#ffffff',
+                        border: on ? '1.5px solid var(--sw-btn-on-bd, #2563eb)' : '1px solid var(--sw-modal-bd, #cbd5e1)',
+                        background: on ? 'var(--sw-btn-on-bg, #eff6ff)' : 'var(--sw-modal-card, #ffffff)',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: '2px',
                       },
                     },
-                      h('span', { style: { fontSize: '12px', fontWeight: 700, color: on ? '#1d4ed8' : '#0f172a' } }, opt.label),
-                      h('span', { style: { fontSize: '11px', color: '#64748b' } }, opt.desc),
+                      h('span', { style: { fontSize: '12px', fontWeight: 700, color: on ? 'var(--sw-btn-on-fg, #1d4ed8)' : 'var(--sw-ink, #0f172a)' } }, opt.label),
+                      h('span', { style: { fontSize: '11px', color: 'var(--sw-mut, #64748b)' } }, opt.desc),
                     )
                   }),
                 ),
-                h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: '#334155', cursor: 'pointer', marginTop: '2px' } },
+                h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: 'var(--sw-ink, #334155)', cursor: 'pointer', marginTop: '2px' } },
                   h('input', {
                     type: 'checkbox',
                     checked: planIncludeDivider,
@@ -879,7 +832,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
             )
             : h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto', padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '10px' } },
               h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
-                h('div', { style: { fontSize: '12.5px', color: '#334155', fontWeight: 600 } },
+                h('div', { style: { fontSize: '12.5px', color: 'var(--sw-ink, #334155)', fontWeight: 600 } },
                   `已规划 ${planDrafts.length} 页分镜（已勾选 ${planDrafts.filter((d) => d.selected).length} 页`
                   + (planMeta != null ? ` · 来源 ${planMeta.totalChars} 字 / ${planMeta.imageCount} 图` : '') + '）'),
                 h('button', {
@@ -896,10 +849,10 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                   return h('div', {
                     key: d.key,
                     style: {
-                      border: d.selected ? '1px solid #cbd5e1' : '1px dashed #e2e8f0',
+                      border: d.selected ? '1px solid var(--sw-modal-bd, #cbd5e1)' : '1px dashed var(--sw-hairline, #e2e8f0)',
                       borderRadius: '8px',
                       padding: '9px 10px',
-                      background: d.selected ? '#ffffff' : '#f8fafc',
+                      background: d.selected ? 'var(--sw-modal-card, #ffffff)' : 'var(--sw-modal-side, #f8fafc)',
                       opacity: d.selected ? 1 : 0.6,
                       display: 'flex',
                       flexDirection: 'column',
@@ -914,18 +867,11 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                           x.key === d.key ? { ...x, selected: e.target.checked } : x
                         ))),
                       }),
-                      h('span', { style: { fontSize: '11px', fontWeight: 700, color: '#64748b', minWidth: '20px' } },
+                      h('span', { style: { fontSize: '11px', fontWeight: 700, color: 'var(--sw-mut, #64748b)', minWidth: '20px' } },
                         String(idx + 1).padStart(2, '0')),
                       h('span', {
-                        style: {
-                          fontSize: '10.5px',
-                          padding: '1px 6px',
-                          borderRadius: '4px',
-                          background: d.kind === 'section' ? '#e2e8f0' : '#eff6ff',
-                          color: d.kind === 'section' ? '#334155' : '#1d4ed8',
-                          fontWeight: 600,
-                          flexShrink: 0,
-                        },
+                        className: 'sw-uip-badge is-xs ' + (d.kind === 'section' ? 'is-neutral' : 'is-blue'),
+                        style: { flexShrink: 0 },
                       }, d.kind === 'section' ? '过渡页' : layoutLabel),
                       h('input', {
                         className: 'sw-input',
@@ -945,23 +891,15 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                     d.kind === 'content'
                       ? h('div', { style: { paddingLeft: '24px', display: 'flex', flexDirection: 'column', gap: '4px' } },
                         h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
-                          h('span', { style: { fontSize: '11px', color: '#64748b' } }, '章节：' + d.sectionTitle),
+                          h('span', { style: { fontSize: '11px', color: 'var(--sw-mut, #64748b)' } }, '章节：' + d.sectionTitle),
                           imgName !== ''
                             ? h('span', {
                               title: d.image?.rel,
-                              style: {
-                                fontSize: '10.5px',
-                                padding: '1px 6px',
-                                borderRadius: '999px',
-                                background: '#ecfdf5',
-                                border: '1px solid #a7f3d0',
-                                color: '#047857',
-                                fontWeight: 600,
-                              },
+                              className: 'sw-uip-badge is-xs is-green',
                             }, '已匹配图件：' + imgName)
                             : null,
                         ),
-                        h('div', { style: { fontSize: '11.5px', color: '#475569', lineHeight: 1.45 } }, d.aiPrompt),
+                        h('div', { style: { fontSize: '11.5px', color: 'var(--sw-mut, #475569)', lineHeight: 1.45 } }, d.aiPrompt),
                       )
                       : null,
                   )
@@ -974,9 +912,9 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                   alignItems: 'center',
                   gap: '14px',
                   paddingTop: '6px',
-                  borderTop: '1px solid #f1f5f9',
+                  borderTop: '1px solid var(--sw-hairline, #f1f5f9)',
                   fontSize: '12px',
-                  color: '#334155',
+                  color: 'var(--sw-ink, #334155)',
                 },
               },
                 h('span', { style: { fontWeight: 600 } }, '插入位置：'),
@@ -1003,15 +941,9 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
 
           // 弹层底栏按钮
           h('div', {
+            className: 'sw-ppt-dialog-ft',
             style: {
               padding: '12px 18px',
-              borderTop: '1px solid #e2e8f0',
-              background: '#f8fafc',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'flex-end',
-              gap: '8px',
-              flexShrink: 0,
             },
           },
             h('button', {
@@ -1075,30 +1007,21 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
           },
         },
           h('div', {
+            className: 'sw-ppt-dialog',
             style: {
               width: 'min(560px, 100%)',
               maxHeight: '88vh',
-              background: '#ffffff',
-              borderRadius: '12px',
-              border: '1px solid #e2e8f0',
-              boxShadow: '0 20px 50px rgba(15,23,42,0.18)',
-              display: 'flex',
-              flexDirection: 'column',
-              overflow: 'hidden',
             },
           },
             h('div', {
+              className: 'sw-ppt-dialog-hd',
               style: {
                 padding: '13px 16px',
-                borderBottom: '1px solid #e2e8f0',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
                 gap: '8px',
               },
             },
               h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-                h('span', { style: { fontSize: '14px', fontWeight: 700, color: '#0f172a' } },
+                h('span', { style: { fontSize: '14px', fontWeight: 700, color: 'var(--sw-ink, #0f172a)' } },
                   themeEditId !== '' ? '编辑自定义主题' : '自定义主题与 Logo'),
                 themeEditId !== ''
                   ? h('button', {
@@ -1119,7 +1042,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
             ),
             h('div', { style: { padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: '12px', overflow: 'auto' } },
               h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-                h('label', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '主题名称 *'),
+                h('label', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #334155)' } }, '主题名称 *'),
                 h('input', {
                   className: 'sw-input',
                   placeholder: '例如：白底雅红专属汇报主题',
@@ -1128,37 +1051,17 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                 }),
               ),
               h('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
-                h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#334155' } }, '封面风格'),
-                h('div', { style: { display: 'inline-flex', background: '#f1f5f9', padding: '2px', borderRadius: '6px', gap: '2px' } },
-                  h('button', {
-                    type: 'button',
-                    onClick: () => setThemeCoverStyle('light'),
-                    style: {
-                      border: 'none',
-                      borderRadius: '4px',
-                      padding: '4px 10px',
-                      fontSize: '11.5px',
-                      fontWeight: themeCoverStyle === 'light' ? 700 : 500,
-                      cursor: 'pointer',
-                      background: themeCoverStyle === 'light' ? '#ffffff' : 'transparent',
-                      color: themeCoverStyle === 'light' ? '#0f172a' : '#64748b',
-                    },
-                  }, '白底浅色封面'),
-                  h('button', {
-                    type: 'button',
-                    onClick: () => setThemeCoverStyle('dark'),
-                    style: {
-                      border: 'none',
-                      borderRadius: '4px',
-                      padding: '4px 10px',
-                      fontSize: '11.5px',
-                      fontWeight: themeCoverStyle === 'dark' ? 700 : 500,
-                      cursor: 'pointer',
-                      background: themeCoverStyle === 'dark' ? '#ffffff' : 'transparent',
-                      color: themeCoverStyle === 'dark' ? '#0f172a' : '#64748b',
-                    },
-                  }, '深色背景封面'),
-                ),
+                h('span', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #334155)' } }, '封面风格'),
+                h(UiSegmented<PptCoverStyle>, {
+                  ariaLabel: '封面风格',
+                  size: 'sm',
+                  value: themeCoverStyle,
+                  options: [
+                    { value: 'light', label: '白底浅色封面' },
+                    { value: 'dark', label: '深色背景封面' },
+                  ],
+                  onChange: (next) => setThemeCoverStyle(next),
+                }),
               ),
               h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '10px' } },
                 (() => {
@@ -1188,7 +1091,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                     }
                   }
                   return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-                    h('label', { style: { fontSize: '11.5px', color: '#475569' } }, '主品牌色'),
+                    h('label', { style: { fontSize: '11.5px', color: 'var(--sw-mut, #475569)' } }, '主品牌色'),
                     h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
                       h('input', {
                         type: 'color',
@@ -1196,7 +1099,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                         onInput: (e: { target: { value: string } }) => applyPrimaryPicker(e.target.value),
                         onChange: (e: { target: { value: string } }) => applyPrimaryPicker(e.target.value),
                         onBlur: flushPrimaryRecent,
-                        style: { width: '32px', height: '28px', border: '1px solid #cbd5e1', borderRadius: '4px', padding: '1px', cursor: 'pointer' },
+                        style: { width: '32px', height: '28px', border: '1px solid var(--sw-modal-bd, #cbd5e1)', borderRadius: '4px', padding: '1px', cursor: 'pointer' },
                       }),
                       h('input', {
                         className: 'sw-input',
@@ -1269,7 +1172,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                     }
                   }
                   return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
-                    h('label', { style: { fontSize: '11.5px', color: '#475569' } }, '强调辅色'),
+                    h('label', { style: { fontSize: '11.5px', color: 'var(--sw-mut, #475569)' } }, '强调辅色'),
                     h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
                       h('input', {
                         type: 'color',
@@ -1277,7 +1180,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                         onInput: (e: { target: { value: string } }) => applyAccentPicker(e.target.value),
                         onChange: (e: { target: { value: string } }) => applyAccentPicker(e.target.value),
                         onBlur: flushAccentRecent,
-                        style: { width: '32px', height: '28px', border: '1px solid #cbd5e1', borderRadius: '4px', padding: '1px', cursor: 'pointer' },
+                        style: { width: '32px', height: '28px', border: '1px solid var(--sw-modal-bd, #cbd5e1)', borderRadius: '4px', padding: '1px', cursor: 'pointer' },
                       }),
                       h('input', {
                         className: 'sw-input',
@@ -1329,17 +1232,17 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                 // 1. 封面页 Logo
                 h('div', {
                   style: {
-                    border: '1px solid #e2e8f0',
+                    border: '1px solid var(--sw-hairline, #e2e8f0)',
                     borderRadius: '8px',
                     padding: '9px 11px',
-                    background: '#f8fafc',
+                    background: 'var(--sw-modal-card, #f8fafc)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '7px',
                   },
                 },
                   h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
-                    h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#0f172a' } }, '1. 封面页 Logo'),
+                    h('span', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #0f172a)' } }, '1. 封面页 Logo'),
                     h('span', { className: 'sw-dim', style: { fontSize: '11px' } }, '支持 PNG / JPG / SVG'),
                   ),
                   h('input', {
@@ -1377,7 +1280,8 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                       ? h('img', {
                         src: coverPreviewUrl,
                         alt: '封面页 Logo 预览',
-                        style: { maxHeight: '32px', maxWidth: '150px', objectFit: 'contain', border: '1px solid #e2e8f0', borderRadius: '4px', padding: '2px 5px', background: '#ffffff' },
+                        className: 'sw-ppt-logo-preview',
+                        style: { maxHeight: '32px', maxWidth: '150px' },
                       })
                       : h('span', { className: 'sw-dim', style: { fontSize: '11.5px' } }, '未设置'),
                   ),
@@ -1385,18 +1289,18 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                 // 2. 末页（结束页）Logo
                 h('div', {
                   style: {
-                    border: '1px solid #e2e8f0',
+                    border: '1px solid var(--sw-hairline, #e2e8f0)',
                     borderRadius: '8px',
                     padding: '9px 11px',
-                    background: '#f8fafc',
+                    background: 'var(--sw-modal-card, #f8fafc)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '7px',
                   },
                 },
                   h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' } },
-                    h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#0f172a' } }, '2. 末页（结束页）Logo'),
-                    h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11.5px', color: '#334155', cursor: 'pointer', userSelect: 'none' } },
+                    h('span', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #0f172a)' } }, '2. 末页（结束页）Logo'),
+                    h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '11.5px', color: 'var(--sw-ink, #334155)', cursor: 'pointer', userSelect: 'none' } },
                       h('input', {
                         type: 'checkbox',
                         checked: themeEndingSameAsCover,
@@ -1429,7 +1333,8 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                         ? h('img', {
                           src: coverPreviewUrl,
                           alt: '末页复用封面 Logo 预览',
-                          style: { maxHeight: '24px', maxWidth: '110px', objectFit: 'contain', border: '1px solid #e2e8f0', borderRadius: '4px', padding: '1px 4px', background: '#ffffff', opacity: 0.85 },
+                          className: 'sw-ppt-logo-preview',
+                          style: { maxHeight: '24px', maxWidth: '110px', opacity: 0.85 },
                         })
                         : null,
                     )
@@ -1456,7 +1361,8 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                         ? h('img', {
                           src: endingPreviewUrl,
                           alt: '末页 Logo 预览',
-                          style: { maxHeight: '32px', maxWidth: '150px', objectFit: 'contain', border: '1px solid #e2e8f0', borderRadius: '4px', padding: '2px 5px', background: '#ffffff' },
+                          className: 'sw-ppt-logo-preview',
+                          style: { maxHeight: '32px', maxWidth: '150px' },
                         })
                         : h('span', { className: 'sw-dim', style: { fontSize: '11.5px' } }, '未设置（末页不显示 Logo）'),
                     ),
@@ -1464,49 +1370,27 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                 // 3. 内容页角标 Logo（目录 / 过渡 / 内容页）
                 h('div', {
                   style: {
-                    border: '1px solid #e2e8f0',
+                    border: '1px solid var(--sw-hairline, #e2e8f0)',
                     borderRadius: '8px',
                     padding: '9px 11px',
-                    background: '#f8fafc',
+                    background: 'var(--sw-modal-card, #f8fafc)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '7px',
                   },
                 },
                   h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' } },
-                    h('span', { style: { fontSize: '12px', fontWeight: 600, color: '#0f172a' } }, '3. 内容页角标 Logo（目录 / 过渡 / 内容页）'),
-                    h('div', { style: { display: 'inline-flex', background: '#e2e8f0', padding: '2px', borderRadius: '6px', gap: '2px' } },
-                      h('button', {
-                        type: 'button',
-                        disabled: themeBusy,
-                        onClick: () => setThemeContentLogoAlign('right'),
-                        style: {
-                          border: 'none',
-                          borderRadius: '4px',
-                          padding: '2px 8px',
-                          fontSize: '11px',
-                          fontWeight: themeContentLogoAlign === 'right' ? 700 : 500,
-                          cursor: 'pointer',
-                          background: themeContentLogoAlign === 'right' ? '#ffffff' : 'transparent',
-                          color: themeContentLogoAlign === 'right' ? '#0f172a' : '#64748b',
-                        },
-                      }, '右上角'),
-                      h('button', {
-                        type: 'button',
-                        disabled: themeBusy,
-                        onClick: () => setThemeContentLogoAlign('left'),
-                        style: {
-                          border: 'none',
-                          borderRadius: '4px',
-                          padding: '2px 8px',
-                          fontSize: '11px',
-                          fontWeight: themeContentLogoAlign === 'left' ? 700 : 500,
-                          cursor: 'pointer',
-                          background: themeContentLogoAlign === 'left' ? '#ffffff' : 'transparent',
-                          color: themeContentLogoAlign === 'left' ? '#0f172a' : '#64748b',
-                        },
-                      }, '左上角'),
-                    ),
+                    h('span', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #0f172a)' } }, '3. 内容页角标 Logo（目录 / 过渡 / 内容页）'),
+                    h(UiSegmented<PptContentLogoAlign>, {
+                      ariaLabel: '内容页角标 Logo 位置',
+                      size: 'sm',
+                      value: themeContentLogoAlign,
+                      options: [
+                        { value: 'right', label: '右上角', disabled: themeBusy },
+                        { value: 'left', label: '左上角', disabled: themeBusy },
+                      ],
+                      onChange: (next) => setThemeContentLogoAlign(next),
+                    }),
                   ),
                   h('input', {
                     ref: contentLogoInputRef,
@@ -1543,7 +1427,8 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                       ? h('img', {
                         src: contentPreviewUrl,
                         alt: '内容页角标 Logo 预览',
-                        style: { maxHeight: '28px', maxWidth: '140px', objectFit: 'contain', border: '1px solid #e2e8f0', borderRadius: '4px', padding: '2px 5px', background: '#ffffff' },
+                        className: 'sw-ppt-logo-preview',
+                        style: { maxHeight: '28px', maxWidth: '140px' },
                       })
                       : h('span', { className: 'sw-dim', style: { fontSize: '11.5px' } }, '未设置（建议使用横版小角标）'),
                   ),
@@ -1554,16 +1439,16 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
               customThemes.length > 0
                 ? h('div', {
                   style: {
-                    border: '1px solid #e2e8f0',
+                    border: '1px solid var(--sw-hairline, #e2e8f0)',
                     borderRadius: '8px',
                     padding: '9px 11px',
-                    background: '#f8fafc',
+                    background: 'var(--sw-modal-side, #f8fafc)',
                     display: 'flex',
                     flexDirection: 'column',
                     gap: '6px',
                   },
                 },
-                  h('div', { style: { fontSize: '11.5px', fontWeight: 700, color: '#334155' } },
+                  h('div', { style: { fontSize: '11.5px', fontWeight: 700, color: 'var(--sw-ink, #334155)' } },
                     '已保存的自定义主题（' + String(customThemes.length) + '）'),
                   ...customThemes.map((t) => {
                     const active = deck?.themeId === t.id
@@ -1580,18 +1465,20 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                         gap: '6px',
                         padding: '5px 7px',
                         borderRadius: '6px',
-                        background: '#ffffff',
-                        border: isEditing ? '1px solid #2563eb' : (active ? '1px solid #93c5fd' : '1px solid #e2e8f0'),
+                        background: 'var(--sw-modal-card, #ffffff)',
+                        border: isEditing
+                          ? '1px solid var(--sw-btn-on-bd, #2563eb)'
+                          : (active ? '1px solid var(--sw-btn-on-bd, #93c5fd)' : '1px solid var(--sw-hairline, #e2e8f0)'),
                       },
                     },
                       h('span', { className: 'sw-ppt-theme-dots' },
                         h('span', { className: 'sw-ppt-dot-lg', style: { background: t.coverBg, border: '1px solid rgba(15,23,42,0.18)' } }),
                         h('span', { className: 'sw-ppt-dot-sm', style: { background: t.coverAccent ?? t.accent } }),
                       ),
-                      h('span', { style: { flex: 1, minWidth: 0, fontSize: '12px', fontWeight: 600, color: '#0f172a', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                      h('span', { style: { flex: 1, minWidth: 0, fontSize: '12px', fontWeight: 600, color: 'var(--sw-ink, #0f172a)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
                         t.name),
                       logoCount > 0
-                        ? h('span', { style: { fontSize: '10px', padding: '0 5px', borderRadius: '4px', background: '#eff6ff', color: '#1d4ed8', fontWeight: 600, flexShrink: 0 } },
+                        ? h('span', { className: 'sw-uip-badge is-xs is-blue', style: { flexShrink: 0 } },
                           logoCount > 1 ? `Logo×${logoCount}` : 'Logo')
                         : null,
                       h('button', {
@@ -1623,13 +1510,9 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
                 : null,
             ),
             h('div', {
+              className: 'sw-ppt-dialog-ft',
               style: {
                 padding: '11px 16px',
-                borderTop: '1px solid #e2e8f0',
-                background: '#f8fafc',
-                display: 'flex',
-                justifyContent: 'flex-end',
-                gap: '8px',
               },
             },
               h('button', {
@@ -1656,7 +1539,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
         busy: themeBusy,
         cancelLabel: '取消',
         confirmLabel: '确认删除',
-        body: h('div', { style: { fontSize: '13px', color: '#334155', lineHeight: 1.6 } },
+        body: h('div', { style: { fontSize: '13px', color: 'var(--sw-ink, #334155)', lineHeight: 1.6 } },
           `确定删除自定义主题「${delThemeTarget.name}」？若当前 PPT 正在使用该主题，将自动回退为「政务深蓝」。`),
         onCancel: () => { if (!themeBusy) setDelThemeTarget(null) },
         onConfirm: () => { void doDeleteCustomTheme(delThemeTarget) },
@@ -1669,7 +1552,7 @@ export function renderPptShellChildren(ctx: { activeAutoScale: any; activeEffSca
         busy: deleting,
         cancelLabel: '取消',
         confirmLabel: '确认删除',
-        body: h('div', { style: { fontSize: '13px', color: '#334155', lineHeight: 1.6 } },
+        body: h('div', { style: { fontSize: '13px', color: 'var(--sw-ink, #334155)', lineHeight: 1.6 } },
           isTemplateMode
             ? `确定删除全局 PPT 模板「${deck.title}」？仅删全局模板库，不影响已有项目里的配套材料副本。`
             : `确定删除 PPT 汇报「${deck.title}」？将同时删除其全部页面数据（deck.json）与独立出稿节点。`),

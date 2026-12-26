@@ -15,14 +15,6 @@ import {
 import { compareTextByPinyin } from './node-manager-dialogs.js'
 import { InfoHelpButton, Sheet } from './ui-shared.js'
 
-export interface KnowledgePickerOption {
-  id: string
-  title: string
-  tags: string[]
-  summary: string
-  chars: number
-}
-
 /** 紧凑型全局知识库多选弹窗（关键词/拼音搜索 + 标签快筛 + 勾选） */
 export function KnowledgeMultiPickerSheet(props: {
   title: string

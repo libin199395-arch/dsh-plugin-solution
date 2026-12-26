@@ -7,6 +7,16 @@ import {
   commentSourceKey, commentSourceLabel, formatCommentDate,
   type CommentSourceFilter, type ProjectCommentView,
 } from './comments-shared.js'
+import { SplitModalSearchInput } from './split-modal-shell.js'
+import { UiSegmented } from './ui-primitives.js'
+import { UiSelectMenu, type UiSelectOption } from './ui-select-menu.js'
+
+const COMMENT_SOURCE_OPTIONS: readonly UiSelectOption[] = [
+  { value: 'all', label: '全部来源' },
+  { value: 'docx_comments', label: '导入批注' },
+  { value: 'inline', label: '在线批注' },
+  { value: 'revision', label: '意见修订' },
+]
 
 export interface AssemblePreviewCommentsPaneProps {
   open: boolean
@@ -52,43 +62,46 @@ export function AssemblePreviewCommentsPane(props: AssemblePreviewCommentsPanePr
       'aria-label': '全局批注侧栏',
     },
       h('div', { className: 'sw-ap-cmt-h' },
-        h('span', { className: 'sw-ap-cmt-ht' },
-          '全局批注（未处理 ' + String(props.openCount) + ' / 共 ' + String(props.totalCount) + '）'),
+        h('span', { className: 'sw-ap-cmt-ht' }, '全局批注'),
         h('button', {
           type: 'button',
-          className: 'sw-mini',
+          className: 'sw-x sw-ap-cmt-close',
           title: '关闭批注侧栏',
           'aria-label': '关闭批注侧栏',
           onClick: props.onClose,
         }, '×'),
       ),
       h('div', { className: 'sw-ap-cmt-filters' },
-        h('div', { className: 'sw-ap-cmt-seg', role: 'group', 'aria-label': '批注处理状态筛选' },
-          (['open', 'closed', 'all'] as const).map((stKey) => h('button', {
-            key: stKey,
-            type: 'button',
-            className: 'sw-ap-cmt-seg-b' + (props.statusFilter === stKey ? ' on' : ''),
-            onClick: () => props.onStatusFilterChange(stKey),
-          }, stKey === 'open' ? '未处理' : stKey === 'closed' ? '已处理' : '全部')),
-        ),
+        h(UiSegmented<'open' | 'closed' | 'all'>, {
+          size: 'sm',
+          block: true,
+          role: 'group',
+          ariaLabel: '批注处理状态筛选',
+          className: 'sw-ap-cmt-seg-uip',
+          value: props.statusFilter,
+          options: [
+            { value: 'open', label: '未处理', title: '未处理批注（' + String(props.openCount) + ' 条）' },
+            { value: 'closed', label: '已处理' },
+            { value: 'all', label: '全部', title: '全部批注（共 ' + String(props.totalCount) + ' 条）' },
+          ],
+          onChange: props.onStatusFilterChange,
+        }),
         h('div', { className: 'sw-ap-cmt-frow' },
-          h('select', {
-            className: 'sw-ap-cmt-sel',
-            'aria-label': '批注来源筛选',
+          h(UiSelectMenu, {
+            className: 'sw-ap-cmt-selbtn',
+            ariaLabel: '批注来源筛选',
             value: props.sourceFilter,
-            onChange: (e: { target: { value: string } }) => props.onSourceFilterChange(e.target.value as CommentSourceFilter),
-          },
-            h('option', { value: 'all' }, '全部来源'),
-            h('option', { value: 'docx_comments' }, '导入批注'),
-            h('option', { value: 'inline' }, '在线批注'),
-            h('option', { value: 'revision' }, '意见修订'),
-          ),
-          h('input', {
-            type: 'text',
-            className: 'sw-ap-cmt-q',
-            placeholder: '搜索批注/章节/作者…',
+            menuMinWidth: 120,
+            options: COMMENT_SOURCE_OPTIONS,
+            onChange: (v) => props.onSourceFilterChange(v as CommentSourceFilter),
+          }),
+          h(SplitModalSearchInput, {
+            className: 'sw-ap-cmt-search',
+            inputClassName: 'sw-ap-cmt-q',
             value: props.query,
-            onInput: (e: { target: { value: string } }) => props.onQueryChange(e.target.value),
+            onChange: props.onQueryChange,
+            placeholder: '搜索批注/章节/作者…',
+            ariaLabel: '搜索批注',
           }),
         ),
       ),
