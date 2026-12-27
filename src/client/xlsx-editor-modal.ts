@@ -19,6 +19,7 @@ import { HScrollBar, InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { UnifiedDocRibbon } from './unified-doc-shell.js'
 import { ColorSwatchDropdown, FontColorPickerButton, ToolbarDropdown } from './unified-toolbar.js'
+import { getMobileKeyboardSnapshot, nudgeMobileKeyboardAlignment, subscribeMobileKeyboard } from './mobile-keyboard-guard.js'
 import {
   FormatPainterButton,
   clearSharedFormatPainter,
@@ -323,26 +324,16 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
 
   useEffect(() => {
     if (typeof window === 'undefined') return
-    const vv = window.visualViewport
-    const sync = (): void => {
-      if (vv == null) {
-        setVvRect(null)
-        return
-      }
-      const vh = Math.max(240, Math.round(vv.height))
-      const top = Math.max(0, Math.round(vv.offsetTop))
-      const kbOpen = vv.height < window.innerHeight - 80
+    const applySnap = (snap: { open: boolean; vvHeight: number; vvTop: number }): void => {
+      const rawH = snap.vvHeight > 0 ? snap.vvHeight : (window.visualViewport?.height ?? window.innerHeight)
+      const vh = Math.max(220, Math.round(rawH))
+      const top = Math.max(0, Math.round(snap.vvTop))
+      const kbOpen = snap.open
       setVvRect((prev) => (prev != null && prev.h === vh && prev.top === top && prev.kbOpen === kbOpen ? prev : { h: vh, top, kbOpen }))
+      if (kbOpen) nudgeMobileKeyboardAlignment()
     }
-    sync()
-    vv?.addEventListener('resize', sync)
-    vv?.addEventListener('scroll', sync)
-    window.addEventListener('resize', sync)
-    return () => {
-      vv?.removeEventListener('resize', sync)
-      vv?.removeEventListener('scroll', sync)
-      window.removeEventListener('resize', sync)
-    }
+    applySnap(getMobileKeyboardSnapshot())
+    return subscribeMobileKeyboard((snap) => applySnap(snap))
   }, [])
 
   useEffect(() => {
@@ -473,7 +464,11 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
 
   useEffect(() => {
     if (inlineEditing) {
-      window.setTimeout(() => inlineInputRef.current?.focus(), 0)
+      window.setTimeout(() => {
+        const el = inlineInputRef.current
+        el?.focus()
+        if (el != null) nudgeMobileKeyboardAlignment(el)
+      }, 0)
     }
   }, [inlineEditing])
 

@@ -781,10 +781,50 @@ export function clampFloatingToolbarPos(
   }
 }
 
-/** 移动端窄屏降级保护：保留吸顶/吸底/跟随，自由悬浮自动安全回落为底部停靠 */
-export function resolveEffectiveToolbarMode(mode: EditorToolbarMode, isMobile: boolean): EditorToolbarMode {
-  if (isMobile && mode === 'float') return 'bottom'
+/**
+ * 移动端窄屏工具栏位置解析：
+ * - 普通块级/文档编辑场景（`hideFollow !== true`）：小屏一律强制锁定 `'follow'`（跟随编辑块），
+ *   不覆写桌面端在 localStorage 中的用户偏好；
+ * - 纯网格表格等无块跟随语义的场景（`hideFollow === true`）：移动端遇到 `'float'` 或 `'follow'` 安全回落为 `'top'`；
+ * - 桌面端（`isMobile === false`）：完整保留 4 档（纯网格隐藏 `'follow'` 时回落 `'top'`）。
+ */
+export function resolveEffectiveToolbarMode(
+  mode: EditorToolbarMode,
+  isMobile: boolean,
+  hideFollow = false,
+): EditorToolbarMode {
+  if (isMobile) {
+    if (hideFollow) return mode === 'float' || mode === 'follow' ? 'top' : mode
+    return 'follow'
+  }
+  if (hideFollow && mode === 'follow') return 'top'
   return mode
+}
+
+/** 是否显示「工具栏位置 ▾」切换器：小屏块级/文档编辑已锁定跟随，隐藏位置切换器释放顶栏空间 */
+export function shouldRenderToolbarLayoutSwitcher(isMobile: boolean, hideFollow = false): boolean {
+  return !(isMobile && !hideFollow)
+}
+
+export interface FloatingBarFlipInput {
+  anchorTop: number
+  anchorBottom: number
+  barHeight: number
+  boundTop: number
+  boundBottom: number
+  preferFlipBelow?: boolean
+}
+
+/**
+ * 跟随编辑块的悬浮工具栏上下翻转判定（感知 visualViewport，防止翻入软键盘遮挡区）：
+ * 优先位于激活块上方；需下翻时若下方可视区不足以容纳工具条且不如上方宽裕，则留在上方。
+ */
+export function computeFloatingBarFlip(input: FloatingBarFlipInput): boolean {
+  const spaceAbove = input.anchorTop - input.boundTop
+  const spaceBelow = input.boundBottom - input.anchorBottom
+  const wantFlip = input.preferFlipBelow === true || (spaceAbove < input.barHeight + 14)
+  if (!wantFlip) return false
+  return spaceBelow >= input.barHeight + 10 || spaceBelow > spaceAbove
 }
 
 /** 自由浮动格式卡片容器背景拖拽排除的交互控件选择器 */

@@ -376,6 +376,7 @@ export function OriginalsManagerModal(props: {
 
   const [renamingTitle, setRenamingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
+  const [titleExpanded, setTitleExpanded] = useState(false)
   const [editingNote, setEditingNote] = useState(false)
   const [noteDraft, setNoteDraft] = useState('')
 
@@ -420,10 +421,14 @@ export function OriginalsManagerModal(props: {
     if (mobilePane === 'list') {
       setEditingNote(false)
       setRenamingTitle(false)
+      setTitleExpanded(false)
       setDetailMenuOpen(false)
       setConfirmDel(false)
     }
   }, [mobilePane])
+  useEffect(() => {
+    setTitleExpanded(false)
+  }, [activeId])
 
   useMobileBackHandler(
     inMobileDetail,
@@ -1179,9 +1184,19 @@ export function OriginalsManagerModal(props: {
           : h('button', {
             type: 'button',
             className: 'sw-orig-title-btn',
-            title: `${activeItem.fileName}（点击重命名文件标题）`,
-            onClick: () => { setTitleDraft(activeItem.title); setRenamingTitle(true) },
-          }, h('span', { className: 'sw-orig-title-clamp' }, activeItem.title)),
+            'aria-expanded': isCompactMobile ? titleExpanded : undefined,
+            title: isCompactMobile
+              ? (titleExpanded ? '点击收起文件名' : `${activeItem.fileName}（点击展开完整文件名）`)
+              : `${activeItem.fileName}（点击重命名文件标题）`,
+            onClick: () => {
+              if (isCompactMobile) {
+                setTitleExpanded((v) => !v)
+              } else {
+                setTitleDraft(activeItem.title)
+                setRenamingTitle(true)
+              }
+            },
+          }, h('span', { className: 'sw-orig-title-clamp' + (isCompactMobile && titleExpanded ? ' is-expanded' : '') }, activeItem.title)),
       ),
       h('div', { key: 'orig-tmeta', className: 'sw-orig-tags-meta' },
         ...(activeItem.tags ?? []).map((tg) => h(UiBadge, {
@@ -1653,13 +1668,28 @@ export function OriginalsManagerModal(props: {
                           title: '更多操作',
                         },
                           !confirmDel
-                            ? h('button', {
-                              type: 'button',
-                              role: 'menuitem',
-                              className: 'sw-split-more-item danger',
-                              disabled: deleting,
-                              onClick: () => setConfirmDel(true),
-                            }, '删除文件')
+                            ? [
+                              h('button', {
+                                key: 'mob-rename',
+                                type: 'button',
+                                role: 'menuitem',
+                                className: 'sw-split-more-item',
+                                disabled: deleting,
+                                onClick: () => {
+                                  setDetailMenuOpen(false)
+                                  setTitleDraft(activeItem.title)
+                                  setRenamingTitle(true)
+                                },
+                              }, '重命名标题'),
+                              h('button', {
+                                key: 'mob-del',
+                                type: 'button',
+                                role: 'menuitem',
+                                className: 'sw-split-more-item danger',
+                                disabled: deleting,
+                                onClick: () => setConfirmDel(true),
+                              }, '删除文件'),
+                            ]
                             : h('div', { className: 'sw-split-more-confirm', role: 'alert' },
                               h('div', { className: 'sw-split-more-confirm-t' }, '确认从文件库删除该文件？'),
                               h('div', { className: 'sw-split-more-confirm-acts' },

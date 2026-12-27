@@ -14,6 +14,7 @@ import {
   EDITOR_TOOLBAR_MODE_OPTIONS,
   parseEditorToolbarLayoutPref,
   serializeEditorToolbarLayoutPref,
+  shouldRenderToolbarLayoutSwitcher,
   shouldStartFloatContainerDrag,
   type EditorToolbarFloatPos,
   type EditorToolbarLayoutPref,
@@ -123,6 +124,7 @@ export interface ToolbarLayoutSwitcherProps {
 
 /** 紧凑型「工具栏位置 ▾」下拉切换器（支持 顶部固定 / 底部停靠 / 跟随编辑块 / 自由拖动悬浮） */
 export function ToolbarLayoutSwitcher(props: ToolbarLayoutSwitcherProps): unknown {
+  if (!shouldRenderToolbarLayoutSwitcher(props.isMobile === true, props.hideFollow === true)) return null
   const btnCls = (props.btnClassName ?? 'sw-mini') + ' sw-tblayout-btn' + (props.mode !== 'top' ? ' on' : '')
   const curOpt = EDITOR_TOOLBAR_MODE_OPTIONS.find((o) => o.value === props.mode) ?? EDITOR_TOOLBAR_MODE_OPTIONS[0]
   const visibleOpts = EDITOR_TOOLBAR_MODE_OPTIONS.filter((o) => {

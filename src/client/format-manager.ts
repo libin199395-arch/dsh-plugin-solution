@@ -207,6 +207,38 @@ export function clampFormatMidWidth(rawWidth: number, bodyWidth: number, leftWid
   return Math.round(Math.max(FMT_MID_MIN, Math.min(maxMid, rawWidth)))
 }
 
+/** 根据各分区相对滚动容器顶部的偏移与触底状态，计算当前应高亮的顶部锚点分组 ID */
+export function pickActiveFormatGroup(
+  items: ReadonlyArray<{ id: string; top: number }>,
+  opts?: { scrollTop?: number; scrollHeight?: number; clientHeight?: number; anchorOffset?: number; bottomThreshold?: number },
+): string {
+  if (items.length === 0) return ''
+  const scrollTop = opts?.scrollTop
+  const scrollHeight = opts?.scrollHeight
+  const clientHeight = opts?.clientHeight
+  const bottomThreshold = opts?.bottomThreshold ?? 16
+  if (
+    typeof scrollTop === 'number'
+    && typeof scrollHeight === 'number'
+    && typeof clientHeight === 'number'
+    && Number.isFinite(scrollTop)
+    && Number.isFinite(scrollHeight)
+    && Number.isFinite(clientHeight)
+    && scrollHeight > clientHeight + 2
+    && scrollTop + clientHeight >= scrollHeight - bottomThreshold
+  ) {
+    return items[items.length - 1].id
+  }
+  const threshold = opts?.anchorOffset ?? 48
+  let current = items[0].id
+  for (const item of items) {
+    if (Number.isFinite(item.top) && item.top <= threshold) {
+      current = item.id
+    }
+  }
+  return current
+}
+
 export function FormatLibraryModal(props: {
   onClose: () => void
   projectDir?: string
@@ -313,6 +345,35 @@ export function FormatLibraryModal(props: {
   const listReqSeqRef = useRef(0)
   const selectedIdRef = useRef(selectedId)
   selectedIdRef.current = selectedId
+  const formScrollRef = useRef<HTMLDivElement | null>(null)
+  const anchorBarRef = useRef<HTMLDivElement | null>(null)
+  const anchorLockUntilRef = useRef<number>(0)
+  const scrollSyncRafRef = useRef<number>(0)
+  useEffect(() => () => {
+    if (scrollSyncRafRef.current && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(scrollSyncRafRef.current)
+      scrollSyncRafRef.current = 0
+    }
+  }, [])
+  useEffect(() => {
+    setActiveGroup('grp-page')
+    if (formScrollRef.current != null) formScrollRef.current.scrollTop = 0
+  }, [selectedId, editorMode])
+  useEffect(() => {
+    const bar = anchorBarRef.current
+    if (bar == null) return
+    const btn = bar.querySelector<HTMLElement>('.sw-fmt-anchor-btn.on')
+    if (btn == null) return
+    const bLeft = btn.offsetLeft
+    const bRight = bLeft + btn.offsetWidth
+    const vLeft = bar.scrollLeft
+    const vRight = vLeft + bar.clientWidth
+    if (bLeft < vLeft + 12) {
+      bar.scrollLeft = Math.max(0, bLeft - 12)
+    } else if (bRight > vRight - 12) {
+      bar.scrollLeft = Math.max(0, bRight - bar.clientWidth + 12)
+    }
+  }, [activeGroup, mobileTab, isMobile])
   const draftEditVerRef = useRef(0)
   const mountedRef = useRef(true)
   useEffect(() => {
@@ -1009,6 +1070,50 @@ export function FormatLibraryModal(props: {
     }
   }
 
+  const jumpToGroup = (groupId: string): void => {
+    anchorLockUntilRef.current = Date.now() + 600
+    setActiveGroup(groupId)
+    const scroller = formScrollRef.current
+    const targetEl = scroller?.querySelector<HTMLElement>('#' + groupId) ?? document.getElementById(groupId)
+    if (targetEl != null && typeof targetEl.scrollIntoView === 'function') {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+    scrollPreviewForGroup(groupId)
+  }
+
+  const syncActiveGroupFromScroll = (): void => {
+    const container = formScrollRef.current
+    if (container == null) return
+    if (Date.now() < anchorLockUntilRef.current) return
+    const cRect = container.getBoundingClientRect()
+    const metrics: Array<{ id: string; top: number }> = []
+    for (const g of GROUPS) {
+      const el = container.querySelector<HTMLElement>('#' + g.id) ?? document.getElementById(g.id)
+      if (el == null) continue
+      metrics.push({ id: g.id, top: el.getBoundingClientRect().top - cRect.top })
+    }
+    const next = pickActiveFormatGroup(metrics, {
+      scrollTop: container.scrollTop,
+      scrollHeight: container.scrollHeight,
+      clientHeight: container.clientHeight,
+      anchorOffset: 48,
+    })
+    if (next !== '') setActiveGroup((prev) => (prev === next ? prev : next))
+  }
+
+  const handleFormScroll = (): void => {
+    if (Date.now() < anchorLockUntilRef.current) return
+    if (typeof requestAnimationFrame !== 'function') {
+      syncActiveGroupFromScroll()
+      return
+    }
+    if (scrollSyncRafRef.current) return
+    scrollSyncRafRef.current = requestAnimationFrame(() => {
+      scrollSyncRafRef.current = 0
+      syncActiveGroupFromScroll()
+    })
+  }
+
   const unsavedBannerEl = pendingAction && dirty
     ? h('div', { className: 'sw-covlib-dirtybar', role: 'alert', style: { margin: '8px 10px 0' } },
       h('div', null, '当前格式有未保存修改：先「保存格式」或「放弃修改」。'),
@@ -1509,7 +1614,7 @@ export function FormatLibraryModal(props: {
     ],
   })
 
-  const formCardsEl = draft ? h('div', { className: 'sw-fmt-form-scroll' },
+  const formCardsEl = draft ? h('div', { ref: formScrollRef, className: 'sw-fmt-form-scroll', onScroll: handleFormScroll },
             // 1. 基础与页面
             renderSectionCard('grp-page', 'page', '基础与页面', (d) => h('div', { className: 'sw-fmt-card-b' },
               h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '6px' } },
@@ -2443,7 +2548,8 @@ export function FormatLibraryModal(props: {
                 ),
                 h('button', {
                   type: 'button',
-                  className: 'sw-fmt-subtoggle',
+                  className: 'sw-fmt-subtoggle' + (tocStylesOpen ? ' is-open' : ''),
+                  'aria-expanded': tocStylesOpen,
                   onClick: () => setTocStylesOpen((v) => !v),
                 }, (tocStylesOpen ? '▾ ' : '▸ ') + `目录标题、1–${maxStyleLevel} 级条目与图/表目录样式`),
                 tocStylesOpen
@@ -2699,7 +2805,7 @@ export function FormatLibraryModal(props: {
           ? h(UiBadge, { key: 'bi', tone: 'neutral', size: 'sm' }, '内置')
           : null),
     draft != null
-      ? h('div', { key: 'anchors', className: 'sw-fmt-main-anchors', role: 'navigation', 'aria-label': '排版分区快捷跳转' },
+      ? h('div', { key: 'anchors', ref: anchorBarRef, className: 'sw-fmt-main-anchors', role: 'navigation', 'aria-label': '排版分区快捷跳转' },
         ...GROUPS.map((g) => {
           const activeOvr = !isEditingDefault && isSectionOverridden(g.sec)
           return h('button', {
@@ -2707,11 +2813,7 @@ export function FormatLibraryModal(props: {
             type: 'button',
             className: 'sw-fmt-anchor-btn' + (activeGroup === g.id ? ' on' : '') + (activeOvr ? ' is-ovr' : ''),
             title: g.label,
-            onClick: () => {
-              setActiveGroup(g.id)
-              document.getElementById(g.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-              scrollPreviewForGroup(g.id)
-            },
+            onClick: () => jumpToGroup(g.id),
           }, g.shortLabel + (activeOvr ? ' •' : ''))
         }),
       )
@@ -2939,18 +3041,14 @@ export function FormatLibraryModal(props: {
             : null,
           mobileTab === 'params'
             ? h('div', { ref: midRef, className: 'sw-fmt-mid', style: { display: 'flex', flexDirection: 'column', minHeight: 0 } },
-              h('div', { className: 'sw-fmt-anchors' },
+              h('div', { ref: anchorBarRef, className: 'sw-fmt-anchors' },
                 ...GROUPS.map((g) => {
                   const activeOvr = !isEditingDefault && isSectionOverridden(g.sec)
                   return h('button', {
                     key: g.id,
                     type: 'button',
                     className: 'sw-fmt-anchor-btn' + (activeGroup === g.id ? ' on' : '') + (activeOvr ? ' is-ovr' : ''),
-                    onClick: () => {
-                      setActiveGroup(g.id)
-                      document.getElementById(g.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-                      scrollPreviewForGroup(g.id)
-                    },
+                    onClick: () => jumpToGroup(g.id),
                   }, g.label + (activeOvr ? ' •' : ''))
                 }),
               ),

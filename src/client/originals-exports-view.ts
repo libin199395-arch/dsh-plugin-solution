@@ -94,6 +94,7 @@ export function OriginalsExportsView(props: {
   const [azHudLetter, setAzHudLetter] = useState('')
   const [openingSystem, setOpeningSystem] = useState(false)
   const [paperZoom, setPaperZoom] = useState<number>(1)
+  const [titleExpanded, setTitleExpanded] = useState(false)
   const mdPaperCanvasRef = useRef<HTMLDivElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
   const azHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -103,6 +104,9 @@ export function OriginalsExportsView(props: {
     if (openCoolTimerRef.current != null) clearTimeout(openCoolTimerRef.current)
     if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
   }, [])
+  useEffect(() => {
+    setTitleExpanded(false)
+  }, [activeKey, props.mobilePane])
 
   const terms = useMemo(() => splitKnowledgeSearchTerms(q), [q])
   const filteredItems = useMemo(() => {
@@ -474,7 +478,15 @@ export function OriginalsExportsView(props: {
     : [
       h('div', { key: 'exp-tline', className: 'sw-orig-title-line' },
         h('span', { className: 'sw-orig-badge ' + originalKindBadgeMeta(activeItem.kind).cls }, originalKindBadgeMeta(activeItem.kind).label),
-        h('span', { className: 'sw-orig-exp-title', title: activeItem.rel }, activeItem.fileName),
+        props.isCompactMobile
+          ? h('button', {
+            type: 'button',
+            className: 'sw-orig-exp-title is-toggle' + (titleExpanded ? ' is-expanded' : ''),
+            'aria-expanded': titleExpanded,
+            title: titleExpanded ? '点击收起文件名' : `${activeItem.fileName}（点击展开完整文件名）`,
+            onClick: () => setTitleExpanded((v) => !v),
+          }, activeItem.fileName)
+          : h('span', { className: 'sw-orig-exp-title', title: activeItem.rel }, activeItem.fileName),
       ),
       h('div', { key: 'exp-tmeta', className: 'sw-orig-tags-meta' },
         h('span', { className: 'sw-orig-proj-pill', title: activeItem.projectName }, activeItem.projectName),

@@ -33,6 +33,7 @@ import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { UnifiedDocRibbon, UnifiedPaperZoomBar, a4PaperClassName, usePaperWheelZoom } from './unified-doc-shell.js'
 import type { AiBlockChapterOption } from './ai-block-popover.js'
 import { resolveExternalArtifactSync } from './preview-draft-reconcile.js'
+import { getMobileKeyboardSnapshot, nudgeMobileKeyboardAlignment, subscribeMobileKeyboard } from './mobile-keyboard-guard.js'
 
 export type ArtifactEditViewMode = 'view' | 'edit'
 
@@ -183,26 +184,16 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const [vvRect, setVvRect] = useState<{ h: number; top: number; kbOpen: boolean } | null>(null)
   useEffect(() => {
     if (typeof window === 'undefined') return
-    const vv = window.visualViewport
-    const sync = (): void => {
-      if (vv == null) {
-        setVvRect(null)
-        return
-      }
-      const h = Math.max(240, Math.round(vv.height))
-      const top = Math.max(0, Math.round(vv.offsetTop))
-      const kbOpen = vv.height < window.innerHeight - 80
+    const applySnap = (snap: { open: boolean; vvHeight: number; vvTop: number }): void => {
+      const rawH = snap.vvHeight > 0 ? snap.vvHeight : (window.visualViewport?.height ?? window.innerHeight)
+      const h = Math.max(220, Math.round(rawH))
+      const top = Math.max(0, Math.round(snap.vvTop))
+      const kbOpen = snap.open
       setVvRect((prev) => (prev != null && prev.h === h && prev.top === top && prev.kbOpen === kbOpen ? prev : { h, top, kbOpen }))
+      if (kbOpen) nudgeMobileKeyboardAlignment()
     }
-    sync()
-    vv?.addEventListener('resize', sync)
-    vv?.addEventListener('scroll', sync)
-    window.addEventListener('resize', sync)
-    return () => {
-      vv?.removeEventListener('resize', sync)
-      vv?.removeEventListener('scroll', sync)
-      window.removeEventListener('resize', sync)
-    }
+    applySnap(getMobileKeyboardSnapshot())
+    return subscribeMobileKeyboard((snap) => applySnap(snap))
   }, [])
   const vvKbOpen = vvRect?.kbOpen === true
   const vvWrapStyle: Record<string, string> | undefined = (isMobile || vvKbOpen) && vvRect != null

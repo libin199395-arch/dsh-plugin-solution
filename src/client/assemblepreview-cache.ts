@@ -10,8 +10,40 @@ const ASSEMBLE_PREVIEW_API_PREFIX = '/_dsh/dsh-plugin-solution'
 /** 内存快照 LRU 上限：最多保留 4 个最近打开的项目，防止长期多项目驻留导致内存膨胀 */
 export const ASSEMBLE_PREVIEW_CACHE_MAX = 4
 
+/** 移动端窄屏内存快照 LRU 上限：最多保留 1 个最近打开的项目，降低手机 WebView 内存峰值 */
+export const ASSEMBLE_PREVIEW_MOBILE_CACHE_MAX = 1
+
+/** 多项目驻留总块数预算：超限时自动淘汰最久未用的旧项目快照（至少保留当前最新 1 项） */
+export const ASSEMBLE_PREVIEW_TOTAL_BLOCKS_BUDGET = 30_000
+
 /** 顶栏悬停/聚焦预热防重复校验窗口（3 秒内刚校验过则直接跳过） */
 export const PREFETCH_FRESH_WINDOW_MS = 3000
+
+/** 按视口宽度解析前端预览快照 LRU 上限（移动端 <=768px 限 1 项，桌面端及无窗口环境默认 4 项） */
+export function resolvePreviewSnapshotCacheLimit(viewportWidth?: number): number {
+  if (viewportWidth != null && Number.isFinite(viewportWidth) && viewportWidth > 0 && viewportWidth <= 768) {
+    return ASSEMBLE_PREVIEW_MOBILE_CACHE_MAX
+  }
+  return ASSEMBLE_PREVIEW_CACHE_MAX
+}
+
+/**
+ * 判定当前文档首开合稿全文预览是否启用时间片分帧异步预热：
+ *  - 移动端：`blockCount > 120 || tableCount >= 6` 启用分帧预热，防止主线程长时间阻塞卡死；
+ *  - 桌面端：保持既有同步秒开策略，仅超巨型文档（`blockCount > 8000 || tableCount >= 180`）启用保护性分帧。
+ */
+export function shouldUseAsyncPreviewPrewarm(params: {
+  isMobile: boolean
+  blockCount: number
+  tableCount: number
+}): boolean {
+  const blockCount = Number.isFinite(params.blockCount) ? params.blockCount : 0
+  const tableCount = Number.isFinite(params.tableCount) ? params.tableCount : 0
+  if (params.isMobile) {
+    return blockCount > 120 || tableCount >= 6
+  }
+  return blockCount > 8000 || tableCount >= 180
+}
 
 export interface AssemblePreviewPayload extends DocPreviewResult {
   ok?: boolean
@@ -63,14 +95,39 @@ function currentGenOf(dirKey: string): string {
   return `${globalInvalidationGen}:${dirInvalidationGen.get(dirKey) ?? 0}`
 }
 
+function snapshotBlockCount(snapshot: AssemblePreviewSnapshot): number {
+  const blocks = snapshot.payload?.spec?.blocks
+  return Array.isArray(blocks) ? blocks.length : 0
+}
+
 function setSnapshotLru(dirKey: string, snapshot: AssemblePreviewSnapshot): void {
   if (snapshotCache.has(dirKey)) {
     snapshotCache.delete(dirKey)
-  } else if (snapshotCache.size >= ASSEMBLE_PREVIEW_CACHE_MAX) {
-    const oldest = snapshotCache.keys().next().value
-    if (oldest !== undefined) snapshotCache.delete(oldest)
   }
   snapshotCache.set(dirKey, snapshot)
+
+  const limit = resolvePreviewSnapshotCacheLimit(
+    typeof window !== 'undefined' ? window.innerWidth : undefined,
+  )
+  while (snapshotCache.size > limit) {
+    const oldest = snapshotCache.keys().next().value
+    if (oldest === undefined || oldest === dirKey) break
+    snapshotCache.delete(oldest)
+  }
+
+  if (snapshotCache.size > 1) {
+    let totalBlocks = 0
+    for (const snap of snapshotCache.values()) {
+      totalBlocks += snapshotBlockCount(snap)
+    }
+    while (snapshotCache.size > 1 && totalBlocks > ASSEMBLE_PREVIEW_TOTAL_BLOCKS_BUDGET) {
+      const oldest = snapshotCache.keys().next().value
+      if (oldest === undefined || oldest === dirKey) break
+      const oldSnap = snapshotCache.get(oldest)
+      snapshotCache.delete(oldest)
+      if (oldSnap != null) totalBlocks -= snapshotBlockCount(oldSnap)
+    }
+  }
 }
 
 function readHeaderValue(resp: Response, nameLower: string): string {
@@ -88,6 +145,25 @@ function readHeaderValue(resp: Response, nameLower: string): string {
 }
 
 async function parseJsonPayload(resp: Response): Promise<AssemblePreviewPayload> {
+  const contentType = readHeaderValue(resp, 'content-type').toLowerCase()
+  if (
+    resp.status >= 200
+    && resp.status < 300
+    && typeof resp.json === 'function'
+    && contentType.includes('application/json')
+  ) {
+    try {
+      const parsed = await resp.json() as unknown
+      if (parsed != null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as AssemblePreviewPayload
+      }
+      throw new Error('HTTP ' + String(resp.status) + '：返回数据格式异常')
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      if (msg.startsWith('HTTP ')) throw e
+      throw new Error('HTTP ' + String(resp.status) + '：JSON 解析失败（' + msg.slice(0, 120) + '）')
+    }
+  }
   let rawText = ''
   if (typeof resp.text === 'function') {
     rawText = await resp.text()

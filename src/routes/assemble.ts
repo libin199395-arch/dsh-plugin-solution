@@ -239,6 +239,7 @@ function writePreviewResponse(req: Req, res: Res, entry: CachedPreviewResponse):
       res.writeHead(200, {
         'content-type': 'application/json; charset=utf-8',
         'content-encoding': 'gzip',
+        'content-length': String(gzBuf.length),
         etag: entry.etag,
         'cache-control': 'no-cache',
         vary: 'accept-encoding',
@@ -249,6 +250,7 @@ function writePreviewResponse(req: Req, res: Res, entry: CachedPreviewResponse):
   }
   res.writeHead(200, {
     'content-type': 'application/json; charset=utf-8',
+    'content-length': String(entry.jsonBuf.length),
     etag: entry.etag,
     'cache-control': 'no-cache',
     vary: 'accept-encoding',

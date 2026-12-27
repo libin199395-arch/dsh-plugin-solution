@@ -13,11 +13,13 @@ const clientBundle: UserConfig = {
   entry: { client: 'src/client/index.ts' },
   outDir: 'lib',
   format: 'cjs',
-  platform: 'browser',
   dts: false,
   sourcemap: true,
   minify: true,
   clean: false,
+  inputOptions: {
+    platform: 'browser',
+  },
   define: {
     'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV ?? 'production'),
   },

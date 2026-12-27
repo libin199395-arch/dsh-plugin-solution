@@ -797,8 +797,21 @@ export function paginateDocPreview(
   dir: string,
   format?: DocFormatRecord | null,
   measuredImgDims?: Readonly<Record<string, { widthPx: number; heightPx: number }>> | null,
-  opts?: { stopAfterBodyPageCount?: number } | null,
+  opts?: {
+    stopAfterBodyPageCount?: number
+    preMeasureLimits?: {
+      paraBatchSize?: number
+      tableBatchSize?: number
+      maxTableCellsPerBatch?: number
+    }
+    collectPreMeasureOnly?: {
+      paras: ParaBatchTask[]
+      headings: HeadingBatchTask[]
+      tables: TableRowMeasureInput[]
+    }
+  } | null,
 ): { pages: SimPage[]; pageByNodeId: Map<string, number> } {
+  const collectOnly = opts?.collectPreMeasureOnly ?? null
   const stopBodyLimit = opts?.stopAfterBodyPageCount != null
     && Number.isFinite(opts.stopAfterBodyPageCount)
     && opts.stopAfterBodyPageCount > 0
@@ -882,7 +895,7 @@ export function paginateDocPreview(
 
   // 1. 封面页（与封面管理 CoverPageCard 100% 同一套分页与方向拆分口径）
   const coverPages: CoverPage[] = []
-  if (spec.cover.enabled) {
+  if (collectOnly == null && spec.cover.enabled) {
     const rawCover = coverPreviewLines.length > 0
       ? coverPreviewLines
       : fallbackCoverLinesFromSpec(spec.cover.lines, dir)
@@ -1031,7 +1044,30 @@ export function paginateDocPreview(
     flatItems.push(b)
   }
 
-  /** 步骤 2.5 批量预测与步骤 3 装箱测量共用的表格入参构造器（保证 buildTableSignature 100% 同源命中） */
+  /** 步骤 2.5 批量预测与步骤 3 装箱测量共用的表格入参构造器（单次分页内按表对象引用+宽度缓存，避免重复估算列宽） */
+  type BuiltTableMeasure = {
+    input: TableRowMeasureInput
+    colWidthPcts: string[]
+    measureBase: {
+      contentW: number
+      colWidthPcts: string[]
+      colWidthsPx: number[]
+      explicitColWidthsCm: number[] | undefined
+      tableWidthPct: number | null
+      preset: TableStylePreset
+      fontFamily: string
+      fontSizePt: number
+      lineHeightCss: string
+      lineMult: number
+      headerBold: boolean
+      borderless: boolean
+      colAligns: TableColAlign[] | undefined
+      westFont: string | undefined
+      resolveFontFamily: typeof cssFontFamily
+    }
+    effStyle: EffectiveTableStyleSpec
+  }
+  const tableMeasureInputCache = new WeakMap<object, Map<string, BuiltTableMeasure>>()
   const buildTableMeasureInput = (
     tbl: {
       rows: string[][]
@@ -1044,7 +1080,11 @@ export function paginateDocPreview(
     },
     targetContentW: number,
     refWidthCm: number,
-  ) => {
+  ): BuiltTableMeasure => {
+    const widthKey = `${targetContentW}|${refWidthCm}`
+    let perTableMap = tableMeasureInputCache.get(tbl)
+    const cached = perTableMap?.get(widthKey)
+    if (cached != null) return cached
     const effStyle = resolveEffectiveTableStyleSpec(tbl, tblDefaults)
     const colW = estimateTableColWidths(tbl.rows, targetContentW, effStyle.fontPx, {
       cells: tbl.cells,
@@ -1076,19 +1116,28 @@ export function paginateDocPreview(
       cells: tbl.cells,
       rowHeights: tbl.rowHeights,
     }
-    return { input, colWidthPcts, measureBase, effStyle }
+    const built: BuiltTableMeasure = { input, colWidthPcts, measureBase, effStyle }
+    if (perTableMap == null) {
+      perTableMap = new Map()
+      tableMeasureInputCache.set(tbl, perTableMap)
+    }
+    perTableMap.set(widthKey, built)
+    return built
   }
 
-  // 2.5 浏览器离屏 DOM 批量预热（仅 >60 项或含 >=4 张表且浏览器 DOM 可用时执行；将逐段/逐表回流压缩为少量批测）
-  if ((flatItems.length > 60 || totalTableBlocks >= 4) && typeof document !== 'undefined' && document.body != null) {
+  // 2.5 浏览器离屏 DOM 批量预热（仅 >60 项或含 >=4 张表且浏览器 DOM 可用时执行；collectPreMeasureOnly 模式下始终只收集任务不触 DOM）
+  if (
+    collectOnly != null
+    || ((flatItems.length > 60 || totalTableBlocks >= 4) && typeof document !== 'undefined' && document.body != null)
+  ) {
     const scanLimit = stopBodyLimit != null ? Math.min(flatItems.length, stopBodyLimit * 40) : flatItems.length
     let scanPaperSize: DocPaperSize = basePaperSize
     let scanOrientation: DocPageOrientation = baseOrientation
     let scanContentW = Math.max(320, resolvePaperSizePx(scanPaperSize, scanOrientation).widthPx - mLeft - mRight)
     let scanRefWidthCm = getRefWidthCm(scanOrientation, scanPaperSize)
-    const batchParas: ParaBatchTask[] = []
-    const batchHeadings: HeadingBatchTask[] = []
-    const batchTables: TableRowMeasureInput[] = []
+    const batchParas: ParaBatchTask[] = collectOnly != null ? collectOnly.paras : []
+    const batchHeadings: HeadingBatchTask[] = collectOnly != null ? collectOnly.headings : []
+    const batchTables: TableRowMeasureInput[] = collectOnly != null ? collectOnly.tables : []
     for (let k = 0; k < scanLimit; k += 1) {
       const it = flatItems[k]
       if (it.kind === 'orientation') {
@@ -1099,7 +1148,15 @@ export function paginateDocPreview(
         continue
       }
       if (it.kind === 'table' && it.rows.length > 0) {
-        batchTables.push(buildTableMeasureInput(it, scanContentW, scanRefWidthCm).input)
+        const matchedRule = matchStandalonePageRule('table', it.caption, undefined, format?.image?.pageRules)
+        if (matchedRule != null && matchedRule.ownPage !== false) {
+          const { widthPx: rulePgW } = resolvePaperSizePx(matchedRule.size, matchedRule.orientation)
+          const tblContentW = Math.max(320, rulePgW - mLeft - mRight)
+          const ruleRefWidthCm = getRefWidthCm(matchedRule.orientation, matchedRule.size)
+          batchTables.push(buildTableMeasureInput(it, tblContentW, ruleRefWidthCm).input)
+        } else {
+          batchTables.push(buildTableMeasureInput(it, scanContentW, scanRefWidthCm).input)
+        }
         continue
       }
       if (it.kind === 'heading') {
@@ -1168,11 +1225,21 @@ export function paginateDocPreview(
         })
       }
     }
+    if (collectOnly != null) {
+      return { pages: [], pageByNodeId: new Map() }
+    }
     if (batchParas.length > 0 || batchHeadings.length > 0) {
-      preMeasureParaAndHeadingHeightsDom({ paras: batchParas, headings: batchHeadings })
+      preMeasureParaAndHeadingHeightsDom(
+        { paras: batchParas, headings: batchHeadings },
+        opts?.preMeasureLimits?.paraBatchSize,
+      )
     }
     if (batchTables.length > 0) {
-      preMeasureTablesDom(batchTables)
+      preMeasureTablesDom(
+        batchTables,
+        opts?.preMeasureLimits?.tableBatchSize,
+        opts?.preMeasureLimits?.maxTableCellsPerBatch,
+      )
     }
   }
 
@@ -2093,6 +2160,37 @@ export function paginateDocPreview(
   }
 
   return { pages, pageByNodeId }
+}
+
+/**
+ * 与 `paginateDocPreview` 步骤 2.5 100% 同源的离屏测高任务收集器：
+ *  - 覆盖普通段落、标题、常规表与命中独立横版/A3 分页规则的宽表；
+ *  - 不触发任何同步 DOM 测量或分页装箱，供移动端时间片分帧异步预热与单元测试直接复用。
+ */
+export function collectPreviewPreMeasureTasks(
+  spec: DocPreviewSpec,
+  tocItems: DocPreviewTocItem[],
+  nodeStates: Record<string, DocPreviewNodeState>,
+  dir: string,
+  format?: DocFormatRecord | null,
+): {
+  paras: ParaBatchTask[]
+  headings: HeadingBatchTask[]
+  tables: TableRowMeasureInput[]
+} {
+  const bundle: {
+    paras: ParaBatchTask[]
+    headings: HeadingBatchTask[]
+    tables: TableRowMeasureInput[]
+  } = {
+    paras: [],
+    headings: [],
+    tables: [],
+  }
+  paginateDocPreview(spec, tocItems, nodeStates, [], dir, format, null, {
+    collectPreMeasureOnly: bundle,
+  })
+  return bundle
 }
 
 /**

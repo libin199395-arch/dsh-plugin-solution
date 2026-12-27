@@ -19,6 +19,7 @@ import {
   notifyTodoMutated,
 } from './home-memo-logic.js'
 import { API, apiPost } from './http.js'
+import { getMobileKeyboardSnapshot, nudgeMobileKeyboardAlignment, subscribeMobileKeyboard } from './mobile-keyboard-guard.js'
 
 export interface QuickCaptureSheetProps {
   open: boolean
@@ -36,7 +37,12 @@ export function QuickCaptureSheet(props: QuickCaptureSheetProps): unknown {
   const [color, setColor] = useState<MemoColor>('paper')
   const [attachProj, setAttachProj] = useState(true)
   const [busy, setBusy] = useState<'memo' | 'todo' | ''>('')
-  const [kbOffset, setKbOffset] = useState(0)
+  const [vvMetrics, setVvMetrics] = useState<{ kbBottom: number; vvTop: number; vvHeight: number; kbOpen: boolean }>({
+    kbBottom: 0,
+    vvTop: 0,
+    vvHeight: 0,
+    kbOpen: false,
+  })
   const taRef = useRef<HTMLTextAreaElement | null>(null)
   const prevOpenRef = useRef(false)
 
@@ -65,6 +71,7 @@ export function QuickCaptureSheet(props: QuickCaptureSheetProps): unknown {
       } catch {
         try { el.focus() } catch { /* ignore */ }
       }
+      nudgeMobileKeyboardAlignment(el)
     }
     focusInput()
     if (typeof requestAnimationFrame !== 'function') return
@@ -74,42 +81,42 @@ export function QuickCaptureSheet(props: QuickCaptureSheetProps): unknown {
     }
   }, [props.open])
 
-  // 监听 visualViewport 动态适配软键盘高度，使速记条紧贴键盘上沿
+  // 对接全局软键盘守卫快照（同源 visualViewport 口径，含 offsetTop > 0 与高度夹紧）
   useEffect(() => {
     if (!props.open || typeof window === 'undefined') {
-      setKbOffset(0)
+      setVvMetrics({ kbBottom: 0, vvTop: 0, vvHeight: 0, kbOpen: false })
       return
     }
-    const updateKb = (): void => {
+    const applySnap = (snap: { open: boolean; kbBottom: number; vvTop: number; vvHeight: number }): void => {
       const vv = window.visualViewport
-      if (vv == null) {
-        setKbOffset(0)
-        return
-      }
-      const next = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))
-      setKbOffset(next)
+      const vvTop = snap.open ? snap.vvTop : Math.max(0, Math.round(vv?.offsetTop ?? 0))
+      const vvHeight = snap.vvHeight > 0 ? snap.vvHeight : Math.max(0, Math.round(vv?.height ?? window.innerHeight))
+      const kbBottom = snap.open
+        ? snap.kbBottom
+        : (vv != null ? Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)) : 0)
+      const kbOpen = snap.open || kbBottom > 0
+      setVvMetrics((prev) => (
+        prev.kbBottom === kbBottom && prev.vvTop === vvTop && prev.vvHeight === vvHeight && prev.kbOpen === kbOpen
+          ? prev
+          : { kbBottom, vvTop, vvHeight, kbOpen }
+      ))
     }
-    updateKb()
-    const vv = window.visualViewport
-    vv?.addEventListener('resize', updateKb)
-    vv?.addEventListener('scroll', updateKb)
-    window.addEventListener('resize', updateKb)
-    return () => {
-      vv?.removeEventListener('resize', updateKb)
-      vv?.removeEventListener('scroll', updateKb)
-      window.removeEventListener('resize', updateKb)
-    }
+    applySnap(getMobileKeyboardSnapshot())
+    return subscribeMobileKeyboard((snap) => applySnap(snap))
   }, [props.open])
 
-  // 输入内容变化时自动增高 textarea
+  // 输入内容变化或键盘可视高度变化时自动增高/夹紧 textarea（防止 offsetTop > 0 时越界）
   useEffect(() => {
     if (!props.open) return
     const el = taRef.current
     if (el == null) return
     el.style.height = 'auto'
-    const nextH = Math.min(200, Math.max(76, el.scrollHeight))
+    const availH = vvMetrics.kbOpen && vvMetrics.vvHeight > 0 ? vvMetrics.vvHeight : 0
+    const maxH = availH > 0 ? Math.min(200, Math.max(48, availH - 136)) : 200
+    const minH = availH > 0 && availH < 300 ? 48 : 76
+    const nextH = Math.min(maxH, Math.max(minH, el.scrollHeight))
     el.style.height = `${nextH}px`
-  }, [props.open, text])
+  }, [props.open, text, vvMetrics.vvHeight, vvMetrics.kbOpen])
 
   // 全局 Esc 关闭快捷键
   useEffect(() => {
@@ -187,12 +194,16 @@ export function QuickCaptureSheet(props: QuickCaptureSheetProps): unknown {
     props.onSendToAssistant(payload)
   }
 
+  const kbOffset = vvMetrics.kbBottom
   const maskStyle: Record<string, string> = {
     '--sw-qc-kb': `${kbOffset}px`,
+    ...(vvMetrics.vvHeight > 0
+      ? { '--sw-vv-h': `${vvMetrics.vvHeight}px`, '--sw-vv-top': `${vvMetrics.vvTop}px` }
+      : {}),
   }
 
   return h('div', {
-    className: 'sw-qc-mask' + (kbOffset > 0 ? ' has-kb' : ''),
+    className: 'sw-qc-mask' + (vvMetrics.kbOpen || kbOffset > 0 ? ' has-kb' : ''),
     style: maskStyle,
     role: 'dialog',
     'aria-modal': 'true',

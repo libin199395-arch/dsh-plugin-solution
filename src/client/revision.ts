@@ -169,7 +169,7 @@ function RevisionRoundDropdown(props: {
     )
     : null
 
-  return h('span', { style: { display: 'inline-flex', minWidth: 0, maxWidth: '100%' } },
+  return h('span', { className: 'sw-rev-round-wrap' },
     h('button', {
       ref: btnRef,
       type: 'button',
@@ -735,7 +735,7 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
     ],
     onChange: setFilter,
   })
-  const mobileStatusTabsEl = h(HScrollBar, { className: 'sw-rev-tabs-hs', innerClassName: 'sw-rev-tabs-in', size: 'sub', fadeBg: 'var(--sw-card, #ffffff)', 'aria-label': '意见状态筛选' },
+  const mobileStatusTabsEl = h(HScrollBar, { className: 'sw-rev-tabs-hs', innerClassName: 'sw-rev-tabs-in', size: 'sub', fadeBg: 'var(--sw-modal-bg, var(--sw-card, #ffffff))', 'aria-label': '意见状态筛选' },
     ...([
       ['all', '全部', statusCounts.all],
       ['open', '待处理', statusCounts.open],

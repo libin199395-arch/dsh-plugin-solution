@@ -49,7 +49,7 @@ export const PLUGIN_CONFIG_CSS = `
 .sw-pcfg-model-reset{height:28px;min-height:28px;padding:0 10px;font-size:12px;white-space:nowrap}
 
 /* ---- 通用卡片（「基础与并发」隔离边界 & 项目并发设置） ---- */
-.sw-pcfg-card{flex-shrink:0;background:var(--sw-card,#ffffff);border:1px solid var(--sw-line,#e5e7eb);border-radius:12px;overflow:hidden;box-shadow:0 1px 2px rgba(15,23,42,.03)}
+.sw-pcfg-card{flex-shrink:0;background:var(--sw-card,#ffffff);border:1px solid var(--sw-line,#e5e7eb);border-radius:12px;overflow:hidden;overflow:clip;box-shadow:0 1px 2px rgba(15,23,42,.03)}
 .sw-pcfg-card-hd{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 16px;border-bottom:1px solid var(--sw-line,#eef2f7);background:var(--sw-card,#ffffff);flex-wrap:wrap}
 .sw-pcfg-card-titlewrap{display:flex;align-items:center;gap:8px;min-width:0}
 .sw-pcfg-card-t{font-size:14px;font-weight:600;color:var(--sw-ink,#0f172a)}
@@ -114,7 +114,7 @@ export const PLUGIN_CONFIG_CSS = `
 
 /* ---- 可折叠分类分组卡片 ---- */
 .sw-pcfg-groups{flex-shrink:0;display:flex;flex-direction:column;gap:12px}
-.sw-pcfg-grp{flex-shrink:0;background:var(--sw-card,#ffffff);border:1px solid var(--sw-line,#e5e7eb);border-radius:12px;overflow:hidden;box-shadow:0 1px 2px rgba(15,23,42,.03)}
+.sw-pcfg-grp{flex-shrink:0;background:var(--sw-card,#ffffff);border:1px solid var(--sw-line,#e5e7eb);border-radius:12px;overflow:hidden;overflow:clip;box-shadow:0 1px 2px rgba(15,23,42,.03)}
 .sw-pcfg-grp-hd{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 16px;background:var(--sw-card,#ffffff);user-select:none}
 .sw-pcfg-grp-hd.is-open{border-bottom:1px solid var(--sw-line,#eef2f7)}
 .sw-pcfg-grp-toggle{display:inline-flex;align-items:center;gap:8px;flex:1;min-width:0;border:none;background:transparent;padding:0;text-align:left;font:inherit;color:var(--sw-ink,#0f172a);cursor:pointer}

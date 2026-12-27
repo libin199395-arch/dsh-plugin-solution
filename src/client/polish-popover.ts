@@ -11,6 +11,7 @@ import { API, apiGet, apiPost } from './http.js'
 import { diffSegments } from './redline.js'
 import { isImeComposing, isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { getWorkspaceAvailWidth } from './im-dock-state.js'
+import { getMobileKeyboardSnapshot, subscribeMobileKeyboard } from './mobile-keyboard-guard.js'
 
 export interface PolishPresetItem {
   id: string
@@ -30,23 +31,30 @@ export interface PolishPopoverProps {
   toast?: (msg: string) => void
 }
 
-function useVisualViewportMetrics(): { kbBottom: number; vvHeight: number | null } {
-  const [metrics, setMetrics] = useState<{ kbBottom: number; vvHeight: number | null }>({ kbBottom: 0, vvHeight: null })
+function useVisualViewportMetrics(): { kbBottom: number; vvTop: number; vvHeight: number | null } {
+  const [metrics, setMetrics] = useState<{ kbBottom: number; vvTop: number; vvHeight: number | null }>({
+    kbBottom: 0,
+    vvTop: 0,
+    vvHeight: null,
+  })
   useEffect(() => {
-    if (typeof window === 'undefined' || window.visualViewport == null) return
-    const vv = window.visualViewport
-    const sync = (): void => {
-      const kbBottom = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))
-      const vvHeight = Math.round(vv.height)
-      setMetrics((prev) => (prev.kbBottom === kbBottom && prev.vvHeight === vvHeight ? prev : { kbBottom, vvHeight }))
+    if (typeof window === 'undefined') return
+    const applySnap = (snap: { open: boolean; kbBottom: number; vvTop: number; vvHeight: number }): void => {
+      const vv = window.visualViewport
+      const vvTop = snap.open ? snap.vvTop : Math.max(0, Math.round(vv?.offsetTop ?? 0))
+      const rawH = snap.vvHeight > 0 ? snap.vvHeight : (vv?.height ?? 0)
+      const vvHeight = rawH > 0 ? Math.round(rawH) : null
+      const kbBottom = snap.open
+        ? snap.kbBottom
+        : (vv != null ? Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)) : 0)
+      setMetrics((prev) => (
+        prev.kbBottom === kbBottom && prev.vvTop === vvTop && prev.vvHeight === vvHeight
+          ? prev
+          : { kbBottom, vvTop, vvHeight }
+      ))
     }
-    sync()
-    vv.addEventListener('resize', sync)
-    vv.addEventListener('scroll', sync)
-    return () => {
-      vv.removeEventListener('resize', sync)
-      vv.removeEventListener('scroll', sync)
-    }
+    applySnap(getMobileKeyboardSnapshot())
+    return subscribeMobileKeyboard((snap) => applySnap(snap))
   }, [])
   return metrics
 }
@@ -84,14 +92,18 @@ function usePopoverDrag(popRef: { current: HTMLDivElement | null }): {
 
   const clampPos = (rawLeft: number, rawTop: number): { left: number; top: number } => {
     const vw = getWorkspaceAvailWidth()
-    const vh = typeof window !== 'undefined' ? (window.visualViewport?.height ?? window.innerHeight) : 800
+    const snap = getMobileKeyboardSnapshot()
+    const vvTop = snap.open ? snap.vvTop : (typeof window !== 'undefined' ? Math.max(0, Math.round(window.visualViewport?.offsetTop ?? 0)) : 0)
+    const vh = snap.vvHeight > 0
+      ? snap.vvHeight
+      : (typeof window !== 'undefined' ? (window.visualViewport?.height ?? window.innerHeight) : 800)
     const rect = popRef.current?.getBoundingClientRect()
     const pw = rect != null && rect.width > 0 ? rect.width : Math.min(460, vw - 16)
     const ph = rect != null && rect.height > 0 ? rect.height : 240
     const minL = 8
     const maxL = Math.max(8, vw - Math.min(pw, vw - 16) - 8)
-    const minT = 8
-    const maxT = Math.max(8, vh - Math.min(ph, vh - 16) - 8)
+    const minT = vvTop + 8
+    const maxT = Math.max(minT, vvTop + vh - Math.min(ph, vh - 16) - 8)
     return {
       left: Math.round(Math.max(minL, Math.min(rawLeft, maxL))),
       top: Math.round(Math.max(minT, Math.min(rawTop, maxT))),
@@ -296,6 +308,7 @@ export function PolishPopover(props: PolishPopoverProps): unknown {
     left: String(effLeft) + 'px',
     top: String(effTop) + 'px',
     ...(vvMetrics.kbBottom > 0 ? { '--sw-kb-bottom': String(vvMetrics.kbBottom) + 'px' } : {}),
+    ...(vvMetrics.vvTop > 0 ? { '--sw-vv-top': String(vvMetrics.vvTop) + 'px' } : {}),
     ...(vvMetrics.vvHeight != null && vvMetrics.vvHeight > 0 ? { '--sw-vv-h': String(vvMetrics.vvHeight) + 'px' } : {}),
   }
 
@@ -550,6 +563,7 @@ export function CommentPopover(props: CommentPopoverProps): unknown {
     left: String(effLeft) + 'px',
     top: String(effTop) + 'px',
     ...(vvMetrics.kbBottom > 0 ? { '--sw-kb-bottom': String(vvMetrics.kbBottom) + 'px' } : {}),
+    ...(vvMetrics.vvTop > 0 ? { '--sw-vv-top': String(vvMetrics.vvTop) + 'px' } : {}),
     ...(vvMetrics.vvHeight != null && vvMetrics.vvHeight > 0 ? { '--sw-vv-h': String(vvMetrics.vvHeight) + 'px' } : {}),
   }
 

@@ -331,6 +331,7 @@ export const KNOWLEDGE_CSS = `
   .sw-kb-sheet .sw-kb-ltags{flex-wrap:nowrap;max-height:none;overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:none}
   .sw-kb-sheet .sw-kb-ltags::-webkit-scrollbar{display:none}
   .sw-kb-sheet .sw-edwork{padding-bottom:calc(84px + env(safe-area-inset-bottom, 0px))}
+  .sw-kb-sheet .sw-edpane-prev{border:none;border-radius:0;padding:12px 14px calc(24px + env(safe-area-inset-bottom, 0px))}
   .sw-kb-sheet .sw-kb-onboard{margin:12px;padding:14px}
   .sw-kb-sheet .sw-nlm-sticky{height:auto;min-height:0;flex-wrap:wrap;gap:4px 6px;padding:6px 12px}
   .sw-kb-sheet .sw-nlm-sticky-l{flex:1 0 100%;width:100%;gap:2px;min-width:0}

@@ -927,6 +927,7 @@ function getOffscreenMeasureHost(): HTMLDivElement | null {
   host.style.boxSizing = 'border-box'
   host.style.margin = '0'
   host.style.padding = '0'
+  host.style.contain = 'layout style'
   document.body.appendChild(host)
   offscreenHost = host
   return host
@@ -1337,21 +1338,49 @@ export function measureTableRowsDom(input: TableRowMeasureInput): TableRowMeasur
 }
 
 /**
+ * 统计表格在离屏测高时实际需挂载的 DOM 单元格总数（用于单元格预算切批，防止多张大表同批挂载撑爆移动端 WebView）：
+ *  - 优先统计 `cells` 中非 `merged` 且非 `vmerge === 'continue'` 的可见单元格数；
+ *  - 无 `cells` 时累加每行 `rows[ri].length`；
+ *  - 保底返回 `>= 1`。
+ */
+export function countTableMeasureCells(input: TableRowMeasureInput): number {
+  let count = 0
+  if (input.cells != null && input.cells.length > 0) {
+    for (let ri = 0; ri < input.cells.length; ri += 1) {
+      const row = input.cells[ri]
+      if (row == null) continue
+      for (let ci = 0; ci < row.length; ci += 1) {
+        const cell = row[ci]
+        if (cell == null || cell.merged === true || cell.vmerge === 'continue') continue
+        count += 1
+      }
+    }
+  } else {
+    for (let ri = 0; ri < input.rows.length; ri += 1) {
+      const row = input.rows[ri]
+      if (row != null) count += row.length
+    }
+  }
+  return Math.max(1, count)
+}
+
+/**
  * 批量离屏真实 DOM 表格测高预测（Batch Pre-Measure）：
  *  - 与 `measureTableRowsDom` 共用完全一致的 DOM 构造与读高逻辑，确保缓存结果逐像素 0px 等价；
  *  - 先按 `buildTableSignature` 去重，跳过空表与已命中 `TABLE_MEASURE_CACHE` 的任务；
- *  - 剩余未命中表按 `batchSize`（默认 32）分批拼入同一 `DocumentFragment` 一次性挂载，
- *    统一读完 `getBoundingClientRect().height` 写入缓存，再一次性 `host.textContent = ''` 清空，
- *    消除大文档表格串行同步回流。
+ *  - 剩余未命中表同时受「单批表个数 <= batchSize（默认 32）」与「单批累计单元格数 <= maxCellsPerBatch（默认 1200）」双约束切批
+ *    （若单张巨表自身单元格数已超预算，则独占 1 批安全测量，绝不与其他表捆绑），
+ *    每批拼入同一 `DocumentFragment` 一次性挂载并统一读高写缓存，再一次性 `host.textContent = ''` 清空。
  */
 export function preMeasureTablesDom(
   tasks: readonly TableRowMeasureInput[],
   batchSize = 32,
+  maxCellsPerBatch = 1200,
 ): { measuredTables: number } {
   const host = getOffscreenMeasureHost()
   if (host == null) return { measuredTables: 0 }
 
-  const pending: Array<{ sig: string; task: TableRowMeasureInput }> = []
+  const pending: Array<{ sig: string; task: TableRowMeasureInput; cells: number }> = []
   const seen = new Set<string>()
   for (let i = 0; i < tasks.length; i += 1) {
     const task = tasks[i]
@@ -1360,16 +1389,26 @@ export function preMeasureTablesDom(
     const sig = buildTableSignature(task)
     if (seen.has(sig) || TABLE_MEASURE_CACHE.has(sig)) continue
     seen.add(sig)
-    pending.push({ sig, task })
+    pending.push({ sig, task, cells: countTableMeasureCells(task) })
   }
 
   if (pending.length === 0) return { measuredTables: 0 }
 
   const chunkSize = Math.max(1, Math.floor(Number.isFinite(batchSize) ? batchSize : 32))
+  const cellBudget = Math.max(1, Math.floor(Number.isFinite(maxCellsPerBatch) ? maxCellsPerBatch : 1200))
   let measuredTables = 0
 
-  for (let offset = 0; offset < pending.length; offset += chunkSize) {
-    const end = Math.min(pending.length, offset + chunkSize)
+  let offset = 0
+  while (offset < pending.length) {
+    let end = offset
+    let batchCells = 0
+    while (end < pending.length && (end - offset) < chunkSize) {
+      const itemCells = pending[end].cells
+      if (end > offset && batchCells + itemCells > cellBudget) break
+      batchCells += itemCells
+      end += 1
+      if (batchCells >= cellBudget) break
+    }
     const frag = document.createDocumentFragment()
     const batch: Array<{
       sig: string
@@ -1396,6 +1435,7 @@ export function preMeasureTablesDom(
     } finally {
       host.textContent = ''
     }
+    offset = end
   }
 
   return { measuredTables }
@@ -1720,6 +1760,179 @@ export function preMeasureParaAndHeadingHeightsDom(
   }
 
   return { measuredParas, measuredHeadings }
+}
+
+export interface DocLayoutPreMeasureBundle {
+  paras: readonly ParaBatchTask[]
+  headings: readonly HeadingBatchTask[]
+  tables: readonly TableRowMeasureInput[]
+}
+
+export interface DocLayoutAsyncPreMeasureOpts {
+  paraBatchSize?: number
+  tableBatchSize?: number
+  maxTableCellsPerBatch?: number
+  frameBudgetMs?: number
+  isCancelled?: () => boolean
+  onProgress?: (progress: { done: number; total: number; percent: number }) => void
+  yieldTurn?: () => Promise<void>
+}
+
+/**
+ * 时间片分帧异步离屏测高预热驱动（移动端大文档防主线程阻塞 / 防 WebView OOM）：
+ *  - 先按与同步测高 100% 同源的缓存键一次性过滤已命中缓存项并去重，若待测总数为 0 则立即返回（0 次 yield、0ms 阻塞）；
+ *  - 按小批依次驱动 `preMeasureParaAndHeadingHeightsDom` 与 `preMeasureTablesDom`，每批开始前检查取消信号；
+ *  - 当单片耗时达到 `frameBudgetMs`（默认 16ms）或单批表格单元格达到预算上限且仍有剩余任务时，回调进度并让出事件循环，
+ *    确保骨架屏帧绘制、关闭/返回手势响应与临时 DOM 及时回收；预热结果与同步测高 100% 逐像素等价。
+ */
+export async function preMeasureDocLayoutAsync(
+  tasks: DocLayoutPreMeasureBundle,
+  opts?: DocLayoutAsyncPreMeasureOpts,
+): Promise<{
+  measuredParas: number
+  measuredHeadings: number
+  measuredTables: number
+  cancelled: boolean
+  yieldCount: number
+}> {
+  if (getOffscreenMeasureHost() == null) {
+    return { measuredParas: 0, measuredHeadings: 0, measuredTables: 0, cancelled: false, yieldCount: 0 }
+  }
+  if (opts?.isCancelled?.() === true) {
+    return { measuredParas: 0, measuredHeadings: 0, measuredTables: 0, cancelled: true, yieldCount: 0 }
+  }
+
+  const pendingHeadings: HeadingBatchTask[] = []
+  const seenHeadings = new Set<string>()
+  for (let i = 0; i < tasks.headings.length; i += 1) {
+    const task = tasks.headings[i]
+    const sig = headingMeasureCacheKey(task)
+    if (seenHeadings.has(sig) || HEADING_MEASURE_CACHE.has(sig)) continue
+    seenHeadings.add(sig)
+    pendingHeadings.push(task)
+  }
+
+  const pendingParas: ParaBatchTask[] = []
+  const seenParas = new Set<string>()
+  for (let i = 0; i < tasks.paras.length; i += 1) {
+    const task = tasks.paras[i]
+    const sig = paraMeasureCacheKey(task)
+    if (seenParas.has(sig) || PARA_MEASURE_CACHE.has(sig)) continue
+    seenParas.add(sig)
+    pendingParas.push(task)
+  }
+
+  const pendingTables: Array<{ task: TableRowMeasureInput; cells: number }> = []
+  const seenTables = new Set<string>()
+  for (let i = 0; i < tasks.tables.length; i += 1) {
+    const task = tasks.tables[i]
+    const rowCount = task.cells != null && task.cells.length > 0 ? task.cells.length : task.rows.length
+    if (rowCount === 0) continue
+    const sig = buildTableSignature(task)
+    if (seenTables.has(sig) || TABLE_MEASURE_CACHE.has(sig)) continue
+    seenTables.add(sig)
+    pendingTables.push({ task, cells: countTableMeasureCells(task) })
+  }
+
+  const total = pendingHeadings.length + pendingParas.length + pendingTables.length
+  if (total === 0) {
+    return { measuredParas: 0, measuredHeadings: 0, measuredTables: 0, cancelled: false, yieldCount: 0 }
+  }
+
+  const paraBatchSize = Math.max(1, Math.floor(Number.isFinite(opts?.paraBatchSize) ? Number(opts?.paraBatchSize) : 80))
+  const tableBatchSize = Math.max(1, Math.floor(Number.isFinite(opts?.tableBatchSize) ? Number(opts?.tableBatchSize) : 4))
+  const maxTableCellsPerBatch = Math.max(
+    1,
+    Math.floor(Number.isFinite(opts?.maxTableCellsPerBatch) ? Number(opts?.maxTableCellsPerBatch) : 240),
+  )
+  const frameBudgetMs = Math.max(0, Number.isFinite(opts?.frameBudgetMs) ? Number(opts?.frameBudgetMs) : 16)
+  const yieldTurn = opts?.yieldTurn ?? (() => new Promise<void>((resolve) => { setTimeout(resolve, 0) }))
+  const nowMs = (): number => (
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now()
+  )
+
+  let measuredParas = 0
+  let measuredHeadings = 0
+  let measuredTables = 0
+  let done = 0
+  let yieldCount = 0
+  let sliceStart = nowMs()
+
+  const maybeYield = async (forceYield: boolean): Promise<void> => {
+    if (done >= total) return
+    if (!forceYield && nowMs() - sliceStart < frameBudgetMs) return
+    const percent = Math.min(99, Math.max(0, Math.floor((done / total) * 100)))
+    opts?.onProgress?.({ done, total, percent })
+    yieldCount += 1
+    await yieldTurn()
+    sliceStart = nowMs()
+  }
+
+  const textItems: Array<
+    | { kind: 'heading'; task: HeadingBatchTask }
+    | { kind: 'para'; task: ParaBatchTask }
+  > = []
+  for (let i = 0; i < pendingHeadings.length; i += 1) {
+    textItems.push({ kind: 'heading', task: pendingHeadings[i] })
+  }
+  for (let i = 0; i < pendingParas.length; i += 1) {
+    textItems.push({ kind: 'para', task: pendingParas[i] })
+  }
+
+  for (let offset = 0; offset < textItems.length; offset += paraBatchSize) {
+    if (opts?.isCancelled?.() === true) {
+      return { measuredParas, measuredHeadings, measuredTables, cancelled: true, yieldCount }
+    }
+    const end = Math.min(textItems.length, offset + paraBatchSize)
+    const batchHeadings: HeadingBatchTask[] = []
+    const batchParas: ParaBatchTask[] = []
+    for (let k = offset; k < end; k += 1) {
+      const item = textItems[k]
+      if (item.kind === 'heading') batchHeadings.push(item.task)
+      else batchParas.push(item.task)
+    }
+    const res = preMeasureParaAndHeadingHeightsDom(
+      { paras: batchParas, headings: batchHeadings },
+      paraBatchSize,
+    )
+    measuredParas += res.measuredParas
+    measuredHeadings += res.measuredHeadings
+    done += end - offset
+    await maybeYield(false)
+  }
+
+  let tIdx = 0
+  while (tIdx < pendingTables.length) {
+    if (opts?.isCancelled?.() === true) {
+      return { measuredParas, measuredHeadings, measuredTables, cancelled: true, yieldCount }
+    }
+    let tEnd = tIdx
+    let batchCells = 0
+    while (tEnd < pendingTables.length && (tEnd - tIdx) < tableBatchSize) {
+      const itemCells = pendingTables[tEnd].cells
+      if (tEnd > tIdx && batchCells + itemCells > maxTableCellsPerBatch) break
+      batchCells += itemCells
+      tEnd += 1
+      if (batchCells >= maxTableCellsPerBatch) break
+    }
+    const batchTasks: TableRowMeasureInput[] = []
+    for (let k = tIdx; k < tEnd; k += 1) batchTasks.push(pendingTables[k].task)
+    const res = preMeasureTablesDom(batchTasks, tableBatchSize, maxTableCellsPerBatch)
+    measuredTables += res.measuredTables
+    done += batchTasks.length
+    tIdx = tEnd
+    const hitCellBudget = batchCells >= maxTableCellsPerBatch
+      || (tIdx < pendingTables.length && batchCells + pendingTables[tIdx].cells > maxTableCellsPerBatch)
+    await maybeYield(hitCellBudget)
+  }
+
+  if (opts?.isCancelled?.() === true) {
+    return { measuredParas, measuredHeadings, measuredTables, cancelled: true, yieldCount }
+  }
+  opts?.onProgress?.({ done: total, total, percent: 100 })
+  return { measuredParas, measuredHeadings, measuredTables, cancelled: false, yieldCount }
 }
 
 function locateTextNodeOffset(

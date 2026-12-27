@@ -1588,10 +1588,11 @@ export function CoverInteractivePage(props: {
   const renderBlankBlock = (b: CoverBlankBlock): unknown => {
     const st = resolveCoverTextStyle(b, props.format?.body ?? null)
     const n = Math.max(1, b.count)
+    const active = props.activeId === b.id
     return h('div', {
       key: b.id,
-      className: 'sw-cov-edblank',
-      onClick: (e: MouseEvent) => e.stopPropagation(),
+      className: 'sw-cov-edblank' + (active ? ' active' : ''),
+      onClick: (e: MouseEvent) => { e.stopPropagation(); props.onSelect(active ? null : b.id) },
     },
       ...Array.from({ length: n }, (_, idx) => h('div', {
         key: idx,
@@ -1610,13 +1611,14 @@ export function CoverInteractivePage(props: {
           type: 'button',
           className: 'sw-be-btn',
           title: '增加一行空行',
-          onClick: () => updateBlock(b, { ...b, count: Math.min(30, n + 1) }),
+          onClick: (e: MouseEvent) => { e.stopPropagation(); updateBlock(b, { ...b, count: Math.min(30, n + 1) }) },
         }, '+'),
         h('button', {
           type: 'button',
           className: 'sw-be-btn',
           title: n > 1 ? '减少一行空行' : '删除该空行',
-          onClick: () => {
+          onClick: (e: MouseEvent) => {
+            e.stopPropagation()
             if (n > 1) updateBlock(b, { ...b, count: n - 1 })
             else props.onChange(deleteCoverBlockSlice(props.md, b))
           },
@@ -1624,7 +1626,7 @@ export function CoverInteractivePage(props: {
         h('button', {
           type: 'button',
           className: 'sw-be-btn danger',
-          onClick: () => props.onChange(deleteCoverBlockSlice(props.md, b)),
+          onClick: (e: MouseEvent) => { e.stopPropagation(); props.onChange(deleteCoverBlockSlice(props.md, b)) },
         }, '删除'),
       ),
     )

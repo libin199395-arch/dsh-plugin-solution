@@ -251,10 +251,9 @@ export function UnifiedDocRibbon(props: UnifiedDocRibbonProps): unknown {
   const toolbarLayout = useEditorToolbarLayout()
   const isMobile = props.isMobile === true
   const isActive = props.active !== false
-  const rawEffectiveMode = resolveEffectiveToolbarMode(toolbarLayout.layout.mode, isMobile)
-  const effectiveMode: EditorToolbarMode = props.hideFollow === true && rawEffectiveMode === 'follow'
-    ? 'top'
-    : rawEffectiveMode
+  const hideFollow = props.hideFollow === true
+  const effectiveMode: EditorToolbarMode = resolveEffectiveToolbarMode(toolbarLayout.layout.mode, isMobile, hideFollow)
+  const showSwitcher = !(isMobile && !hideFollow)
   const showFloatCard = isActive && effectiveMode === 'float'
   const floatDrag = useFloatingRibbonDrag(
     showFloatCard,
@@ -268,12 +267,14 @@ export function UnifiedDocRibbon(props: UnifiedDocRibbonProps): unknown {
   const hideActionsBar = props.hideActionsBar === true || variant === 'cover'
   const slotVisible = props.slotVisible !== false
 
-  const switcherEl = h(ToolbarLayoutSwitcher, {
-    mode: effectiveMode,
-    isMobile,
-    hideFollow: props.hideFollow,
-    onSelectMode: toolbarLayout.setMode,
-  })
+  const switcherEl = showSwitcher
+    ? h(ToolbarLayoutSwitcher, {
+      mode: effectiveMode,
+      isMobile,
+      hideFollow,
+      onSelectMode: toolbarLayout.setMode,
+    })
+    : null
 
   const floatHintText = props.floatHint ?? '格式工具栏已自由悬浮（双击悬浮栏 ⋮⋮ 可吸回顶部）'
 

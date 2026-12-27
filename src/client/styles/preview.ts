@@ -25,8 +25,11 @@ export const PREVIEW_CSS = `
 .sw-rev-head.is-mobile{height:auto;flex-direction:column;align-items:stretch;gap:6px;padding:calc(8px + env(safe-area-inset-top, 0px)) 10px 8px}
 .sw-rev-head-r1{display:flex;align-items:center;gap:var(--sw-bar-gap,6px);min-width:0}
 .sw-rev-head-r2{display:flex;align-items:center;gap:var(--sw-bar-gap,6px);min-width:0}
-.sw-rev-head-r2 .sw-rev-select,.sw-rev-head-r2 .sw-rev-round-btn{flex:0 1 46%;min-width:120px;max-width:200px}
-.sw-rev-head-r2 .sw-rev-tabs-hs{flex:1 1 auto;min-width:0}
+.sw-rev-round-wrap{display:inline-flex;min-width:0;max-width:100%}
+.sw-rev-head-r2 .sw-rev-select{flex:0 1 44%;min-width:0;max-width:200px}
+.sw-rev-head-r2>.sw-rev-round-wrap{flex:0 1 auto;min-width:0;max-width:44%;display:inline-flex}
+.sw-rev-head-r2 .sw-rev-round-btn{flex:0 1 auto;width:100%;min-width:0;max-width:100%}
+.sw-rev-head-r2 .sw-rev-tabs-hs{width:auto;flex:1 1 0;min-width:0}
 .sw-rev-title{font-size:15.5px;font-weight:700;white-space:nowrap;flex-shrink:0}
 .sw-rev-select{height:var(--sw-bar-h,32px);border:1px solid var(--sw-line);border-radius:7px;background:#fff;padding:0 8px;font:inherit;font-size:12.5px;color:var(--sw-ink);max-width:340px;box-sizing:border-box}
 .sw-rev-select.grow{flex:1;max-width:none}

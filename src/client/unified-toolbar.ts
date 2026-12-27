@@ -10,7 +10,8 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { FormatPainterButton } from './format-painter-state.js'
-import type { FormatPainterSample } from './editor-format-painter-core.js'
+import { getMobileKeyboardSnapshot, subscribeMobileKeyboard } from './mobile-keyboard-guard.js'
+import { computeFloatingBarFlip, type FormatPainterSample } from './editor-format-painter-core.js'
 import {
   classifyColorSwatchTone,
   DEFAULT_FONT_SIZE_LADDER,
@@ -175,10 +176,15 @@ export function useFloatingBarClamp(
       const barH = bRect.height > 0 ? bRect.height : 36
       const host = anchor.closest(opts?.hostSelector ?? DEFAULT_HOST_SEL)
       const hRect = host != null ? host.getBoundingClientRect() : null
-      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+      const vv = typeof window !== 'undefined' ? window.visualViewport : null
+      const vw = vv != null && vv.width > 0 ? vv.width : (typeof window !== 'undefined' ? window.innerWidth : 1280)
+      const vvTop = vv != null ? Math.max(0, vv.offsetTop) : 0
+      const vvH = vv != null && vv.height > 0 ? vv.height : (typeof window !== 'undefined' ? window.innerHeight : 800)
+      const vvBottom = vvTop + vvH
       const boundL = Math.max(8, hRect != null ? hRect.left + 8 : 8)
       const boundR = Math.min(vw - 8, hRect != null ? hRect.right - 8 : vw - 8)
-      const boundT = hRect != null ? hRect.top + 6 : 6
+      const boundT = Math.max(vvTop + 6, hRect != null ? hRect.top + 6 : 6)
+      const boundB = Math.min(vvBottom - 8, hRect != null ? hRect.bottom - 8 : vvBottom - 8)
 
       const centerX = aRect.left + aRect.width / 2
       const natL = centerX - barW / 2
@@ -189,7 +195,14 @@ export function useFloatingBarClamp(
       if (natL + dx < boundL) dx = boundL - natL
       setShiftX(Math.round(dx))
 
-      const needFlip = opts?.preferFlipBelow === true || (aRect.top - boundT < barH + 14)
+      const needFlip = computeFloatingBarFlip({
+        anchorTop: aRect.top,
+        anchorBottom: aRect.bottom,
+        barHeight: barH,
+        boundTop: boundT,
+        boundBottom: boundB,
+        preferFlipBelow: opts?.preferFlipBelow,
+      })
       setFlipBelow(needFlip)
     }
 
@@ -197,12 +210,19 @@ export function useFloatingBarClamp(
     measure()
     const anchor = barRef.current?.parentElement ?? null
     const host = anchor?.closest(opts?.hostSelector ?? DEFAULT_HOST_SEL) ?? null
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null
+    const unsubKb = subscribeMobileKeyboard(measure)
     host?.addEventListener('scroll', measure, { passive: true })
     if (typeof window !== 'undefined') window.addEventListener('resize', measure, { passive: true })
+    vv?.addEventListener('resize', measure)
+    vv?.addEventListener('scroll', measure)
     return () => {
       if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      unsubKb()
       host?.removeEventListener('scroll', measure)
       if (typeof window !== 'undefined') window.removeEventListener('resize', measure)
+      vv?.removeEventListener('resize', measure)
+      vv?.removeEventListener('scroll', measure)
     }
   }, [activeKey, opts?.disabled, opts?.hostSelector, opts?.preferFlipBelow])
 
@@ -324,22 +344,29 @@ export function ToolbarDropdown(props: ToolbarDropdownProps): unknown {
       const rect = wrap.getBoundingClientRect()
       if (rect.width === 0 && rect.height === 0) return
       const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
-      const vh = typeof window !== 'undefined' ? (window.visualViewport?.height ?? window.innerHeight) : 800
+      const snap = getMobileKeyboardSnapshot()
+      const vvTop = snap.open ? snap.vvTop : (typeof window !== 'undefined' ? Math.max(0, Math.round(window.visualViewport?.offsetTop ?? 0)) : 0)
+      const vh = snap.vvHeight > 0
+        ? snap.vvHeight
+        : (typeof window !== 'undefined' ? (window.visualViewport?.height ?? window.innerHeight) : 800)
+      const vvBottom = vvTop + vh
       const menuEl = menuRef.current
       const mw = menuEl != null && menuEl.offsetWidth > 0 ? menuEl.offsetWidth : 180
       const capH = Math.max(140, Math.min(360, Math.floor(vh * 0.6)))
       const naturalH = menuEl != null && menuEl.scrollHeight > 0
         ? Math.min(menuEl.scrollHeight + 4, capH)
         : Math.min(240, capH)
-      const spaceBelow = Math.max(0, vh - rect.bottom - 10)
-      const spaceAbove = Math.max(0, rect.top - 10)
+      const spaceBelow = Math.max(0, vvBottom - rect.bottom - 10)
+      const spaceAbove = Math.max(0, rect.top - vvTop - 10)
       const flipUp = naturalH > spaceBelow && spaceAbove > spaceBelow
       const availH = flipUp ? spaceAbove : spaceBelow
       const maxHeight = Math.max(120, Math.min(capH, Math.floor(availH)))
       const effH = Math.min(naturalH, maxHeight)
+      const minTop = vvTop + 8
+      const maxTop = Math.max(minTop, vvBottom - effH - 8)
       const top = flipUp
-        ? Math.max(8, rect.top - 4 - effH)
-        : Math.max(8, Math.min(rect.bottom + 4, Math.max(8, vh - effH - 8)))
+        ? Math.max(minTop, rect.top - 4 - effH)
+        : Math.max(minTop, Math.min(rect.bottom + 4, maxTop))
       if (props.alignRight === true) {
         const right = Math.max(8, Math.min(vw - rect.right, Math.max(8, vw - mw - 8)))
         setMenuPos({ top: Math.round(top), right: Math.round(right), maxHeight })
@@ -373,10 +400,12 @@ export function ToolbarDropdown(props: ToolbarDropdownProps): unknown {
       window.addEventListener('resize', syncPos)
       window.addEventListener('scroll', onScroll, true)
     }
+    const unsubKb = subscribeMobileKeyboard(() => syncPos())
     document.addEventListener('mousedown', onDown, true)
     document.addEventListener('keydown', onKey, true)
     return () => {
       if (raf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      unsubKb()
       if (typeof window !== 'undefined') {
         window.removeEventListener('resize', syncPos)
         window.removeEventListener('scroll', onScroll, true)

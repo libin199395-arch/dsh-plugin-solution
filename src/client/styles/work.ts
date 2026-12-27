@@ -205,7 +205,7 @@ export const WORK_CSS = `
 .sw-tip-l{line-height:1.6;color:#78350f;white-space:pre-wrap;word-break:break-word;padding-left:0;border-left:none}
 .sw-x{border:none;background:none;font-size:17px;line-height:1;color:var(--sw-mut);cursor:pointer;padding:4px 6px;min-width:32px;min-height:32px;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;border-radius:5px}
 .sw-x:hover{background:var(--sw-soft);color:var(--sw-ink)}
-.sw-block{border:1px solid var(--sw-line);border-radius:8px;margin:8px 0;background:#fff;overflow:hidden}
+.sw-block{border:1px solid var(--sw-line);border-radius:8px;margin:8px 0;background:#fff;overflow:hidden;overflow:clip}
 .sw-block-h{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:6px 9px;background:#fafbfc;border-bottom:1px solid var(--sw-line);font-size:13.5px;font-weight:600}
 /* 2026-11-24（老板截图：黄条挪到标题处）：块头左侧「标题 + 灰色说明」两行 */
 /* 2026-11-24（老板：按钮文字不要加粗了）：块标题条是 600 字重，按钮 font:inherit 跟着变粗 —— 这里收回常规 */

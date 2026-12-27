@@ -25,6 +25,7 @@ import { CSS } from './styles/index.js'
 import { Entry, GlobalManagerOverlayHost, type EntryOpenManagerReq } from './entry.js'
 import { VoiceMemoOverlay, requestFocusMemo, useVoiceMemoController } from './voice-memo-hud.js'
 import { MOBILE_BACK_PRIORITY, installMobileSwipeBackGesture, useMobileBackHandler } from './mobile-back-nav.js'
+import { installMobileKeyboardGuard } from './mobile-keyboard-guard.js'
 import { Stats, TabBar, clampCtxMenuPos, computeModTreeFoldState, dialogName, findModById, getModTreeFoldLabels, mergeSyncedProjTabs, readCurrent, readHiddenTabs, readOnlyRunning, readTabs, reorderProjTabs, stepCollapseModTree, stepExpandModTree, writeCurrent, writeHiddenTabs, writeOnlyRunning, writeTabs, type CtxMenuState, type FilterKey, type ProjTab, type TabSummary } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
@@ -1174,17 +1175,24 @@ function Work(props: {
     }
   }
   useEffect(() => clearAsmPrefetchTimer, [path])
+  const shouldSkipTouchPreviewPrefetch = (): boolean => (
+    narrow
+    || (typeof window !== 'undefined' && (
+      (window.innerWidth > 0 && window.innerWidth <= 768)
+      || window.matchMedia?.('(pointer: coarse)').matches === true
+    ))
+  )
   const scheduleAsmPreviewPrefetch = (): void => {
-    if (assembling || path === '' || asmPreviewOpen) return
+    if (assembling || path === '' || asmPreviewOpen || shouldSkipTouchPreviewPrefetch()) return
     clearAsmPrefetchTimer()
     asmPrefetchTimerRef.current = setTimeout(() => {
       asmPrefetchTimerRef.current = null
-      if (!assembling && path !== '') void prefetchAssemblePreview(path)
+      if (!assembling && path !== '' && !shouldSkipTouchPreviewPrefetch()) void prefetchAssemblePreview(path)
     }, 150)
   }
   const triggerAsmPreviewPrefetchNow = (): void => {
     clearAsmPrefetchTimer()
-    if (assembling || path === '' || asmPreviewOpen) return
+    if (assembling || path === '' || asmPreviewOpen || shouldSkipTouchPreviewPrefetch()) return
     void prefetchAssemblePreview(path)
   }
   /** 2026-11-24：节点 id → 标题（行内「依赖节点：…」用；state 里是含模块的全量） */
@@ -2585,6 +2593,7 @@ function Dock(props?: { sessionId?: string }): unknown {
     setImOpen(false)
   }
   useEffect(() => installMobileSwipeBackGesture(), [])
+  useEffect(() => installMobileKeyboardGuard(), [])
   useMobileBackHandler(dialog != null && dialog !== '', back, '返回首页', MOBILE_BACK_PRIORITY.PAGE)
   useMobileBackHandler(isMainWorkbench && imOpen, closeImModal, '关闭助手', MOBILE_BACK_PRIORITY.MODAL)
 
