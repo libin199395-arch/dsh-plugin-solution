@@ -788,8 +788,43 @@ export function computeCaretOffsetFromPoint(containerEl: HTMLElement, clientX: n
   }
 }
 
-/** 将预览 DocSpec 切分为仿真 A4 纸页（封面页 / 目录页 / 正文页，支持杜绝孤儿标题 keepNext 与超长表跨页重复表头） */
-export function paginateDocPreview(
+export interface DocPreviewPaginateOpts {
+  stopAfterBodyPageCount?: number
+  preMeasureLimits?: {
+    paraBatchSize?: number
+    tableBatchSize?: number
+    maxTableCellsPerBatch?: number
+  }
+  collectPreMeasureOnly?: {
+    paras: ParaBatchTask[]
+    headings: HeadingBatchTask[]
+    tables: TableRowMeasureInput[]
+  }
+  /** 跳过步骤 2.5 同步批量预热（供 `paginateDocPreviewAsync` 使用，前置已由 `preMeasureDocLayoutAsync` 分帧预热） */
+  skipSyncPreMeasure?: boolean
+}
+
+export interface DocPreviewAsyncPaginateOpts {
+  stopAfterBodyPageCount?: number
+  frameBudgetMs?: number
+  isCancelled?: () => boolean
+  onProgress?: (progress: { done: number; total: number; percent: number }) => void
+  yieldTurn?: () => Promise<void>
+}
+
+export interface DocPreviewPaginator {
+  /** 推进正文装箱主循环 1 项（连续多级标题链整串推进），返回 true 表示已推进，false 表示全部完成或达截断上限 */
+  stepNextBlock: () => boolean
+  getProgress: () => { done: number; total: number }
+  finalize: () => { pages: SimPage[]; pageByNodeId: Map<string, number> }
+}
+
+/**
+ * 合稿全文预览分页核心状态机（`paginateDocPreview` 与 `paginateDocPreviewAsync` 100% 同源）：
+ *  - 初始化步骤 1～2（封面拆分、正文块规范化与版式指标准备，按需执行步骤 2.5 批量预测）；
+ *  - 暴露 `stepNextBlock()` 逐块推进步骤 3 装箱、`getProgress()` 读取进度与 `finalize()` 组装封面/目录/图表目录与页码映射。
+ */
+export function createDocPreviewPaginator(
   spec: DocPreviewSpec,
   tocItems: DocPreviewTocItem[],
   nodeStates: Record<string, DocPreviewNodeState>,
@@ -797,20 +832,8 @@ export function paginateDocPreview(
   dir: string,
   format?: DocFormatRecord | null,
   measuredImgDims?: Readonly<Record<string, { widthPx: number; heightPx: number }>> | null,
-  opts?: {
-    stopAfterBodyPageCount?: number
-    preMeasureLimits?: {
-      paraBatchSize?: number
-      tableBatchSize?: number
-      maxTableCellsPerBatch?: number
-    }
-    collectPreMeasureOnly?: {
-      paras: ParaBatchTask[]
-      headings: HeadingBatchTask[]
-      tables: TableRowMeasureInput[]
-    }
-  } | null,
-): { pages: SimPage[]; pageByNodeId: Map<string, number> } {
+  opts?: DocPreviewPaginateOpts | null,
+): DocPreviewPaginator {
   const collectOnly = opts?.collectPreMeasureOnly ?? null
   const stopBodyLimit = opts?.stopAfterBodyPageCount != null
     && Number.isFinite(opts.stopAfterBodyPageCount)
@@ -1128,7 +1151,7 @@ export function paginateDocPreview(
   // 2.5 浏览器离屏 DOM 批量预热（仅 >60 项或含 >=4 张表且浏览器 DOM 可用时执行；collectPreMeasureOnly 模式下始终只收集任务不触 DOM）
   if (
     collectOnly != null
-    || ((flatItems.length > 60 || totalTableBlocks >= 4) && typeof document !== 'undefined' && document.body != null)
+    || (opts?.skipSyncPreMeasure !== true && (flatItems.length > 60 || totalTableBlocks >= 4) && typeof document !== 'undefined' && document.body != null)
   ) {
     const scanLimit = stopBodyLimit != null ? Math.min(flatItems.length, stopBodyLimit * 40) : flatItems.length
     let scanPaperSize: DocPaperSize = basePaperSize
@@ -1226,7 +1249,11 @@ export function paginateDocPreview(
       }
     }
     if (collectOnly != null) {
-      return { pages: [], pageByNodeId: new Map() }
+      return {
+        stepNextBlock: () => false,
+        getProgress: () => ({ done: 0, total: 0 }),
+        finalize: () => ({ pages: [], pageByNodeId: new Map() }),
+      }
     }
     if (batchParas.length > 0 || batchHeadings.length > 0) {
       preMeasureParaAndHeadingHeightsDom(
@@ -1527,9 +1554,12 @@ export function paginateDocPreview(
   }
 
   let seenChapterCount = 0
+  let idx = 0
+  let flushedFinal = false
 
-  for (let idx = 0; idx < flatItems.length; idx += 1) {
-    if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
+  const stepNextBlock = (): boolean => {
+    if (idx >= flatItems.length) return false
+    if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) return false
     const item = flatItems[idx]
     if (item.kind === 'pagebreak') {
       const nid = item.sourceNodeId ?? ''
@@ -1537,7 +1567,8 @@ export function paginateDocPreview(
       if (nid !== '' && ord != null) directiveOrdinalByNode.set(nid, ord + 1)
       flushBodyPage()
       pendingBreak = { kind: 'pagebreak', ...(nid !== '' ? { nodeId: nid, ordinal: ord } : {}) }
-      continue
+      idx += 1
+      return true
     }
     if (item.kind === 'orientation') {
       const nid = item.sourceNodeId ?? ''
@@ -1549,7 +1580,8 @@ export function paginateDocPreview(
       contentW = getContentW()
       contentH = getContentH()
       pendingBreak = { kind: 'orientation', ...(nid !== '' ? { nodeId: nid, ordinal: ord } : {}) }
-      continue
+      idx += 1
+      return true
     }
     if (item.kind === 'heading') {
       // 链式标题 keepNext：循环合并整串连续多级标题 + 首个内容块最小起页高度，放不下则整串一起推入下一页
@@ -1584,15 +1616,16 @@ export function paginateDocPreview(
         curItems.push(hIt)
         curY += hEst
       }
-      idx = chainEnd
-      continue
+      idx = chainEnd + 1
+      return true
     }
     if (item.kind === 'emptyHint') {
       const hEst = 28
       if (curItems.length > 0 && curY + hEst > contentH) flushBodyPage()
       curItems.push(item)
       curY += hEst
-      continue
+      idx += 1
+      return true
     }
     if (item.kind === 'aiPlaceholder') {
       const topGap = (curItems.length === 0 && pendingBreak?.kind === 'flow') ? 0 : bodyMetrics.beforePx
@@ -1601,7 +1634,8 @@ export function paginateDocPreview(
       const effTop = (curItems.length === 0 && pendingBreak?.kind === 'flow') ? 0 : bodyMetrics.beforePx
       curItems.push(item)
       curY += Math.ceil(44 + effTop + bodyMetrics.afterPx)
-      continue
+      idx += 1
+      return true
     }
     if (item.kind === 'para') {
       const paraMetrics: BodyLineMetrics = (item.size != null || item.lineSpacing != null || item.firstLineIndent != null)
@@ -1648,11 +1682,12 @@ export function paginateDocPreview(
         const hBlankFit = Math.max(0, hBlank - paraMetrics.afterPx)
         if (curItems.length > 0 && curY + hBlankFit > contentH) {
           flushBodyPage()
-          if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
+          if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) return false
         }
         curItems.push({ ...item, paraCharOffset: 0 })
         curY += Math.min(hBlank, contentH)
-        continue
+        idx += 1
+        return true
       }
       // 若本段紧随 1 条及以上 orientation/pagebreak 控制块后紧接无首行缩进续段（firstLineIndent === 0 且本段未显式设 0，
       // 或本段未以句末终结标点收尾），则视为跨页分节从自然段中间截断的前半段，末片标记 splitBottom: true 以保持末行两端对齐
@@ -1780,13 +1815,14 @@ export function paginateDocPreview(
         curY += Math.min(hEstFull, contentH)
         break
       }
-      continue
+      idx += 1
+      return true
     }
     if (item.kind === 'image') {
       const matchedRule = matchStandalonePageRule('image', item.caption, item.path, format?.image?.pageRules)
       if (matchedRule != null && matchedRule.ownPage !== false) {
         flushBodyPage()
-        if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
+        if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) return false
         bodyPages.push({
           kind: 'body',
           pageNum: 0,
@@ -1798,21 +1834,26 @@ export function paginateDocPreview(
           items: [item],
         })
         pendingBreak = { kind: 'flow' }
-        continue
+        idx += 1
+        return true
       }
       const hEst = estimateImageH(item, curItems.length === 0 && pendingBreak?.kind === 'flow')
       if (curItems.length > 0 && curY + hEst > contentH) flushBodyPage()
       const finalEst = estimateImageH(item, curItems.length === 0 && pendingBreak?.kind === 'flow')
       curItems.push(item)
       curY += finalEst
-      continue
+      idx += 1
+      return true
     }
     if (item.kind === 'table') {
-      if (item.rows.length === 0) continue
+      if (item.rows.length === 0) {
+        idx += 1
+        return true
+      }
       const matchedRule = matchStandalonePageRule('table', item.caption, undefined, format?.image?.pageRules)
       if (matchedRule != null && matchedRule.ownPage !== false) {
         flushBodyPage()
-        if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
+        if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) return false
         const { widthPx: rulePgW, heightPx: rulePgH } = resolvePaperSizePx(matchedRule.size, matchedRule.orientation)
         const tblContentW = Math.max(320, rulePgW - mLeft - mRight)
         const tblContentH = Math.max(480, rulePgH - mTop - mBot - 2)
@@ -1904,7 +1945,8 @@ export function paginateDocPreview(
           }
         }
         pendingBreak = { kind: 'flow' }
-        continue
+        idx += 1
+        return true
       }
       const capH = estimateTblCapH(item.captionLabel, contentW)
       const refWidthCm = getRefWidthCm(curOrientation)
@@ -1920,7 +1962,8 @@ export function paginateDocPreview(
       if (curY + tblTopM + bodyCoreH <= contentH) {
         curItems.push(sizedItem)
         curY += tblTopM + bodyCoreH + tblBotM
-        continue
+        idx += 1
+        return true
       }
       // 真 Word OOXML 口径：只要当前页剩余空间放得下「表注 + 表头 + 首行最小起排高度（短行整行 / >8 行超长行 >=2 行）+ 上边距」，即在本页起排并跨页续排
       const firstRowStartH = item.rows.length > 1
@@ -1935,7 +1978,8 @@ export function paginateDocPreview(
       if (curY + nextTopM + bodyCoreH <= contentH) {
         curItems.push(sizedItem)
         curY += nextTopM + bodyCoreH + tblBotM
-        continue
+        idx += 1
+        return true
       }
       const queue = buildTableRowQueue(item, dataHeights)
       let isFirstChunk = true
@@ -2012,9 +2056,23 @@ export function paginateDocPreview(
         }
         if (item.rows.length <= 1) break
       }
+      idx += 1
+      return true
     }
+    idx += 1
+    return true
   }
-  if (stopBodyLimit == null || bodyPages.length < stopBodyLimit) flushBodyPage()
+
+  const getProgress = (): { done: number; total: number } => ({
+    done: Math.min(idx, flatItems.length),
+    total: flatItems.length,
+  })
+
+  const finalize = (): { pages: SimPage[]; pageByNodeId: Map<string, number> } => {
+    if (!flushedFinal) {
+      flushedFinal = true
+      if (stopBodyLimit == null || bodyPages.length < stopBodyLimit) flushBodyPage()
+    }
 
   // 4. 目录页 + 图目录页 + 表目录页（先估算页数再回填精确正文页码）
   const effTocEnabled = format?.toc?.enabled ?? spec.toc.enabled
@@ -2160,6 +2218,113 @@ export function paginateDocPreview(
   }
 
   return { pages, pageByNodeId }
+  }
+
+  return { stepNextBlock, getProgress, finalize }
+}
+
+/** 将预览 DocSpec 切分为仿真 A4 纸页（封面页 / 目录页 / 正文页，支持杜绝孤儿标题 keepNext 与超长表跨页重复表头） */
+export function paginateDocPreview(
+  spec: DocPreviewSpec,
+  tocItems: DocPreviewTocItem[],
+  nodeStates: Record<string, DocPreviewNodeState>,
+  coverPreviewLines: CoverPreviewLineLite[],
+  dir: string,
+  format?: DocFormatRecord | null,
+  measuredImgDims?: Readonly<Record<string, { widthPx: number; heightPx: number }>> | null,
+  opts?: DocPreviewPaginateOpts | null,
+): { pages: SimPage[]; pageByNodeId: Map<string, number> } {
+  const paginator = createDocPreviewPaginator(
+    spec,
+    tocItems,
+    nodeStates,
+    coverPreviewLines,
+    dir,
+    format,
+    measuredImgDims,
+    opts,
+  )
+  while (paginator.stepNextBlock()) {
+    // 同步推进全部正文块装箱
+  }
+  return paginator.finalize()
+}
+
+/**
+ * 时间片分帧异步分页驱动（与 `paginateDocPreview` 共享 `createDocPreviewPaginator` 100% 逐页逐项等价）：
+ *  - 跳过步骤 2.5 同步批量预热（默认由前置 `preMeasureDocLayoutAsync` 分帧预热，未预热场景仍安全按需测量）；
+ *  - 每推进一块检查单帧预算 `frameBudgetMs`（默认 16ms），超预算即让出事件循环并汇报单调进度，
+ *    确保大文档分页期间主线程始终可及时绘制进度帧并响应关闭/返回手势。
+ */
+export async function paginateDocPreviewAsync(
+  spec: DocPreviewSpec,
+  tocItems: DocPreviewTocItem[],
+  nodeStates: Record<string, DocPreviewNodeState>,
+  coverPreviewLines: CoverPreviewLineLite[],
+  dir: string,
+  format?: DocFormatRecord | null,
+  measuredImgDims?: Readonly<Record<string, { widthPx: number; heightPx: number }>> | null,
+  opts?: DocPreviewAsyncPaginateOpts | null,
+): Promise<{
+  pages: SimPage[]
+  pageByNodeId: Map<string, number>
+  cancelled: boolean
+  yieldCount: number
+}> {
+  if (opts?.isCancelled?.() === true) {
+    return { pages: [], pageByNodeId: new Map(), cancelled: true, yieldCount: 0 }
+  }
+  const paginator = createDocPreviewPaginator(
+    spec,
+    tocItems,
+    nodeStates,
+    coverPreviewLines,
+    dir,
+    format,
+    measuredImgDims,
+    {
+      ...(opts?.stopAfterBodyPageCount != null ? { stopAfterBodyPageCount: opts.stopAfterBodyPageCount } : {}),
+      skipSyncPreMeasure: true,
+    },
+  )
+  const frameBudgetMs = Math.max(0, Number.isFinite(opts?.frameBudgetMs) ? Number(opts?.frameBudgetMs) : 16)
+  const yieldTurn = opts?.yieldTurn ?? (() => new Promise<void>((resolve) => { setTimeout(resolve, 0) }))
+  const nowMs = (): number => (
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now()
+  )
+
+  let yieldCount = 0
+  let lastPercent = 0
+  let sliceStart = nowMs()
+
+  while (paginator.stepNextBlock()) {
+    if (opts?.isCancelled?.() === true) {
+      return { pages: [], pageByNodeId: new Map(), cancelled: true, yieldCount }
+    }
+    const prog = paginator.getProgress()
+    if (prog.done < prog.total && nowMs() - sliceStart >= frameBudgetMs) {
+      const rawPct = prog.total > 0 ? Math.min(99, Math.max(0, Math.floor((prog.done / prog.total) * 100))) : 99
+      const percent = Math.max(lastPercent, rawPct)
+      lastPercent = percent
+      opts?.onProgress?.({ done: prog.done, total: prog.total, percent })
+      yieldCount += 1
+      await yieldTurn()
+      if (opts?.isCancelled?.() === true) {
+        return { pages: [], pageByNodeId: new Map(), cancelled: true, yieldCount }
+      }
+      sliceStart = nowMs()
+    }
+  }
+
+  if (opts?.isCancelled?.() === true) {
+    return { pages: [], pageByNodeId: new Map(), cancelled: true, yieldCount }
+  }
+  const result = paginator.finalize()
+  const finalProg = paginator.getProgress()
+  opts?.onProgress?.({ done: finalProg.total, total: finalProg.total, percent: 100 })
+  return { ...result, cancelled: false, yieldCount }
 }
 
 /**

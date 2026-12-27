@@ -918,6 +918,7 @@ function getOffscreenMeasureHost(): HTMLDivElement | null {
   const host = document.createElement('div')
   host.className = 'sw-a4-paper sw-layout-measure-host'
   host.setAttribute('aria-hidden', 'true')
+  host.setAttribute('data-sw-mq-ignore', '1')
   host.style.position = 'fixed'
   host.style.left = '-99999px'
   host.style.top = '0'
@@ -1572,6 +1573,19 @@ function buildParaDomElement(
   return el
 }
 
+function normalizeParaMeasureText(text: string): string {
+  if (text === '') return ''
+  if (text.trim() === '') return text.replace(/ /g, '\u00a0')
+  return text.endsWith('\n') ? text + '\u00a0' : text
+}
+
+function populateParaDomElement(el: HTMLDivElement, text: string): void {
+  el.textContent = ''
+  const atoms = parseParaAtoms(normalizeParaMeasureText(text))
+  if (atoms.length === 0) el.textContent = '\u00a0'
+  else appendAtomsToDom(el, atoms)
+}
+
 /**
  * 测量整段高度（px）：浏览器走离屏真实 DOM + LRU 缓存，Node 或自定义测宽回调回退纯函数 `estimateParaLines`。
  */
@@ -1605,14 +1619,7 @@ export function measureParaHeightDom(input: ParaDomMeasureInput): number {
       effAlign,
       input.splitBottom === true,
     )
-    const measureText = input.text === ''
-      ? ''
-      : (input.text.trim() === ''
-        ? input.text.replace(/ /g, '\u00a0')
-        : (input.text.endsWith('\n') ? input.text + '\u00a0' : input.text))
-    const atoms = parseParaAtoms(measureText)
-    if (atoms.length === 0) el.textContent = '\u00a0'
-    else appendAtomsToDom(el, atoms)
+    populateParaDomElement(el, input.text)
     host.appendChild(el)
     try {
       const h = el.getBoundingClientRect().height
@@ -1727,14 +1734,7 @@ export function preMeasureParaAndHeadingHeightsDom(
           effAlign,
           item.task.splitBottom === true,
         )
-        const measureText = item.task.text === ''
-          ? ''
-          : (item.task.text.trim() === ''
-            ? item.task.text.replace(/ /g, '\u00a0')
-            : (item.task.text.endsWith('\n') ? item.task.text + '\u00a0' : item.task.text))
-        const atoms = parseParaAtoms(measureText)
-        if (atoms.length === 0) el.textContent = '\u00a0'
-        else appendAtomsToDom(el, atoms)
+        populateParaDomElement(el, item.task.text)
         frag.appendChild(el)
         batch.push({ kind: 'para', sig: item.sig, el })
       }
@@ -1822,7 +1822,8 @@ export async function preMeasureDocLayoutAsync(
     pendingParas.push(task)
   }
 
-  const pendingTables: Array<{ task: TableRowMeasureInput; cells: number }> = []
+  const tableWeightOf = (cells: number): number => Math.max(4, Math.ceil(Math.max(1, cells) / 16))
+  const pendingTables: Array<{ task: TableRowMeasureInput; cells: number; weight: number }> = []
   const seenTables = new Set<string>()
   for (let i = 0; i < tasks.tables.length; i += 1) {
     const task = tasks.tables[i]
@@ -1831,13 +1832,19 @@ export async function preMeasureDocLayoutAsync(
     const sig = buildTableSignature(task)
     if (seenTables.has(sig) || TABLE_MEASURE_CACHE.has(sig)) continue
     seenTables.add(sig)
-    pendingTables.push({ task, cells: countTableMeasureCells(task) })
+    const cells = countTableMeasureCells(task)
+    pendingTables.push({ task, cells, weight: tableWeightOf(cells) })
   }
 
   const total = pendingHeadings.length + pendingParas.length + pendingTables.length
   if (total === 0) {
     return { measuredParas: 0, measuredHeadings: 0, measuredTables: 0, cancelled: false, yieldCount: 0 }
   }
+  let totalWeight = pendingHeadings.length + pendingParas.length
+  for (let i = 0; i < pendingTables.length; i += 1) {
+    totalWeight += pendingTables[i].weight
+  }
+  totalWeight = Math.max(1, totalWeight)
 
   const paraBatchSize = Math.max(1, Math.floor(Number.isFinite(opts?.paraBatchSize) ? Number(opts?.paraBatchSize) : 80))
   const tableBatchSize = Math.max(1, Math.floor(Number.isFinite(opts?.tableBatchSize) ? Number(opts?.tableBatchSize) : 4))
@@ -1857,13 +1864,17 @@ export async function preMeasureDocLayoutAsync(
   let measuredHeadings = 0
   let measuredTables = 0
   let done = 0
+  let doneWeight = 0
+  let lastPercent = 0
   let yieldCount = 0
   let sliceStart = nowMs()
 
   const maybeYield = async (forceYield: boolean): Promise<void> => {
     if (done >= total) return
     if (!forceYield && nowMs() - sliceStart < frameBudgetMs) return
-    const percent = Math.min(99, Math.max(0, Math.floor((done / total) * 100)))
+    const rawPct = Math.min(99, Math.max(0, Math.floor((doneWeight / totalWeight) * 100)))
+    const percent = Math.max(lastPercent, rawPct)
+    lastPercent = percent
     opts?.onProgress?.({ done, total, percent })
     yieldCount += 1
     await yieldTurn()
@@ -1899,7 +1910,9 @@ export async function preMeasureDocLayoutAsync(
     )
     measuredParas += res.measuredParas
     measuredHeadings += res.measuredHeadings
-    done += end - offset
+    const batchCount = end - offset
+    done += batchCount
+    doneWeight += batchCount
     await maybeYield(false)
   }
 
@@ -1918,10 +1931,15 @@ export async function preMeasureDocLayoutAsync(
       if (batchCells >= maxTableCellsPerBatch) break
     }
     const batchTasks: TableRowMeasureInput[] = []
-    for (let k = tIdx; k < tEnd; k += 1) batchTasks.push(pendingTables[k].task)
+    let batchWeight = 0
+    for (let k = tIdx; k < tEnd; k += 1) {
+      batchTasks.push(pendingTables[k].task)
+      batchWeight += pendingTables[k].weight
+    }
     const res = preMeasureTablesDom(batchTasks, tableBatchSize, maxTableCellsPerBatch)
     measuredTables += res.measuredTables
     done += batchTasks.length
+    doneWeight += batchWeight
     tIdx = tEnd
     const hitCellBudget = batchCells >= maxTableCellsPerBatch
       || (tIdx < pendingTables.length && batchCells + pendingTables[tIdx].cells > maxTableCellsPerBatch)
@@ -2093,10 +2111,27 @@ export function measureAndSplitParaDom(
 
     const trySplitAtTarget = (wantLines: number): (ParaSplitResult & { firstHeightPx?: number }) | null => {
       if (wantLines < 2) return null
-      // 二分查找满足 countRangeVisualLines(0..mid) <= wantLines 的最大字符偏移
+      // 窄窗口预估二分查找满足 countRangeVisualLines(0..mid) <= wantLines 的最大字符偏移（与全区间 [1, atoms.length - 1] 严格同解）
+      const maxIdx = atoms.length - 1
       let lo = 1
-      let hi = atoms.length - 1
+      let hi = maxIdx
       let best = 0
+      if (maxIdx > 24) {
+        const guess = Math.max(1, Math.min(maxIdx, Math.round(atoms.length * (wantLines / totalLines))))
+        const span = Math.max(16, Math.ceil(atoms.length / Math.max(2, totalLines)))
+        const wLo = Math.max(1, guess - span)
+        const wHi = Math.min(maxIdx, guess + span)
+        if (wLo > 1 || wHi < maxIdx) {
+          if (
+            countRangeVisualLines(segs, wLo, input.lineHeightPx) <= wantLines
+            && countRangeVisualLines(segs, wHi, input.lineHeightPx) > wantLines
+          ) {
+            best = wLo
+            lo = wLo + 1
+            hi = wHi - 1
+          }
+        }
+      }
       while (lo <= hi) {
         const mid = (lo + hi) >> 1
         const lineCnt = countRangeVisualLines(segs, mid, input.lineHeightPx)
@@ -2111,12 +2146,15 @@ export function measureAndSplitParaDom(
 
       // 核对切点并防止浏览器微差导致 first 渲染时溢出到 wantLines + 1 行
       const maxAllowedFirstH = wantLines * input.lineHeightPx + 2
+      const effFirstIndent = Math.max(0, input.firstIndentChars)
+      const normAlign = effAlign === 'both' ? 'justify' : effAlign
+      const firstAlignLast = normAlign === 'justify' ? 'justify' : 'auto'
       const verifyEl = buildParaDomElement(
         input.contentW,
         input.fontFamily,
         input.fontSizePt,
         input.lineHeightCss,
-        input.firstIndentChars,
+        effFirstIndent,
         effAlign,
         true,
       )
@@ -2131,23 +2169,55 @@ export function measureAndSplitParaDom(
             cut -= 1
             continue
           }
-          verifyEl.textContent = ''
-          const firstAtoms = parseParaAtoms(cand.first)
-          appendAtomsToDom(verifyEl, firstAtoms)
+          verifyEl.style.textIndent = effFirstIndent > 0 ? String(effFirstIndent) + 'em' : '0'
+          verifyEl.style.textAlignLast = firstAlignLast
+          populateParaDomElement(verifyEl, cand.first)
           const firstH = verifyEl.getBoundingClientRect().height
           if (firstH > maxAllowedFirstH) {
             cut -= 1
             continue
           }
-          // 核对 rest 是否满足 >= minRest 孤行控制
+          // 核对 rest 是否满足 >= minRest 孤行控制（使用与 measureParaHeightDom 一致的空行/尾换行 \u00a0 规范化）
           verifyEl.style.textIndent = '0'
           verifyEl.style.textAlignLast = 'auto'
-          verifyEl.textContent = ''
-          const restAtoms = parseParaAtoms(cand.rest)
-          appendAtomsToDom(verifyEl, restAtoms)
+          populateParaDomElement(verifyEl, cand.rest)
           const restH = verifyEl.getBoundingClientRect().height
           const restLines = Math.max(1, Math.round(restH / input.lineHeightPx))
           if (restLines < minRest) return null
+          if (Number.isFinite(firstH) && firstH > 0) {
+            lruSet(
+              PARA_MEASURE_CACHE,
+              paraMeasureCacheKey({
+                contentW: input.contentW,
+                fontFamily: input.fontFamily,
+                fontSizePt: input.fontSizePt,
+                lineHeightCss: input.lineHeightCss,
+                firstIndentChars: effFirstIndent,
+                align: effAlign,
+                splitBottom: true,
+                text: cand.first,
+              }),
+              firstH,
+              PARA_MEASURE_CACHE_MAX,
+            )
+          }
+          if (Number.isFinite(restH) && restH > 0) {
+            lruSet(
+              PARA_MEASURE_CACHE,
+              paraMeasureCacheKey({
+                contentW: input.contentW,
+                fontFamily: input.fontFamily,
+                fontSizePt: input.fontSizePt,
+                lineHeightCss: input.lineHeightCss,
+                firstIndentChars: 0,
+                align: effAlign,
+                splitBottom: false,
+                text: cand.rest,
+              }),
+              restH,
+              PARA_MEASURE_CACHE_MAX,
+            )
+          }
           return { ...cand, firstHeightPx: Math.ceil(firstH) }
         }
       } finally {

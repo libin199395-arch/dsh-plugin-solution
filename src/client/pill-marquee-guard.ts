@@ -14,7 +14,10 @@ import {
 export const MARQUEE_AUTO_ATTR = 'data-sw-mq-auto'
 export const MARQUEE_STATE_ATTR = 'data-sw-mq-state'
 export const MARQUEE_OFFSCREEN_ATTR = 'data-sw-mq-offscreen'
+export const MARQUEE_IGNORE_ATTR = 'data-sw-mq-ignore'
 export const MARQUEE_HOST_SELECTOR = '[data-sw-mq-auto="1"]'
+
+const MEASURE_HOST_CLASS = 'sw-layout-measure-host'
 
 const EMPTY_METRICS: AutoScrollMetrics = {
   overflow: false,
@@ -31,6 +34,29 @@ function hasClass(el: Element | null | undefined, cls: string): boolean {
     ? (el as { className: string }).className
     : ''
   return raw !== '' && raw.split(/\s+/).includes(cls)
+}
+
+function isIgnoredContainer(node: unknown): boolean {
+  if (node == null || typeof node !== 'object') return false
+  const el = node as {
+    nodeType?: number
+    getAttribute?: (k: string) => string | null
+  }
+  if (el.nodeType !== 1) return false
+  if (typeof el.getAttribute === 'function' && el.getAttribute(MARQUEE_IGNORE_ATTR) === '1') {
+    return true
+  }
+  return hasClass(el as Element, MEASURE_HOST_CLASS)
+}
+
+/** O(深度) 判定节点自身或其祖先是否位于忽略子树内（`data-sw-mq-ignore="1"` 或 `.sw-layout-measure-host`） */
+export function isInsideIgnoredSubtree(node: unknown): boolean {
+  let cur = node as { nodeType?: number; parentElement?: Element | null; parentNode?: Node | null } | null
+  while (cur != null) {
+    if (isIgnoredContainer(cur)) return true
+    cur = (cur.parentElement ?? cur.parentNode ?? null) as typeof cur
+  }
+  return false
 }
 
 export function isMarqueeHost(node: unknown): node is HTMLElement {
@@ -105,23 +131,43 @@ export function syncMarqueeHost(
 
 function collectMarqueeHosts(node: unknown, out: HTMLElement[]): void {
   if (node == null || typeof node !== 'object') return
-  if (isMarqueeHost(node)) out.push(node)
-  const el = node as {
-    querySelectorAll?: (sel: string) => ArrayLike<Element>
-    children?: ArrayLike<Element>
-  }
-  if (typeof el.querySelectorAll === 'function') {
-    const found = el.querySelectorAll(MARQUEE_HOST_SELECTOR)
-    for (let i = 0; i < found.length; i += 1) {
-      const item = found[i]
-      if (isMarqueeHost(item)) out.push(item)
+  if (isIgnoredContainer(node)) return
+  const stack: unknown[] = [node]
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    if (cur == null || typeof cur !== 'object') continue
+    if (isIgnoredContainer(cur)) continue
+    if (isMarqueeHost(cur)) out.push(cur)
+    const el = cur as {
+      firstElementChild?: Element | null
+      children?: ArrayLike<Element>
+      querySelectorAll?: (sel: string) => ArrayLike<Element>
     }
-    return
-  }
-  const children = el.children
-  if (children != null && typeof children.length === 'number') {
-    for (let i = 0; i < children.length; i += 1) {
-      collectMarqueeHosts(children[i], out)
+    if ('firstElementChild' in el) {
+      let child = el.firstElementChild
+      if (child != null) {
+        const kids: Element[] = []
+        while (child != null) {
+          kids.push(child)
+          child = (child as { nextElementSibling?: Element | null }).nextElementSibling ?? null
+        }
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i])
+      }
+      continue
+    }
+    const children = el.children
+    if (children != null && typeof children.length === 'number') {
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        stack.push(children[i])
+      }
+      continue
+    }
+    if (typeof el.querySelectorAll === 'function') {
+      const found = el.querySelectorAll(MARQUEE_HOST_SELECTOR)
+      for (let i = 0; i < found.length; i += 1) {
+        const item = found[i]
+        if (isMarqueeHost(item) && !isInsideIgnoredSubtree(item)) out.push(item)
+      }
     }
   }
 }
@@ -161,6 +207,7 @@ export function installPillMarqueeGuard(root?: ParentNode | null): () => void {
   if (rootNodeType !== 1 && rootNodeType !== 9 && rootNodeType !== 11) return () => {}
 
   let disposed = false
+  let needsPrune = false
   const tracked = new Set<HTMLElement>()
   const innerToHost = new WeakMap<Element, HTMLElement>()
   const hostToInner = new WeakMap<HTMLElement, Element>()
@@ -172,10 +219,22 @@ export function installPillMarqueeGuard(root?: ParentNode | null): () => void {
   const flush = (): void => {
     rafId = null
     timerId = null
-    if (disposed || pending.size === 0) {
+    if (disposed) {
+      needsPrune = false
       pending.clear()
       return
     }
+    if (needsPrune) {
+      needsPrune = false
+      if (tracked.size > 0) {
+        for (const host of Array.from(tracked)) {
+          if ((host as { isConnected?: boolean }).isConnected === false) {
+            untrackHost(host)
+          }
+        }
+      }
+    }
+    if (pending.size === 0) return
     const batch = Array.from(pending)
     pending.clear()
     for (const host of batch) {
@@ -286,12 +345,12 @@ export function installPillMarqueeGuard(root?: ParentNode | null): () => void {
     io?.unobserve?.(host)
   }
 
-  const scanNode = (node: unknown, mode: 'add' | 'remove'): void => {
+  const scanAddedNode = (node: unknown): void => {
+    if (isIgnoredContainer(node)) return
     const hosts: HTMLElement[] = []
     collectMarqueeHosts(node, hosts)
     for (const host of hosts) {
-      if (mode === 'add') trackHost(host)
-      else if ((host as { isConnected?: boolean }).isConnected === false) untrackHost(host)
+      trackHost(host)
     }
   }
 
@@ -299,6 +358,7 @@ export function installPillMarqueeGuard(root?: ParentNode | null): () => void {
     ? new MutationObserver((mutations) => {
       if (disposed) return
       for (const m of mutations) {
+        if (isInsideIgnoredSubtree(m.target)) continue
         if (m.type === 'characterData') {
           const host = findClosestMarqueeHost(m.target)
           if (host != null) trackHost(host)
@@ -306,15 +366,17 @@ export function installPillMarqueeGuard(root?: ParentNode | null): () => void {
         }
         if (m.type === 'childList') {
           const removed = m.removedNodes
-          if (removed != null) {
-            for (let i = 0; i < removed.length; i += 1) {
-              scanNode(removed[i], 'remove')
-            }
+          if (removed != null && removed.length > 0 && tracked.size > 0) {
+            needsPrune = true
+            scheduleFlush()
           }
           const added = m.addedNodes
-          if (added != null) {
+          if (added != null && added.length > 0) {
             for (let i = 0; i < added.length; i += 1) {
-              scanNode(added[i], 'add')
+              const node = added[i] as { nodeType?: number } | null | undefined
+              if (node == null || (node.nodeType !== 1 && node.nodeType !== 11)) continue
+              if (isIgnoredContainer(node)) continue
+              scanAddedNode(node)
             }
           }
           const enclosing = findClosestMarqueeHost(m.target)
@@ -346,11 +408,12 @@ export function installPillMarqueeGuard(root?: ParentNode | null): () => void {
     })
   }
 
-  scanNode(targetRoot, 'add')
+  scanAddedNode(targetRoot)
 
   return () => {
     if (disposed) return
     disposed = true
+    needsPrune = false
     if (rafId != null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(rafId)
       rafId = null

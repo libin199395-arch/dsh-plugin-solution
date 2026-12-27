@@ -43,7 +43,7 @@ import { buildFilteredPreviewView, findEmptyDraftTargets, planPreviewSelectionDe
 import { formatSelectionDeleteToast } from './preview-save-guard-modal.js'
 import { normalizeDocOrientation, normalizeDocPaperSize, resolvePaperSizePx, type DocPageOrientation, type DocPaperSize } from '../doc-metrics.js'
 import type { DocPreviewBlock, DocPreviewResult, DocPreviewSpec } from '../docgen.js'
-import { A4_H, A4_W, CM_PX, PT_PX, buildTocTreeMeta, collectPreviewPreMeasureTasks, computeCaretOffsetFromPoint, effectiveBodyStyleOf, estimateParaHeight, estimateTableColWidths, estimateTableRowHeight, fallbackCoverLinesFromSpec, findPolishMatchRange, headingPrefixFor, paginateDocPreview, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, resolveEffectiveTableStyleSpec, sliceTableCells, splitCoverPreviewPages, toColWidthPcts, visualTextWeight, type BodyLineMetrics, type BodyPage, type BodyRenderItem, type CoverPage, type EffectiveTableStyleDefaults, type EffectiveTableStyleSpec, type PreviewFindHit, type PreviewLayoutMode, type SimPage, type TableSliceBlock, type TocEntry, type TocPage, type TocTreeMeta } from './assemblepreview-paginate.js'
+import { A4_H, A4_W, CM_PX, PT_PX, buildTocTreeMeta, collectPreviewPreMeasureTasks, computeCaretOffsetFromPoint, createDocPreviewPaginator, effectiveBodyStyleOf, estimateParaHeight, estimateTableColWidths, estimateTableRowHeight, fallbackCoverLinesFromSpec, findPolishMatchRange, headingPrefixFor, paginateDocPreview, paginateDocPreviewAsync, renderRichWithCommentAnchors, renderRichWithFindMarks, renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins, resolveEffectiveTableStyleSpec, sliceTableCells, splitCoverPreviewPages, toColWidthPcts, visualTextWeight, type BodyLineMetrics, type BodyPage, type BodyRenderItem, type CoverPage, type DocPreviewAsyncPaginateOpts, type DocPreviewPaginateOpts, type DocPreviewPaginator, type EffectiveTableStyleDefaults, type EffectiveTableStyleSpec, type PreviewFindHit, type PreviewLayoutMode, type SimPage, type TableSliceBlock, type TocEntry, type TocPage, type TocTreeMeta } from './assemblepreview-paginate.js'
 import { AssemblePreviewCommentsPane, type AssemblePreviewCommentsPaneProps } from './assemblepreview-comments.js'
 import { type ActiveEditBlockState, type AssemblePreviewModalProps, buildAssemblePreviewActionsPart1, buildAssemblePreviewActionsPart2, collectPreviewFindHits, type InlineDraft, type NodeDraft, reconcileDraftsAfterExternalReload } from './assemblepreview-actions.js'
 import { buildAssemblePreviewPageRenderers } from './assemblepreview-page.js'
@@ -84,15 +84,16 @@ import type { NodeMdPatch } from './section-pagesetup.js'
 export {
   A4_H, A4_W, CM_PX, PT_PX,
   AssemblePreviewCommentsPane,
-  buildTocTreeMeta, collectPreviewPreMeasureTasks, computeCaretOffsetFromPoint, effectiveBodyStyleOf, estimateParaHeight,
+  buildTocTreeMeta, collectPreviewPreMeasureTasks, computeCaretOffsetFromPoint, createDocPreviewPaginator, effectiveBodyStyleOf, estimateParaHeight,
   estimateTableColWidths, estimateTableRowHeight, fallbackCoverLinesFromSpec, findPolishMatchRange,
-  headingPrefixFor, paginateDocPreview, renderRichWithCommentAnchors, renderRichWithFindMarks,
+  headingPrefixFor, paginateDocPreview, paginateDocPreviewAsync, renderRichWithCommentAnchors, renderRichWithFindMarks,
   renderRichWithPolishLock, renderSimTable, resolveBodyLineMetrics, resolveBodyMargins,
   resolveEffectiveTableStyleSpec, sliceTableCells, splitCoverPreviewPages, toColWidthPcts, visualTextWeight,
 }
 export type {
   AssemblePreviewCommentsPaneProps,
   BodyLineMetrics, BodyPage, BodyRenderItem, CoverPage,
+  DocPreviewAsyncPaginateOpts, DocPreviewPaginateOpts, DocPreviewPaginator,
   EffectiveTableStyleDefaults, EffectiveTableStyleSpec,
   PreviewFindHit, PreviewLayoutMode, SimPage, TableSliceBlock,
   TocEntry, TocPage, TocTreeMeta,
@@ -170,6 +171,17 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   isMobileRef.current = isMobile
   const [prewarmState, setPrewarmState] = useState<{ readyDir: string; progress: number }>({ readyDir: '', progress: 0 })
   const prewarmRunSeqRef = useRef(0)
+  const asyncPaginatedRef = useRef<{
+    dir: string
+    spec: DocPreviewSpec
+    tocItems: PreviewViewData['tocItems']
+    nodeStates: PreviewViewData['nodeStates']
+    coverPreviewLines: CoverPreviewLineLite[]
+    docFormat: DocFormatRecord | null
+    measuredImgDimsVer: number
+    result: { pages: SimPage[]; pageByNodeId: Map<string, number> }
+  } | null>(null)
+  useEffect(() => () => { asyncPaginatedRef.current = null }, [])
   const [fullscreen, setFullscreen] = useState(false)
   const isFullscreen = isMobile || fullscreen
   // 手机竖屏（<=768px）隐藏「多页」并排切换并自动锁定单页模式
@@ -938,6 +950,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     prevPreviewDirRef.current = props.dir
     if (dirChanged) {
       prewarmRunSeqRef.current += 1
+      asyncPaginatedRef.current = null
       setPrewarmState({ readyDir: '', progress: 0 })
       const snap = getAssemblePreviewSnapshot(props.dir)
       if (snap != null) {
@@ -1025,6 +1038,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       clearLayoutMeasureCaches()
       if (isMobileRef.current) {
         prewarmRunSeqRef.current += 1
+        asyncPaginatedRef.current = null
         setPrewarmState({ readyDir: '', progress: 0 })
       }
       invalidateAssemblePreviewCache(props.dir)
@@ -1064,6 +1078,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         clearLayoutMeasureCaches()
         if (isMobileRef.current) {
           prewarmRunSeqRef.current += 1
+          asyncPaginatedRef.current = null
           setPrewarmState({ readyDir: '', progress: 0 })
         }
         applyDocFormatIfChanged(j.effectiveFormat)
@@ -2035,58 +2050,124 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     setPrewarmState({ readyDir: props.dir, progress: 100 })
   }, [data, effectiveSpec, err, props.dir, prewarmState.readyDir, needsInitialPrewarm])
 
-  // 移动端大文档 / 超巨文档非阻塞分帧异步预热：先绘制 A4 骨架屏，分片预热离屏测高缓存后再一次性命中缓存分页
+  // 移动端大文档 / 超巨文档两段式全异步流水线：
+  //   阶段 1（1%→55%）：分帧离屏测高预热（preMeasureDocLayoutAsync）
+  //   阶段 2（55%→99%）：16ms 时间片分帧分页装箱（paginateDocPreviewAsync）
+  //   提交（100%）：一次性写入快照并唤醒首屏 O(1) 渲染，全程带 try/catch 异常兜底绝不卡死在 99%
   useEffect(() => {
     if (!needsInitialPrewarm || data == null || effectiveSpec == null) return
     const targetDir = props.dir
     const seq = ++prewarmRunSeqRef.current
     let cancelled = false
     const isCancelled = (): boolean => cancelled || !mountedRef.current || prewarmRunSeqRef.current !== seq
+    asyncPaginatedRef.current = null
     setPrewarmState((prev) => (prev.readyDir === '' && prev.progress === 0 ? prev : { readyDir: '', progress: 0 }))
     const specSnapshot = effectiveSpec
     const tocSnapshot = effectiveTocItems
     const statesSnapshot = data.nodeStates
+    const coverLinesSnapshot = data.coverPreviewLines
     const fmtSnapshot = docFormat
+    const imgDimsVerSnapshot = measuredImgDimsVer
+    const imgDimsSnapshot = { ...measuredImgDimsRef.current }
     const mobileNow = isMobile
+    const pushProgress = (nextPct: number): void => {
+      const clamped = Math.min(99, Math.max(1, Math.round(nextPct)))
+      setPrewarmState((prev) => (
+        prev.readyDir === targetDir || prev.progress >= clamped
+          ? prev
+          : { readyDir: '', progress: clamped }
+      ))
+    }
     void (async () => {
-      await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
-      if (isCancelled()) return
-      const bundle = collectPreviewPreMeasureTasks(
-        specSnapshot,
-        tocSnapshot,
-        statesSnapshot,
-        targetDir,
-        fmtSnapshot,
-      )
-      if (isCancelled()) return
-      const res = await preMeasureDocLayoutAsync(bundle, {
-        paraBatchSize: mobileNow ? 60 : 120,
-        tableBatchSize: mobileNow ? 4 : 8,
-        maxTableCellsPerBatch: mobileNow ? 240 : 600,
-        frameBudgetMs: 16,
-        isCancelled,
-        onProgress: ({ percent }) => {
-          if (isCancelled()) return
-          setPrewarmState((prev) => (
-            prev.readyDir === targetDir || prev.progress === percent
-              ? prev
-              : { readyDir: '', progress: percent }
-          ))
-        },
-      })
-      if (res.cancelled || isCancelled()) return
-      setPrewarmState({ readyDir: targetDir, progress: 100 })
+      try {
+        await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
+        if (isCancelled()) return
+        pushProgress(1)
+        const bundle = collectPreviewPreMeasureTasks(
+          specSnapshot,
+          tocSnapshot,
+          statesSnapshot,
+          targetDir,
+          fmtSnapshot,
+        )
+        if (isCancelled()) return
+        const preRes = await preMeasureDocLayoutAsync(bundle, {
+          paraBatchSize: mobileNow ? 60 : 120,
+          tableBatchSize: mobileNow ? 4 : 8,
+          maxTableCellsPerBatch: mobileNow ? 240 : 600,
+          frameBudgetMs: 16,
+          isCancelled,
+          onProgress: ({ percent }) => {
+            if (isCancelled()) return
+            pushProgress(1 + (percent / 100) * 54)
+          },
+        })
+        if (preRes.cancelled || isCancelled()) return
+        pushProgress(55)
+        const pagedRes = await paginateDocPreviewAsync(
+          specSnapshot,
+          tocSnapshot,
+          statesSnapshot,
+          coverLinesSnapshot,
+          targetDir,
+          fmtSnapshot,
+          imgDimsSnapshot,
+          {
+            frameBudgetMs: 16,
+            isCancelled,
+            onProgress: ({ percent }) => {
+              if (isCancelled()) return
+              pushProgress(55 + (percent / 100) * 44)
+            },
+          },
+        )
+        if (pagedRes.cancelled || isCancelled()) return
+        asyncPaginatedRef.current = {
+          dir: targetDir,
+          spec: specSnapshot,
+          tocItems: tocSnapshot,
+          nodeStates: statesSnapshot,
+          coverPreviewLines: coverLinesSnapshot,
+          docFormat: fmtSnapshot,
+          measuredImgDimsVer: imgDimsVerSnapshot,
+          result: { pages: pagedRes.pages, pageByNodeId: pagedRes.pageByNodeId },
+        }
+        setPrewarmState({ readyDir: targetDir, progress: 100 })
+      } catch (e) {
+        if (isCancelled()) return
+        const msg = e instanceof Error ? e.message : String(e)
+        if (typeof console !== 'undefined' && typeof console.error === 'function') {
+          console.error('[AssemblePreview] 异步排版预览失败：', e)
+        }
+        asyncPaginatedRef.current = null
+        setPrewarmState({ readyDir: targetDir, progress: 100 })
+        setErr(msg !== '' ? msg : '排版生成全文预览失败，请重试')
+      }
     })()
     return () => {
       cancelled = true
       prewarmRunSeqRef.current += 1
     }
-  }, [needsInitialPrewarm, props.dir, data, effectiveSpec, effectiveTocItems, docFormat, isMobile])
+  }, [needsInitialPrewarm, props.dir, data, effectiveSpec, effectiveTocItems, docFormat, measuredImgDimsVer, isMobile])
 
   const { pages, pageByNodeId } = useMemo(() => {
-    if (data == null || effectiveSpec == null || needsInitialPrewarm) {
+    if (data == null || effectiveSpec == null || needsInitialPrewarm || err !== '') {
       return { pages: [] as SimPage[], pageByNodeId: new Map<string, number>() }
     }
+    const snap = asyncPaginatedRef.current
+    if (
+      snap != null
+      && snap.dir === props.dir
+      && snap.spec === effectiveSpec
+      && snap.tocItems === effectiveTocItems
+      && snap.nodeStates === data.nodeStates
+      && snap.coverPreviewLines === data.coverPreviewLines
+      && snap.docFormat === docFormat
+      && snap.measuredImgDimsVer === measuredImgDimsVer
+    ) {
+      return snap.result
+    }
+    if (snap != null) asyncPaginatedRef.current = null
     return paginateDocPreview(
       effectiveSpec,
       effectiveTocItems,
@@ -2099,7 +2180,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         ? { preMeasureLimits: { paraBatchSize: 120, tableBatchSize: 6, maxTableCellsPerBatch: 300 } }
         : null,
     )
-  }, [data, effectiveSpec, effectiveTocItems, props.dir, docFormat, measuredImgDimsVer, needsInitialPrewarm, isMobile])
+  }, [data, effectiveSpec, effectiveTocItems, props.dir, docFormat, measuredImgDimsVer, needsInitialPrewarm, err, isMobile])
 
   const tocMeta = useMemo(() => buildTocTreeMeta(effectiveTocItems), [effectiveTocItems])
 

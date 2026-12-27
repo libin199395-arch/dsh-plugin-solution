@@ -1422,6 +1422,7 @@ const safeFindIdx = findHits.length === 0 ? -1 : ((findIdx % findHits.length) + 
               ? h('div', { className: 'sw-ap-state' }, '当前项目暂无可预览的入稿章节')
               : h('div', {
                 className: 'sw-ap-pages mode-' + effectiveLayout,
+                'data-sw-mq-ignore': '1',
                 style: effectiveLayout === 'multi'
                   ? buildMultiPageTrackStyle({ cols: multiCols, trackW: multiTrackW })
                   : undefined,
