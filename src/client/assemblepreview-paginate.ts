@@ -7,6 +7,7 @@ import { computeTableWidthPct } from './mdtable.js'
 import type { ProjectCommentView } from './comments-shared.js'
 import { stripInlineFormatMd } from './blockparse.js'
 import {
+  createFastYieldTurn,
   estimateParaLines,
   layoutParaLines,
   measureAndSplitParaDom,
@@ -802,6 +803,8 @@ export interface DocPreviewPaginateOpts {
   }
   /** 跳过步骤 2.5 同步批量预热（供 `paginateDocPreviewAsync` 使用，前置已由 `preMeasureDocLayoutAsync` 分帧预热） */
   skipSyncPreMeasure?: boolean
+  /** 跨阶段复用的表格列宽入参缓存（供 `collectPreviewPreMeasureTasks` → `paginateDocPreviewAsync` 免重复计算列宽） */
+  sharedTableInputCache?: WeakMap<object, Map<string, unknown>>
 }
 
 export interface DocPreviewAsyncPaginateOpts {
@@ -810,6 +813,7 @@ export interface DocPreviewAsyncPaginateOpts {
   isCancelled?: () => boolean
   onProgress?: (progress: { done: number; total: number; percent: number }) => void
   yieldTurn?: () => Promise<void>
+  sharedTableInputCache?: WeakMap<object, Map<string, unknown>>
 }
 
 export interface DocPreviewPaginator {
@@ -1090,7 +1094,7 @@ export function createDocPreviewPaginator(
     }
     effStyle: EffectiveTableStyleSpec
   }
-  const tableMeasureInputCache = new WeakMap<object, Map<string, BuiltTableMeasure>>()
+  const tableMeasureInputCache = (opts?.sharedTableInputCache ?? new WeakMap<object, Map<string, BuiltTableMeasure>>()) as WeakMap<object, Map<string, BuiltTableMeasure>>
   const buildTableMeasureInput = (
     tbl: {
       rows: string[][]
@@ -1104,8 +1108,9 @@ export function createDocPreviewPaginator(
     targetContentW: number,
     refWidthCm: number,
   ): BuiltTableMeasure => {
-    const widthKey = `${targetContentW}|${refWidthCm}`
-    let perTableMap = tableMeasureInputCache.get(tbl)
+    const cacheObj = tbl.rows
+    const widthKey = `${targetContentW}|${refWidthCm}|${tbl.style ?? ''}|${tbl.fontSize ?? ''}|${tbl.colWidths != null ? tbl.colWidths.join(',') : ''}`
+    let perTableMap = tableMeasureInputCache.get(cacheObj)
     const cached = perTableMap?.get(widthKey)
     if (cached != null) return cached
     const effStyle = resolveEffectiveTableStyleSpec(tbl, tblDefaults)
@@ -1142,7 +1147,7 @@ export function createDocPreviewPaginator(
     const built: BuiltTableMeasure = { input, colWidthPcts, measureBase, effStyle }
     if (perTableMap == null) {
       perTableMap = new Map()
-      tableMeasureInputCache.set(tbl, perTableMap)
+      tableMeasureInputCache.set(cacheObj, perTableMap)
     }
     perTableMap.set(widthKey, built)
     return built
@@ -2284,11 +2289,12 @@ export async function paginateDocPreviewAsync(
     measuredImgDims,
     {
       ...(opts?.stopAfterBodyPageCount != null ? { stopAfterBodyPageCount: opts.stopAfterBodyPageCount } : {}),
+      ...(opts?.sharedTableInputCache != null ? { sharedTableInputCache: opts.sharedTableInputCache } : {}),
       skipSyncPreMeasure: true,
     },
   )
   const frameBudgetMs = Math.max(0, Number.isFinite(opts?.frameBudgetMs) ? Number(opts?.frameBudgetMs) : 16)
-  const yieldTurn = opts?.yieldTurn ?? (() => new Promise<void>((resolve) => { setTimeout(resolve, 0) }))
+  const yieldTurn = opts?.yieldTurn ?? createFastYieldTurn()
   const nowMs = (): number => (
     typeof performance !== 'undefined' && typeof performance.now === 'function'
       ? performance.now()
@@ -2338,6 +2344,7 @@ export function collectPreviewPreMeasureTasks(
   nodeStates: Record<string, DocPreviewNodeState>,
   dir: string,
   format?: DocFormatRecord | null,
+  opts?: { sharedTableInputCache?: WeakMap<object, Map<string, unknown>> } | null,
 ): {
   paras: ParaBatchTask[]
   headings: HeadingBatchTask[]
@@ -2354,6 +2361,7 @@ export function collectPreviewPreMeasureTasks(
   }
   paginateDocPreview(spec, tocItems, nodeStates, [], dir, format, null, {
     collectPreMeasureOnly: bundle,
+    ...(opts?.sharedTableInputCache != null ? { sharedTableInputCache: opts.sharedTableInputCache } : {}),
   })
   return bundle
 }

@@ -30,7 +30,7 @@ export function resolvePreviewSnapshotCacheLimit(viewportWidth?: number): number
 /**
  * 判定当前文档首开合稿全文预览是否启用时间片分帧异步预热：
  *  - 移动端：`blockCount > 120 || tableCount >= 6` 启用分帧预热，防止主线程长时间阻塞卡死；
- *  - 桌面端：保持既有同步秒开策略，仅超巨型文档（`blockCount > 8000 || tableCount >= 180`）启用保护性分帧。
+ *  - 桌面端：保持既有同步秒开策略，仅超巨型文档（`blockCount > 20_000 || tableCount >= 500`）启用保护性分帧。
  */
 export function shouldUseAsyncPreviewPrewarm(params: {
   isMobile: boolean
@@ -42,7 +42,7 @@ export function shouldUseAsyncPreviewPrewarm(params: {
   if (params.isMobile) {
     return blockCount > 120 || tableCount >= 6
   }
-  return blockCount > 8000 || tableCount >= 180
+  return blockCount > 20_000 || tableCount >= 500
 }
 
 export interface AssemblePreviewPayload extends DocPreviewResult {
@@ -82,10 +82,110 @@ export interface FetchAssemblePreviewOpts {
   extraQuery?: string
 }
 
+export interface PaginatedPreviewCacheKey {
+  dir: string
+  spec: unknown
+  tocItems: unknown
+  nodeStates: unknown
+  coverPreviewLines: unknown
+  docFormatSig: string
+  measuredImgDimsSig: string
+}
+
+export interface PaginatedPreviewCacheResult<TPage = unknown> {
+  pages: TPage[]
+  pageByNodeId: Map<string, number>
+}
+
+interface PaginatedPreviewCacheEntry {
+  dirKey: string
+  spec: unknown
+  tocItems: unknown
+  nodeStates: unknown
+  coverPreviewLines: unknown
+  docFormatSig: string
+  measuredImgDimsSig: string
+  result: PaginatedPreviewCacheResult<unknown>
+}
+
 const snapshotCache = new Map<string, AssemblePreviewSnapshot>()
 const inflightByKey = new Map<string, Promise<FetchAssemblePreviewResult>>()
 const dirInvalidationGen = new Map<string, number>()
 let globalInvalidationGen = 0
+let paginatedPreviewCache: PaginatedPreviewCacheEntry | null = null
+
+/** 将已实测图片尺寸映射规范化为稳定签名（空映射返回空串，供分页缓存键精确失效判定） */
+export function serializeMeasuredImgDims(
+  dims?: Readonly<Record<string, { widthPx: number; heightPx: number }>> | null,
+): string {
+  if (dims == null) return ''
+  const keys = Object.keys(dims)
+  if (keys.length === 0) return ''
+  keys.sort()
+  let out = ''
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]
+    const v = dims[k]
+    if (v == null) continue
+    if (out !== '') out += '|'
+    out += `${k}:${Math.round(v.widthPx)}x${Math.round(v.heightPx)}`
+  }
+  return out
+}
+
+/**
+ * 读取同项目单条目分页结果缓存（严格校验 dir、核心对象引用与格式/图片尺寸签名，避免脏页复用）。
+ */
+export function getPaginatedPreviewCache<TPage = unknown>(
+  key: PaginatedPreviewCacheKey,
+): PaginatedPreviewCacheResult<TPage> | null {
+  const entry = paginatedPreviewCache
+  if (entry == null) return null
+  const dirKey = normalizeDirKey(key.dir)
+  if (dirKey === '' || entry.dirKey !== dirKey) return null
+  if (
+    entry.spec !== key.spec
+    || entry.tocItems !== key.tocItems
+    || entry.nodeStates !== key.nodeStates
+    || entry.coverPreviewLines !== key.coverPreviewLines
+    || entry.docFormatSig !== key.docFormatSig
+    || entry.measuredImgDimsSig !== key.measuredImgDimsSig
+  ) {
+    return null
+  }
+  return entry.result as PaginatedPreviewCacheResult<TPage>
+}
+
+/** 写入单项目分页结果缓存（最多仅保留最新 1 个项目，引用同源 spec 对象零额外拷贝） */
+export function setPaginatedPreviewCache<TPage = unknown>(
+  key: PaginatedPreviewCacheKey,
+  result: PaginatedPreviewCacheResult<TPage>,
+): void {
+  const dirKey = normalizeDirKey(key.dir)
+  if (dirKey === '' || key.spec == null) return
+  paginatedPreviewCache = {
+    dirKey,
+    spec: key.spec,
+    tocItems: key.tocItems,
+    nodeStates: key.nodeStates,
+    coverPreviewLines: key.coverPreviewLines,
+    docFormatSig: key.docFormatSig,
+    measuredImgDimsSig: key.measuredImgDimsSig,
+    result,
+  }
+}
+
+/** 清除指定项目或全局单项目分页结果缓存 */
+export function invalidatePaginatedPreviewCache(dir?: string): void {
+  if (paginatedPreviewCache == null) return
+  if (dir == null || normalizeDirKey(dir) === '') {
+    paginatedPreviewCache = null
+    return
+  }
+  if (paginatedPreviewCache.dirKey === normalizeDirKey(dir)) {
+    paginatedPreviewCache = null
+  }
+}
 
 function normalizeDirKey(dir: string): string {
   return String(dir ?? '').trim()
@@ -113,6 +213,7 @@ function setSnapshotLru(dirKey: string, snapshot: AssemblePreviewSnapshot): void
     const oldest = snapshotCache.keys().next().value
     if (oldest === undefined || oldest === dirKey) break
     snapshotCache.delete(oldest)
+    invalidatePaginatedPreviewCache(oldest)
   }
 
   if (snapshotCache.size > 1) {
@@ -125,6 +226,7 @@ function setSnapshotLru(dirKey: string, snapshot: AssemblePreviewSnapshot): void
       if (oldest === undefined || oldest === dirKey) break
       const oldSnap = snapshotCache.get(oldest)
       snapshotCache.delete(oldest)
+      invalidatePaginatedPreviewCache(oldest)
       if (oldSnap != null) totalBlocks -= snapshotBlockCount(oldSnap)
     }
   }
@@ -270,6 +372,9 @@ export function fetchAssemblePreviewConditional(
       fetchedAtMs: Date.now(),
     }
     if (extraQuery === '' && currentGenOf(dirKey) === startGen) {
+      if (paginatedPreviewCache != null && paginatedPreviewCache.dirKey === dirKey && paginatedPreviewCache.spec !== payload.spec) {
+        paginatedPreviewCache = null
+      }
       setSnapshotLru(dirKey, snapshot)
     }
     return { status: 'updated', snapshot }
@@ -304,8 +409,9 @@ export async function prefetchAssemblePreview(dir: string): Promise<void> {
   }
 }
 
-/** 清除指定项目或全部项目的预览快照缓存（供格式变更或外部强刷新使用） */
+/** 清除指定项目或全部项目的预览快照缓存（供格式变更或外部强刷新使用，同步失效分页结果缓存） */
 export function invalidateAssemblePreviewCache(dir?: string): void {
+  invalidatePaginatedPreviewCache(dir)
   if (dir == null || normalizeDirKey(dir) === '') {
     globalInvalidationGen += 1
     snapshotCache.clear()
