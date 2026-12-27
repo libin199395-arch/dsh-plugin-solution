@@ -17,6 +17,7 @@ import {
   useFloatingRibbonDrag,
   type EditorToolbarMode,
 } from './editor-format-painter.js'
+import { shouldRenderToolbarLayoutSwitcher } from './editor-format-painter-core.js'
 import { ToolbarSelect, type ToolbarSelectOption } from './unified-toolbar.js'
 
 /* ================================ 1. 唯一 A4 白纸根类名辅助 ================================ */
@@ -253,7 +254,7 @@ export function UnifiedDocRibbon(props: UnifiedDocRibbonProps): unknown {
   const isActive = props.active !== false
   const hideFollow = props.hideFollow === true
   const effectiveMode: EditorToolbarMode = resolveEffectiveToolbarMode(toolbarLayout.layout.mode, isMobile, hideFollow)
-  const showSwitcher = !(isMobile && !hideFollow)
+  const showSwitcher = shouldRenderToolbarLayoutSwitcher(isMobile, hideFollow)
   const showFloatCard = isActive && effectiveMode === 'float'
   const floatDrag = useFloatingRibbonDrag(
     showFloatCard,

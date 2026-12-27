@@ -161,6 +161,7 @@ const HEADER_SELECTORS = [
   '.sw-outline-flt',
   '.sw-fmt-mobtabs',
   '.sw-pcfg-tabbar',
+  '.sw-xlsx-tabs',
   '.sw-block-art > .sw-block-h',
 ].join(',')
 
@@ -179,7 +180,6 @@ const FOOTER_SELECTORS = [
   '.sw-regen-pop-f',
   '.sw-bill-ft',
   '.sw-tbl-xlsx-ft',
-  '.sw-xlsx-tabs',
   '.sw-tbl-statsbar',
 ].join(',')
 

@@ -5,7 +5,7 @@
  *  - 通过 `GET /unit/xlsx` 加载多工作表网格、公式原文与合并单元格；
  *  - 顶栏支持 `[浏览 | 编辑]` 双态分段切换、刷新、本地打开、帮助说明与桌面全屏切换；
  *  - 编辑态统一接入 `UnifiedDocRibbon`（顶部/底部/自由悬浮工具栏 + 撤销/重做 + 未保存胶囊 + 放弃修改 + 保存修改），
- *    桌面端移除底部冗余 Footer，底部仅保留紧凑多 Sheet 工作表标签切换栏；
+ *    桌面端移除底部冗余 Footer，工作表切换栏统一置于网格顶部并接入 `HScrollBar` 可拖滚横滑；
  *  - 复用标准表格样式控件（`行列 ▾`、`连选多格`/鼠标拖拽矩形框选、`底纹 ▾`、`B`、`A`、`格式刷`）与
  *    共用 `TableFormulaBar`（函数自动补全、`Σ 求和`、数值格式快捷切换）+ `TableSelectionStatsBar`（多格实时统计）；
  *  - 支持 `Ctrl+S` 保存、`Ctrl+Z` 撤销、`Ctrl+Y / Ctrl+Shift+Z` 重做、`Esc` 分层退出及未保存/冲突守卫。
@@ -15,7 +15,7 @@ import { createPortal } from 'react-dom'
 import { API, apiGet, apiPost } from './http.js'
 import { hasDshmFilePreviewBridge, invokeDshmFilePreview, joinClientPath } from './dshm-file.js'
 import { resolveCellDisplayColors } from './xlsx-cell-colors.js'
-import { HScrollBar, InfoHelpButton, Sheet, UiIcon, useMobileNarrow } from './ui-shared-base.js'
+import { HScrollBar, InfoHelpButton, Sheet, UiIcon, useCompactMobile, useMobileNarrow } from './ui-shared-base.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
 import { UnifiedDocRibbon } from './unified-doc-shell.js'
 import { ColorSwatchDropdown, FontColorPickerButton, ToolbarDropdown } from './unified-toolbar.js'
@@ -207,7 +207,9 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
   const [history, setHistory] = useState<XlsxHistoryState<ClientXlsxSheet, PendingOp>>(() => createEmptyXlsxHistory())
   const [openingLocal, setOpeningLocal] = useState(false)
   const [isDark, setIsDark] = useState<boolean>(() => readIsDarkTheme())
-  const isMobile = useMobileNarrow(768)
+  const isNarrowMobile = useMobileNarrow(768)
+  const isCompactMobile = useCompactMobile(768)
+  const isMobile = isNarrowMobile || isCompactMobile
   const [fullscreen, setFullscreen] = useState<boolean>(() => readXlsxFullscreenPref())
   const isFullscreen = !isMobile && fullscreen
   const [vvRect, setVvRect] = useState<{ h: number; top: number; kbOpen: boolean } | null>(null)
@@ -215,6 +217,7 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
 
   const inlineInputRef = useRef<HTMLInputElement | null>(null)
   const formulaBarHandleRef = useRef<TableFormulaBarHandle | null>(null)
+  const sheetTabsWrapRef = useRef<HTMLDivElement | null>(null)
   const cancelInlineBlurRef = useRef(false)
   const dragSelectingRef = useRef(false)
   const baseSha1Ref = useRef<string>('')
@@ -373,6 +376,20 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
   useEffect(() => {
     writeXlsxFullscreenPref(fullscreen)
   }, [fullscreen])
+
+  // 切换工作表后自动将激活标签滚入横向可视区，避免末尾工作表被裁切不可见
+  useEffect(() => {
+    const wrap = sheetTabsWrapRef.current
+    if (wrap == null || typeof wrap.querySelector !== 'function') return
+    const activeTab = wrap.querySelector('.sw-xlsx-tab.on') as HTMLElement | null
+    if (activeTab != null && typeof activeTab.scrollIntoView === 'function') {
+      try {
+        activeTab.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+      } catch {
+        /* ignore unsupported scrollIntoView options */
+      }
+    }
+  }, [activeIdx, sheets.length])
 
   // 全局松手结束矩形拖拽框选，并在格式刷激活时直接对框选区刷入样式
   useEffect(() => {
@@ -1401,8 +1418,43 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
         })
         : null,
 
-      // 主表格画布 + 多格选区实时统计条 + 底部紧凑工作表切换标签栏
+      // 顶部紧凑可拖滚工作表切换栏 + 主表格画布 + 多格选区实时统计条
       h('div', { className: 'sw-xlsx-stage' },
+        sheets.length > 0
+          ? h('div', {
+            ref: sheetTabsWrapRef,
+            className: 'sw-xlsx-tabs',
+            role: 'tablist',
+            'aria-label': '工作表切换',
+            'data-sw-no-swipe-back': '1',
+          },
+            h(HScrollBar, {
+              className: 'sw-xlsx-tabs-hs',
+              innerClassName: 'sw-xlsx-tabs-in',
+              size: 'sub',
+              fadeBg: 'var(--sw-xlsx-tabs-bg, var(--sw-soft, #f8fafc))',
+              'aria-label': '工作表切换',
+            },
+              sheets.map((sh, idx) => h('button', {
+                key: sh.name + ':' + String(idx),
+                type: 'button',
+                role: 'tab',
+                'aria-selected': idx === activeIdx,
+                className: 'sw-xlsx-tab' + (idx === activeIdx ? ' on' : ''),
+                onClick: () => {
+                  if (inlineEditing) {
+                    commitCellEdit(selected.r, selected.c, inlineDraft)
+                    setInlineEditing(false)
+                  }
+                  activeIdxRef.current = idx
+                  setActiveIdx(idx)
+                  setSingleSelection(0, 0)
+                },
+              }, sh.name)),
+            ),
+          )
+          : null,
+
         h('div', { className: 'sw-xlsx-gridwrap' },
           loading
             ? h('div', { className: 'sw-xlsx-empty' }, '正在读取 Excel 工作簿…')
@@ -1591,28 +1643,6 @@ export function XlsxEditorModal(props: XlsxEditorModalProps): unknown {
         ),
 
         h(TableSelectionStatsBar, { stats: selStats }),
-
-        // 底部紧凑工作表切换标签栏
-        sheets.length > 0
-          ? h('div', { className: 'sw-xlsx-tabs', role: 'tablist', 'aria-label': '工作表切换' },
-            sheets.map((sh, idx) => h('button', {
-              key: sh.name + ':' + String(idx),
-              type: 'button',
-              role: 'tab',
-              'aria-selected': idx === activeIdx,
-              className: 'sw-xlsx-tab' + (idx === activeIdx ? ' on' : ''),
-              onClick: () => {
-                if (inlineEditing) {
-                  commitCellEdit(selected.r, selected.c, inlineDraft)
-                  setInlineEditing(false)
-                }
-                activeIdxRef.current = idx
-                setActiveIdx(idx)
-                setSingleSelection(0, 0)
-              },
-            }, sh.name)),
-          )
-          : null,
       ),
 
       ribbon.bottomRibbonEl,

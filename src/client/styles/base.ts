@@ -1054,4 +1054,16 @@ export const BASE_CSS = `
 /* Prompt 573：拖拽调整并排/详情宽度期间禁选字并暂停 transition，避免动画拖影与重绘卡顿 */
 [data-sw-im-resizing="1"] .sw-root,[data-sw-im-resizing="1"] .sw-im-modal{user-select:none;-webkit-user-select:none}
 [data-sw-im-resizing="1"] .sw-body,[data-sw-im-resizing="1"] .sw-body *,[data-sw-im-resizing="1"] .sw-im-modal,[data-sw-im-resizing="1"] .sw-im-modal *{transition:none !important}
+/* 单行超长文本自动平滑往返滚动组件（AutoScrollText，未溢出零动画，透明渐隐天然适配任意亮暗/胶囊底色） */
+.sw-mq-wrap{display:block;max-width:100%;min-width:0;overflow:hidden;white-space:nowrap;box-sizing:border-box}
+.sw-mq-wrap.is-inline{display:inline-block;vertical-align:middle}
+.sw-mq-inner{display:inline-block;white-space:nowrap;will-change:auto}
+.sw-mq-wrap.is-overflow{text-align:left;-webkit-mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 14px),transparent 100%);mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 14px),transparent 100%)}
+.sw-mq-wrap.is-overflow>.sw-mq-inner{will-change:transform;animation:sw-marquee-pingpong var(--sw-mq-dur,8s) linear infinite}
+.sw-mq-wrap.is-overflow:hover>.sw-mq-inner,.sw-mq-wrap.is-overflow:active>.sw-mq-inner,.sw-mq-wrap.is-overflow:focus-within>.sw-mq-inner{animation-play-state:paused}
+@keyframes sw-marquee-pingpong{0%,16%{transform:translateX(0)}64%,82%{transform:translateX(var(--sw-mq-dist,0px))}100%{transform:translateX(0)}}
+@media (prefers-reduced-motion:reduce){
+  .sw-mq-wrap.is-overflow{-webkit-mask-image:none;mask-image:none;text-overflow:ellipsis}
+  .sw-mq-wrap.is-overflow>.sw-mq-inner{animation:none;transform:none;will-change:auto;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
+}
 `

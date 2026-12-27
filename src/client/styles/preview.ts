@@ -1307,11 +1307,11 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-ap-delguard-chk.is-disabled{opacity:.55;cursor:not-allowed}
 .sw-ap-delguard-ft{flex-wrap:wrap}
 
-/* Prompt 458-补 + Prompt 485：在线表格编辑弹窗（<Sheet> 外壳 + UnifiedDocRibbon + 共用 TableFormulaBar/StatsBar + 底部工作表标签栏） */
+/* Prompt 458-补 + Prompt 485 + Prompt 686：在线表格编辑弹窗（<Sheet> 外壳 + UnifiedDocRibbon + 共用 TableFormulaBar/StatsBar + 顶部可拖滚工作表标签栏） */
 .sw-xlsx-body .sw-closeguard{margin:0}
 .sw-xlsx-body .sw-tbl-fxbar{margin:0;border-radius:7px}
 .sw-xlsx-stage{position:relative;flex:1 1 auto;min-height:0;display:flex;flex-direction:column;border:1px solid var(--sw-line);border-radius:8px;background:var(--sw-card,#ffffff);overflow:hidden}
-.sw-xlsx-stage .sw-tbl-statsbar{bottom:42px;right:12px}
+.sw-xlsx-stage .sw-tbl-statsbar{bottom:calc(12px + env(safe-area-inset-bottom, 0px));right:12px}
 .sw-xlsx-gridwrap{flex:1 1 auto;min-height:0;overflow:auto;position:relative;background:var(--sw-card,#ffffff)}
 .sw-xlsx-empty{padding:36px 24px;text-align:center;color:var(--sw-mut);font-size:13px}
 .sw-xlsx-table{border-collapse:separate;border-spacing:0;width:max-content;min-width:100%;font-size:12.5px;color:var(--sw-ink)}
@@ -1336,15 +1336,19 @@ mark.sw-hit.cur{background:#f97316;color:#fff;box-shadow:0 0 0 2px rgba(249,115,
 .sw-xlsx-cell.is-editing{padding:0;user-select:text}
 .sw-xlsx-dirty-mark{position:absolute;top:0;left:0;width:0;height:0;border-top:7px solid #d97706;border-right:7px solid transparent;pointer-events:none}
 .sw-xlsx-inline-in{width:100%;height:30px;padding:0 7px;border:none;outline:none;background:var(--sw-card,#ffffff);color:var(--sw-ink);font-family:var(--sw-font-mono);font-size:12.5px;box-sizing:border-box;display:block}
-.sw-xlsx-tabs{flex:none;display:flex;align-items:stretch;gap:2px;padding:0 8px;border-top:1px solid var(--sw-line);background:var(--sw-soft,#f8fafc);overflow-x:auto;overflow-y:hidden;-webkit-overflow-scrolling:touch;scrollbar-width:thin;box-sizing:border-box}
-.sw-xlsx-tab{position:relative;flex:none;height:34px;padding:0 14px;border:none;border-left:1px solid transparent;border-right:1px solid transparent;background:transparent;color:var(--sw-mut);font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;transition:background-color .12s ease,color .12s ease}
+.sw-xlsx-tabs{--sw-xlsx-tabs-bg:var(--sw-soft,#f8fafc);flex:none;display:flex;align-items:stretch;padding:0 4px;border-bottom:1px solid var(--sw-line);background:var(--sw-xlsx-tabs-bg);touch-action:pan-x;box-sizing:border-box}
+.sw-xlsx-tabs-hs{width:100%;flex:1 1 auto;min-width:0;overflow:hidden}
+.sw-xlsx-tabs-hs .sw-hscroll{overflow-x:auto;overflow-y:hidden;touch-action:pan-x}
+.sw-xlsx-tabs-in,.sw-xlsx-tabs-hs .sw-hscroll-inner.sw-xlsx-tabs-in{display:inline-flex;align-items:stretch;gap:2px;padding:0 4px}
+.sw-xlsx-tabs-hs .sw-hscroll.is-sub>.sw-hscroll-inner>.sw-xlsx-tab{height:34px;min-height:34px}
+.sw-xlsx-tab{position:relative;flex:none;height:34px;min-height:34px;padding:0 13px;border:none;border-left:1px solid transparent;border-right:1px solid transparent;background:transparent;color:var(--sw-mut);font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;white-space:nowrap;touch-action:pan-x;display:inline-flex;align-items:center;transition:background-color .12s ease,color .12s ease}
 .sw-xlsx-tab:hover:not(.on){background:rgba(15,23,42,.04);color:var(--sw-ink)}
 .sw-xlsx-tab.on{background:var(--sw-card,#ffffff);color:#1d4ed8;font-weight:600;border-left-color:var(--sw-line);border-right-color:var(--sw-line);box-shadow:inset 0 -2px 0 #2563eb}
-@media (max-width:768px){
+@media (max-width:768px),(max-width:960px) and (max-height:520px){
   .sw-xlsx-body .sw-closeguard{margin:6px 10px}
   .sw-xlsx-body .sw-tbl-fxbar{border-left:none;border-right:none;border-top:none;border-radius:0;padding:5px 10px}
   .sw-xlsx-stage{border:none;border-radius:0}
-  .sw-xlsx-tabs{padding-bottom:env(safe-area-inset-bottom, 0px)}
+  .sw-xlsx-gridwrap{padding-bottom:env(safe-area-inset-bottom, 0px);box-sizing:border-box}
 }
 /* Prompt 636：合稿全文预览桌面端「悬浮岛 2.0」三岛同色骨架、无硬框柔底按钮与右下角悬浮视图胶囊（严格限定 .sw-ap-modal.is-floating-islands，不改动基础受保护选择器） */
 .sw-ap-modal.is-floating-islands{background:var(--sw-split-canvas);padding:8px;gap:8px;box-sizing:border-box}

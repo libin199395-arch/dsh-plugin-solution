@@ -26,10 +26,13 @@ import {
 } from './blockeditor.js'
 import { FORMAT_CHANGED_EVENT, loadEffectiveFormat } from './doc-render.js'
 import {
+  hasDshmDirectFileShareBridge,
+  hasDshmFilePreviewBridge,
   hasDshmReadAloudBridge,
   hasDshmTextShareBridge,
   invokeDshmReadAloud,
   invokeDshmTextShare,
+  isMobileOrTabletShareEnv,
   stripMarkdownForSpeech,
 } from './dshm-file.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
@@ -1705,7 +1708,9 @@ export function KnowledgeBaseModal(props: {
             size: 'xs',
             title: props.onOpenOriginal != null
               ? '在「文件管理」中查看并定位对应原件'
-              : '在新窗口查看或下载对应原件',
+              : (isCompactMobile || isMobileOrTabletShareEnv() || hasDshmFilePreviewBridge() || hasDshmDirectFileShareBridge()
+                ? '下载对应原件（或在「文件管理」中在线预览）'
+                : '在新窗口查看或下载对应原件'),
             onClick: () => {
               const origId = (detail.meta.sourceOriginalId ?? '').trim()
               if (origId === '') return
@@ -1714,6 +1719,24 @@ export function KnowledgeBaseModal(props: {
                 return
               }
               const url = `${API}/originals/file?id=${encodeURIComponent(origId)}`
+              const avoidBlankNav = isCompactMobile
+                || isMobileOrTabletShareEnv()
+                || hasDshmFilePreviewBridge()
+                || hasDshmDirectFileShareBridge()
+              if (avoidBlankNav) {
+                try {
+                  if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+                    const a = document.createElement('a')
+                    a.href = url + '&download=1'
+                    a.download = (detail.meta.rawFileName ?? '').trim() || origId
+                    a.click()
+                    props.toast('已开始下载原件，也可在「文件管理」中在线预览')
+                    return
+                  }
+                } catch { /* ignore */ }
+                props.toast('请前往「文件管理」在线预览或下载对应原件')
+                return
+              }
               try {
                 if (typeof window !== 'undefined' && typeof window.open === 'function') {
                   window.open(url, '_blank', 'noopener,noreferrer')

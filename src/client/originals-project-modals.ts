@@ -9,6 +9,7 @@ import type { OriginalItemMeta, OriginalListResponse, OriginalPreviewResponse } 
 import { API, apiGet, apiPost } from './http.js'
 import { kbPinyinInitialsSequenceOf, splitKnowledgeSearchTerms } from './knowledge-logic.js'
 import { OriginalCoverDocPreview, OriginalSlideDeckPreview } from './original-rich-preview.js'
+import { OriginalPdfPreview } from './originals-pdf-preview.js'
 import { SpreadsheetPreview } from './spreadsheet-preview.js'
 import { compareTextByPinyin } from './node-manager-dialogs.js'
 import {
@@ -142,10 +143,14 @@ export function QuickOriginalPreviewSheet(props: {
                 }),
               )
               : preview.kind === 'pdf'
-                ? h('iframe', {
-                  className: 'sw-orig-pdf-frame',
-                  src: preview.fileUrl,
+                ? h(OriginalPdfPreview, {
+                  fileUrl: preview.fileUrl,
+                  inlineUrl: `${API}/originals/file?id=${encodeURIComponent(props.item.id)}`,
+                  downloadUrl,
+                  fileName: props.item.fileName,
                   title: props.item.title,
+                  isCompactMobile,
+                  wrapped: false,
                 })
                 : preview.kind === 'spreadsheet'
                   ? h(SpreadsheetPreview, {

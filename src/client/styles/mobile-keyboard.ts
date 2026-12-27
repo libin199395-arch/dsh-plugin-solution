@@ -259,5 +259,8 @@ export const MOBILE_KEYBOARD_CSS = `
     height:34px;
     min-height:34px;
   }
+  [data-sw-kb-open="1"] .sw-kb-sheet .sw-edwork{
+    padding-bottom:0;
+  }
 }
 `

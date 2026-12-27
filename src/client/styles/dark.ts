@@ -31,6 +31,7 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-ap-editbox,[data-sw-theme="dark"] .sw-nlm-fltpop,[data-sw-theme="dark"] .sw-split-more-menu,[data-sw-theme="dark"] .sw-ftpl-popmenu,
 [data-sw-theme="dark"] .sw-nlm-tagdrop,[data-sw-theme="dark"] .sw-voice-portal,[data-sw-theme="dark"] .sw-asr-mask,[data-sw-theme="dark"] .sw-asr-modal,
 [data-sw-theme="dark"] .sw-qc-mask,[data-sw-theme="dark"] .sw-voice-toast,[data-sw-theme="dark"] .sw-float-fmt-card,
+[data-sw-theme="dark"] .sw-orig-pdf-fs-mask,
 [data-sw-theme="dark"] .sw-ed-ribbon.is-float,[data-sw-theme="dark"] .sw-ap-ribbon.is-float{
   color-scheme:dark;
   --sw-bg:#141416;
@@ -949,7 +950,7 @@ export const DARK_CSS = `
 [data-sw-theme="dark"] .sw-xlsx-cell.is-sel{outline-color:#60a5fa}
 [data-sw-theme="dark"] .sw-xlsx-cell.is-in-range{box-shadow:inset 0 0 0 999px rgba(96,165,250,.18)}
 [data-sw-theme="dark"] .sw-xlsx-inline-in{background:#141416;color:#ececf1}
-[data-sw-theme="dark"] .sw-xlsx-tabs{background:#18181b;border-top-color:#2a2a2f}
+[data-sw-theme="dark"] .sw-xlsx-tabs{--sw-xlsx-tabs-bg:#18181b;background:var(--sw-xlsx-tabs-bg);border-bottom-color:#2a2a2f}
 [data-sw-theme="dark"] .sw-xlsx-tab{color:#a1a1aa}
 [data-sw-theme="dark"] .sw-xlsx-tab:hover:not(.on){background:#232329;color:#f4f4f6}
 [data-sw-theme="dark"] .sw-xlsx-tab.on{background:#24242b;color:#93c5fd;border-left-color:#2a2a2f;border-right-color:#2a2a2f;box-shadow:inset 0 -2px 0 #60a5fa}

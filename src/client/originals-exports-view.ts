@@ -23,7 +23,9 @@ import {
 } from './originals-logic.js'
 import { fmtLocalFull } from './ui-shared.js'
 import { FloatingHoverPill, SplitModalAzRail, SplitModalFrame, SplitModalSearchInput, SplitRowMoreMenu, groupItemsByInitial } from './split-modal-shell.js'
+import { AutoScrollText } from './auto-scroll-text.js'
 import { OriginalCoverDocPreview, OriginalSlideDeckPreview } from './original-rich-preview.js'
+import { OriginalPdfPreview } from './originals-pdf-preview.js'
 import { SpreadsheetPreview } from './spreadsheet-preview.js'
 import { UiButton, UiEmptyState, UiFilterPills } from './ui-primitives.js'
 import { UiSelectMenu } from './ui-select-menu.js'
@@ -94,7 +96,6 @@ export function OriginalsExportsView(props: {
   const [azHudLetter, setAzHudLetter] = useState('')
   const [openingSystem, setOpeningSystem] = useState(false)
   const [paperZoom, setPaperZoom] = useState<number>(1)
-  const [titleExpanded, setTitleExpanded] = useState(false)
   const mdPaperCanvasRef = useRef<HTMLDivElement | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
   const azHudTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -104,9 +105,6 @@ export function OriginalsExportsView(props: {
     if (openCoolTimerRef.current != null) clearTimeout(openCoolTimerRef.current)
     if (azHudTimerRef.current != null) clearTimeout(azHudTimerRef.current)
   }, [])
-  useEffect(() => {
-    setTitleExpanded(false)
-  }, [activeKey, props.mobilePane])
 
   const terms = useMemo(() => splitKnowledgeSearchTerms(q), [q])
   const filteredItems = useMemo(() => {
@@ -359,24 +357,19 @@ export function OriginalsExportsView(props: {
     if (preview == null) return null
 
     if (preview.kind === 'pdf') {
-      return h('div', { className: 'sw-orig-prev-wrap' },
-        h('div', { className: 'sw-orig-pdf-wrap' },
-          h('div', { className: 'sw-orig-prev-bar' },
-            h('span', null, '如浏览器内无法直接显示 PDF，可点右侧新标签打开或下载查看'),
-            h('a', {
-              className: 'sw-uip-btn is-soft is-sm',
-              href: inlineUrl,
-              target: '_blank',
-              rel: 'noopener',
-            }, '新标签打开 ↗'),
-          ),
-          h('iframe', {
-            className: 'sw-orig-pdf-frame',
-            src: preview.fileUrl,
-            title: activeItem.fileName,
-          }),
-        ),
-      )
+      return h(OriginalPdfPreview, {
+        fileUrl: preview.fileUrl,
+        inlineUrl,
+        downloadUrl,
+        fileName: activeItem.fileName,
+        title: activeItem.fileName,
+        isCompactMobile: props.isCompactMobile,
+        onNativePreview: hasAnyBridge
+          ? () => { void openExportWithSystem(hasPreviewBridge ? 'preview' : 'share') }
+          : undefined,
+        nativePreviewLabel: hasDirectShare && hasPreviewBridge ? '系统预览' : '预览 / 分享',
+        nativePreviewBusy: openingSystem,
+      })
     }
 
     if (preview.kind === 'spreadsheet') {
@@ -478,18 +471,21 @@ export function OriginalsExportsView(props: {
     : [
       h('div', { key: 'exp-tline', className: 'sw-orig-title-line' },
         h('span', { className: 'sw-orig-badge ' + originalKindBadgeMeta(activeItem.kind).cls }, originalKindBadgeMeta(activeItem.kind).label),
-        props.isCompactMobile
-          ? h('button', {
-            type: 'button',
-            className: 'sw-orig-exp-title is-toggle' + (titleExpanded ? ' is-expanded' : ''),
-            'aria-expanded': titleExpanded,
-            title: titleExpanded ? '点击收起文件名' : `${activeItem.fileName}（点击展开完整文件名）`,
-            onClick: () => setTitleExpanded((v) => !v),
-          }, activeItem.fileName)
-          : h('span', { className: 'sw-orig-exp-title', title: activeItem.rel }, activeItem.fileName),
+        h(AutoScrollText, {
+          as: 'div',
+          className: 'sw-orig-exp-title',
+          text: activeItem.fileName,
+          title: activeItem.rel || activeItem.fileName,
+        }),
       ),
       h('div', { key: 'exp-tmeta', className: 'sw-orig-tags-meta' },
-        h('span', { className: 'sw-orig-proj-pill', title: activeItem.projectName }, activeItem.projectName),
+        h('span', { className: 'sw-orig-proj-pill', title: activeItem.projectName },
+          h(AutoScrollText, {
+            as: 'span',
+            text: activeItem.projectName,
+            title: activeItem.projectName,
+          }),
+        ),
         h('span', { className: 'sw-orig-cat-pill' + (activeItem.category === 'deliverable' ? ' is-deliv' : '') },
           activeItem.category === 'assemble' ? '方案合稿' : '配套材料'),
         h('span', {

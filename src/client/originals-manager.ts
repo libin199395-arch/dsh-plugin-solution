@@ -22,8 +22,10 @@ import { API, apiGet, apiPost } from './http.js'
 import { kbPinyinInitialsSequenceOf, splitKnowledgeSearchTerms } from './knowledge-logic.js'
 import { MOBILE_BACK_PRIORITY, useMobileBackHandler } from './mobile-back-nav.js'
 import { CompactTagsRow, compareTextByPinyin } from './node-manager-dialogs.js'
+import { AutoScrollText } from './auto-scroll-text.js'
 import { OriginalsExportsView } from './originals-exports-view.js'
 import { OriginalCoverDocPreview, OriginalSlideDeckPreview } from './original-rich-preview.js'
+import { OriginalPdfPreview } from './originals-pdf-preview.js'
 import { SpreadsheetPreview } from './spreadsheet-preview.js'
 import {
   ORIGINAL_KIND_FILTER_OPTIONS,
@@ -376,7 +378,6 @@ export function OriginalsManagerModal(props: {
 
   const [renamingTitle, setRenamingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
-  const [titleExpanded, setTitleExpanded] = useState(false)
   const [editingNote, setEditingNote] = useState(false)
   const [noteDraft, setNoteDraft] = useState('')
 
@@ -421,14 +422,10 @@ export function OriginalsManagerModal(props: {
     if (mobilePane === 'list') {
       setEditingNote(false)
       setRenamingTitle(false)
-      setTitleExpanded(false)
       setDetailMenuOpen(false)
       setConfirmDel(false)
     }
   }, [mobilePane])
-  useEffect(() => {
-    setTitleExpanded(false)
-  }, [activeId])
 
   useMobileBackHandler(
     inMobileDetail,
@@ -944,24 +941,19 @@ export function OriginalsManagerModal(props: {
     }
 
     if (preview.kind === 'pdf') {
-      return h('div', { className: 'sw-orig-prev-wrap' },
-        h('div', { className: 'sw-orig-pdf-wrap' },
-          h('div', { className: 'sw-orig-prev-bar' },
-            h('span', null, '如浏览器内无法直接显示 PDF，可点右侧新标签打开或下载查看'),
-            h('a', {
-              className: 'sw-uip-btn is-soft is-sm',
-              href: inlineUrl,
-              target: '_blank',
-              rel: 'noopener',
-            }, '新标签打开 ↗'),
-          ),
-          h('iframe', {
-            className: 'sw-orig-pdf-frame',
-            src: preview.fileUrl,
-            title: activeItem.title,
-          }),
-        ),
-      )
+      return h(OriginalPdfPreview, {
+        fileUrl: preview.fileUrl,
+        inlineUrl,
+        downloadUrl,
+        fileName: activeItem.fileName,
+        title: activeItem.title,
+        isCompactMobile,
+        onNativePreview: hasAnyBridge
+          ? () => { void openOriginalWithSystem(hasPreviewBridge ? 'preview' : 'share') }
+          : undefined,
+        nativePreviewLabel: hasDirectShare && hasPreviewBridge ? '系统预览' : '预览 / 分享',
+        nativePreviewBusy: openingSystem,
+      })
     }
 
     if (preview.kind === 'spreadsheet') {
@@ -1184,28 +1176,31 @@ export function OriginalsManagerModal(props: {
           : h('button', {
             type: 'button',
             className: 'sw-orig-title-btn',
-            'aria-expanded': isCompactMobile ? titleExpanded : undefined,
-            title: isCompactMobile
-              ? (titleExpanded ? '点击收起文件名' : `${activeItem.fileName}（点击展开完整文件名）`)
-              : `${activeItem.fileName}（点击重命名文件标题）`,
+            title: `${activeItem.fileName}（点击重命名文件标题）`,
             onClick: () => {
-              if (isCompactMobile) {
-                setTitleExpanded((v) => !v)
-              } else {
-                setTitleDraft(activeItem.title)
-                setRenamingTitle(true)
-              }
+              setTitleDraft(activeItem.title)
+              setRenamingTitle(true)
             },
-          }, h('span', { className: 'sw-orig-title-clamp' + (isCompactMobile && titleExpanded ? ' is-expanded' : '') }, activeItem.title)),
+          }, h(AutoScrollText, {
+            as: 'span',
+            className: 'sw-orig-title-text',
+            text: activeItem.title,
+            title: `${activeItem.fileName}（点击重命名文件标题）`,
+          })),
       ),
       h('div', { key: 'orig-tmeta', className: 'sw-orig-tags-meta' },
         ...(activeItem.tags ?? []).map((tg) => h(UiBadge, {
           key: 'det-tg-' + tg,
           tone: 'blue',
           size: 'xs',
-          title: '点击管理当前文件标签',
+          className: 'sw-orig-det-tag',
+          title: `${tg}（点击管理当前文件标签）`,
           onClick: () => setTagMgrOpen(true),
-        }, tg)),
+        }, h(AutoScrollText, {
+          as: 'span',
+          text: tg,
+          title: `${tg}（点击管理当前文件标签）`,
+        }))),
         (activeItem.tags ?? []).length === 0
           ? h(UiBadge, {
             tone: 'neutral',

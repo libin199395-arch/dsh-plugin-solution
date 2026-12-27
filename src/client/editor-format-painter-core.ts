@@ -785,7 +785,8 @@ export function clampFloatingToolbarPos(
  * 移动端窄屏工具栏位置解析：
  * - 普通块级/文档编辑场景（`hideFollow !== true`）：小屏一律强制锁定 `'follow'`（跟随编辑块），
  *   不覆写桌面端在 localStorage 中的用户偏好；
- * - 纯网格表格等无块跟随语义的场景（`hideFollow === true`）：移动端遇到 `'float'` 或 `'follow'` 安全回落为 `'top'`；
+ * - 纯网格表格等无块跟随语义的场景（`hideFollow === true`）：小屏一律强制锁定 `'top'`（顶部固定，避免底部停靠撞系统手势条与软键盘），
+ *   不覆写桌面端在 localStorage 中的用户偏好；
  * - 桌面端（`isMobile === false`）：完整保留 4 档（纯网格隐藏 `'follow'` 时回落 `'top'`）。
  */
 export function resolveEffectiveToolbarMode(
@@ -794,16 +795,15 @@ export function resolveEffectiveToolbarMode(
   hideFollow = false,
 ): EditorToolbarMode {
   if (isMobile) {
-    if (hideFollow) return mode === 'float' || mode === 'follow' ? 'top' : mode
-    return 'follow'
+    return hideFollow ? 'top' : 'follow'
   }
   if (hideFollow && mode === 'follow') return 'top'
   return mode
 }
 
-/** 是否显示「工具栏位置 ▾」切换器：小屏块级/文档编辑已锁定跟随，隐藏位置切换器释放顶栏空间 */
-export function shouldRenderToolbarLayoutSwitcher(isMobile: boolean, hideFollow = false): boolean {
-  return !(isMobile && !hideFollow)
+/** 是否显示「工具栏位置 ▾」切换器：小屏已统一锁定最优位置（块级锁定 follow、纯网格锁定 top），一律隐藏以释放顶栏空间；桌面端始终显示 */
+export function shouldRenderToolbarLayoutSwitcher(isMobile: boolean, _hideFollow = false): boolean {
+  return !isMobile
 }
 
 export interface FloatingBarFlipInput {
