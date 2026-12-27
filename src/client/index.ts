@@ -26,6 +26,7 @@ import { Entry, GlobalManagerOverlayHost, type EntryOpenManagerReq } from './ent
 import { VoiceMemoOverlay, requestFocusMemo, useVoiceMemoController } from './voice-memo-hud.js'
 import { MOBILE_BACK_PRIORITY, installMobileSwipeBackGesture, useMobileBackHandler } from './mobile-back-nav.js'
 import { installMobileKeyboardGuard } from './mobile-keyboard-guard.js'
+import { installPillMarqueeGuard } from './pill-marquee-guard.js'
 import { Stats, TabBar, clampCtxMenuPos, computeModTreeFoldState, dialogName, findModById, getModTreeFoldLabels, mergeSyncedProjTabs, readCurrent, readHiddenTabs, readOnlyRunning, readTabs, reorderProjTabs, stepCollapseModTree, stepExpandModTree, writeCurrent, writeHiddenTabs, writeOnlyRunning, writeTabs, type CtxMenuState, type FilterKey, type ProjTab, type TabSummary } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { isModKey, shortcutKeyOf } from './editor-shortcuts.js'
@@ -2594,6 +2595,7 @@ function Dock(props?: { sessionId?: string }): unknown {
   }
   useEffect(() => installMobileSwipeBackGesture(), [])
   useEffect(() => installMobileKeyboardGuard(), [])
+  useEffect(() => installPillMarqueeGuard(), [])
   useMobileBackHandler(dialog != null && dialog !== '', back, '返回首页', MOBILE_BACK_PRIORITY.PAGE)
   useMobileBackHandler(isMainWorkbench && imOpen, closeImModal, '关闭助手', MOBILE_BACK_PRIORITY.MODAL)
 

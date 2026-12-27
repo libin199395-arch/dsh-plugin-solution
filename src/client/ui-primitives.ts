@@ -133,11 +133,14 @@ export function UiFilterPills<T extends string>(props: UiFilterPillsProps<T>): u
       type: 'button',
       role: 'tab',
       'aria-selected': active,
-      title: opt.title,
+      title: opt.title ?? opt.label,
       className: cls,
       onClick: () => props.onChange(opt.value),
     },
-      h('span', { className: 'sw-uip-pill-lbl' }, opt.label),
+      h('span', {
+        className: 'sw-uip-pill-lbl sw-mq-wrap is-inline sw-pill-mq',
+        'data-sw-mq-auto': '1',
+      }, h('span', { className: 'sw-mq-inner' }, opt.label)),
       opt.count !== undefined
         ? h('span', { className: 'sw-uip-pill-cnt' }, String(opt.count))
         : null,
@@ -171,6 +174,8 @@ export interface UiBadgeProps {
   size?: UiBadgeSize
   title?: string
   className?: string
+  /** 为 true 时豁免 6 字槽位上限，完整静态展示系统说明性长徽标（默认 false） */
+  noCap?: boolean
   onClick?: () => void
   children?: unknown
 }
@@ -182,20 +187,28 @@ export function UiBadge(props: UiBadgeProps): unknown {
   const cls = 'sw-uip-badge is-' + tone + ' is-' + size
     + (clickable ? ' is-clickable' : '')
     + (props.className != null && props.className !== '' ? ' ' + props.className : '')
+  const isStringChild = typeof props.children === 'string'
+  const resolvedTitle = props.title ?? (isStringChild ? props.children as string : undefined)
+  const content = isStringChild && props.noCap !== true
+    ? h('span', {
+      className: 'sw-mq-wrap is-inline sw-pill-mq',
+      'data-sw-mq-auto': '1',
+    }, h('span', { className: 'sw-mq-inner' }, props.children))
+    : props.children
 
   if (clickable) {
     return h('button', {
       type: 'button',
       className: cls,
-      title: props.title,
+      title: resolvedTitle,
       onClick: props.onClick,
-    }, props.children)
+    }, content)
   }
 
   return h('span', {
     className: cls,
-    title: props.title,
-  }, props.children)
+    title: resolvedTitle,
+  }, content)
 }
 
 export interface UiSectionCardProps {

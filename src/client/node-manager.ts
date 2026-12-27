@@ -1239,7 +1239,11 @@ export function NodeLibManager(props: {
       showInlineSingleTag
         ? h('span', {
           className: 'sw-nlm-tag is-inline',
-        }, visibleTags[0])
+          title: visibleTags[0],
+        }, h('span', {
+          className: 'sw-mq-wrap is-inline sw-pill-mq',
+          'data-sw-mq-auto': '1',
+        }, h('span', { className: 'sw-mq-inner' }, visibleTags[0])))
         : null,
       !batchMode
         ? h(SplitRowMoreMenu, {
@@ -1308,13 +1312,20 @@ export function NodeLibManager(props: {
           ...visibleTags.map((tg) => h('span', {
             key: 'rt-' + tg,
             className: 'sw-nlm-tag',
-          }, tg)),
+            title: tg,
+          }, h('span', {
+            className: 'sw-mq-wrap is-inline sw-pill-mq',
+            'data-sw-mq-auto': '1',
+          }, h('span', { className: 'sw-mq-inner' }, tg)))),
           isDupTitle && rowTags.length === 0
             ? rowScenarios.slice(0, 2).map((sc) => h('span', {
               key: 'rs-' + sc,
               className: 'sw-nlm-belong',
-              title: '同名节点所属场景提示',
-            }, sc))
+              title: sc + '（同名节点所属场景提示）',
+            }, h('span', {
+              className: 'sw-mq-wrap is-inline sw-pill-mq',
+              'data-sw-mq-auto': '1',
+            }, h('span', { className: 'sw-mq-inner' }, sc))))
             : null,
         )
         : null,
@@ -1477,7 +1488,7 @@ export function NodeLibManager(props: {
           h('span', { className: 'sw-grow' }),
           h('div', { className: 'sw-nlm-typebar-hd', title: typeTip },
             d.hasForm
-              ? h(UiBadge, { tone: 'neutral', size: 'xs', className: 'sw-nlm-lockbadge' }, '表单类 · 锁定')
+              ? h(UiBadge, { tone: 'neutral', size: 'xs', className: 'sw-nlm-lockbadge', noCap: true }, '表单类 · 锁定')
               : h(UiSegmented<'generated' | 'fixed' | 'script'>, {
                 value: nodeMode,
                 size: 'sm',
@@ -1584,8 +1595,8 @@ export function NodeLibManager(props: {
               h('span', null, '固定模板正文'),
               h('span', { className: 'sw-grow' }),
               detail.snippetId != null && detail.snippetId !== ''
-                ? h(UiBadge, { tone: 'neutral', size: 'xs' }, '片段 ' + detail.snippetId)
-                : h(UiBadge, { tone: 'neutral', size: 'xs' }, '保存时自动新建片段')),
+                ? h(UiBadge, { tone: 'neutral', size: 'xs', noCap: true }, '片段 ' + detail.snippetId)
+                : h(UiBadge, { tone: 'neutral', size: 'xs', noCap: true }, '保存时自动新建片段')),
             h('div', { className: 'sw-block-b' },
               h(TemplateEditor, {
                 value: templateText,

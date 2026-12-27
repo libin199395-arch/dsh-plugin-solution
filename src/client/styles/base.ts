@@ -26,6 +26,7 @@ export const BASE_CSS = `
   --sw-pill-amber-bg:rgba(217,119,6,.11);--sw-pill-amber-fg:#b45309;
   --sw-pill-red-bg:rgba(220,38,38,.10);--sw-pill-red-fg:#b91c1c;
   --sw-pill-purple-bg:rgba(124,58,237,.10);--sw-pill-purple-fg:#6d28d9;
+  --sw-pill-text-cap:6em;
   --sw-accent:#2563eb;
   /* Prompt 117 / Prompt 120：全站三类操作按钮、多列齐平高度与状态切换分段控件 Token */
   --sw-pri-bg:#2563eb;--sw-pri-hov:#1d4ed8;
@@ -1054,16 +1055,22 @@ export const BASE_CSS = `
 /* Prompt 573：拖拽调整并排/详情宽度期间禁选字并暂停 transition，避免动画拖影与重绘卡顿 */
 [data-sw-im-resizing="1"] .sw-root,[data-sw-im-resizing="1"] .sw-im-modal{user-select:none;-webkit-user-select:none}
 [data-sw-im-resizing="1"] .sw-body,[data-sw-im-resizing="1"] .sw-body *,[data-sw-im-resizing="1"] .sw-im-modal,[data-sw-im-resizing="1"] .sw-im-modal *{transition:none !important}
-/* 单行超长文本自动平滑往返滚动组件（AutoScrollText，未溢出零动画，透明渐隐天然适配任意亮暗/胶囊底色） */
+/* 单行超长文本与动态胶囊统一自动平滑往返滚动（未溢出零动画，透明渐隐天然适配任意亮暗/胶囊底色） */
 .sw-mq-wrap{display:block;max-width:100%;min-width:0;overflow:hidden;white-space:nowrap;box-sizing:border-box}
 .sw-mq-wrap.is-inline{display:inline-block;vertical-align:middle}
+.sw-mq-wrap.sw-pill-mq{max-width:var(--sw-pill-text-cap,6em);flex:0 1 auto;min-width:0;line-height:1.35;vertical-align:middle}
 .sw-mq-inner{display:inline-block;white-space:nowrap;will-change:auto}
-.sw-mq-wrap.is-overflow{text-align:left;-webkit-mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 14px),transparent 100%);mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 14px),transparent 100%)}
-.sw-mq-wrap.is-overflow>.sw-mq-inner{will-change:transform;animation:sw-marquee-pingpong var(--sw-mq-dur,8s) linear infinite}
-.sw-mq-wrap.is-overflow:hover>.sw-mq-inner,.sw-mq-wrap.is-overflow:active>.sw-mq-inner,.sw-mq-wrap.is-overflow:focus-within>.sw-mq-inner{animation-play-state:paused}
+.sw-mq-wrap.is-overflow,.sw-mq-wrap[data-sw-mq-state="overflow"]{text-align:left;-webkit-mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 14px),transparent 100%);mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 14px),transparent 100%)}
+.sw-mq-wrap.sw-pill-mq.is-overflow,.sw-mq-wrap.sw-pill-mq[data-sw-mq-state="overflow"]{-webkit-mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 10px),transparent 100%);mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 10px),transparent 100%)}
+.sw-mq-wrap.is-overflow>.sw-mq-inner,.sw-mq-wrap[data-sw-mq-state="overflow"]>.sw-mq-inner{will-change:transform;animation:sw-marquee-pingpong var(--sw-mq-dur,8s) linear infinite}
+.sw-mq-wrap.is-overflow:active>.sw-mq-inner,.sw-mq-wrap.is-overflow:focus-within>.sw-mq-inner,.sw-mq-wrap[data-sw-mq-state="overflow"]:active>.sw-mq-inner,.sw-mq-wrap[data-sw-mq-state="overflow"]:focus-within>.sw-mq-inner{animation-play-state:paused}
+@media (hover: hover) and (pointer: fine){
+  .sw-mq-wrap.is-overflow:hover>.sw-mq-inner,.sw-mq-wrap[data-sw-mq-state="overflow"]:hover>.sw-mq-inner{animation-play-state:paused}
+}
+.sw-mq-wrap.is-offscreen>.sw-mq-inner,.sw-mq-wrap[data-sw-mq-offscreen="1"]>.sw-mq-inner{animation-play-state:paused;will-change:auto}
 @keyframes sw-marquee-pingpong{0%,16%{transform:translateX(0)}64%,82%{transform:translateX(var(--sw-mq-dist,0px))}100%{transform:translateX(0)}}
 @media (prefers-reduced-motion:reduce){
-  .sw-mq-wrap.is-overflow{-webkit-mask-image:none;mask-image:none;text-overflow:ellipsis}
-  .sw-mq-wrap.is-overflow>.sw-mq-inner{animation:none;transform:none;will-change:auto;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
+  .sw-mq-wrap.is-overflow,.sw-mq-wrap[data-sw-mq-state="overflow"]{-webkit-mask-image:none;mask-image:none;text-overflow:ellipsis}
+  .sw-mq-wrap.is-overflow>.sw-mq-inner,.sw-mq-wrap[data-sw-mq-state="overflow"]>.sw-mq-inner{animation:none;transform:none;will-change:auto;max-width:100%;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
 }
 `

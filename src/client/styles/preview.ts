@@ -72,7 +72,12 @@ export const PREVIEW_CSS = `
 .sw-rev-card-title{font-size:13px;font-weight:600;margin:5px 0 6px;line-height:1.4;color:var(--sw-ink)}
 .sw-rev-code{font-size:11.5px;font-weight:700;color:#1d4ed8;background:#eff6ff;padding:1px 6px;border-radius:5px}
 .sw-rev-code.lg{font-size:12.5px;padding:2px 8px}
-.sw-rev-cat{font-size:11px;color:var(--sw-ink2,#475569);background:#f1f5f9;padding:1px 6px;border-radius:5px}
+.sw-rev-cat{display:inline-flex;align-items:center;max-width:100%;font-size:11px;color:var(--sw-ink2,#475569);background:#f1f5f9;padding:1px 6px;border-radius:5px;overflow:hidden;white-space:nowrap;flex:none;box-sizing:border-box}
+.sw-rev-cat>.sw-mq-wrap{flex:0 1 auto;min-width:0;text-overflow:clip}
+.sw-rev-cat:active .sw-mq-wrap[data-sw-mq-state="overflow"]>.sw-mq-inner{animation-play-state:paused}
+@media (hover: hover) and (pointer: fine){
+  .sw-rev-cat:hover .sw-mq-wrap[data-sw-mq-state="overflow"]>.sw-mq-inner{animation-play-state:paused}
+}
 .sw-rev-cat.lg{margin-left:6px;font-size:11.5px}
 .sw-rev-st{margin-left:auto;font-size:11px;padding:1px 6px;border-radius:999px;font-weight:600}
 .sw-rev-st.open{background:#fef3c7;color:#92400e}

@@ -360,7 +360,11 @@ export function OriginalMultiPickerSheet(props: {
               h('div', { className: 'sw-kb-pickcard-h' },
                 h('input', { type: 'checkbox', checked: on, onChange: () => {} }),
                 h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
-                h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, it.title),
+                h('span', {
+                  className: 'sw-orig-pick-title sw-mq-wrap is-inline',
+                  'data-sw-mq-auto': '1',
+                  title: it.title,
+                }, h('span', { className: 'sw-mq-inner' }, it.title)),
                 h('span', { className: 'sw-dim' }, formatOriginalBytes(it.bytes)),
               ),
               h('div', { className: 'sw-kb-pickcard-sum' },
@@ -368,7 +372,11 @@ export function OriginalMultiPickerSheet(props: {
               ),
               (it.tags?.length ?? 0) > 0
                 ? h('div', { className: 'sw-kb-pickcard-meta' },
-                  ...(it.tags ?? []).map((tg) => h('span', { key: tg, className: 'sw-nlm-tag' }, tg)))
+                  ...(it.tags ?? []).map((tg) => h('span', { key: tg, className: 'sw-nlm-tag', title: tg },
+                    h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                      h('span', { className: 'sw-mq-inner' }, tg),
+                    ),
+                  )))
                 : null,
             )
           }),
@@ -485,9 +493,13 @@ export function UnitOriginalRefsSection(props: {
           },
             h('div', { className: 'sw-kb-ref-main' },
               h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
-              h('span', { className: 'sw-kb-ref-title', title }, title),
+              h('span', { className: 'sw-kb-ref-title sw-mq-wrap is-inline', 'data-sw-mq-auto': '1', title },
+                h('span', { className: 'sw-mq-inner' }, title),
+              ),
               fileName !== '' && fileName !== title
-                ? h('span', { className: 'sw-kb-ref-meta sw-orig-ref-fname', title: fileName }, fileName)
+                ? h('span', { className: 'sw-kb-ref-meta sw-orig-ref-fname sw-mq-wrap is-inline', 'data-sw-mq-auto': '1', title: fileName },
+                  h('span', { className: 'sw-mq-inner' }, fileName),
+                )
                 : null,
               bytes > 0 ? h('span', { className: 'sw-kb-ref-meta' }, formatOriginalBytes(bytes)) : null,
               missing ? h('span', { className: 'sw-nlm-belong' }, '文件已删除') : null,

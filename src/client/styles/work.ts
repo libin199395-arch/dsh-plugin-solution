@@ -547,6 +547,11 @@ label.sw-edit-l{cursor:pointer}
 .sw-chipn{display:inline-flex;align-items:center;gap:6px;max-width:280px;padding:4px 9px;border:1px solid var(--sw-line);border-radius:8px;background:#fff;cursor:pointer;font-size:13.5px}
 .sw-chipn:hover{border-color:#c7d2fe;background:#f8faff}
 .sw-chipn-t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sw-chipn-t.sw-mq-wrap{flex:0 1 auto;min-width:0;text-overflow:clip}
+.sw-chipn:active .sw-mq-wrap[data-sw-mq-state="overflow"]>.sw-mq-inner{animation-play-state:paused}
+@media (hover: hover) and (pointer: fine){
+  .sw-chipn:hover .sw-mq-wrap[data-sw-mq-state="overflow"]>.sw-mq-inner{animation-play-state:paused}
+}
 .sw-chipn-s{font-size:12px;color:var(--sw-mut);flex:none}
 
 /* 弹层：运行日志（按钮唤醒，不占项目空间） */
@@ -591,7 +596,7 @@ label.sw-edit-l{cursor:pointer}
 .sw-dep-chip{display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:2px 4px 2px 8px;border:1px solid var(--sw-line);border-radius:999px;background:var(--sw-soft);font-size:12.5px;line-height:1.6}
 .sw-dep-chip.miss{border-color:#fecaca;background:#fef2f2;color:#b91c1c}
 .sw-dep-chip-t{max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sw-dep-x{border:none;background:transparent;color:var(--sw-mut);cursor:pointer;font-size:13px;line-height:1;padding:2px 5px;border-radius:999px}
+.sw-dep-x{border:none;background:transparent;color:var(--sw-mut);cursor:pointer;font-size:13px;line-height:1;padding:2px 5px;border-radius:999px;flex:none}
 .sw-dep-x:hover{background:#e2e8f0;color:#111}
 .sw-dep-pick{margin-top:6px;border:1px solid var(--sw-line);border-radius:8px;padding:7px;background:#fff;display:flex;flex-direction:column;gap:6px}
 .sw-dep-list{max-height:220px;overflow:auto;display:flex;flex-direction:column;gap:2px}

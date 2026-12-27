@@ -1445,7 +1445,10 @@ export function ScenarioEditor(props: {
                   className: 'sw-dep-chip' + (slotHit == null ? ' miss' : ''),
                   title: (parentTitle !== '' ? parentTitle + ' / ' : '') + depTitleOf(id) + '（' + id + '）',
                 },
-                  h('span', { className: 'sw-dep-chip-t' }, depTitleOf(id)),
+                  h('span', {
+                    className: 'sw-dep-chip-t sw-mq-wrap is-inline sw-pill-mq',
+                    'data-sw-mq-auto': '1',
+                  }, h('span', { className: 'sw-mq-inner' }, depTitleOf(id))),
                   h('button', {
                     className: 'sw-dep-x', type: 'button',
                     'aria-label': '移除依赖 ' + depTitleOf(id),
@@ -1500,7 +1503,13 @@ export function ScenarioEditor(props: {
                       onChange: () => toggleTaskDep(s.id),
                     }),
                     h('span', { className: 'sw-scned-depitem-t' }, sTitle),
-                    pTitle !== '' ? h('span', { className: 'sw-scned-depitem-m' }, pTitle) : null,
+                    pTitle !== ''
+                      ? h('span', { className: 'sw-scned-depitem-m', title: pTitle },
+                        h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                          h('span', { className: 'sw-mq-inner' }, pTitle),
+                        ),
+                      )
+                      : null,
                   )
                 })),
             ),
@@ -2185,7 +2194,11 @@ export function ScenarioEditor(props: {
                       ),
                       Array.isArray(n.tags) && n.tags.length > 0
                         ? h('span', { className: 'sw-scned-picktags' },
-                          ...n.tags.map((tg) => h('span', { key: 'snt-' + tg, className: 'sw-nlm-tag' }, tg)),
+                          ...n.tags.map((tg) => h('span', { key: 'snt-' + tg, className: 'sw-nlm-tag', title: tg },
+                            h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                              h('span', { className: 'sw-mq-inner' }, tg),
+                            ),
+                          )),
                         )
                         : null,
                     )),

@@ -152,7 +152,11 @@ export function KnowledgeMultiPickerSheet(props: {
               it.summary ? h('div', { className: 'sw-kb-pickcard-sum' }, it.summary) : null,
               (it.tags?.length ?? 0) > 0
                 ? h('div', { className: 'sw-kb-pickcard-meta' },
-                  ...(it.tags ?? []).map((tg) => h('span', { key: tg, className: 'sw-nlm-tag' }, tg)))
+                  ...(it.tags ?? []).map((tg) => h('span', { key: tg, className: 'sw-nlm-tag', title: tg },
+                    h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                      h('span', { className: 'sw-mq-inner' }, tg),
+                    ),
+                  )))
                 : null,
             )
           }),

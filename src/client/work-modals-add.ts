@@ -966,7 +966,11 @@ export function AddUnitModal(props: {
                         },
                           h('div', { className: 'sw-combo-top' },
                             h('span', { className: 'sw-combo-title' }, highlightTokens(item.title, tokens)),
-                            ...(Array.isArray(item.tags) ? item.tags.map((tg) => h('span', { key: 'ct-' + tg, className: 'sw-nlm-tag' }, tg)) : []),
+                            ...(Array.isArray(item.tags) ? item.tags.map((tg) => h('span', { key: 'ct-' + tg, className: 'sw-nlm-tag', title: tg },
+                              h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                                h('span', { className: 'sw-mq-inner' }, tg),
+                              ),
+                            )) : []),
                             h('span', { className: 'sw-combo-badge ' + LIB_KIND_CLS[k] }, LIB_KIND_LABEL[k]),
                             inProj ? h('span', { className: 'sw-combo-inproj' }, '已在项目中') : null,
                           ),
@@ -999,7 +1003,11 @@ export function AddUnitModal(props: {
                 const previewAlloc = allocateLibraryNodeIdAndOutput(picked, libTitle.trim() || picked.title || '', props.units)
                 return h('div', { className: 'sw-lib-sum' },
                   h('span', { className: 'sw-combo-badge ' + LIB_KIND_CLS[pickedKind] }, LIB_KIND_LABEL[pickedKind]),
-                  ...(Array.isArray(picked.tags) ? picked.tags.map((tg) => h('span', { key: 'pt-' + tg, className: 'sw-nlm-tag' }, tg)) : []),
+                  ...(Array.isArray(picked.tags) ? picked.tags.map((tg) => h('span', { key: 'pt-' + tg, className: 'sw-nlm-tag', title: tg },
+                    h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                      h('span', { className: 'sw-mq-inner' }, tg),
+                    ),
+                  )) : []),
                   previewAlloc.output !== ''
                     ? h('span', { className: 'sw-lib-sum-path', title: '产物路径' }, previewAlloc.output)
                     : null,

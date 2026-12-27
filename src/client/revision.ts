@@ -1105,7 +1105,13 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
                                 },
                                   h('div', { className: 'sw-rev-card-top' },
                                     h('span', { className: 'sw-rev-code' }, it.code),
-                                    it.category ? h('span', { className: 'sw-rev-cat' }, it.category) : null,
+                                    it.category
+                                      ? h('span', { className: 'sw-rev-cat', title: it.category },
+                                        h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                                          h('span', { className: 'sw-mq-inner' }, it.category),
+                                        ),
+                                      )
+                                      : null,
                                     h('span', { className: 'sw-rev-st ' + stInfo.cls }, stInfo.text),
                                   ),
                                   h('div', { className: 'sw-rev-card-title' }, it.title),
@@ -1262,7 +1268,13 @@ export function RevisionCenterModal(props: RevisionModalProps): unknown {
                             },
                               h('div', { className: 'sw-rev-card-top' },
                                 h('span', { className: 'sw-rev-code' }, it.code),
-                                it.category ? h('span', { className: 'sw-rev-cat' }, it.category) : null,
+                                it.category
+                                  ? h('span', { className: 'sw-rev-cat', title: it.category },
+                                    h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                                      h('span', { className: 'sw-mq-inner' }, it.category),
+                                    ),
+                                  )
+                                  : null,
                                 h('span', { className: 'sw-rev-card-tail' },
                                   h(UiBadge, { tone: statusBadgeTone(it.status), size: 'xs' }, stInfo.text),
                                   h(SplitRowMoreMenu, {

@@ -458,7 +458,13 @@ export function UnitKnowledgeRefsSection(props: {
             h('div', { className: 'sw-kb-ref-main' },
               h('span', { className: 'sw-kb-ref-title', title }, title),
               st != null && st.chars > 0 ? h('span', { className: 'sw-kb-ref-meta' }, `${String(st.chars)} 字`) : null,
-              st?.status === 'snapshot-only' ? h('span', { className: 'sw-nlm-belong' }, '项目快照') : null,
+              st?.status === 'snapshot-only'
+                ? h('span', { className: 'sw-nlm-belong', title: '项目快照' },
+                  h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                    h('span', { className: 'sw-mq-inner' }, '项目快照'),
+                  ),
+                )
+                : null,
               revised
                 ? h('button', {
                   type: 'button',
@@ -734,9 +740,13 @@ export function KnowledgeInsertModal(props: {
               ...allTags.map((tg) => h('button', {
                 key: 'itg-' + tg,
                 type: 'button',
+                title: tg,
                 className: 'sw-nlm-tagcat' + (tagFilter === tg ? ' on' : ''),
                 onClick: () => setTagFilter(tagFilter === tg ? '' : tg),
-              }, h('span', { className: 'sw-nlm-tagcat-t' }, tg))),
+              }, h('span', {
+                className: 'sw-nlm-tagcat-t sw-mq-wrap is-inline sw-pill-mq',
+                'data-sw-mq-auto': '1',
+              }, h('span', { className: 'sw-mq-inner' }, tg)))),
             )
             : null,
         ),
@@ -755,7 +765,11 @@ export function KnowledgeInsertModal(props: {
                   h('span', { className: 'sw-nlm-rowt' }, it.title),
                 ),
                 (it.tags ?? []).length > 0
-                  ? h('span', { className: 'sw-nlm-tag' }, it.tags[0])
+                  ? h('span', { className: 'sw-nlm-tag', title: it.tags[0] },
+                    h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                      h('span', { className: 'sw-mq-inner' }, it.tags[0]),
+                    ),
+                  )
                   : null,
               )),
         ),
@@ -1152,9 +1166,13 @@ export function KnowledgeReplaceUnitModal(props: {
               ...allTags.map((tg) => h('button', {
                 key: 'rtg-' + tg,
                 type: 'button',
+                title: tg,
                 className: 'sw-nlm-tagcat' + (tagFilter === tg ? ' on' : ''),
                 onClick: () => setTagFilter(tagFilter === tg ? '' : tg),
-              }, h('span', { className: 'sw-nlm-tagcat-t' }, tg))),
+              }, h('span', {
+                className: 'sw-nlm-tagcat-t sw-mq-wrap is-inline sw-pill-mq',
+                'data-sw-mq-auto': '1',
+              }, h('span', { className: 'sw-mq-inner' }, tg)))),
             )
             : null,
         ),
@@ -1173,7 +1191,11 @@ export function KnowledgeReplaceUnitModal(props: {
                   h('span', { className: 'sw-nlm-rowt' }, it.title),
                 ),
                 (it.tags ?? []).length > 0
-                  ? h('span', { className: 'sw-nlm-tag' }, it.tags[0])
+                  ? h('span', { className: 'sw-nlm-tag', title: it.tags[0] },
+                    h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                      h('span', { className: 'sw-mq-inner' }, it.tags[0]),
+                    ),
+                  )
                   : null,
               )),
         ),

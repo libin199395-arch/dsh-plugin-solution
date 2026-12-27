@@ -91,20 +91,119 @@ export interface AutoScrollTextProps {
   as?: 'span' | 'div'
   speedPxPerSec?: number
   active?: boolean
+  /** 离开可视区自动挂 `.is-offscreen` 暂停动画并释放合成层（默认 true） */
+  pauseOffscreen?: boolean
+  /** 紧凑胶囊模式：附加 `.sw-pill-mq`，自动套用全站 6 字文字槽上限与紧凑渐隐遮罩（默认 false） */
+  pill?: boolean
+}
+
+interface SharedResizePool {
+  ctor: typeof ResizeObserver
+  obs: ResizeObserver
+  listeners: Map<Element, Set<() => void>>
+}
+
+interface SharedIntersectionPool {
+  ctor: typeof IntersectionObserver
+  obs: IntersectionObserver
+  listeners: Map<Element, Set<(entry: IntersectionObserverEntry) => void>>
+}
+
+let sharedResizePool: SharedResizePool | null = null
+let sharedIntersectionPool: SharedIntersectionPool | null = null
+
+function observeSharedResize(el: Element, cb: () => void): (() => void) | null {
+  if (typeof ResizeObserver !== 'function') return null
+  if (sharedResizePool == null || sharedResizePool.ctor !== ResizeObserver) {
+    const listeners = new Map<Element, Set<() => void>>()
+    const obs = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const set = listeners.get(entry.target)
+        if (set == null) continue
+        for (const fn of set) fn()
+      }
+    })
+    sharedResizePool = { ctor: ResizeObserver, obs, listeners }
+  }
+  const pool = sharedResizePool
+  let set = pool.listeners.get(el)
+  if (set == null) {
+    set = new Set()
+    pool.listeners.set(el, set)
+    pool.obs.observe(el)
+  }
+  set.add(cb)
+  return () => {
+    const cur = pool.listeners.get(el)
+    if (cur == null) return
+    cur.delete(cb)
+    if (cur.size === 0) {
+      pool.listeners.delete(el)
+      pool.obs.unobserve?.(el)
+    }
+    if (pool.listeners.size === 0) {
+      pool.obs.disconnect()
+      if (sharedResizePool === pool) sharedResizePool = null
+    }
+  }
+}
+
+function observeSharedIntersection(
+  el: Element,
+  cb: (entry: IntersectionObserverEntry) => void,
+): (() => void) | null {
+  if (typeof IntersectionObserver !== 'function') return null
+  if (sharedIntersectionPool == null || sharedIntersectionPool.ctor !== IntersectionObserver) {
+    const listeners = new Map<Element, Set<(entry: IntersectionObserverEntry) => void>>()
+    const obs = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const set = listeners.get(entry.target)
+        if (set == null) continue
+        for (const fn of set) fn(entry)
+      }
+    }, { threshold: 0 })
+    sharedIntersectionPool = { ctor: IntersectionObserver, obs, listeners }
+  }
+  const pool = sharedIntersectionPool
+  let set = pool.listeners.get(el)
+  if (set == null) {
+    set = new Set()
+    pool.listeners.set(el, set)
+    pool.obs.observe(el)
+  }
+  set.add(cb)
+  return () => {
+    const cur = pool.listeners.get(el)
+    if (cur == null) return
+    cur.delete(cb)
+    if (cur.size === 0) {
+      pool.listeners.delete(el)
+      pool.obs.unobserve?.(el)
+    }
+    if (pool.listeners.size === 0) {
+      pool.obs.disconnect()
+      if (sharedIntersectionPool === pool) sharedIntersectionPool = null
+    }
+  }
 }
 
 export function AutoScrollText(props: AutoScrollTextProps): unknown {
   const wrapRef = useRef<HTMLElement | null>(null)
   const innerRef = useRef<HTMLSpanElement | null>(null)
   const [metrics, setMetrics] = useState<AutoScrollMetrics>(EMPTY_METRICS)
+  const [offscreen, setOffscreen] = useState(false)
   const isActive = props.active !== false
+  const pauseOffscreen = props.pauseOffscreen !== false
 
   useEffect(() => {
     if (!isActive) {
       setMetrics((prev) => (prev.overflow ? EMPTY_METRICS : prev))
+      setOffscreen((prev) => (prev ? false : prev))
       return
     }
+    let alive = true
     const measure = (): void => {
+      if (!alive) return
       const wrap = wrapRef.current
       const inner = innerRef.current
       if (wrap == null || inner == null) return
@@ -130,31 +229,59 @@ export function AutoScrollText(props: AutoScrollTextProps): unknown {
       })
     }
 
-    let ro: ResizeObserver | null = null
-    if (typeof ResizeObserver === 'function') {
-      ro = new ResizeObserver(() => measure())
-      if (wrapRef.current != null) ro.observe(wrapRef.current)
-      if (innerRef.current != null) ro.observe(innerRef.current)
+    if (typeof document !== 'undefined' && document.fonts != null && typeof document.fonts.ready?.then === 'function') {
+      void document.fonts.ready.then(() => {
+        if (alive) measure()
+      })
+    }
+
+    const unobserveFns: Array<() => void> = []
+    const wrapEl = wrapRef.current
+    const innerEl = innerRef.current
+    const hasRo = typeof ResizeObserver === 'function'
+    if (hasRo) {
+      if (wrapEl != null) {
+        const u = observeSharedResize(wrapEl, measure)
+        if (u != null) unobserveFns.push(u)
+      }
+      if (innerEl != null) {
+        const u = observeSharedResize(innerEl, measure)
+        if (u != null) unobserveFns.push(u)
+      }
     } else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('resize', measure)
+      unobserveFns.push(() => {
+        window.removeEventListener('resize', measure)
+      })
+    }
+
+    if (pauseOffscreen && wrapEl != null && typeof IntersectionObserver === 'function') {
+      const u = observeSharedIntersection(wrapEl, (entry) => {
+        if (!alive) return
+        const nextOff = entry.isIntersecting === false
+        setOffscreen((prev) => (prev === nextOff ? prev : nextOff))
+        if (!nextOff) measure()
+      })
+      if (u != null) unobserveFns.push(u)
+    } else {
+      setOffscreen((prev) => (prev ? false : prev))
     }
 
     return () => {
+      alive = false
       if (rafId !== 0 && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(rafId)
       }
-      if (ro != null) {
-        ro.disconnect()
-      } else if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('resize', measure)
-      }
+      for (const fn of unobserveFns) fn()
     }
-  }, [props.text, props.speedPxPerSec, isActive])
+  }, [props.text, props.speedPxPerSec, isActive, pauseOffscreen])
 
   const tag = props.as === 'div' ? 'div' : 'span'
   const cls = 'sw-mq-wrap'
     + (tag === 'span' ? ' is-inline' : '')
+    + (props.pill === true ? ' sw-pill-mq' : '')
     + (metrics.overflow ? ' is-overflow' : '')
+    + (offscreen ? ' is-offscreen' : '')
     + (props.className != null && props.className !== '' ? ' ' + props.className : '')
 
   const styleVars = metrics.overflow

@@ -181,8 +181,10 @@ export function CompactTagsRow(props: {
       title: '自定义标签仅用于节点库内区分同名节点、筛选与归类，不会写入 Word 标题或派工提示词',
     }, '标签'),
     h('div', { className: 'sw-nlm-infv' },
-      ...curVal.map((t) => h('span', { key: 'tg-' + t, className: 'sw-nlm-tag is-edit' },
-        t,
+      ...curVal.map((t) => h('span', { key: 'tg-' + t, className: 'sw-nlm-tag is-edit', title: t },
+        h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+          h('span', { className: 'sw-mq-inner' }, t),
+        ),
         h('button', {
           type: 'button',
           className: 'sw-nlm-tagx',
@@ -239,7 +241,14 @@ export function CompactTagsRow(props: {
       scenarios.length > 0
         ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', marginLeft: '4px', paddingLeft: '6px', borderLeft: '1px solid var(--sw-hairline, #e2e8f0)' } },
           h('span', { className: 'sw-dim', style: { fontSize: '11px' } }, '所属场景：'),
-          ...scenarios.map((sc) => h('span', { key: 'scb-' + sc, className: 'sw-nlm-belong', title: '只读：由场景框架自动归属' }, sc)),
+          ...scenarios.map((sc) => h('span', {
+            key: 'scb-' + sc,
+            className: 'sw-nlm-belong',
+            title: sc + '（只读：由场景框架自动归属）',
+          }, h('span', {
+            className: 'sw-mq-wrap is-inline sw-pill-mq',
+            'data-sw-mq-auto': '1',
+          }, h('span', { className: 'sw-mq-inner' }, sc)))),
         )
         : null,
     ),

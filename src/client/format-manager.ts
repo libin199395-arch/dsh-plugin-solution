@@ -1228,7 +1228,7 @@ export function FormatLibraryModal(props: {
                 h('div', { className: 'sw-fmt-diffpills' },
                   h('span', { className: 'sw-fmt-docxsum-lbl' }, '检测到差异模块：'),
                   docxDraft.overrides.length === 0
-                    ? h(UiBadge, { tone: 'neutral', size: 'xs' }, '与当前默认一致（沿用默认）')
+                    ? h(UiBadge, { tone: 'neutral', size: 'xs', noCap: true }, '与当前默认一致（沿用默认）')
                     : docxDraft.overrides.map((k) => h(UiBadge, { key: k, tone: 'blue', size: 'xs' }, FORMAT_SECTION_LABELS[k])),
                 ),
               ),

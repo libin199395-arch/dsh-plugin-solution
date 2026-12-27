@@ -152,7 +152,10 @@ export function SkillsEditor(props: {
           className: 'sw-dep-chip sw-nlm-skchip',
           title: name,
         },
-          h('span', { className: 'sw-dep-chip-t' }, name),
+          h('span', {
+            className: 'sw-dep-chip-t sw-mq-wrap is-inline sw-pill-mq',
+            'data-sw-mq-auto': '1',
+          }, h('span', { className: 'sw-mq-inner' }, name)),
           h('button', {
             className: 'sw-dep-x',
             type: 'button',
