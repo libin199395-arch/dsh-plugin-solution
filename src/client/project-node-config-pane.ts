@@ -11,20 +11,19 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { API, apiGet, apiPost, bodyOf } from './http.js'
 import {
-  FormDesignerModal, ImageLightbox, InfoHelpButton,
+  FormDesignerModal, InfoHelpButton,
   PROMPT_CATS, Sheet, TemplateEditor, UiIcon,
   acceptanceItems, outputNameBad, parsePromptSections, sameList,
-  serializePromptParts, sizeText, splitIds, splitLines, splitOutput, splitProductPath,
+  serializePromptParts, splitIds, splitLines, splitOutput, splitProductPath,
   type MaterialCard, type Node, type PromptParts,
 } from './ui-shared.js'
 import {
   AcceptanceEditor, ModelEffortPicker, ProductsEditor, PromptSectionsEditor, SkillsEditor,
-  buildNodeDispatchPromptPreview, formatMaterialSourceLabel, trimProductPathStem,
+  buildNodeDispatchPromptPreview, trimProductPathStem,
   useAvailableModels, useInstalledSkills,
 } from './node-config-editors.js'
 import { UiSegmented } from './ui-primitives.js'
 import { displayHeadingNum } from './work-tree.js'
-import { attCard, versionOfName } from './work-modals.js'
 import { ArtifactUpload } from './unit-content.js'
 import { UnitKnowledgeRefsSection } from './knowledge-project-modals.js'
 import { UnitOriginalRefsSection } from './originals-project-modals.js'
@@ -92,16 +91,6 @@ export function draftOf(n: Node): Draft {
   }
 }
 
-/** 从材料卡片的 rel 提取真实素材库相对键（`<file>` 或 `<unitId>/<file>`）；非素材库路径回退 `m.name` */
-export function materialLibKey(m: Pick<MaterialCard, 'rel' | 'name'>): string {
-  const rel = String(m.rel ?? '').replace(/\\/g, '/').trim()
-  if (rel.startsWith('素材库/')) {
-    const key = rel.replace(/^素材库\//, '')
-    if (key !== '') return key
-  }
-  return m.name
-}
-
 /** 父容器与 ProjectNodeConfigPane 通信的保存/放弃控制器句柄 */
 export interface ProjectNodeConfigHandle {
   isDirty: () => boolean
@@ -121,8 +110,8 @@ export interface ProjectNodeConfigPaneProps {
   busy?: boolean
   toast: (s: string) => void
   onEdit: (id: string, fields: UnitPatch, opts?: { syncMergedParent?: boolean }) => Promise<boolean>
-  onRemoveInput: (libKey: string) => Promise<boolean>
-  onPickFiles: (unitId: string, opts?: { pasteHint?: boolean }) => void
+  onRemoveInput?: (libKey: string) => Promise<boolean>
+  onPickFiles?: (unitId: string, opts?: { pasteHint?: boolean }) => void
   onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void
   onOpenDepsTab?: (unitId: string) => void
   onDone?: () => void | Promise<void>
@@ -261,9 +250,9 @@ export function ProjectFormConfigSheet(props: {
 }
 
 /**
- * 节点配置内「本地文件（0 费用，不消耗 AI）」分组：
- *  1. 参考素材附件（展示本节已关联素材、图片点击预览、点 × 解除关联、打开素材库上传/勾选绑定）；
- *  2. 知识库引用与原件库引用管理；
+ * 节点配置内「参考资料与本地文件（不消耗 AI 费用）」分组：
+ *  1. 参考文件（文件管理）（零拷贝只读挂载 `orig:<id>`，支持在选择器内直接上传或拖拽入库）；
+ *  2. 关联全局知识库资料（`kb:<id>`，结构化文本知识与章级自动继承）；
  *  3. 上传成品覆盖本节（非表单节点且存在主产物路径时展示）。
  */
 function UnitLocalFilesBlock(props: {
@@ -271,79 +260,36 @@ function UnitLocalFilesBlock(props: {
   n: Node
   isForm: boolean
   mats: MaterialCard[]
-  nodes?: Array<{ id: string; title: string; parent?: string | null; type?: string }>
-  headingNums?: Record<string, string>
-  matUrl: (name: string) => string
   toast: (s: string) => void
-  onPreview: (name: string) => void
-  onRemoveInput: (libKey: string) => Promise<boolean>
-  onPickFiles: (opts?: { pasteHint?: boolean }) => void
   onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void
   onArtifactUploaded: () => void
 }): unknown {
   const n = props.n
-  const localFileMats = (props.mats ?? []).filter((m) => !(m.rel ?? '').startsWith('kb:') && !(m.rel ?? '').startsWith('orig:'))
   const showArtifactUpload = !props.isForm && n.output !== ''
-  const matTip = (m: MaterialCard): string => {
-    const lines = [m.name, '大小：' + sizeText(m.bytes ?? 0), '版本：v' + String(m.version ?? versionOfName(m.name))]
-    if (m.exists === false) lines.push('文件不存在（被移走或删掉了）')
-    return lines.join('\n')
-  }
   return h('div', { className: 'sw-block sw-cfg-localfiles' },
     h('div', { className: 'sw-block-h' },
-      h('span', null, '本地文件（0 费用，不消耗 AI）'),
+      h('span', null, '参考资料与本地文件（不消耗 AI 费用）'),
       h(InfoHelpButton, {
         compact: true,
-        title: '本地文件操作说明',
+        title: '参考资料与本地文件说明',
         items: [
           '以下操作完全在本地读写文件，不调用 AI，不产生任何费用。',
-          '参考素材附件会在下次生成本节时提供给 AI 参考；上传成品文件会直接写入本节产物，旧版自动保留在「版本管理」中。',
+          '参考文件（文件管理）：勾选或直接上传本地文件到全局「文件管理」，以只读引用挂载到本节；点击 × 仅解除本节关联，不删除原文件。',
+          '关联全局知识库资料：关联结构化文本知识供写手参考，支持章级自动继承。',
+          '上传成品覆盖本节：直接将本地文件写入本节产物，旧版自动保留在「版本管理」中。',
         ],
       }),
     ),
     h('div', { className: 'sw-block-b sw-cfg-lf-body' },
-      h('div', { className: 'sw-cfg-lf-sec' },
-        h('div', { className: 'sw-cfg-lf-row' },
-          h('div', { className: 'sw-cfg-lf-meta' },
-            h('div', { className: 'sw-cfg-lf-title' },
-              '参考素材附件',
-              localFileMats.length > 0
-                ? h('span', { className: 'sw-cfg-lf-cnt' }, '已关联 ' + String(localFileMats.length) + ' 个')
-                : null,
-            ),
-            h('div', { className: 'sw-form-hint sw-cfg-lf-hint' },
-              localFileMats.length > 0
-                ? '点击图片可预览大图，点击 × 解除本节关联（保留项目素材库原文件），不消耗 AI 费用。'
-                : '暂未关联参考素材；可 0 费用上传本地文件或从项目素材库勾选绑定到本节。'),
-          ),
-          h('button', {
-            type: 'button',
-            className: 'sw-btn',
-            title: '0 费用上传本地文件或从项目素材库勾选绑定到本节',
-            onClick: () => props.onPickFiles(),
-          }, '管理 / 上传参考素材'),
-        ),
-        localFileMats.length > 0
-          ? h('div', { className: 'sw-atts sw-cfg-lf-mats' },
-            ...localFileMats.map((m) => {
-              const src = (m.sources ?? [])[0]
-              const libKey = materialLibKey(m)
-              return attCard({
-                key: m.rel,
-                name: m.name,
-                bytes: m.bytes,
-                url: props.matUrl(m.name),
-                exists: m.exists,
-                version: m.version,
-                source: formatMaterialSourceLabel(src?.nodeId, props.nodes ?? [], props.headingNums),
-                tip: matTip(m),
-                onPreview: () => props.onPreview(m.name),
-                onRemove: () => { void props.onRemoveInput(libKey) },
-              })
-            }),
-          )
-          : null,
-      ),
+      h(UnitOriginalRefsSection, {
+        dir: props.dir,
+        unitId: n.id,
+        inputs: n.inputs,
+        mats: props.mats,
+        isFirst: true,
+        toast: props.toast,
+        onChanged: props.onArtifactUploaded,
+      }),
       h(UnitKnowledgeRefsSection, {
         dir: props.dir,
         unitId: n.id,
@@ -352,14 +298,6 @@ function UnitLocalFilesBlock(props: {
         toast: props.toast,
         onChanged: props.onArtifactUploaded,
         onManageChapterKnowledge: props.onManageChapterKnowledge,
-      }),
-      h(UnitOriginalRefsSection, {
-        dir: props.dir,
-        unitId: n.id,
-        inputs: n.inputs,
-        mats: props.mats,
-        toast: props.toast,
-        onChanged: props.onArtifactUploaded,
       }),
       showArtifactUpload
         ? h('div', { className: 'sw-cfg-lf-sec sw-cfg-lf-sep' },
@@ -446,7 +384,6 @@ export function ProjectNodeConfigPane(props: ProjectNodeConfigPaneProps): unknow
   const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({ logic: true })
   const [actionExpanded, setActionExpanded] = useState(() => (n.actionText ?? '').trim() !== '')
   const [dispatchPreviewOpen, setDispatchPreviewOpen] = useState(false)
-  const [preview, setPreview] = useState('')
   const [resetEpoch, setResetEpoch] = useState(0)
   const [, setPartsRev] = useState(0)
 
@@ -486,16 +423,10 @@ export function ProjectNodeConfigPane(props: ProjectNodeConfigPaneProps): unknow
     setFormDetail(n.form ?? null)
     setFormErr('')
     setFormDesignerOpen(false)
-    setPreview('')
     instrDirtyRef.current = false
   }
 
   const mats = n.materials ?? []
-  const matUrl = (name: string): string => (
-    API + '/unit/material?dialog=' + encodeURIComponent(props.dir)
-    + '&id=' + encodeURIComponent(n.id)
-    + '&name=' + encodeURIComponent(name)
-  )
 
   const setField = (k: keyof Draft, v: string): void => {
     setEdit((e) => ({ orig: e.orig, cur: { ...e.cur, [k]: v } }))
@@ -1455,18 +1386,11 @@ export function ProjectNodeConfigPane(props: ProjectNodeConfigPaneProps): unknow
         n,
         isForm,
         mats,
-        nodes: props.nodes,
-        headingNums: props.headingNums,
-        matUrl,
         toast: props.toast,
-        onPreview: setPreview,
-        onRemoveInput: props.onRemoveInput,
-        onPickFiles: (opts) => props.onPickFiles(n.id, opts),
         onManageChapterKnowledge: props.onManageChapterKnowledge,
         onArtifactUploaded: () => { void props.onDone?.() },
       }),
     ),
-    h(ImageLightbox, { src: preview === '' ? '' : matUrl(preview), alt: preview, onClose: () => setPreview('') }),
     formDesignerOpen && isForm
       ? h(ProjectFormConfigSheet, {
         key: 'proj-form-cfg-' + n.id,

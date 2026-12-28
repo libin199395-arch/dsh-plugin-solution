@@ -17,6 +17,7 @@ import { buildDocPreviewSpec, ensureCoverDefaults, parseBodyMarkdown, resolveBas
 import { hasEffectiveHeaderOverride, listProjectCustomSections, readProjectFormatOverrides } from '../formatlib.js'
 import { EMF_PREVIEW_DIR_NAME } from '../emfraster.js'
 import { resolveCoverForDoc } from '../coverlib.js'
+import type { OoxmlTocCaptionHint, OoxmlTocHeadingHint, OoxmlTocPageHints } from '../ooxml.js'
 import {
   acceptsGzip,
   getCachedPreviewResponse,
@@ -57,6 +58,56 @@ export {
   type RunProjectAssembleOpts,
   type RunProjectAssembleResult,
 } from './assemble-runner.js'
+
+const TOC_PAGE_HINTS_MAX_ITEMS = 20_000
+const TOC_PAGE_HINTS_MAX_PAGE = 1_000_000
+
+/** 严格消毒 POST /assemble 可选请求体字段 `tocPageHints`（防畸形结构或超大数组包） */
+function sanitizeTocPageHints(raw: unknown): OoxmlTocPageHints | undefined {
+  if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const obj = raw as Record<string, unknown>
+  const out: OoxmlTocPageHints = {}
+
+  if (Array.isArray(obj.headings) && obj.headings.length <= TOC_PAGE_HINTS_MAX_ITEMS) {
+    const headings: OoxmlTocHeadingHint[] = []
+    let valid = true
+    for (let i = 0; i < obj.headings.length; i += 1) {
+      const item = obj.headings[i]
+      if (item == null || typeof item !== 'object' || Array.isArray(item)) { valid = false; break }
+      const rec = item as Record<string, unknown>
+      const lv = typeof rec.level === 'number' && Number.isInteger(rec.level) ? rec.level : -1
+      const page = typeof rec.page === 'number' && Number.isInteger(rec.page) ? rec.page : -1
+      if (lv < 1 || lv > 9 || typeof rec.text !== 'string' || page < 1 || page > TOC_PAGE_HINTS_MAX_PAGE) {
+        valid = false
+        break
+      }
+      headings.push({ level: lv, text: rec.text, page })
+    }
+    if (valid) out.headings = headings
+  }
+
+  const parseCaptionArr = (arr: unknown): OoxmlTocCaptionHint[] | undefined => {
+    if (!Array.isArray(arr) || arr.length > TOC_PAGE_HINTS_MAX_ITEMS) return undefined
+    const list: OoxmlTocCaptionHint[] = []
+    for (let i = 0; i < arr.length; i += 1) {
+      const item = arr[i]
+      if (item == null || typeof item !== 'object' || Array.isArray(item)) return undefined
+      const rec = item as Record<string, unknown>
+      const page = typeof rec.page === 'number' && Number.isInteger(rec.page) ? rec.page : -1
+      if (typeof rec.text !== 'string' || page < 1 || page > TOC_PAGE_HINTS_MAX_PAGE) return undefined
+      list.push({ text: rec.text, page })
+    }
+    return list
+  }
+
+  const figures = parseCaptionArr(obj.figures)
+  if (figures != null) out.figures = figures
+  const tables = parseCaptionArr(obj.tables)
+  if (tables != null) out.tables = tables
+
+  if (out.headings == null && out.figures == null && out.tables == null) return undefined
+  return out
+}
 
 /** 从 .docx（ZIP）直接读取指定条目文本（非合法 ZIP 或条目不存在时返回 null） */
 function readDocxZipEntry(docxPath: string, entryName: string): string | null {
@@ -911,6 +962,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
         const rawIncludeIds = Array.isArray(body.includeIds)
           ? body.includeIds.map((x) => (typeof x === 'string' ? x.trim() : '')).filter((x) => x !== '')
           : undefined
+        const tocPageHints = sanitizeTocPageHints(body.tocPageHints)
         const runRes = runProjectAssemble(deps, assembles, project, {
           includeIds: rawIncludeIds,
           includeCover: body.includeCover !== false,
@@ -921,6 +973,7 @@ export function createAssembleHandlers(ctx: AssembleCtx): RouteHandler[] {
           trackChanges: body.trackChanges === true,
           baseline: typeof body.baseline === 'string' ? body.baseline : undefined,
           revisionAuthor: typeof body.revisionAuthor === 'string' ? body.revisionAuthor : undefined,
+          ...(tocPageHints != null ? { tocPageHints } : {}),
         })
         if (!runRes.ok) return sendErr(res, runRes.code, runRes.error, runRes.extra)
         void runRes.done

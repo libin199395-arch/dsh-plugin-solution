@@ -1,13 +1,14 @@
 /**
  * OOXML 段落/跨页表格/目录域/分节页眉页脚组装与 buildDocx 主构建器（docout 层）。
  */
-import { computeAutoTableColWidthsCm, TABLE_ROW_CANT_SPLIT_MAX_LINES, visualTableTextWeight } from '../doc-metrics.js'
+import { computeAutoTableColWidthsCm, TABLE_ROW_CANT_SPLIT_MAX_LINES } from '../doc-metrics.js'
 import { stripLeadingHeadingNumber } from '../headingnum.js'
 import { matchStandalonePageRule } from '../imagepagerule.js'
 import type { DocCaptionStyle, DocSpec, DocStyle, DocTableTextStyle } from '../docgen.js'
 import type { CellBorderSide, TableCellBorders, TableColAlign } from '../tablemerge.js'
 import { buildRPrXml, buildSpacingXml, cmToEmu, cmToTwips, COVER_WORD_LH_RATIO, DEFAULT_BODY_FONT, DEFAULT_MARGINS, DEFAULT_WEST_FONT, defaultCompress, escXml, type HeadingNumberingPreset, type ImageCropRect, type ImageSizeSpec, mapAlign, normalizeHexColor, type OoxmlBlock, type OoxmlBuildOptions, type OoxmlCoverLineSpec, type OoxmlDocSpec, type OoxmlFooterConfig, type OoxmlHeaderConfig, type OoxmlHeadingBlock, type OoxmlImageSkippedMeta, type OoxmlParaBlock, type OoxmlRevisionMeta, type OoxmlRevisionSegment, type OoxmlTableCellSpec, type OoxmlTocStyles, packZip, type PageMarginsCm, type PageNumberFormat, type PageOrientation, paperSizeCm, ptToTwips, R_NS, resolveCroppedImageDims, resolveImageSizeCm, type RunStyleOpts, type TableStylePreset, type TextAlign, type TocTabLeader, UTF8_ENC, W_NS, type ZipInputEntry } from './types-media.js'
 import { attachSectPrToSection, buildBackgroundAnchorXml, buildFieldXml, buildInlineDrawingXml, buildNumberingXml, buildRevisionRunsXml, buildSectPrXml, buildSettingsXml, buildStylesXml, buildTextRunsXml, contentWidthCmOf, formatHeadingNumPrefix, type MediaAsset, PackageBuilder, type RelEntry, resolveHeadingStyles, safeImageMaxHeightCm, type SectionChunk, type SectionProps, tableStyleIdFor } from './styles-parts.js'
+import { applyOoxmlTocPageHints, estimateOoxmlTocPages, type ResolvedOoxmlImageEstimate } from './toc-page-estimator.js'
 
 /* ================================ 段落、表格、题注、目录构建 ================================ */
 
@@ -135,10 +136,6 @@ function buildCaptionXml(
     `<w:r>${rPr}<w:t xml:space="preserve">${label} ${Math.max(1, chapterNum)}-${seqNum} ${escXml(captionText)}</w:t></w:r>` +
     `</w:p>`
   )
-}
-
-function visualTextWeight(s: string): number {
-  return visualTableTextWeight(s)
 }
 
 /**
@@ -622,7 +619,7 @@ function buildTocBlockXml(
     const indXml = `<w:ind w:left="${indentTwips}" w:firstLine="0" w:firstLineChars="0"/>`
 
     const prefix = idx === 0
-      ? `<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> ${escXml(effectiveInstr)} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>`
+      ? `<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:instrText xml:space="preserve"> ${escXml(effectiveInstr)} </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>`
       : ''
     const suffix = idx === entries.length - 1
       ? '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
@@ -1053,6 +1050,13 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
   const tocEntries: TocEntryItem[] = []
   const lofEntries: TocEntryItem[] = []
   const lotEntries: TocEntryItem[] = []
+  const tocBlockIndices: number[] = []
+  const tocRawTitles: string[] = []
+  const lofBlockIndices: number[] = []
+  const lofRawCaptions: string[] = []
+  const lotBlockIndices: number[] = []
+  const lotRawCaptions: string[] = []
+  const resolvedImageEstimates = new Map<number, ResolvedOoxmlImageEstimate>()
   let bookmarkIdCounter = 1
   const allocBookmark = (prefix: '_Toc' | '_Lof' | '_Lot'): { id: number; name: string } => {
     const id = bookmarkIdCounter
@@ -1089,40 +1093,12 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
     let tblCounter = 0
     const headingCounters = [0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-    // 轻量确定性正文页码估算器（从 1 起算）
-    let estPage = 1
-    let estUsedPt = 0
-    const availHeightPtOf = (props: SectionProps): number => {
-      const hCm = paperSizeCm(props.size, props.orientation).h
-      return Math.max(200, (hCm - props.margins.top - props.margins.bottom) * 28.346)
-    }
-    const startEstNewPage = (): void => {
-      estPage += 1
-      estUsedPt = 0
-    }
-    const ensureSpaceOrFlip = (needPt: number): void => {
-      const avail = availHeightPtOf(currentSec.props)
-      if (estUsedPt > 0 && estUsedPt + needPt > avail) {
-        estPage += 1
-        estUsedPt = 0
-      }
-    }
-    const consumeEstHeight = (hPt: number): void => {
-      const avail = availHeightPtOf(currentSec.props)
-      estUsedPt += Math.max(0, hPt)
-      while (estUsedPt > avail) {
-        estPage += 1
-        estUsedPt -= avail
-      }
-    }
-
     let pendingPageBreakBefore = false
 
     for (let bi = 0; bi < rawBodyBlocks.length; bi += 1) {
     const rawBlock = rawBodyBlocks[bi]
     const block = rawBlock as OoxmlBlock
     if (block.kind === 'section') {
-      const hadPendingBreak = pendingPageBreakBefore
       pendingPageBreakBefore = false
       const nextMargins: PageMarginsCm = {
         top: block.margins?.top ?? baseMargins.top,
@@ -1138,7 +1114,6 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const nextPageNum: PageNumberFormat = block.pageNumber ?? (spec.footer?.pageNumber === false ? 'none' : 'decimal')
       const nextFooterRId = block.footer === false || nextPageNum === 'none' ? emptyFooterRId : bodyFooterRId
 
-      if (currentSec.elements.length > 0 && !hadPendingBreak) startEstNewPage()
       const nextOrient: PageOrientation = block.orientation ?? baseOrientation
       const nextSize: string = block.size ?? baseSize
       curFlowOrientation = nextOrient
@@ -1162,13 +1137,11 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
     if (block.kind === 'pagebreak') {
       if (currentSec.elements.length > 0 && !pendingPageBreakBefore) {
         pendingPageBreakBefore = true
-        startEstNewPage()
       }
       continue
     }
 
     if (block.kind === 'orientation') {
-      const hadPendingBreak = pendingPageBreakBefore
       pendingPageBreakBefore = false
       curFlowOrientation = block.orientation
       curFlowPaperSize = block.paperSize ?? baseSize
@@ -1176,7 +1149,6 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         currentSec.props.orientation = curFlowOrientation
         currentSec.props.size = curFlowPaperSize
       } else {
-        if (!hadPendingBreak) startEstNewPage()
         currentSec = {
           props: {
             ...currentSec.props,
@@ -1197,7 +1169,6 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       if (lv === 1) {
         // 第 1 章之后遇到 1 级章标题：若开启章前分页/章间分节（默认开启），自动拆分独立节并延续页码
         if (chapterCounter >= 1 && hStyle.pageBreakBefore !== false && currentSec.elements.length > 0) {
-          if (!pendingPageBreakBefore) startEstNewPage()
           currentSec = {
             props: {
               ...currentSec.props,
@@ -1221,8 +1192,6 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         pendingPageBreakBefore = false
       }
       const hSize = block.size ?? hStyle.size
-      const hHeightPt = hSize * (block.lineSpacing ?? 1.4) + 16
-      ensureSpaceOrFlip(hHeightPt)
       headingCounters[lv - 1] += 1
       for (let k = lv; k < headingCounters.length; k += 1) headingCounters[k] = 0
       const numPrefix = formatHeadingNumPrefix(numberingPreset, headingCounters, lv)
@@ -1251,11 +1220,12 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           bookmark: bm.name,
           level: lv,
           text: numPrefix !== '' ? `${numPrefix} ${trimmedTitle}` : trimmedTitle,
-          estPage,
+          estPage: 1,
         })
+        tocBlockIndices.push(bi)
+        tocRawTitles.push(trimmedTitle)
       }
       currentSec.elements.push(headingXml)
-      consumeEstHeight(hHeightPt)
       continue
     }
 
@@ -1271,13 +1241,10 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         ? normalizedParaText.split('\n')
         : [normalizedParaText]
       const pSize = block.size ?? bodyStyle.size
-      const pLine = block.lineSpacing ?? bodyStyle.line ?? bodyExt.lineSpacing ?? 1.5
-      const charsPerLine = Math.max(12, Math.floor((contentWidthCmOf(currentSec.props) * 28.346) / Math.max(8, pSize)))
       const needBreak = paraLines.length > 0 ? pendingPageBreakBefore : false
       if (paraLines.length > 0) pendingPageBreakBefore = false
       for (let pi = 0; pi < paraLines.length; pi += 1) {
         const effBreak = pi === 0 && (block.pageBreakBefore === true || needBreak)
-        if (effBreak && !needBreak) startEstNewPage()
         currentSec.elements.push(
           buildParaXml(paraLines[pi], {
             styleId: 'BodyTextCustom',
@@ -1308,10 +1275,6 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
             revMeta,
           }),
         )
-        const vLen = visualTextWeight(paraLines[pi]) + 2
-        const lineCount = Math.max(1, Math.ceil(vLen / charsPerLine))
-        const effLinePt = block.linePt ?? (block.lineSpacing != null ? pSize * block.lineSpacing : (bodyStyle.linePt ?? pSize * pLine))
-        consumeEstHeight(lineCount * effLinePt + (block.spaceBefore ?? bodyBefore) + (block.spaceAfter ?? bodyAfter))
       }
       continue
     }
@@ -1325,16 +1288,19 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           }
           : undefined
       if (loadImage == null) {
+        resolvedImageEstimates.set(bi, { skipped: true })
         onImageSkipped?.(block.path, '未提供图片加载器', skipMeta)
         continue
       }
       const imgBytes = loadImage(block.path)
       if (imgBytes == null) {
+        resolvedImageEstimates.set(bi, { skipped: true })
         onImageSkipped?.(block.path, '图片文件不存在或读取失败', skipMeta)
         continue
       }
       const asset = pkg.registerImage(block.path, imgBytes, rasterizeSvg)
       if (asset == null) {
+        resolvedImageEstimates.set(bi, { skipped: true })
         onImageSkipped?.(block.path, '图片格式不受支持或字节损坏', skipMeta)
         continue
       }
@@ -1345,7 +1311,6 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const matchedRule = matchStandalonePageRule('image', block.caption, block.path, ooxmlSpec.imagePageRules)
 
       if (matchedRule != null && matchedRule.ownPage !== false) {
-        const hadPendingBreak = pendingPageBreakBefore
         pendingPageBreakBefore = false
         const ruleSize = matchedRule.size
         const ruleOrient = matchedRule.orientation
@@ -1371,7 +1336,6 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           currentSec.props = imgSecProps
           targetSec = currentSec
         } else {
-          if (!hadPendingBreak) startEstNewPage()
           targetSec = { props: imgSecProps, elements: [] }
           sections.push(targetSec)
         }
@@ -1390,6 +1354,13 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           reqH = availH
           reqW = reqH * Math.max(0.1, ratio)
         }
+        resolvedImageEstimates.set(bi, {
+          skipped: false,
+          widthCm: reqW,
+          heightCm: reqH,
+          widthPx: effDims.widthPx,
+          heightPx: effDims.heightPx,
+        })
         const ruleJc = mapAlign(block.align ?? 'center') ?? 'center'
         const drawing = buildInlineDrawingXml(
           pkg.allocDocPrId(),
@@ -1416,13 +1387,14 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
               bookmark: bm.name,
               level: 1,
               text: formatCaptionLabelText('图', capText, chapterCounter, figCounter),
-              estPage,
+              estPage: 1,
             })
+            lofBlockIndices.push(bi)
+            lofRawCaptions.push(capText)
           }
           targetSec.elements.push(capXml)
         }
         if (bi + 1 < rawBodyBlocks.length) {
-          startEstNewPage()
           currentSec = {
             props: {
               size: curFlowPaperSize,
@@ -1453,8 +1425,13 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         maxW,
         maxW,
       )
-      const imgBlockPt = reqH * 28.346 + (hasCap ? 26 : 12)
-      ensureSpaceOrFlip(imgBlockPt)
+      resolvedImageEstimates.set(bi, {
+        skipped: false,
+        widthCm: reqW,
+        heightCm: reqH,
+        widthPx: effDims.widthPx,
+        heightPx: effDims.heightPx,
+      })
       const jc = mapAlign(block.align ?? 'center') ?? 'center'
       const drawing = buildInlineDrawingXml(
         pkg.allocDocPrId(),
@@ -1480,12 +1457,13 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
             bookmark: bm.name,
             level: 1,
             text: formatCaptionLabelText('图', capText, chapterCounter, figCounter),
-            estPage,
+            estPage: 1,
           })
+          lofBlockIndices.push(bi)
+          lofRawCaptions.push(capText)
         }
         currentSec.elements.push(capXml)
       }
-      consumeEstHeight(imgBlockPt)
       continue
     }
 
@@ -1493,7 +1471,6 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const hasCap = block.caption != null && block.caption.trim() !== ''
       const matchedRule = matchStandalonePageRule('table', block.caption, undefined, ooxmlSpec.imagePageRules)
       if (matchedRule != null && matchedRule.ownPage !== false) {
-        const hadPendingBreak = pendingPageBreakBefore
         pendingPageBreakBefore = false
         const ruleSize = matchedRule.size
         const ruleOrient = matchedRule.orientation
@@ -1519,7 +1496,6 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
           currentSec.props = tblSecProps
           targetSec = currentSec
         } else {
-          if (!hadPendingBreak) startEstNewPage()
           targetSec = { props: tblSecProps, elements: [] }
           sections.push(targetSec)
         }
@@ -1534,8 +1510,10 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
               bookmark: bm.name,
               level: 1,
               text: formatCaptionLabelText('表', capText, chapterCounter, tblCounter),
-              estPage,
+              estPage: 1,
             })
+            lotBlockIndices.push(bi)
+            lotRawCaptions.push(capText)
           }
           targetSec.elements.push(capXml)
         }
@@ -1564,11 +1542,8 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         if (tblXml !== '') {
           targetSec.elements.push(tblXml)
           targetSec.elements.push('<w:p><w:pPr><w:spacing w:before="0" w:after="80" w:line="120" w:lineRule="exact"/></w:pPr></w:p>')
-          const estRowCount = block.cells != null ? block.cells.length : block.rows.length
-          consumeEstHeight(estRowCount * 24 + (hasCap ? 26 : 10))
         }
         if (bi + 1 < rawBodyBlocks.length) {
-          startEstNewPage()
           currentSec = {
             props: {
               size: curFlowPaperSize,
@@ -1587,7 +1562,6 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
       const needBreak = pendingPageBreakBefore
       pendingPageBreakBefore = false
       if (hasCap) {
-        ensureSpaceOrFlip(56)
         tblCounter += 1
         const capText = block.caption!.trim()
         let capXml = buildCaptionXml('表', capText, chapterCounter, tblCounter, captionNumbering, spec.styles?.tableCaption ?? spec.styles?.caption, westFont, needBreak)
@@ -1598,8 +1572,10 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
             bookmark: bm.name,
             level: 1,
             text: formatCaptionLabelText('表', capText, chapterCounter, tblCounter),
-            estPage,
+            estPage: 1,
           })
+          lotBlockIndices.push(bi)
+          lotRawCaptions.push(capText)
         }
         currentSec.elements.push(capXml)
       }
@@ -1630,13 +1606,42 @@ export function buildDocx(spec: OoxmlDocSpec | DocSpec, options: OoxmlBuildOptio
         currentSec.elements.push(tblXml)
         // 表格后补一小段间距，避免紧贴下一段或相邻表格黏连
         currentSec.elements.push('<w:p><w:pPr><w:spacing w:before="0" w:after="80" w:line="120" w:lineRule="exact"/></w:pPr></w:p>')
-        const estRowCount = block.cells != null ? block.cells.length : block.rows.length
-        consumeEstHeight(estRowCount * 24 + (hasCap ? 26 : 10))
       } else if (!hasCap && needBreak) {
         pendingPageBreakBefore = true
       }
     }
   }
+  }
+
+  /* ---- 2a. 回填目录/图目录/表目录页码：第 2 层离散物理分页器打底 + 第 1 层预览实测快照 1:1 校验覆盖 ---- */
+  if (tocEnabled && (tocEntries.length > 0 || lofEntries.length > 0 || lotEntries.length > 0)) {
+    const est = estimateOoxmlTocPages(ooxmlSpec, { resolvedImages: resolvedImageEstimates })
+    for (let i = 0; i < tocEntries.length; i += 1) {
+      const p = est.headingPageByBlockIdx.get(tocBlockIndices[i])
+      if (p != null && p >= 1) tocEntries[i].estPage = p
+    }
+    for (let i = 0; i < lofEntries.length; i += 1) {
+      const p = est.figurePageByBlockIdx.get(lofBlockIndices[i])
+      if (p != null && p >= 1) lofEntries[i].estPage = p
+    }
+    for (let i = 0; i < lotEntries.length; i += 1) {
+      const p = est.tablePageByBlockIdx.get(lotBlockIndices[i])
+      if (p != null && p >= 1) lotEntries[i].estPage = p
+    }
+    if (options.tocPageHints != null) {
+      applyOoxmlTocPageHints(
+        {
+          tocEntries,
+          tocRawTitles,
+          lofEntries,
+          lofRawCaptions,
+          lotEntries,
+          lotRawCaptions,
+        },
+        options.tocPageHints,
+        { tocMaxLevel: tocMaxLv },
+      )
+    }
   }
 
   /* ---- 2b. 构建目录节（按 toc.pageNumber / toc.footer 输出页脚页码，基于正文收集到的标题/图题/表题原生预填）并插回封面与正文之间 ---- */

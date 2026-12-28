@@ -103,6 +103,8 @@ export interface RenderedBlockEditorProps {
   sectionTitle?: string
   /** 可选：供外层「全部保存」在保存前同步刷新当前聚焦块未失焦内容的句柄 */
   flushRef?: { current: (() => void) | null }
+  /** 可选：大文档连续输入防抖延迟毫秒数（<= 0 或未传且小文档保持同步提交；大文档默认 160ms） */
+  deferInputMs?: number
   /** 可选：外部强制失活序号（变化时收起当前激活块与悬浮工具栏，如外部进入标题原地改名） */
   deactivateSeq?: number
   /** 可选：轻量提示回调（用于右键 AI 润色反馈） */
@@ -111,6 +113,10 @@ export interface RenderedBlockEditorProps {
   hidePendingTips?: boolean
   /** 可选：项目内参考素材候选列表（供正文内嵌 AI 生成块 `AiBlockConfigPopover` 选择参考章节；缺省或空时自动隐藏参考素材区） */
   chapters?: AiBlockChapterOption[]
+  /** 可选：显式注入虚拟滚动视口高度（px，供无头单测验证窗口化 DOM 裁剪） */
+  virtualViewportHeight?: number
+  /** 可选：显式注入虚拟滚动偏移（px，配合 virtualViewportHeight 供单测模拟滚动） */
+  virtualScrollTop?: number
   /** 可选：编辑态纸面实时分页与横/纵向视觉渲染（合稿预览就地直编 / 独立正文编辑弹窗传入） */
   paperVisual?: {
     enabled: boolean
@@ -292,11 +298,15 @@ export function RichInlineEditable(props: {
   initialMd: string
   singleLine?: boolean
   disallowDoubleNewline?: boolean
+  deferInputMs?: number
   className?: string
   style?: Record<string, string | number>
   placeholder?: string
   editorRef: (el: HTMLDivElement | null) => void
   onBaselineSync?: (baselineDomMd: string, blockKey: string) => void
+  onBeforeBlur?: () => void
+  registerFlushPending?: (fn: (() => void) | null) => void
+  registerCancelPending?: (fn: (() => void) | null) => void
   onChangeMd: (nextMd: string) => void
   onSplitAtCaret?: (beforeMd: string, afterMd: string) => void
   onPasteMultiline?: (beforeMd: string, pastedText: string, afterMd: string) => void
@@ -319,16 +329,43 @@ export function RichInlineEditable(props: {
   onStepFontSize?: (delta: 1 | -1) => void
 }): unknown {
   const elRef = useRef<HTMLDivElement | null>(null)
+  const lastMountedElRef = useRef<HTMLDivElement | null>(null)
   const baselineDomMdRef = useRef<string>('\u0000__init__')
   const lastMdRef = useRef<string>('\u0000__init__')
   const lastKeyRef = useRef<string>('')
   const isComposingRef = useRef<boolean>(false)
+  const deferTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const deferInputMsRef = useRef<number>(0)
+  deferInputMsRef.current = props.deferInputMs != null && props.deferInputMs > 0 ? props.deferInputMs : 0
+  const blockKeyRef = useRef<string>(props.blockKey)
+  blockKeyRef.current = props.blockKey
+  const singleLineRef = useRef<boolean>(props.singleLine === true)
+  singleLineRef.current = props.singleLine === true
+  const disallowDoubleNewlineRef = useRef<boolean>(props.disallowDoubleNewline === true)
+  disallowDoubleNewlineRef.current = props.disallowDoubleNewline === true
+  const onChangeMdRef = useRef(props.onChangeMd)
+  onChangeMdRef.current = props.onChangeMd
+  const onBaselineSyncRef = useRef(props.onBaselineSync)
+  onBaselineSyncRef.current = props.onBaselineSync
+  const onBeforeBlurRef = useRef(props.onBeforeBlur)
+  onBeforeBlurRef.current = props.onBeforeBlur
+  const registerFlushPendingRef = useRef(props.registerFlushPending)
+  registerFlushPendingRef.current = props.registerFlushPending
+  const registerCancelPendingRef = useRef(props.registerCancelPending)
+  registerCancelPendingRef.current = props.registerCancelPending
+
+  const cancelDeferTimer = (): void => {
+    if (deferTimerRef.current != null) {
+      clearTimeout(deferTimerRef.current)
+      deferTimerRef.current = null
+    }
+  }
 
   const readMd = (el: HTMLDivElement): string => {
     const raw = domToInlineMd(el)
-    if (props.singleLine === true) return raw.replace(/\r?\n/g, ' ')
+    if (singleLineRef.current) return raw.replace(/\r?\n/g, ' ')
     // 防御性守卫：普通段落块未拆块时绝不允许写出未受控的 `\n\n` 导致隐式分裂重影
-    if (props.disallowDoubleNewline === true) return raw.replace(/\n(?:[ \t]*\n)+/g, '\n')
+    if (disallowDoubleNewlineRef.current) return raw.replace(/\n(?:[ \t]*\n)+/g, '\n')
     return raw
   }
 
@@ -353,13 +390,41 @@ export function RichInlineEditable(props: {
           const beforeRaw = domToInlineMd(beforeBox as unknown as InlineDomNode)
           const afterRaw = domToInlineMd(afterBox as unknown as InlineDomNode)
           return {
-            beforeMd: props.disallowDoubleNewline === true ? beforeRaw.replace(/\n(?:[ \t]*\n)+/g, '\n') : beforeRaw,
-            afterMd: props.disallowDoubleNewline === true ? afterRaw.replace(/\n(?:[ \t]*\n)+/g, '\n') : afterRaw,
+            beforeMd: disallowDoubleNewlineRef.current ? beforeRaw.replace(/\n(?:[ \t]*\n)+/g, '\n') : beforeRaw,
+            afterMd: disallowDoubleNewlineRef.current ? afterRaw.replace(/\n(?:[ \t]*\n)+/g, '\n') : afterRaw,
           }
         }
       }
     }
     return { beforeMd: readMd(el), afterMd: '' }
+  }
+
+  const emitFromEl = (el: HTMLDivElement | null): void => {
+    cancelDeferTimer()
+    if (el == null) return
+    const next = readMd(el)
+    if (!shouldCommitRichBlockMd(next, baselineDomMdRef.current, lastMdRef.current)) return
+    baselineDomMdRef.current = next
+    lastMdRef.current = next
+    onBaselineSyncRef.current?.(next, blockKeyRef.current)
+    onChangeMdRef.current(next)
+  }
+
+  const emit = (): void => {
+    emitFromEl(elRef.current)
+  }
+
+  const scheduleEmit = (): void => {
+    const ms = deferInputMsRef.current
+    if (ms <= 0) {
+      emit()
+      return
+    }
+    cancelDeferTimer()
+    deferTimerRef.current = setTimeout(() => {
+      deferTimerRef.current = null
+      emit()
+    }, ms)
   }
 
   // 每轮 render 后检查 DOM 与数据源同步状态：
@@ -369,7 +434,10 @@ export function RichInlineEditable(props: {
     const el = elRef.current
     if (el == null) return
     if (lastKeyRef.current !== props.blockKey || lastMdRef.current !== props.initialMd) {
-      el.innerHTML = inlineMdToHtml(props.initialMd)
+      const sameKeyMatchesDom = lastKeyRef.current === props.blockKey && readMd(el) === props.initialMd
+      if (!sameKeyMatchesDom) {
+        el.innerHTML = inlineMdToHtml(props.initialMd)
+      }
       const domBaseline = readMd(el)
       baselineDomMdRef.current = domBaseline
       lastKeyRef.current = props.blockKey
@@ -377,6 +445,21 @@ export function RichInlineEditable(props: {
       props.onBaselineSync?.(domBaseline, props.blockKey)
     }
   })
+
+  // 向外层编辑器注册同步刷回与取消防抖句柄；卸载前若存在未到期防抖提交则立即同步刷回，绝不丢字
+  useEffect(() => {
+    registerFlushPendingRef.current?.(() => emit())
+    registerCancelPendingRef.current?.(cancelDeferTimer)
+    return () => {
+      if (deferTimerRef.current != null) {
+        clearTimeout(deferTimerRef.current)
+        deferTimerRef.current = null
+        emitFromEl(elRef.current ?? lastMountedElRef.current)
+      }
+      registerFlushPendingRef.current?.(null)
+      registerCancelPendingRef.current?.(null)
+    }
+  }, [])
 
   // 底层拦截浏览器原生 historyUndo / historyRedo（含右键菜单「撤销/重做」），杜绝受控 DOM 与原生 UndoManager 失步重复
   useEffect(() => {
@@ -391,20 +474,9 @@ export function RichInlineEditable(props: {
     return () => { el.removeEventListener('beforeinput', onBeforeInput) }
   }, [])
 
-  const emit = (): void => {
-    const el = elRef.current
-    if (el == null) return
-    const next = readMd(el)
-    if (!shouldCommitRichBlockMd(next, baselineDomMdRef.current, lastMdRef.current)) return
-    baselineDomMdRef.current = next
-    lastMdRef.current = next
-    props.onBaselineSync?.(next, props.blockKey)
-    props.onChangeMd(next)
-  }
-
   const insertSoftLineBreakAtCaret = (el: HTMLDivElement): void => {
     if (typeof window === 'undefined' || typeof document === 'undefined') return
-    if (props.disallowDoubleNewline === true) {
+    if (disallowDoubleNewlineRef.current) {
       const { beforeMd, afterMd } = extractCaretSplit(el)
       if (beforeMd.endsWith('\n') || afterMd.startsWith('\n')) return
     }
@@ -439,6 +511,7 @@ export function RichInlineEditable(props: {
 
   return h('div', {
     ref: (el: HTMLDivElement | null) => {
+      if (el != null) lastMountedElRef.current = el
       elRef.current = el
       props.editorRef(el)
     },
@@ -456,11 +529,12 @@ export function RichInlineEditable(props: {
       props.onSelectionSync?.()
     },
     onInput: () => {
-      emit()
+      scheduleEmit()
       props.onSelectionSync?.()
     },
     onBlur: () => {
       isComposingRef.current = false
+      onBeforeBlurRef.current?.()
       emit()
     },
     onKeyUp: () => {
@@ -484,6 +558,7 @@ export function RichInlineEditable(props: {
           || beforeMd.endsWith('\n')
           || afterMd.startsWith('\n')
         if (hasBlankOrSpaceLine) {
+          emit()
           props.onPasteMultiline(beforeMd, clean, afterMd)
           return
         }
@@ -541,6 +616,7 @@ export function RichInlineEditable(props: {
           const el = elRef.current
           if (el != null) {
             const { beforeMd, afterMd } = extractCaretSplit(el)
+            emit()
             props.onSplitAtCaret(beforeMd, afterMd)
           }
           return
@@ -574,6 +650,7 @@ export function RichInlineEditable(props: {
         if (!e.shiftKey && k === '\\') {
           e.preventDefault()
           e.stopPropagation()
+          emit()
           if (props.onClearFormat != null) {
             props.onClearFormat()
           } else {
@@ -584,19 +661,63 @@ export function RichInlineEditable(props: {
           return
         }
         if (!e.shiftKey && props.onSetAlign != null) {
-          if (k === 'l') { e.preventDefault(); e.stopPropagation(); props.onSetAlign('left'); return }
-          if (k === 'e') { e.preventDefault(); e.stopPropagation(); props.onSetAlign('center'); return }
-          if (k === 'r') { e.preventDefault(); e.stopPropagation(); props.onSetAlign('right'); return }
-          if (k === 'j') { e.preventDefault(); e.stopPropagation(); props.onSetAlign('justify'); return }
+          if (k === 'l') { e.preventDefault(); e.stopPropagation(); emit(); props.onSetAlign('left'); return }
+          if (k === 'e') { e.preventDefault(); e.stopPropagation(); emit(); props.onSetAlign('center'); return }
+          if (k === 'r') { e.preventDefault(); e.stopPropagation(); emit(); props.onSetAlign('right'); return }
+          if (k === 'j') { e.preventDefault(); e.stopPropagation(); emit(); props.onSetAlign('justify'); return }
         }
         if (!e.shiftKey && props.onStepFontSize != null) {
-          if (k === ']') { e.preventDefault(); e.stopPropagation(); props.onStepFontSize(1); return }
-          if (k === '[') { e.preventDefault(); e.stopPropagation(); props.onStepFontSize(-1); return }
+          if (k === ']') { e.preventDefault(); e.stopPropagation(); emit(); props.onStepFontSize(1); return }
+          if (k === '[') { e.preventDefault(); e.stopPropagation(); emit(); props.onStepFontSize(-1); return }
         }
       }
       props.onKeyDown(e)
     },
   })
+}
+
+interface TableLayoutCacheEntry {
+  cells: TableCellSpec[][]
+  colPcts: string[] | null
+}
+
+const TABLE_LAYOUT_CACHE_MAX = 256
+const tableLayoutCache = new Map<string, TableLayoutCacheEntry>()
+
+function getCachedTableLayout(
+  b: EditableTableBlock,
+  refWidthCm: number,
+  effSizePt: number,
+  effStyle: string,
+  colWidths: number[] | null,
+  colSum: number,
+): TableLayoutCacheEntry {
+  const key = b.raw + '|' + String(refWidthCm) + '|' + String(effSizePt) + '|' + effStyle + '|' + (b.colWidths?.join(',') ?? '')
+  const hit = tableLayoutCache.get(key)
+  if (hit != null) {
+    tableLayoutCache.delete(key)
+    tableLayoutCache.set(key, hit)
+    return hit
+  }
+  const merged = parseTableMerges(b.rawRows)
+  const cells: TableCellSpec[][] = merged.cells
+  const colPcts = colWidths != null && colSum > 0
+    ? colWidths.map((w) => ((Math.max(0.5, w) / colSum) * 100).toFixed(2) + '%')
+    : (b.headers.length > 1
+      ? colWidthsCmToPcts(computeAutoTableColWidthsCm(b.rawRows, refWidthCm, {
+        cells,
+        colCount: b.headers.length,
+        fontSizePt: effSizePt,
+        compact: effStyle === 'borderless',
+      }))
+      : null)
+  const entry: TableLayoutCacheEntry = { cells, colPcts }
+  if (tableLayoutCache.size >= TABLE_LAYOUT_CACHE_MAX) {
+    const oldest = tableLayoutCache.keys().next().value
+    if (oldest !== undefined) tableLayoutCache.delete(oldest)
+  }
+  tableLayoutCache.set(key, entry)
+  return entry
 }
 
 export function renderMergedTable(
@@ -608,8 +729,6 @@ export function renderMergedTable(
   hl?: HighlightSpec | null,
   hlCounter?: { n: number },
 ): unknown {
-  const merged = parseTableMerges(b.rawRows)
-  const cells: TableCellSpec[][] = merged.cells
   const effStyle = b.tableStyle ?? fmt?.table.style ?? 'grid'
   const bdr = tableBorderStylesOf(effStyle)
   const headerBg = fmt?.table.headerBg
@@ -625,27 +744,18 @@ export function renderMergedTable(
     })
     : undefined
   const cellPad = tableCellPaddingCss(effStyle === 'borderless')
+  const mLeftCm = fmt?.page?.margins?.left ?? 3.17
+  const mRightCm = fmt?.page?.margins?.right ?? 3.17
+  const refWidthCm = Math.max(4, Number(((landscape ? 29.7 : 21.0) - mLeftCm - mRightCm).toFixed(2)))
+  const colWidths = b.colWidths != null && b.colWidths.length >= b.headers.length ? b.colWidths.slice(0, b.headers.length) : null
+  const colSum = colWidths != null ? colWidths.reduce((a, c) => a + Math.max(0.5, c), 0) : 0
+  const { cells, colPcts } = getCachedTableLayout(b, refWidthCm, effSizePt, effStyle, colWidths, colSum)
   const rowSpanOf = (r: number, c: number): number => {
     if (cells[r]?.[c]?.vmerge !== 'restart') return 1
     let n = 1
     while (cells[r + n]?.[c]?.vmerge === 'continue') n += 1
     return n
   }
-  const mLeftCm = fmt?.page?.margins?.left ?? 3.17
-  const mRightCm = fmt?.page?.margins?.right ?? 3.17
-  const refWidthCm = Math.max(4, Number(((landscape ? 29.7 : 21.0) - mLeftCm - mRightCm).toFixed(2)))
-  const colWidths = b.colWidths != null && b.colWidths.length >= b.headers.length ? b.colWidths.slice(0, b.headers.length) : null
-  const colSum = colWidths != null ? colWidths.reduce((a, c) => a + Math.max(0.5, c), 0) : 0
-  const colPcts = colWidths != null && colSum > 0
-    ? colWidths.map((w) => ((Math.max(0.5, w) / colSum) * 100).toFixed(2) + '%')
-    : (b.headers.length > 1
-      ? colWidthsCmToPcts(computeAutoTableColWidthsCm(b.rawRows, refWidthCm, {
-        cells,
-        colCount: b.headers.length,
-        fontSizePt: effSizePt,
-        compact: effStyle === 'borderless',
-      }))
-      : null)
   const wPct = computeTableWidthPct(colWidths, refWidthCm)
   return h('div', { className: 'sw-md-tblwrap' },
     h('table', {

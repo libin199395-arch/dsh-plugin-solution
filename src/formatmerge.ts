@@ -142,6 +142,30 @@ function tocContentFieldsOf(toc: DocFormatRecord['toc']): Record<string, unknown
   return rest
 }
 
+function normalizeCompareColor(raw: unknown): string {
+  if (raw === undefined || raw === null) return ''
+  if (typeof raw !== 'string') return String(raw).trim()
+  const trimmed = raw.trim()
+  if (trimmed === '') return ''
+  const m3 = /^#([0-9a-fA-F]{3})$/.exec(trimmed)
+  if (m3 != null) {
+    const [r, g, b] = m3[1].toUpperCase()
+    return `#${r}${r}${g}${g}${b}${b}`
+  }
+  const m6 = /^#([0-9a-fA-F]{6})$/.exec(trimmed)
+  if (m6 != null) {
+    return `#${m6[1].toUpperCase()}`
+  }
+  return trimmed
+}
+
+function normalizeTableForCompare(table: DocFormatRecord['table']): Record<string, unknown> {
+  return {
+    ...table,
+    headerBg: normalizeCompareColor(table.headerBg),
+  }
+}
+
 /** 比对目标格式与默认基线，返回存在实质差异的模块列表（供 Word 提取自动计算 overrides） */
 export function diffFormatOverrides(
   candidate: FormatContentFields,
@@ -156,7 +180,9 @@ export function diffFormatOverrides(
   ) {
     out.push('headings')
   }
-  if (stableJson(candidate.table) !== stableJson(defaultBase.table)) out.push('table')
+  if (stableJson(normalizeTableForCompare(candidate.table)) !== stableJson(normalizeTableForCompare(defaultBase.table))) {
+    out.push('table')
+  }
   if (
     stableJson(candidate.image) !== stableJson(defaultBase.image)
     || stableJson(candidate.figureCaption) !== stableJson(defaultBase.figureCaption)
@@ -175,4 +201,54 @@ export function diffFormatOverrides(
     out.push('toc')
   }
   return out
+}
+
+export interface FormatDirtyCheckInput {
+  draft: DocFormatRecord | null
+  baseline: DocFormatRecord | null
+  isProjectMode: boolean
+  projectBaseFormat?: DocFormatRecord | null
+  defaultFormat?: DocFormatRecord | null
+  isEditingDefault?: boolean
+}
+
+/**
+ * 判定当前格式草稿相对已加载/已保存基线是否存在实质未保存改动：
+ * - 仅点击「自定义」展开查看未改值、展开后收起、同值重选、改后改回原值、颜色大小写/首尾空白等价，均返回 `false`；
+ * - 项目专属模式对比当前草稿与基线叠加项目基准后的生效差异；
+ * - 全局格式库模式额外识别名称变动及「原已持久化的覆写模块被取消覆写」。
+ */
+export function hasUnsavedFormatChanges(input: FormatDirtyCheckInput): boolean {
+  const { draft, baseline, isProjectMode, projectBaseFormat, defaultFormat, isEditingDefault } = input
+  if (draft == null || baseline == null) return false
+
+  if (isProjectMode) {
+    const curEff = projectBaseFormat != null
+      ? resolveEffectiveFormat({ ...draft, id: '__project_draft__' }, projectBaseFormat)
+      : draft
+    const baseEff = projectBaseFormat != null
+      ? resolveEffectiveFormat({ ...baseline, id: '__project_baseline__' }, projectBaseFormat)
+      : baseline
+    return diffFormatOverrides(curEff, baseEff).length > 0
+  }
+
+  if (draft.name !== baseline.name) return true
+  if (isEditingDefault === true) {
+    return diffFormatOverrides(draft, baseline).length > 0
+  }
+
+  const curEff = defaultFormat != null ? resolveEffectiveFormat(draft, defaultFormat) : draft
+  const baseEff = defaultFormat != null ? resolveEffectiveFormat(baseline, defaultFormat) : baseline
+  if (diffFormatOverrides(curEff, baseEff).length > 0) return true
+
+  const baseOvr = baseline.overrides == null
+    ? new Set<FormatSectionKey>(FORMAT_SECTION_KEYS)
+    : new Set<FormatSectionKey>(baseline.overrides)
+  const curOvr = draft.overrides == null
+    ? new Set<FormatSectionKey>(FORMAT_SECTION_KEYS)
+    : new Set<FormatSectionKey>(draft.overrides)
+  for (const sec of baseOvr) {
+    if (!curOvr.has(sec)) return true
+  }
+  return false
 }

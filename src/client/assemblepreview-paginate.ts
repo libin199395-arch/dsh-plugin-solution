@@ -791,6 +791,8 @@ export function computeCaretOffsetFromPoint(containerEl: HTMLElement, clientX: n
 
 export interface DocPreviewPaginateOpts {
   stopAfterBodyPageCount?: number
+  /** 首屏先行分页时基于全量 `flatItems` 锁定前置图/表目录页数，确保封面/目录/图目录/表目录与前 N 页正文绝对页号零漂移 */
+  preserveFrontMatterPageCount?: boolean
   preMeasureLimits?: {
     paraBatchSize?: number
     tableBatchSize?: number
@@ -809,6 +811,7 @@ export interface DocPreviewPaginateOpts {
 
 export interface DocPreviewAsyncPaginateOpts {
   stopAfterBodyPageCount?: number
+  preserveFrontMatterPageCount?: boolean
   frameBudgetMs?: number
   isCancelled?: () => boolean
   onProgress?: (progress: { done: number; total: number; percent: number }) => void
@@ -816,10 +819,17 @@ export interface DocPreviewAsyncPaginateOpts {
   sharedTableInputCache?: WeakMap<object, Map<string, unknown>>
 }
 
+export interface DocPreviewPaginatorProgress {
+  done: number
+  total: number
+  doneWeight: number
+  totalWeight: number
+}
+
 export interface DocPreviewPaginator {
-  /** 推进正文装箱主循环 1 项（连续多级标题链整串推进），返回 true 表示已推进，false 表示全部完成或达截断上限 */
+  /** 推进正文装箱主循环 1 项（跨页大表每次仅推进 1 个页面分片，连续多级标题链整串推进），返回 true 表示已推进，false 表示全部完成或达截断上限 */
   stepNextBlock: () => boolean
-  getProgress: () => { done: number; total: number }
+  getProgress: () => DocPreviewPaginatorProgress
   finalize: () => { pages: SimPage[]; pageByNodeId: Map<string, number> }
 }
 
@@ -844,6 +854,7 @@ export function createDocPreviewPaginator(
     && opts.stopAfterBodyPageCount > 0
     ? Math.floor(opts.stopAfterBodyPageCount)
     : null
+  const preserveFrontMatter = opts?.preserveFrontMatterPageCount === true
   const { leftCm, rightCm, mTop, mBot, mLeft, mRight } = resolveBodyMargins(spec, format)
   const effPageCfg = spec.isTemplateShell !== true && format?.page != null ? format.page : spec.page
   const basePaperSize: DocPaperSize = normalizeDocPaperSize(effPageCfg?.size ?? spec.page?.size)
@@ -951,7 +962,9 @@ export function createDocPreviewPaginator(
   const byChapter = spec.captionNumbering !== 'seq'
   const seenNodeHeading = new Set<string>()
 
+  const collectScanCap = collectOnly != null && stopBodyLimit != null ? stopBodyLimit * 22 : null
   for (let i = 0; i < spec.blocks.length; i += 1) {
+    if (collectScanCap != null && flatItems.length >= collectScanCap + 8) break
     const b = spec.blocks[i]
     if (b.kind === 'heading') {
       if (b.level === 1) {
@@ -1158,7 +1171,9 @@ export function createDocPreviewPaginator(
     collectOnly != null
     || (opts?.skipSyncPreMeasure !== true && (flatItems.length > 60 || totalTableBlocks >= 4) && typeof document !== 'undefined' && document.body != null)
   ) {
-    const scanLimit = stopBodyLimit != null ? Math.min(flatItems.length, stopBodyLimit * 40) : flatItems.length
+    const scanLimit = stopBodyLimit != null
+      ? Math.min(flatItems.length, collectOnly != null ? stopBodyLimit * 22 : stopBodyLimit * 45)
+      : flatItems.length
     let scanPaperSize: DocPaperSize = basePaperSize
     let scanOrientation: DocPageOrientation = baseOrientation
     let scanContentW = Math.max(320, resolvePaperSizePx(scanPaperSize, scanOrientation).widthPx - mLeft - mRight)
@@ -1256,7 +1271,7 @@ export function createDocPreviewPaginator(
     if (collectOnly != null) {
       return {
         stepNextBlock: () => false,
-        getProgress: () => ({ done: 0, total: 0 }),
+        getProgress: () => ({ done: 0, total: 0, doneWeight: 0, totalWeight: 0 }),
         finalize: () => ({ pages: [], pageByNodeId: new Map() }),
       }
     }
@@ -1274,6 +1289,23 @@ export function createDocPreviewPaginator(
       )
     }
   }
+
+  // 预计算每项装箱算力权重（普通块 1，非空表格按行列规模加权），避免尾部巨表导致进度长期滞留 98%
+  const itemWeights = new Array<number>(flatItems.length)
+  const prefixWeights = new Array<number>(flatItems.length + 1)
+  prefixWeights[0] = 0
+  for (let wi = 0; wi < flatItems.length; wi += 1) {
+    const it = flatItems[wi]
+    let w = 1
+    if (it.kind === 'table' && it.rows.length > 0) {
+      const rowCount = it.rows.length
+      const colCount = Math.max(1, it.rows[0]?.length ?? 1)
+      w = Math.max(6, Math.ceil((rowCount * colCount) / 10))
+    }
+    itemWeights[wi] = w
+    prefixWeights[wi + 1] = prefixWeights[wi] + w
+  }
+  const totalWeight = Math.max(1, prefixWeights[flatItems.length])
 
   // 3. 正文装箱分页（含强制换页、杜绝孤儿标题 keepNext 与超长表自动拆页重复表头）
   const bodyPages: BodyPage[] = []
@@ -1520,7 +1552,7 @@ export function createDocPreviewPaginator(
     captionSpaceAfterPt: figCap.spaceAfterPt,
   })
 
-  /** 计算紧随整串连续标题后的首个内容块“最小起页高度”（至少 2 行正文，或表注 + 表头 + 第 1 行数据） */
+  /** 计算紧随整串连续标题后的首个内容块“最小起页高度”（至少 1 行正文，对齐 Word `<w:keepNext/>` + `<w:widowControl w:val="0"/>`，或图 + 图注、或表注 + 表头 + 第 1 行数据） */
   const estimateFirstContentMinH = (nxt: BodyRenderItem | undefined): number => {
     if (nxt == null) return 0
     if (nxt.kind === 'heading') return 0
@@ -1540,8 +1572,8 @@ export function createDocPreviewPaginator(
         beforePx: bodyMetrics.beforePx,
         afterPx: bodyMetrics.afterPx,
       })
-      const twoLineH = Math.ceil(bodyMetrics.beforePx + bodyMetrics.lineHeightPx * 2)
-      return Math.min(fullH, twoLineH)
+      const oneLineH = Math.ceil(bodyMetrics.beforePx + bodyMetrics.lineHeightPx)
+      return Math.min(fullH, oneLineH)
     }
     if (nxt.kind === 'image') return estimateImageH(nxt, false)
     if (nxt.kind === 'table') {
@@ -1558,13 +1590,220 @@ export function createDocPreviewPaginator(
     return 0
   }
 
+  interface ActiveTableCursor {
+    mode: 'standalone' | 'flow'
+    item: TableSliceBlock
+    colWidthPcts: string[]
+    tableChromeH: number
+    headerH: number
+    capH: number
+    measureBase: BuiltTableMeasure['measureBase']
+    effStyle: EffectiveTableStyleSpec
+    queue: TableRowQueueEntry[]
+    totalDataRows: number
+    isFirstChunk: boolean
+    chunkCount: number
+    maxChunks: number
+    ruleSize?: DocPaperSize
+    ruleOrientation?: DocPageOrientation
+    tblContentW?: number
+    tblContentH?: number
+  }
+
+  let activeTable: ActiveTableCursor | null = null
   let seenChapterCount = 0
   let idx = 0
   let flushedFinal = false
 
+  /** 推进在途跨页表格 1 个页面分片（保证巨表逐页可中断让出，并带硬上限防无限拆行循环） */
+  const stepActiveTable = (state: ActiveTableCursor): boolean => {
+    const item = state.item
+    const allowSplit = state.chunkCount < state.maxChunks
+    if (state.mode === 'standalone') {
+      if (state.queue.length === 0) {
+        activeTable = null
+        pendingBreak = { kind: 'flow' }
+        idx += 1
+        return true
+      }
+      const tblContentW = state.tblContentW!
+      const tblContentH = state.tblContentH!
+      const chunkCapLabel = state.isFirstChunk
+        ? item.captionLabel
+        : (item.captionLabel != null ? item.captionLabel + '（续）' : undefined)
+      const chunkCapH = state.isFirstChunk ? state.capH : estimateTblCapH(chunkCapLabel, tblContentW)
+      const chunkTopM = tblTopPxOf(chunkCapLabel, false)
+      const avail = Math.max(60, tblContentH - chunkTopM - chunkCapH - state.tableChromeH - state.headerH)
+      let used = 0
+      const pageEntries: TableRowQueueEntry[] = []
+      while (state.queue.length > 0) {
+        const entry = state.queue[0]
+        if (used + entry.height <= avail) {
+          state.queue.shift()
+          pageEntries.push(entry)
+          used += entry.height
+          continue
+        }
+        const remAvail = avail - used
+        const isExtremeOnBlank = pageEntries.length === 0 && entry.height > avail
+        if (allowSplit && (entry.height > state.effStyle.cantSplitMaxH || isExtremeOnBlank) && remAvail >= state.effStyle.minSplitRowH) {
+          const split = splitOversizedTableRow({
+            rowText: entry.row,
+            rowCells: entry.cells,
+            availHeightPx: remAvail,
+            measureBase: {
+              ...state.measureBase,
+              headerRow: item.rows[0] ?? [],
+              headerCells: item.cells?.[0],
+              explicitRowHeightPt: entry.explicitRh,
+            },
+          })
+          if (split != null) {
+            pageEntries.push({
+              origRowIdx: entry.origRowIdx,
+              row: split.firstRow,
+              cells: split.firstCells,
+              height: split.firstRowH,
+              explicitRh: null,
+              isSplitCont: entry.isSplitCont,
+            })
+            used += split.firstRowH
+            state.queue[0] = {
+              origRowIdx: entry.origRowIdx,
+              row: split.restRow,
+              cells: split.restCells,
+              height: split.restRowH,
+              explicitRh: null,
+              isSplitCont: true,
+            }
+            break
+          }
+        }
+        break
+      }
+      if (pageEntries.length === 0 && state.queue.length > 0) {
+        const forced = state.queue.shift()!
+        pageEntries.push(forced)
+        used += forced.height
+      }
+      bodyPages.push({
+        kind: 'body',
+        pageNum: 0,
+        bodyPageNum: bodyPages.length + 1,
+        paperSize: state.ruleSize!,
+        orientation: state.ruleOrientation!,
+        standaloneTable: true,
+        softFlowTop: false,
+        items: [buildTableChunkFromEntries(item, pageEntries, state.colWidthPcts, state.isFirstChunk, chunkCapLabel)],
+      })
+      state.isFirstChunk = false
+      state.chunkCount += 1
+      if (state.queue.length === 0) {
+        activeTable = null
+        pendingBreak = { kind: 'flow' }
+        idx += 1
+      } else if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) {
+        activeTable = null
+        pendingBreak = { kind: 'flow' }
+        idx += 1
+        return false
+      }
+      return true
+    }
+
+    // 常规流式跨页表格：每次仅切出并推入当前页 1 个分片
+    const chunkCapLabel = state.isFirstChunk
+      ? item.captionLabel
+      : (item.captionLabel != null ? item.captionLabel + '（续）' : undefined)
+    const chunkTopM = tblTopPxOf(chunkCapLabel, curItems.length === 0 && pendingBreak?.kind === 'flow')
+    const chunkCapH = state.isFirstChunk ? state.capH : estimateTblCapH(chunkCapLabel, contentW)
+    const avail = contentH - curY - chunkTopM - chunkCapH - state.tableChromeH - state.headerH
+    let used = 0
+    const pageEntries: TableRowQueueEntry[] = []
+    while (state.queue.length > 0) {
+      const entry = state.queue[0]
+      if (used + entry.height <= avail) {
+        state.queue.shift()
+        pageEntries.push(entry)
+        used += entry.height
+        continue
+      }
+      const remAvail = avail - used
+      const isExtremeOnBlank = pageEntries.length === 0 && curItems.length === 0 && entry.height > avail
+      if (allowSplit && (entry.height > state.effStyle.cantSplitMaxH || isExtremeOnBlank) && remAvail >= state.effStyle.minSplitRowH) {
+        const split = splitOversizedTableRow({
+          rowText: entry.row,
+          rowCells: entry.cells,
+          availHeightPx: remAvail,
+          measureBase: {
+            ...state.measureBase,
+            headerRow: item.rows[0] ?? [],
+            headerCells: item.cells?.[0],
+            explicitRowHeightPt: entry.explicitRh,
+          },
+        })
+        if (split != null) {
+          pageEntries.push({
+            origRowIdx: entry.origRowIdx,
+            row: split.firstRow,
+            cells: split.firstCells,
+            height: split.firstRowH,
+            explicitRh: null,
+            isSplitCont: entry.isSplitCont,
+          })
+          used += split.firstRowH
+          state.queue[0] = {
+            origRowIdx: entry.origRowIdx,
+            row: split.restRow,
+            cells: split.restCells,
+            height: split.restRowH,
+            explicitRh: null,
+            isSplitCont: true,
+          }
+          break
+        }
+      }
+      break
+    }
+    if (pageEntries.length === 0 && state.queue.length > 0) {
+      if (curItems.length > 0) {
+        flushBodyPage()
+        if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) {
+          activeTable = null
+          idx += 1
+          return false
+        }
+        return true
+      }
+      const forced = state.queue.shift()!
+      pageEntries.push(forced)
+      used += forced.height
+    }
+    const chunk = buildTableChunkFromEntries(item, pageEntries, state.colWidthPcts, state.isFirstChunk, chunkCapLabel)
+    curItems.push(chunk)
+    curY += chunkTopM + chunkCapH + state.tableChromeH + state.headerH + used + tblAfterPx
+    state.isFirstChunk = false
+    state.chunkCount += 1
+    if (state.queue.length > 0) {
+      flushBodyPage()
+      if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) {
+        activeTable = null
+        idx += 1
+        return false
+      }
+      return true
+    }
+    activeTable = null
+    idx += 1
+    return true
+  }
+
   const stepNextBlock = (): boolean => {
-    if (idx >= flatItems.length) return false
     if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) return false
+    if (activeTable != null) {
+      return stepActiveTable(activeTable)
+    }
+    if (idx >= flatItems.length) return false
     const item = flatItems[idx]
     if (item.kind === 'pagebreak') {
       const nid = item.sourceNodeId ?? ''
@@ -1715,7 +1954,7 @@ export function createDocPreviewPaginator(
               .trimEnd(),
           )
         )
-      // 长段落跨页自然折断（孤行控制：本页剩余 >= 2 行且续段 >= 2 行；富文本标签页尾闭合+下页续开）
+      // 长段落跨页自然折断（对齐 OOXML <w:widowControl w:val="0"/>：允许本页底端留 1 行、次页续段留 1 行；富文本标签页尾闭合+下页续开）
       let remText = item.text
       let isContinued = false
       let charOffsetAcc = 0
@@ -1756,7 +1995,7 @@ export function createDocPreviewPaginator(
         const topGap = (isContinued || suppressTopBefore) ? 0 : paraMetrics.beforePx
         const availForLines = contentH - curY - topGap
         const maxLines = Math.floor(availForLines / paraMetrics.lineHeightPx)
-        if (maxLines >= 2) {
+        if (maxLines >= 1) {
           const split = measureAndSplitParaDom({
             text: remText,
             maxLines,
@@ -1768,6 +2007,8 @@ export function createDocPreviewPaginator(
             lineHeightPx: paraMetrics.lineHeightPx,
             firstIndentChars: curIndent,
             align: paraAlign,
+            minFirstLines: 1,
+            minRestLines: 1,
             measureOpts: paraMeasureOpts,
           })
           if (split != null) {
@@ -1883,75 +2124,31 @@ export function createDocPreviewPaginator(
         }
         if (totalH <= tblContentH || item.rows.length <= 1) {
           pushStandaloneTablePage({ ...item, colWidthPcts })
-        } else {
-          const queue = buildTableRowQueue(item, dataHeights)
-          let isFirstChunk = true
-          while (queue.length > 0) {
-            const chunkCapLabel = isFirstChunk
-              ? item.captionLabel
-              : (item.captionLabel != null ? item.captionLabel + '（续）' : undefined)
-            const chunkCapH = isFirstChunk ? capH : estimateTblCapH(chunkCapLabel, tblContentW)
-            const chunkTopM = tblTopPxOf(chunkCapLabel, false)
-            const avail = Math.max(60, tblContentH - chunkTopM - chunkCapH - tableChromeH - headerH)
-            let used = 0
-            const pageEntries: TableRowQueueEntry[] = []
-            while (queue.length > 0) {
-              const entry = queue[0]
-              if (used + entry.height <= avail) {
-                queue.shift()
-                pageEntries.push(entry)
-                used += entry.height
-                continue
-              }
-              const remAvail = avail - used
-              const isExtremeOnBlank = pageEntries.length === 0 && entry.height > avail
-              if ((entry.height > effStyle.cantSplitMaxH || isExtremeOnBlank) && remAvail >= effStyle.minSplitRowH) {
-                const split = splitOversizedTableRow({
-                  rowText: entry.row,
-                  rowCells: entry.cells,
-                  availHeightPx: remAvail,
-                  measureBase: {
-                    ...measureBase,
-                    headerRow: item.rows[0] ?? [],
-                    headerCells: item.cells?.[0],
-                    explicitRowHeightPt: entry.explicitRh,
-                  },
-                })
-                if (split != null) {
-                  pageEntries.push({
-                    origRowIdx: entry.origRowIdx,
-                    row: split.firstRow,
-                    cells: split.firstCells,
-                    height: split.firstRowH,
-                    explicitRh: null,
-                    isSplitCont: entry.isSplitCont,
-                  })
-                  used += split.firstRowH
-                  queue[0] = {
-                    origRowIdx: entry.origRowIdx,
-                    row: split.restRow,
-                    cells: split.restCells,
-                    height: split.restRowH,
-                    explicitRh: null,
-                    isSplitCont: true,
-                  }
-                  break
-                }
-              }
-              break
-            }
-            if (pageEntries.length === 0 && queue.length > 0) {
-              const forced = queue.shift()!
-              pageEntries.push(forced)
-              used += forced.height
-            }
-            pushStandaloneTablePage(buildTableChunkFromEntries(item, pageEntries, colWidthPcts, isFirstChunk, chunkCapLabel))
-            isFirstChunk = false
-          }
+          pendingBreak = { kind: 'flow' }
+          idx += 1
+          return true
         }
-        pendingBreak = { kind: 'flow' }
-        idx += 1
-        return true
+        const queue = buildTableRowQueue(item, dataHeights)
+        activeTable = {
+          mode: 'standalone',
+          item,
+          colWidthPcts,
+          tableChromeH,
+          headerH,
+          capH,
+          measureBase,
+          effStyle,
+          queue,
+          totalDataRows: Math.max(1, queue.length),
+          isFirstChunk: true,
+          chunkCount: 0,
+          maxChunks: Math.max(64, item.rows.length * 8),
+          ruleSize: matchedRule.size,
+          ruleOrientation: matchedRule.orientation,
+          tblContentW,
+          tblContentH,
+        }
+        return stepActiveTable(activeTable)
       }
       const capH = estimateTblCapH(item.captionLabel, contentW)
       const refWidthCm = getRefWidthCm(curOrientation)
@@ -1977,6 +2174,7 @@ export function createDocPreviewPaginator(
       const minStartNeed = tblTopM + capH + tableChromeH + headerH + firstRowStartH
       if (curItems.length > 0 && curY + minStartNeed > contentH) {
         flushBodyPage()
+        if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) return false
       }
       // 若换页后整表已经能一页放下，直接整表放入
       const nextTopM = tblTopPxOf(item.captionLabel, curItems.length === 0 && pendingBreak?.kind === 'flow')
@@ -1987,91 +2185,44 @@ export function createDocPreviewPaginator(
         return true
       }
       const queue = buildTableRowQueue(item, dataHeights)
-      let isFirstChunk = true
-      while (queue.length > 0 || (isFirstChunk && item.rows.length <= 1)) {
-        const chunkCapLabel = isFirstChunk
-          ? item.captionLabel
-          : (item.captionLabel != null ? item.captionLabel + '（续）' : undefined)
-        const chunkTopM = tblTopPxOf(chunkCapLabel, curItems.length === 0 && pendingBreak?.kind === 'flow')
-        const chunkCapH = isFirstChunk ? capH : estimateTblCapH(chunkCapLabel, contentW)
-        const avail = contentH - curY - chunkTopM - chunkCapH - tableChromeH - headerH
-        let used = 0
-        const pageEntries: TableRowQueueEntry[] = []
-        while (queue.length > 0) {
-          const entry = queue[0]
-          if (used + entry.height <= avail) {
-            queue.shift()
-            pageEntries.push(entry)
-            used += entry.height
-            continue
-          }
-          const remAvail = avail - used
-          const isExtremeOnBlank = pageEntries.length === 0 && curItems.length === 0 && entry.height > avail
-          if ((entry.height > effStyle.cantSplitMaxH || isExtremeOnBlank) && remAvail >= effStyle.minSplitRowH) {
-            const split = splitOversizedTableRow({
-              rowText: entry.row,
-              rowCells: entry.cells,
-              availHeightPx: remAvail,
-              measureBase: {
-                ...measureBase,
-                headerRow: item.rows[0] ?? [],
-                headerCells: item.cells?.[0],
-                explicitRowHeightPt: entry.explicitRh,
-              },
-            })
-            if (split != null) {
-              pageEntries.push({
-                origRowIdx: entry.origRowIdx,
-                row: split.firstRow,
-                cells: split.firstCells,
-                height: split.firstRowH,
-                explicitRh: null,
-                isSplitCont: entry.isSplitCont,
-              })
-              used += split.firstRowH
-              queue[0] = {
-                origRowIdx: entry.origRowIdx,
-                row: split.restRow,
-                cells: split.restCells,
-                height: split.restRowH,
-                explicitRh: null,
-                isSplitCont: true,
-              }
-              break
-            }
-          }
-          break
-        }
-        if (pageEntries.length === 0 && queue.length > 0) {
-          if (curItems.length > 0) {
-            flushBodyPage()
-            continue
-          }
-          const forced = queue.shift()!
-          pageEntries.push(forced)
-          used += forced.height
-        }
-        const chunk = buildTableChunkFromEntries(item, pageEntries, colWidthPcts, isFirstChunk, chunkCapLabel)
-        curItems.push(chunk)
-        curY += chunkTopM + chunkCapH + tableChromeH + headerH + used + tblBotM
-        isFirstChunk = false
-        if (queue.length > 0) {
-          flushBodyPage()
-          if (stopBodyLimit != null && bodyPages.length >= stopBodyLimit) break
-        }
-        if (item.rows.length <= 1) break
+      activeTable = {
+        mode: 'flow',
+        item,
+        colWidthPcts,
+        tableChromeH,
+        headerH,
+        capH,
+        measureBase,
+        effStyle,
+        queue,
+        totalDataRows: Math.max(1, queue.length),
+        isFirstChunk: true,
+        chunkCount: 0,
+        maxChunks: Math.max(64, item.rows.length * 8),
       }
-      idx += 1
-      return true
+      return stepActiveTable(activeTable)
     }
     idx += 1
     return true
   }
 
-  const getProgress = (): { done: number; total: number } => ({
-    done: Math.min(idx, flatItems.length),
-    total: flatItems.length,
-  })
+  const getProgress = (): DocPreviewPaginatorProgress => {
+    const clampedIdx = Math.min(idx, flatItems.length)
+    let doneWeight = prefixWeights[clampedIdx] ?? 0
+    if (activeTable != null && clampedIdx < flatItems.length) {
+      const curW = itemWeights[clampedIdx] ?? 1
+      const totalData = Math.max(1, activeTable.totalDataRows)
+      const remaining = Math.min(totalData, activeTable.queue.length)
+      const ratio = Math.max(0, Math.min(0.99, (totalData - remaining) / totalData))
+      doneWeight += curW * ratio
+    }
+    return {
+      done: clampedIdx,
+      total: flatItems.length,
+      doneWeight: Math.min(totalWeight, doneWeight),
+      totalWeight,
+    }
+  }
 
   const finalize = (): { pages: SimPage[]; pageByNodeId: Map<string, number> } => {
     if (!flushedFinal) {
@@ -2103,6 +2254,33 @@ export function createDocPreviewPaginator(
         } else if (it.kind === 'table' && it.continued !== true && it.captionLabel != null && it.captionLabel.trim() !== '') {
           tblEntriesRaw.push({ id: 'tbl-' + String(bp.bodyPageNum) + '-' + String(bi), title: it.captionLabel.trim(), bodyPageNum: bp.bodyPageNum })
         }
+      }
+    }
+  } else if (preserveFrontMatter) {
+    const knownFigPages: number[] = []
+    const knownTblPages: number[] = []
+    for (const bp of bodyPages) {
+      for (let bi = 0; bi < bp.items.length; bi += 1) {
+        const it = bp.items[bi]
+        if (it.kind === 'image' && it.captionLabel != null && it.captionLabel.trim() !== '') {
+          knownFigPages.push(bp.bodyPageNum)
+        } else if (it.kind === 'table' && it.continued !== true && it.captionLabel != null && it.captionLabel.trim() !== '') {
+          knownTblPages.push(bp.bodyPageNum)
+        }
+      }
+    }
+    let figIdx = 0
+    let tblIdx = 0
+    for (let fi = 0; fi < flatItems.length; fi += 1) {
+      const it = flatItems[fi]
+      if (it.kind === 'image' && it.captionLabel != null && it.captionLabel.trim() !== '') {
+        const bpNum = figIdx < knownFigPages.length ? knownFigPages[figIdx] : 0
+        figEntriesRaw.push({ id: 'fig-full-' + String(figIdx), title: it.captionLabel.trim(), bodyPageNum: bpNum })
+        figIdx += 1
+      } else if (it.kind === 'table' && it.rows.length > 0 && it.captionLabel != null && it.captionLabel.trim() !== '') {
+        const bpNum = tblIdx < knownTblPages.length ? knownTblPages[tblIdx] : 0
+        tblEntriesRaw.push({ id: 'tbl-full-' + String(tblIdx), title: it.captionLabel.trim(), bodyPageNum: bpNum })
+        tblIdx += 1
       }
     }
   }
@@ -2175,20 +2353,23 @@ export function createDocPreviewPaginator(
     }
   }
 
-  // 回填目录页、图目录页、表目录页条目与页码（提前截断重排模式跳过冗余全书目录回填）
+  // 回填目录页、图目录页、表目录页条目与页码（提前截断重排模式跳过冗余全书目录回填；首屏先行模式按全量结构回填）
   const bodyOffset = coverPages.length + tocPageCount + lofPageCount + lotPageCount
-  if (stopBodyLimit == null && tocPageCount > 0) {
+  if ((stopBodyLimit == null || preserveFrontMatter) && tocPageCount > 0) {
     for (let p = 0; p < tocPageCount; p += 1) {
       const slice = tocCandidates.slice(p * tocPerPage, (p + 1) * tocPerPage)
       const tocPage = pages[tocStartIdx + p] as TocPage
       tocPage.entries = slice.map((t) => {
-        const absP = pageByNodeId.get(t.id) ?? (bodyOffset + 1)
+        const rawAbsP = pageByNodeId.get(t.id)
+        const pageNum = rawAbsP != null
+          ? Math.max(1, rawAbsP - bodyOffset)
+          : (stopBodyLimit == null ? 1 : 0)
         return {
           id: t.id,
           level: t.level,
           title: t.title,
           headingNum: t.headingNum,
-          pageNum: Math.max(1, absP - bodyOffset),
+          pageNum,
         }
       })
     }
@@ -2203,7 +2384,7 @@ export function createDocPreviewPaginator(
         title: f.title,
         headingNum: '',
         pageNum: f.bodyPageNum,
-        targetPage: bodyOffset + f.bodyPageNum,
+        ...(f.bodyPageNum > 0 ? { targetPage: bodyOffset + f.bodyPageNum } : {}),
       }))
     }
   }
@@ -2217,7 +2398,7 @@ export function createDocPreviewPaginator(
         title: t.title,
         headingNum: '',
         pageNum: t.bodyPageNum,
-        targetPage: bodyOffset + t.bodyPageNum,
+        ...(t.bodyPageNum > 0 ? { targetPage: bodyOffset + t.bodyPageNum } : {}),
       }))
     }
   }
@@ -2289,6 +2470,7 @@ export async function paginateDocPreviewAsync(
     measuredImgDims,
     {
       ...(opts?.stopAfterBodyPageCount != null ? { stopAfterBodyPageCount: opts.stopAfterBodyPageCount } : {}),
+      ...(opts?.preserveFrontMatterPageCount === true ? { preserveFrontMatterPageCount: true } : {}),
       ...(opts?.sharedTableInputCache != null ? { sharedTableInputCache: opts.sharedTableInputCache } : {}),
       skipSyncPreMeasure: true,
     },
@@ -2310,8 +2492,10 @@ export async function paginateDocPreviewAsync(
       return { pages: [], pageByNodeId: new Map(), cancelled: true, yieldCount }
     }
     const prog = paginator.getProgress()
-    if (prog.done < prog.total && nowMs() - sliceStart >= frameBudgetMs) {
-      const rawPct = prog.total > 0 ? Math.min(99, Math.max(0, Math.floor((prog.done / prog.total) * 100))) : 99
+    if ((prog.done < prog.total || prog.doneWeight < prog.totalWeight) && nowMs() - sliceStart >= frameBudgetMs) {
+      const rawPct = prog.totalWeight > 0
+        ? Math.min(99, Math.max(0, Math.floor((prog.doneWeight / prog.totalWeight) * 100)))
+        : (prog.total > 0 ? Math.min(99, Math.max(0, Math.floor((prog.done / prog.total) * 100))) : 99)
       const percent = Math.max(lastPercent, rawPct)
       lastPercent = percent
       opts?.onProgress?.({ done: prog.done, total: prog.total, percent })
@@ -2326,6 +2510,17 @@ export async function paginateDocPreviewAsync(
 
   if (opts?.isCancelled?.() === true) {
     return { pages: [], pageByNodeId: new Map(), cancelled: true, yieldCount }
+  }
+  if (nowMs() - sliceStart >= frameBudgetMs && yieldCount > 0) {
+    const preFinProg = paginator.getProgress()
+    const preFinPct = Math.max(lastPercent, 99)
+    lastPercent = preFinPct
+    opts?.onProgress?.({ done: preFinProg.done, total: preFinProg.total, percent: preFinPct })
+    yieldCount += 1
+    await yieldTurn()
+    if (opts?.isCancelled?.() === true) {
+      return { pages: [], pageByNodeId: new Map(), cancelled: true, yieldCount }
+    }
   }
   const result = paginator.finalize()
   const finalProg = paginator.getProgress()
@@ -2344,7 +2539,10 @@ export function collectPreviewPreMeasureTasks(
   nodeStates: Record<string, DocPreviewNodeState>,
   dir: string,
   format?: DocFormatRecord | null,
-  opts?: { sharedTableInputCache?: WeakMap<object, Map<string, unknown>> } | null,
+  opts?: {
+    sharedTableInputCache?: WeakMap<object, Map<string, unknown>>
+    stopAfterBodyPageCount?: number
+  } | null,
 ): {
   paras: ParaBatchTask[]
   headings: HeadingBatchTask[]
@@ -2361,6 +2559,7 @@ export function collectPreviewPreMeasureTasks(
   }
   paginateDocPreview(spec, tocItems, nodeStates, [], dir, format, null, {
     collectPreMeasureOnly: bundle,
+    ...(opts?.stopAfterBodyPageCount != null ? { stopAfterBodyPageCount: opts.stopAfterBodyPageCount } : {}),
     ...(opts?.sharedTableInputCache != null ? { sharedTableInputCache: opts.sharedTableInputCache } : {}),
   })
   return bundle

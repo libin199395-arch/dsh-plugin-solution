@@ -1029,10 +1029,14 @@ export function buildSectPrXml(sec: SectionProps): string {
   const dim = paperSizeCm(sec.size, sec.orientation)
   const orientAttr = sec.orientation === 'landscape' ? ' w:orient="landscape"' : ''
   parts.push(`<w:pgSz w:w="${cmToTwips(dim.w)}" w:h="${cmToTwips(dim.h)}"${orientAttr}/>`)
+  const topTwips = cmToTwips(sec.margins.top)
+  const bottomTwips = cmToTwips(sec.margins.bottom)
+  const headerTwips = sec.margins.top < 2.1 ? Math.max(284, Math.min(851, topTwips - 340)) : 851
+  const footerTwips = sec.margins.bottom < 2.2 ? Math.max(284, Math.min(992, bottomTwips - 340)) : 992
   parts.push(
-    `<w:pgMar w:top="${cmToTwips(sec.margins.top)}" w:right="${cmToTwips(sec.margins.right)}" ` +
-    `w:bottom="${cmToTwips(sec.margins.bottom)}" w:left="${cmToTwips(sec.margins.left)}" ` +
-    `w:header="851" w:footer="992" w:gutter="0"/>`,
+    `<w:pgMar w:top="${topTwips}" w:right="${cmToTwips(sec.margins.right)}" ` +
+    `w:bottom="${bottomTwips}" w:left="${cmToTwips(sec.margins.left)}" ` +
+    `w:header="${headerTwips}" w:footer="${footerTwips}" w:gutter="0"/>`,
   )
   if (sec.pageNumber != null && sec.pageNumber !== 'none') {
     const startAttr = sec.pageNumberStart != null ? ` w:start="${sec.pageNumberStart}"` : ''

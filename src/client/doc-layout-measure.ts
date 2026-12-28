@@ -62,7 +62,9 @@ export interface ParaMeasureOpts {
   fontFamily?: string
   /** 当前段落生效字号（pt）；省略时按 fontSizePx 换算 */
   fontSizePt?: number
-  /** 切分后续段至少保留行数（默认 2 行；表格单元格内允许传入 1 行对齐 `<w:widowControl w:val="0"/>`） */
+  /** 切分后当前页首段至少保留行数（默认 2 保持向后兼容；合稿正文页对齐 OOXML `<w:widowControl w:val="0"/>` 时显式传 1） */
+  minFirstLines?: number
+  /** 切分后续段至少保留行数（默认 2 行；表格单元格及合稿正文页对齐 `<w:widowControl w:val="0"/>` 时显式传 1） */
   minRestLines?: number
   /** 可选自定义单字测宽回调（用于单测注入或外部字体度量） */
   measureWidthPx?: (ch: string, style: { bold: boolean; italic: boolean; fontSizePx: number; fontFamily: string }) => number
@@ -752,12 +754,13 @@ export function estimateParaLines(
 }
 
 /**
- * 按当前页可容纳行数（maxLines >= 2）精确满行切分长段落：
+ * 按当前页可容纳行数（maxLines >= minFirstLines，默认 2）精确满行切分长段落：
  *  - 先解析全部行内格式标记（`**`、`*`、`〖粗〗`、`<u>`、`<s>`、`<span style="color:...">` 等），绝不把不可见标签计入字宽；
  *  - 切点落在行内格式内部时，自动在 `first` 末尾补齐闭合标签、在 `rest` 开头续开相同标签，绝不整串回退；
  *  - 严格遵守 Word `<w:kinsoku/>` 单字避头尾与 ASCII 连续词边界保护，不提前前溯 1~4 字断句；
  *  - 返回 `rawAdvance` 与 `plainAdvance` 供分页续段精确维护 `paraCharOffset`；
- *  - 双边孤行控制：若按 `maxLines` 切分后 `rest < 2` 行且 `maxLines > 2`，自动回退至 `maxLines - 1` 重切。
+ *  - 孤行控制阈值可配（默认 `minFirstLines = 2`、`minRestLines = 2`；合稿正文页对齐 `<w:widowControl w:val="0"/>` 时显式传 1）：
+ *    若按 `maxLines` 切分后 `rest < minRestLines` 且可回退，自动回退重切。
  */
 export function splitParaAtLines(
   text: string,
@@ -767,7 +770,8 @@ export function splitParaAtLines(
   firstIndentChars: number,
   opts?: ParaMeasureOpts,
 ): ParaSplitResult | null {
-  if (maxLines < 2) return null
+  const minFirst = Math.max(1, opts?.minFirstLines ?? 2)
+  if (maxLines < minFirst) return null
   const minRest = Math.max(1, opts?.minRestLines ?? 2)
   const atoms = parseParaAtoms(text)
   if (atoms.length === 0) return null
@@ -777,10 +781,10 @@ export function splitParaAtLines(
   let targetLines = maxLines
   if (lines.length - targetLines < minRest) {
     const deficit = minRest - (lines.length - targetLines)
-    if (targetLines - deficit >= 2 && lines.length >= 2 + minRest) targetLines -= deficit
+    if (targetLines - deficit >= minFirst && lines.length >= minFirst + minRest) targetLines -= deficit
     else return null
   }
-  if (targetLines < 2 || lines.length - targetLines < minRest) return null
+  if (targetLines < minFirst || lines.length - targetLines < minRest) return null
 
   const buildAtLine = (lineCount: number): ParaSplitResult | null => {
     const splitLine = lines[lineCount - 1]
@@ -790,13 +794,33 @@ export function splitParaAtLines(
 
   const res = buildAtLine(targetLines)
   if (res != null) return res
-  if (targetLines > 2) return buildAtLine(targetLines - 1)
+  if (targetLines > minFirst) return buildAtLine(targetLines - 1)
   return null
 }
 
 /* ================================ 浏览器离屏真实 DOM 测量器 ================================ */
 
 let offscreenHost: HTMLDivElement | null = null
+let offscreenStage: HTMLDivElement | null = null
+let offscreenDoc: Document | null = null
+let offscreenUsesShadow = false
+
+const PARA_PROTO_CACHE = new Map<string, HTMLDivElement>()
+const HEADING_PROTO_CACHE = new Map<string, HTMLDivElement>()
+const PROTO_CACHE_MAX = 64
+
+const OFFSCREEN_SHADOW_CSS = [
+  ':host,.sw-a4-paper{line-break:strict;text-justify:inter-ideograph;font-kerning:normal;text-autospace:normal;text-spacing-trim:space-all;box-sizing:border-box}',
+  '.sw-lm-stage{margin:0;padding:0;box-sizing:border-box}',
+  '.sw-ap-p{box-sizing:border-box;margin:0;padding:0;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left;text-align-last:auto}',
+  '.sw-ap-h{box-sizing:border-box;margin:0;padding:0;white-space:pre-wrap;overflow-wrap:anywhere}',
+  '.sw-ap-tbl{border-collapse:collapse;box-sizing:border-box;width:100%}',
+  `.sw-ap-tbl th,.sw-ap-tbl td{padding:${tableCellPaddingCss(false)};vertical-align:middle;word-break:break-word;white-space:pre-wrap;border:1px solid #000}`,
+  '.sw-ap-tbl th{font-weight:700}',
+  `.sw-ap-tbl.borderless th,.sw-ap-tbl.borderless td{padding:${tableCellPaddingCss(true)};border:none}`,
+  '.sw-ap-tbl.threeline th,.sw-ap-tbl.threeline td{border:none}',
+  '.sw-ap-tbl.threeline th{border-bottom:1px solid #000}',
+].join('')
 
 export const TABLE_MEASURE_CACHE_MAX = 8_000
 export const HEADING_MEASURE_CACHE_MAX = 20_000
@@ -833,6 +857,8 @@ export function clearLayoutMeasureCaches(): void {
   PARA_MEASURE_CACHE.clear()
   PARA_SPLIT_CACHE.clear()
   PARA_LAYOUT_CACHE.clear()
+  PARA_PROTO_CACHE.clear()
+  HEADING_PROTO_CACHE.clear()
 }
 
 /** 返回离屏 DOM 测量与段落折行各 LRU 缓存当前条数（供监控与单测校验） */
@@ -895,6 +921,7 @@ export interface ParaSplitKeyInput {
   firstIndentChars: number
   align?: string
   maxLines: number
+  minFirstLines?: number
   minRestLines?: number
   text: string
 }
@@ -903,11 +930,18 @@ export interface ParaSplitKeyInput {
 export function paraSplitCacheKey(input: ParaSplitKeyInput): string {
   const effIndent = Math.max(0, input.firstIndentChars)
   const effAlign = input.align ?? 'justify'
+  const minFirst = Math.max(1, input.minFirstLines ?? 2)
   const minRest = Math.max(1, input.minRestLines ?? 2)
   const lhPxTag = input.lineHeightPx != null && Number.isFinite(input.lineHeightPx)
     ? String(Math.round(input.lineHeightPx * 100))
     : ''
-  return `${Math.round(input.contentW * 10)}|${input.fontFamily}|${input.fontSizePt}|${input.lineHeightCss}|${lhPxTag}|${effIndent}|${effAlign}|${input.maxLines}|${minRest}\0${input.text}`
+  return `${Math.round(input.contentW * 10)}|${input.fontFamily}|${input.fontSizePt}|${input.lineHeightCss}|${lhPxTag}|${effIndent}|${effAlign}|${input.maxLines}|${minFirst}|${minRest}\0${input.text}`
+}
+
+interface OffscreenMeasureStage {
+  host: HTMLDivElement
+  stage: HTMLDivElement
+  usesShadow: boolean
 }
 
 function getOffscreenMeasureHost(): HTMLDivElement | null {
@@ -918,7 +952,13 @@ function getOffscreenMeasureHost(): HTMLDivElement | null {
   if (mountParent == null || typeof mountParent.appendChild !== 'function') {
     return null
   }
-  if (offscreenHost != null && offscreenHost.isConnected) return offscreenHost
+  if (offscreenHost != null && offscreenHost.isConnected && offscreenDoc === document) {
+    return offscreenHost
+  }
+  PARA_PROTO_CACHE.clear()
+  HEADING_PROTO_CACHE.clear()
+  offscreenStage = null
+  offscreenUsesShadow = false
   const host = document.createElement('div')
   host.className = 'sw-a4-paper sw-layout-measure-host'
   host.setAttribute('aria-hidden', 'true')
@@ -938,7 +978,37 @@ function getOffscreenMeasureHost(): HTMLDivElement | null {
   host.style.contain = 'strict'
   mountParent.appendChild(host)
   offscreenHost = host
+  offscreenDoc = document
   return host
+}
+
+function getOffscreenMeasureStage(): OffscreenMeasureStage | null {
+  const host = getOffscreenMeasureHost()
+  if (host == null) return null
+  if (offscreenStage != null) {
+    return { host, stage: offscreenStage, usesShadow: offscreenUsesShadow }
+  }
+  let stage: HTMLDivElement = host
+  let usesShadow = false
+  if (typeof host.attachShadow === 'function') {
+    try {
+      const shadow = host.attachShadow({ mode: 'open' })
+      const styleEl = document.createElement('style')
+      styleEl.textContent = OFFSCREEN_SHADOW_CSS
+      const stageEl = document.createElement('div')
+      stageEl.className = 'sw-a4-paper sw-lm-stage'
+      shadow.appendChild(styleEl)
+      shadow.appendChild(stageEl)
+      stage = stageEl
+      usesShadow = true
+    } catch {
+      stage = host
+      usesShadow = false
+    }
+  }
+  offscreenStage = stage
+  offscreenUsesShadow = usesShadow
+  return { host, stage, usesShadow }
 }
 
 function fnv1aHash(str: string): string {
@@ -1204,21 +1274,13 @@ function buildTableSignature(input: TableRowMeasureInput): string {
 
 function buildTableMeasureElement(
   input: TableRowMeasureInput,
+  useShadowStyle = false,
 ): { wrap: HTMLDivElement; table: HTMLTableElement; trs: HTMLTableRowElement[] } {
   const preset: TableStylePreset = input.borderless === true ? 'borderless' : (input.preset ?? 'doubleOuter')
   const isCompact = preset === 'borderless'
   const cellPad = tableCellPaddingCss(isCompact)
   const headerBold = input.headerBold !== false
-  const grid: readonly (readonly TableCellSpec[])[] = input.cells != null && input.cells.length > 0
-    ? input.cells
-    : input.rows.map((r) => r.map((text) => ({ text })))
-
-  const rowSpanOf = (r: number, c: number): number => {
-    if (grid[r]?.[c]?.vmerge !== 'restart') return 1
-    let n = 1
-    while (grid[r + n]?.[c]?.vmerge === 'continue') n += 1
-    return n
-  }
+  const hasCells = input.cells != null && input.cells.length > 0
 
   const wrap = document.createElement('div')
   wrap.style.width = String(input.contentW) + 'px'
@@ -1259,70 +1321,123 @@ function buildTableMeasureElement(
 
   const tbody = document.createElement('tbody')
   const trs: HTMLTableRowElement[] = []
-  const useCssText = isRealCssStyleDeclaration(table.style)
+  const useCssText = !useShadowStyle && isRealCssStyleDeclaration(table.style)
   const tdBorderCss = (preset === 'doubleOuter' || preset === 'grid') ? 'border:1px solid #000;' : 'border:none;'
   const thBorderCss = preset === 'threeLine' ? 'border:none;border-bottom:1px solid #000;' : tdBorderCss
   const commonCellTail = `padding:${cellPad};word-break:break-word;white-space:pre-wrap;`
   const tdBaseCssMiddle = `${commonCellTail}vertical-align:middle;${tdBorderCss}`
   const thBaseCssMiddle = `${commonCellTail}vertical-align:middle;${thBorderCss}font-weight:${headerBold ? '700' : '400'};`
 
-  for (let ri = 0; ri < grid.length; ri += 1) {
-    const row = grid[ri]
-    const tr = document.createElement('tr')
-    const explicitRh = input.rowHeights?.[ri]
-    if (explicitRh != null && Number.isFinite(explicitRh) && explicitRh > 0) {
-      tr.style.height = String(explicitRh) + 'pt'
+  const applyFallbackCellBaseStyle = (
+    el: HTMLTableCellElement,
+    isHeader: boolean,
+    vAlign?: TableCellSpec['vAlign'],
+  ): void => {
+    if (useCssText) {
+      el.style.cssText = isHeader ? thBaseCssMiddle : tdBaseCssMiddle
+      if (vAlign === 'top' || vAlign === 'bottom') {
+        el.style.verticalAlign = vAlign
+      }
+      return
     }
-    for (let ci = 0; ci < row.length; ci += 1) {
-      const cell = row[ci]
-      if (cell.merged === true || cell.vmerge === 'continue') continue
-      const isHeader = ri === 0 && !isCompact
-      const el = document.createElement(isHeader ? 'th' : 'td')
-      const rSpan = rowSpanOf(ri, ci)
-      const cSpan = Math.max(1, Number(cell.colspan) || 1)
-      if (rSpan > 1) el.rowSpan = rSpan
-      if (cSpan > 1) el.colSpan = cSpan
+    el.style.padding = cellPad
+    el.style.verticalAlign = vAlign === 'top' ? 'top' : vAlign === 'bottom' ? 'bottom' : 'middle'
+    el.style.wordBreak = 'break-word'
+    el.style.whiteSpace = 'pre-wrap'
+    if (preset === 'doubleOuter' || preset === 'grid') {
+      el.style.border = '1px solid #000'
+    } else if (preset === 'threeLine') {
+      el.style.border = 'none'
+      if (isHeader) el.style.borderBottom = '1px solid #000'
+    } else {
+      el.style.border = 'none'
+    }
+    if (isHeader) el.style.fontWeight = headerBold ? '700' : '400'
+  }
 
-      if (useCssText) {
-        el.style.cssText = isHeader ? thBaseCssMiddle : tdBaseCssMiddle
-        if (cell.vAlign === 'top' || cell.vAlign === 'bottom') {
-          el.style.verticalAlign = cell.vAlign
-        }
-      } else {
-        el.style.padding = cellPad
-        el.style.verticalAlign = cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle'
-        el.style.wordBreak = 'break-word'
-        el.style.whiteSpace = 'pre-wrap'
-        if (preset === 'doubleOuter' || preset === 'grid') {
-          el.style.border = '1px solid #000'
-        } else if (preset === 'threeLine') {
-          el.style.border = 'none'
-          if (isHeader) el.style.borderBottom = '1px solid #000'
-        } else {
-          el.style.border = 'none'
-        }
-        if (isHeader) el.style.fontWeight = headerBold ? '700' : '400'
-      }
-      applyCellBorderCss(el, cell.borders)
-      if (cell.font != null && cell.font !== '') {
-        el.style.fontFamily = input.resolveFontFamily != null
-          ? input.resolveFontFamily(cell.font, input.westFont)
-          : cell.font
-      }
-      if (cell.fontSize != null && Number.isFinite(cell.fontSize) && cell.fontSize > 0) {
-        el.style.fontSize = String(cell.fontSize) + 'pt'
-      }
-      const rawText = cell.text ?? ''
-      if (rawText === '') {
-        el.textContent = '\u00a0'
-      } else {
-        const displayText = rawText.endsWith('\n') ? rawText + '\u00a0' : rawText
-        populateRichOrPlainDomElement(el, displayText)
-      }
-      tr.appendChild(el)
+  if (hasCells) {
+    const grid = input.cells!
+    const rowSpanOf = (r: number, c: number): number => {
+      if (grid[r]?.[c]?.vmerge !== 'restart') return 1
+      let n = 1
+      while (grid[r + n]?.[c]?.vmerge === 'continue') n += 1
+      return n
     }
-    trs.push(tr)
-    tbody.appendChild(tr)
+    for (let ri = 0; ri < grid.length; ri += 1) {
+      const row = grid[ri]
+      const tr = document.createElement('tr')
+      const explicitRh = input.rowHeights?.[ri]
+      if (explicitRh != null && Number.isFinite(explicitRh) && explicitRh > 0) {
+        tr.style.height = String(explicitRh) + 'pt'
+      }
+      const isHeader = ri === 0 && !isCompact
+      for (let ci = 0; ci < row.length; ci += 1) {
+        const cell = row[ci]
+        if (cell.merged === true || cell.vmerge === 'continue') continue
+        const el = document.createElement(isHeader ? 'th' : 'td')
+        const rSpan = rowSpanOf(ri, ci)
+        const cSpan = Math.max(1, Number(cell.colspan) || 1)
+        if (rSpan > 1) el.rowSpan = rSpan
+        if (cSpan > 1) el.colSpan = cSpan
+
+        if (useShadowStyle) {
+          if (isHeader && !headerBold) el.style.fontWeight = '400'
+          if (cell.vAlign === 'top' || cell.vAlign === 'bottom') {
+            el.style.verticalAlign = cell.vAlign
+          }
+        } else {
+          applyFallbackCellBaseStyle(el, isHeader, cell.vAlign)
+        }
+        applyCellBorderCss(el, cell.borders)
+        if (cell.font != null && cell.font !== '') {
+          el.style.fontFamily = input.resolveFontFamily != null
+            ? input.resolveFontFamily(cell.font, input.westFont)
+            : cell.font
+        }
+        if (cell.fontSize != null && Number.isFinite(cell.fontSize) && cell.fontSize > 0) {
+          el.style.fontSize = String(cell.fontSize) + 'pt'
+        }
+        const rawText = cell.text ?? ''
+        if (rawText === '') {
+          el.textContent = '\u00a0'
+        } else {
+          const displayText = rawText.endsWith('\n') ? rawText + '\u00a0' : rawText
+          populateRichOrPlainDomElement(el, displayText)
+        }
+        tr.appendChild(el)
+      }
+      trs.push(tr)
+      tbody.appendChild(tr)
+    }
+  } else {
+    const rows = input.rows
+    for (let ri = 0; ri < rows.length; ri += 1) {
+      const row = rows[ri]
+      const tr = document.createElement('tr')
+      const explicitRh = input.rowHeights?.[ri]
+      if (explicitRh != null && Number.isFinite(explicitRh) && explicitRh > 0) {
+        tr.style.height = String(explicitRh) + 'pt'
+      }
+      const isHeader = ri === 0 && !isCompact
+      for (let ci = 0; ci < row.length; ci += 1) {
+        const el = document.createElement(isHeader ? 'th' : 'td')
+        if (useShadowStyle) {
+          if (isHeader && !headerBold) el.style.fontWeight = '400'
+        } else {
+          applyFallbackCellBaseStyle(el, isHeader)
+        }
+        const rawText = row[ci] ?? ''
+        if (rawText === '') {
+          el.textContent = '\u00a0'
+        } else {
+          const displayText = rawText.endsWith('\n') ? rawText + '\u00a0' : rawText
+          populateRichOrPlainDomElement(el, displayText)
+        }
+        tr.appendChild(el)
+      }
+      trs.push(tr)
+      tbody.appendChild(tr)
+    }
   }
   table.appendChild(tbody)
   wrap.appendChild(table)
@@ -1357,15 +1472,15 @@ export function measureTableRowsDom(input: TableRowMeasureInput): TableRowMeasur
   const rowCount = input.cells != null && input.cells.length > 0 ? input.cells.length : input.rows.length
   if (rowCount === 0) return { rowHeights: [], tableChromeH: 0, measuredByDom: false }
 
-  const host = getOffscreenMeasureHost()
-  if (host == null) return estimateTableRowHeightFallback(input)
+  const env = getOffscreenMeasureStage()
+  if (env == null) return estimateTableRowHeightFallback(input)
 
   const sig = buildTableSignature(input)
   const cached = lruGet(TABLE_MEASURE_CACHE, sig)
   if (cached != null) return cached
 
-  const { wrap, table, trs } = buildTableMeasureElement(input)
-  host.appendChild(wrap)
+  const { wrap, table, trs } = buildTableMeasureElement(input, env.usesShadow)
+  env.stage.appendChild(wrap)
 
   try {
     const result = extractTableMeasureResult(table, trs, input)
@@ -1375,7 +1490,7 @@ export function measureTableRowsDom(input: TableRowMeasureInput): TableRowMeasur
     lruSet(TABLE_MEASURE_CACHE, sig, result, TABLE_MEASURE_CACHE_MAX)
     return result
   } finally {
-    host.removeChild(wrap)
+    env.stage.removeChild(wrap)
   }
 }
 
@@ -1407,8 +1522,9 @@ export function countTableMeasureCells(input: TableRowMeasureInput): number {
 }
 
 function measureTableBatchIntoCache(
-  host: HTMLDivElement,
+  stage: HTMLDivElement,
   batch: ReadonlyArray<{ sig: string; task: TableRowMeasureInput }>,
+  usesShadow = false,
 ): number {
   if (batch.length === 0) return 0
   const frag = document.createDocumentFragment()
@@ -1420,11 +1536,11 @@ function measureTableBatchIntoCache(
   }> = []
   for (let k = 0; k < batch.length; k += 1) {
     const item = batch[k]
-    const { wrap, table, trs } = buildTableMeasureElement(item.task)
+    const { wrap, table, trs } = buildTableMeasureElement(item.task, usesShadow)
     frag.appendChild(wrap)
     built.push({ sig: item.sig, task: item.task, table, trs })
   }
-  host.appendChild(frag)
+  stage.appendChild(frag)
   let measuredTables = 0
   try {
     for (let k = 0; k < built.length; k += 1) {
@@ -1436,7 +1552,7 @@ function measureTableBatchIntoCache(
       }
     }
   } finally {
-    host.textContent = ''
+    stage.textContent = ''
   }
   return measuredTables
 }
@@ -1454,8 +1570,8 @@ export function preMeasureTablesDom(
   batchSize = 32,
   maxCellsPerBatch = 1200,
 ): { measuredTables: number } {
-  const host = getOffscreenMeasureHost()
-  if (host == null) return { measuredTables: 0 }
+  const env = getOffscreenMeasureStage()
+  if (env == null) return { measuredTables: 0 }
 
   const pending: Array<{ sig: string; task: TableRowMeasureInput; cells: number }> = []
   const seen = new Set<string>()
@@ -1486,7 +1602,7 @@ export function preMeasureTablesDom(
       end += 1
       if (batchCells >= cellBudget) break
     }
-    measuredTables += measureTableBatchIntoCache(host, pending.slice(offset, end))
+    measuredTables += measureTableBatchIntoCache(env.stage, pending.slice(offset, end), env.usesShadow)
     offset = end
   }
 
@@ -1514,18 +1630,36 @@ function buildHeadingDomElement(
   bold: boolean,
   lineHeightCss: string,
 ): HTMLDivElement {
+  const weight = bold ? '700' : '400'
+  const protoKey = `${contentW}|${fontFamily}|${fontSizePt}|${weight}|${lineHeightCss}`
+  const cachedProto = HEADING_PROTO_CACHE.get(protoKey)
+  if (cachedProto != null && typeof cachedProto.cloneNode === 'function') {
+    return cachedProto.cloneNode(false) as HTMLDivElement
+  }
   const el = document.createElement('div')
   el.className = 'sw-ap-h'
-  el.style.width = String(contentW) + 'px'
-  el.style.boxSizing = 'border-box'
-  el.style.margin = '0'
-  el.style.padding = '0'
-  el.style.fontFamily = fontFamily
-  el.style.fontSize = String(fontSizePt) + 'pt'
-  el.style.fontWeight = bold ? '700' : '400'
-  el.style.lineHeight = lineHeightCss
-  el.style.whiteSpace = 'pre-wrap'
-  el.style.overflowWrap = 'anywhere'
+  if (isRealCssStyleDeclaration(el.style)) {
+    el.style.cssText = `width:${contentW}px;box-sizing:border-box;margin:0;padding:0;font-family:${fontFamily};font-size:${fontSizePt}pt;font-weight:${weight};line-height:${lineHeightCss};white-space:pre-wrap;overflow-wrap:anywhere;`
+  } else {
+    el.style.width = String(contentW) + 'px'
+    el.style.boxSizing = 'border-box'
+    el.style.margin = '0'
+    el.style.padding = '0'
+    el.style.fontFamily = fontFamily
+    el.style.fontSize = String(fontSizePt) + 'pt'
+    el.style.fontWeight = weight
+    el.style.lineHeight = lineHeightCss
+    el.style.whiteSpace = 'pre-wrap'
+    el.style.overflowWrap = 'anywhere'
+  }
+  if (typeof el.cloneNode === 'function') {
+    if (HEADING_PROTO_CACHE.size >= PROTO_CACHE_MAX) {
+      const oldest = HEADING_PROTO_CACHE.keys().next().value
+      if (oldest !== undefined) HEADING_PROTO_CACHE.delete(oldest)
+    }
+    HEADING_PROTO_CACHE.set(protoKey, el)
+    return el.cloneNode(false) as HTMLDivElement
+  }
   return el
 }
 
@@ -1536,8 +1670,8 @@ export function measureHeadingDom(input: HeadingMeasureInput): number {
   const topPx = input.isPageTop === true ? 0 : Math.max(0, input.beforePx)
   const botPx = Math.max(0, input.afterPx)
   const fullText = (input.prefix ?? '') + input.text
-  const host = getOffscreenMeasureHost()
-  if (host != null) {
+  const env = getOffscreenMeasureStage()
+  if (env != null) {
     const sig = headingMeasureCacheKey({
       contentW: input.contentW,
       fontFamily: input.fontFamily,
@@ -1558,7 +1692,7 @@ export function measureHeadingDom(input: HeadingMeasureInput): number {
       input.lineHeightCss,
     )
     populateRichOrPlainDomElement(el, fullText)
-    host.appendChild(el)
+    env.stage.appendChild(el)
     try {
       const h = el.getBoundingClientRect().height
       if (Number.isFinite(h) && h > 0) {
@@ -1566,7 +1700,7 @@ export function measureHeadingDom(input: HeadingMeasureInput): number {
         return Math.ceil(h + topPx + botPx)
       }
     } finally {
-      host.removeChild(el)
+      env.stage.removeChild(el)
     }
   }
   const sizePx = input.fontSizePt * PT_PX
@@ -1604,13 +1738,19 @@ function buildParaDomElement(
   align: string,
   splitBottom: boolean,
 ): HTMLDivElement {
-  const el = document.createElement('div')
-  el.className = 'sw-ap-p'
   const normAlign = align === 'both' ? 'justify' : align
   const indentCss = firstIndentChars > 0 ? String(firstIndentChars) + 'em' : '0'
+  // 离屏测高与跨页切行仅读取垂直高度与行号，不依赖两端对齐水平字距拉伸；常规盒用 left 免去 Chromium justify 额外重排
   const alignLastCss = splitBottom && normAlign === 'justify' ? 'justify' : 'auto'
+  const protoKey = `${contentW}|${fontFamily}|${fontSizePt}|${lineHeightCss}|${indentCss}|${alignLastCss}`
+  const cachedProto = PARA_PROTO_CACHE.get(protoKey)
+  if (cachedProto != null && typeof cachedProto.cloneNode === 'function') {
+    return cachedProto.cloneNode(false) as HTMLDivElement
+  }
+  const el = document.createElement('div')
+  el.className = 'sw-ap-p'
   if (isRealCssStyleDeclaration(el.style)) {
-    el.style.cssText = `width:${contentW}px;box-sizing:border-box;margin:0;padding:0;font-family:${fontFamily};font-size:${fontSizePt}pt;line-height:${lineHeightCss};text-indent:${indentCss};text-align:${normAlign};text-align-last:${alignLastCss};white-space:pre-wrap;overflow-wrap:anywhere;`
+    el.style.cssText = `width:${contentW}px;box-sizing:border-box;margin:0;padding:0;font-family:${fontFamily};font-size:${fontSizePt}pt;line-height:${lineHeightCss};text-indent:${indentCss};text-align:left;text-align-last:${alignLastCss};white-space:pre-wrap;overflow-wrap:anywhere;`
   } else {
     el.style.width = String(contentW) + 'px'
     el.style.boxSizing = 'border-box'
@@ -1620,10 +1760,18 @@ function buildParaDomElement(
     el.style.fontSize = String(fontSizePt) + 'pt'
     el.style.lineHeight = lineHeightCss
     el.style.textIndent = indentCss
-    el.style.textAlign = normAlign
+    el.style.textAlign = 'left'
     el.style.textAlignLast = alignLastCss
     el.style.whiteSpace = 'pre-wrap'
     el.style.overflowWrap = 'anywhere'
+  }
+  if (typeof el.cloneNode === 'function') {
+    if (PARA_PROTO_CACHE.size >= PROTO_CACHE_MAX) {
+      const oldest = PARA_PROTO_CACHE.keys().next().value
+      if (oldest !== undefined) PARA_PROTO_CACHE.delete(oldest)
+    }
+    PARA_PROTO_CACHE.set(protoKey, el)
+    return el.cloneNode(false) as HTMLDivElement
   }
   return el
 }
@@ -1647,8 +1795,8 @@ export function measureParaHeightDom(input: ParaDomMeasureInput): number {
   const effIndent = input.continued === true ? 0 : Math.max(0, input.firstIndentChars)
   const effAlign = input.align ?? 'justify'
 
-  const host = input.measureOpts?.measureWidthPx == null ? getOffscreenMeasureHost() : null
-  if (host != null) {
+  const env = input.measureOpts?.measureWidthPx == null ? getOffscreenMeasureStage() : null
+  if (env != null) {
     const sig = paraMeasureCacheKey({
       contentW: input.contentW,
       fontFamily: input.fontFamily,
@@ -1672,7 +1820,7 @@ export function measureParaHeightDom(input: ParaDomMeasureInput): number {
       input.splitBottom === true,
     )
     populateParaDomElement(el, input.text)
-    host.appendChild(el)
+    env.stage.appendChild(el)
     try {
       const h = el.getBoundingClientRect().height
       if (Number.isFinite(h) && h > 0) {
@@ -1680,7 +1828,7 @@ export function measureParaHeightDom(input: ParaDomMeasureInput): number {
         return Math.ceil(h + topPx + botPx)
       }
     } finally {
-      host.removeChild(el)
+      env.stage.removeChild(el)
     }
   }
 
@@ -1723,8 +1871,8 @@ export function preMeasureParaAndHeadingHeightsDom(
   },
   batchSize = 400,
 ): { measuredParas: number; measuredHeadings: number } {
-  const host = getOffscreenMeasureHost()
-  if (host == null) return { measuredParas: 0, measuredHeadings: 0 }
+  const env = getOffscreenMeasureStage()
+  if (env == null) return { measuredParas: 0, measuredHeadings: 0 }
 
   type PendingItem =
     | { kind: 'heading'; sig: string; fullText: string; task: HeadingBatchTask }
@@ -1789,7 +1937,7 @@ export function preMeasureParaAndHeadingHeightsDom(
         batch.push({ kind: 'para', sig: item.sig, el })
       }
     }
-    host.appendChild(frag)
+    env.stage.appendChild(frag)
     try {
       for (let k = 0; k < batch.length; k += 1) {
         const entry = batch[k]
@@ -1805,7 +1953,7 @@ export function preMeasureParaAndHeadingHeightsDom(
         }
       }
     } finally {
-      host.textContent = ''
+      env.stage.textContent = ''
     }
   }
 
@@ -1872,20 +2020,60 @@ export function createFastYieldTurn(paintIntervalMs = 64): () => Promise<void> {
       && (typeof document === 'undefined' || document.visibilityState !== 'hidden')
     if (canRaf && now - lastPaintAt >= safeInterval) {
       return new Promise<void>((resolve) => {
-        requestAnimationFrame(() => {
+        let settled = false
+        let rafId: number | null = null
+        let timerId: ReturnType<typeof setTimeout> | null = null
+        const settle = (): void => {
+          if (settled) return
+          settled = true
+          if (timerId != null) {
+            clearTimeout(timerId)
+            timerId = null
+          }
+          if (rafId != null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(rafId)
+            rafId = null
+          }
           lastPaintAt = nowMs()
           resolve()
+        }
+        timerId = setTimeout(settle, 80)
+        const id = requestAnimationFrame(() => {
+          rafId = null
+          settle()
         })
+        if (!settled) rafId = id
       })
     }
     if (typeof MessageChannel === 'function') {
       return new Promise<void>((resolve) => {
+        let settled = false
+        let timerId: ReturnType<typeof setTimeout> | null = null
         const ch = ensureChannel()
-        const p1 = ch.port1 as MessagePort & { ref?: () => void }
-        const p2 = ch.port2 as MessagePort & { ref?: () => void }
+        const p1 = ch.port1 as MessagePort & { ref?: () => void; unref?: () => void }
+        const p2 = ch.port2 as MessagePort & { ref?: () => void; unref?: () => void }
+        const entry = (): void => {
+          if (settled) return
+          settled = true
+          if (timerId != null) {
+            clearTimeout(timerId)
+            timerId = null
+          }
+          resolve()
+        }
         p1.ref?.()
         p2.ref?.()
-        pendingResolvers.push(resolve)
+        pendingResolvers.push(entry)
+        timerId = setTimeout(() => {
+          timerId = null
+          const idx = pendingResolvers.indexOf(entry)
+          if (idx >= 0) pendingResolvers.splice(idx, 1)
+          if (pendingResolvers.length === 0) {
+            p1.unref?.()
+            p2.unref?.()
+          }
+          entry()
+        }, 120)
         ch.port2.postMessage(0)
       })
     }
@@ -1912,8 +2100,8 @@ export async function preMeasureDocLayoutAsync(
   cancelled: boolean
   yieldCount: number
 }> {
-  const host = getOffscreenMeasureHost()
-  if (host == null) {
+  const env = getOffscreenMeasureStage()
+  if (env == null) {
     return { measuredParas: 0, measuredHeadings: 0, measuredTables: 0, cancelled: false, yieldCount: 0 }
   }
   if (opts?.isCancelled?.() === true) {
@@ -1940,7 +2128,7 @@ export async function preMeasureDocLayoutAsync(
     pendingParas.push(task)
   }
 
-  const tableWeightOf = (cells: number): number => Math.max(4, Math.ceil(Math.max(1, cells) / 16))
+  const tableWeightOf = (cells: number): number => Math.max(6, Math.ceil(Math.max(1, cells) / 6))
   const pendingTables: Array<{ sig: string; task: TableRowMeasureInput; cells: number; weight: number }> = []
   const seenTables = new Set<string>()
   for (let i = 0; i < tasks.tables.length; i += 1) {
@@ -2054,8 +2242,8 @@ export async function preMeasureDocLayoutAsync(
       batchEntries.push({ sig: pendingTables[k].sig, task: pendingTables[k].task })
       batchWeight += pendingTables[k].weight
     }
-    const activeHost = getOffscreenMeasureHost() ?? host
-    measuredTables += measureTableBatchIntoCache(activeHost, batchEntries)
+    const activeEnv = getOffscreenMeasureStage() ?? env
+    measuredTables += measureTableBatchIntoCache(activeEnv.stage, batchEntries, activeEnv.usesShadow)
     done += batchEntries.length
     doneWeight += batchWeight
     tIdx = tEnd
@@ -2115,6 +2303,62 @@ function countRangeVisualLines(
   return Math.max(1, tops.length)
 }
 
+function countVisualLinesAtAtom(
+  segs: readonly RichTextNodeSegment[],
+  endAtomIdx: number,
+  lineHeightPx: number,
+  sharedRange: Range,
+  elTop: number,
+  actualLineH: number,
+  canUseSingleCharRect: boolean,
+  getCharAt: (idx: number) => string,
+): number {
+  if (canUseSingleCharRect && endAtomIdx >= 1) {
+    const chIdx = endAtomIdx - 1
+    const ch = getCharAt(chIdx)
+    const code = ch.length > 0 ? ch.charCodeAt(0) : 0
+    if (
+      ch !== ''
+      && ch !== '\n'
+      && ch !== '\r'
+      && !(code >= 0xd800 && code <= 0xdfff)
+    ) {
+      let targetSeg: RichTextNodeSegment | null = null
+      if (segs.length === 1) {
+        const s0 = segs[0]
+        if (chIdx >= s0.start && chIdx < s0.end) targetSeg = s0
+      } else {
+        let sLo = 0
+        let sHi = segs.length - 1
+        while (sLo <= sHi) {
+          const sMid = (sLo + sHi) >> 1
+          const s = segs[sMid]
+          if (chIdx < s.start) sHi = sMid - 1
+          else if (chIdx >= s.end) sLo = sMid + 1
+          else { targetSeg = s; break }
+        }
+      }
+      if (targetSeg != null) {
+        const localOff = chIdx - targetSeg.start
+        sharedRange.setStart(targetSeg.node, localOff)
+        sharedRange.setEnd(targetSeg.node, localOff + 1)
+        const r = sharedRange.getBoundingClientRect()
+        if (
+          r != null
+          && Number.isFinite(r.top)
+          && Number.isFinite(r.height)
+          && r.height > 0.5
+          && (r.width === undefined || r.width > 0.1)
+        ) {
+          const midY = r.top + r.height * 0.5
+          return Math.max(1, Math.floor((midY - elTop) / actualLineH) + 1)
+        }
+      }
+    }
+  }
+  return countRangeVisualLines(segs, endAtomIdx, lineHeightPx, sharedRange)
+}
+
 export interface ParaDomSplitInput {
   text: string
   maxLines: number
@@ -2126,7 +2370,9 @@ export interface ParaDomSplitInput {
   lineHeightPx: number
   firstIndentChars: number
   align?: string
-  /** 切分后续段至少保留行数（默认 2 行；表格单元格内可传 1 行对齐 OOXML `<w:widowControl w:val="0"/>`） */
+  /** 切分后当前页首段至少保留行数（默认 2 保持向后兼容；合稿正文页对齐 OOXML `<w:widowControl w:val="0"/>` 时显式传 1） */
+  minFirstLines?: number
+  /** 切分后续段至少保留行数（默认 2 行；表格单元格及合稿正文页对齐 OOXML `<w:widowControl w:val="0"/>` 时显式传 1） */
   minRestLines?: number
   measureOpts?: ParaMeasureOpts
 }
@@ -2134,20 +2380,21 @@ export interface ParaDomSplitInput {
 /**
  * 浏览器离屏真实 DOM 跨页段落切分：
  *  - 在真实 DOM `<div class="sw-ap-p">` 内用原生 `Range` 二分查找第 `targetLines` 行末精确可见字符偏移 `plainCutIdx`；
- *  - 校验切出前半段在真实 DOM 中恰好占满 `targetLines` 行且不溢出第 `targetLines + 1` 行，并满足双边孤行控制（默认 `first >= 2 行 && rest >= minRestLines`）；
+ *  - 校验切出前半段在真实 DOM 中恰好占满 `targetLines` 行且不溢出第 `targetLines + 1` 行，并满足可配置孤行门槛（默认 `first >= minFirstLines (2) && rest >= minRestLines (2)`）；
  *  - 通过 `splitParaAtAtomIndex` 映射回富文本标签栈，自动闭合/续开 `**`/`<span>`/`<u>`/`<s>`/`〖粗〗` 等标签；
  *  - Node 环境无缝回退至 `splitParaAtLines`。
  */
 export function measureAndSplitParaDom(
   input: ParaDomSplitInput,
 ): (ParaSplitResult & { firstHeightPx?: number }) | null {
-  if (input.maxLines < 2) return null
+  const minFirst = Math.max(1, input.minFirstLines ?? input.measureOpts?.minFirstLines ?? 2)
+  if (input.maxLines < minFirst) return null
   const minRest = Math.max(1, input.minRestLines ?? input.measureOpts?.minRestLines ?? 2)
-  const effOpts: ParaMeasureOpts | undefined = input.minRestLines != null
-    ? { ...input.measureOpts, minRestLines: minRest }
+  const effOpts: ParaMeasureOpts | undefined = (input.minFirstLines != null || input.minRestLines != null)
+    ? { ...input.measureOpts, minFirstLines: minFirst, minRestLines: minRest }
     : input.measureOpts
-  const host = input.measureOpts?.measureWidthPx == null ? getOffscreenMeasureHost() : null
-  const useDom = host != null && typeof document.createRange === 'function'
+  const env = input.measureOpts?.measureWidthPx == null ? getOffscreenMeasureStage() : null
+  const useDom = env != null && typeof document.createRange === 'function'
   const canCache = input.measureOpts?.measureWidthPx == null
   const splitSig = canCache
     ? (useDom ? 'D|' : 'F|') + paraSplitCacheKey({
@@ -2159,6 +2406,7 @@ export function measureAndSplitParaDom(
       firstIndentChars: input.firstIndentChars,
       align: input.align,
       maxLines: input.maxLines,
+      minFirstLines: minFirst,
       minRestLines: minRest,
       text: input.text,
     })
@@ -2176,7 +2424,7 @@ export function measureAndSplitParaDom(
     return res
   }
 
-  if (!useDom || host == null) {
+  if (!useDom || env == null) {
     return cacheAndReturn(splitParaAtLines(
       input.text,
       input.maxLines,
@@ -2194,10 +2442,10 @@ export function measureAndSplitParaDom(
     let target = input.maxLines
     if (totalLines - target < minRest) {
       const deficit = minRest - (totalLines - target)
-      if (target - deficit >= 2 && totalLines >= 2 + minRest) target -= deficit
+      if (target - deficit >= minFirst && totalLines >= minFirst + minRest) target -= deficit
       else return 0
     }
-    if (target < 2 || totalLines - target < minRest) return 0
+    if (target < minFirst || totalLines - target < minRest) return 0
     return target
   }
 
@@ -2227,7 +2475,7 @@ export function measureAndSplitParaDom(
   const isPlainText = !INLINE_MARKUP_HINT_RE.test(input.text)
   const atoms = isPlainText ? null : parseParaAtoms(input.text)
   const atomCount = atoms != null ? atoms.length : input.text.length
-  if (atomCount < 4) return cacheAndReturn(null)
+  if (atomCount < Math.max(2, minFirst + minRest)) return cacheAndReturn(null)
 
   const populateSplitSourceDom = (targetEl: HTMLDivElement): RichTextNodeSegment[] => {
     targetEl.textContent = ''
@@ -2249,10 +2497,11 @@ export function measureAndSplitParaDom(
     false,
   )
   let segs = populateSplitSourceDom(el)
-  host.appendChild(el)
+  env.stage.appendChild(el)
 
   try {
-    const totalH = el.getBoundingClientRect().height
+    let elRect = el.getBoundingClientRect()
+    const totalH = elRect.height
     if (!Number.isFinite(totalH) || totalH <= 0) {
       return cacheAndReturn(splitParaAtLines(
         input.text,
@@ -2268,10 +2517,29 @@ export function measureAndSplitParaDom(
     if (targetLines === 0) return cacheAndReturn(null)
 
     const sharedRange = document.createRange()
+    let elTop = Number.isFinite(elRect.top) ? elRect.top : 0
+    let actualLineH = totalH / totalLines
+    let canUseSingleCharRect = typeof sharedRange.getBoundingClientRect === 'function'
+      && Number.isFinite(elRect.top)
+      && totalH > 0
+      && actualLineH > 0
+    const getCharAt = (charIdx: number): string => (
+      atoms != null ? (atoms[charIdx]?.ch ?? '') : (input.text[charIdx] ?? '')
+    )
+    const lineAtAtom = (endIdx: number): number => countVisualLinesAtAtom(
+      segs,
+      endIdx,
+      input.lineHeightPx,
+      sharedRange,
+      elTop,
+      actualLineH,
+      canUseSingleCharRect,
+      getCharAt,
+    )
     let elMutated = false
 
     const trySplitAtTarget = (wantLines: number): (ParaSplitResult & { firstHeightPx?: number }) | null => {
-      if (wantLines < 2) return null
+      if (wantLines < minFirst) return null
       if (elMutated) {
         el.className = 'sw-ap-p'
         el.style.width = String(input.contentW) + 'px'
@@ -2279,21 +2547,29 @@ export function measureAndSplitParaDom(
         el.style.textAlignLast = 'auto'
         segs = populateSplitSourceDom(el)
         elMutated = false
+        elRect = el.getBoundingClientRect()
+        if (Number.isFinite(elRect.top) && Number.isFinite(elRect.height) && elRect.height > 0) {
+          elTop = elRect.top
+          actualLineH = elRect.height / totalLines
+          canUseSingleCharRect = typeof sharedRange.getBoundingClientRect === 'function' && actualLineH > 0
+        } else {
+          canUseSingleCharRect = false
+        }
       }
-      // 紧凑 ±12 / ±32 指数夹逼二分查找满足 countRangeVisualLines(0..mid) <= wantLines 的最大字符偏移（与全区间 [1, maxIdx] 严格同解）
+      // 紧凑 ±12 / ±32 指数夹逼二分查找满足行号 <= wantLines 的最大字符偏移（与全区间 [1, maxIdx] 严格同解）
       const maxIdx = atomCount - 1
       let lo = 1
       let hi = maxIdx
       let best = 0
       if (maxIdx > 16) {
         const guess = Math.max(1, Math.min(maxIdx, Math.round(atomCount * (wantLines / totalLines))))
-        const gLine = countRangeVisualLines(segs, guess, input.lineHeightPx, sharedRange)
+        const gLine = lineAtAtom(guess)
         if (gLine <= wantLines) {
           best = guess
           lo = guess + 1
           if (guess < maxIdx) {
             const p1 = Math.min(maxIdx, guess + 12)
-            const l1 = countRangeVisualLines(segs, p1, input.lineHeightPx, sharedRange)
+            const l1 = lineAtAtom(p1)
             if (l1 > wantLines) {
               hi = p1 - 1
             } else {
@@ -2301,7 +2577,7 @@ export function measureAndSplitParaDom(
               lo = p1 + 1
               if (p1 < maxIdx) {
                 const p2 = Math.min(maxIdx, p1 + 32)
-                const l2 = countRangeVisualLines(segs, p2, input.lineHeightPx, sharedRange)
+                const l2 = lineAtAtom(p2)
                 if (l2 > wantLines) {
                   hi = p2 - 1
                 } else {
@@ -2315,7 +2591,7 @@ export function measureAndSplitParaDom(
           hi = guess - 1
           if (guess > 1) {
             const p1 = Math.max(1, guess - 12)
-            const l1 = countRangeVisualLines(segs, p1, input.lineHeightPx, sharedRange)
+            const l1 = lineAtAtom(p1)
             if (l1 <= wantLines) {
               best = p1
               lo = p1 + 1
@@ -2323,7 +2599,7 @@ export function measureAndSplitParaDom(
               hi = p1 - 1
               if (p1 > 1) {
                 const p2 = Math.max(1, p1 - 32)
-                const l2 = countRangeVisualLines(segs, p2, input.lineHeightPx, sharedRange)
+                const l2 = lineAtAtom(p2)
                 if (l2 <= wantLines) {
                   best = p2
                   lo = p2 + 1
@@ -2337,7 +2613,7 @@ export function measureAndSplitParaDom(
       }
       while (lo <= hi) {
         const mid = (lo + hi) >> 1
-        const lineCnt = countRangeVisualLines(segs, mid, input.lineHeightPx, sharedRange)
+        const lineCnt = lineAtAtom(mid)
         if (lineCnt <= wantLines) {
           best = mid
           lo = mid + 1
@@ -2352,7 +2628,7 @@ export function measureAndSplitParaDom(
       let firstBox: HTMLDivElement | null = null
       let restBox: HTMLDivElement | null = null
       let cut = best
-      for (let step = 0; step < 6 && cut > 1; step += 1) {
+      for (let step = 0; step < 6 && cut > 0; step += 1) {
         let restStart = cut
         const cutCh = atoms != null ? atoms[cut]?.ch : input.text[cut]
         if (cutCh === '\n') restStart = cut + 1
@@ -2458,10 +2734,10 @@ export function measureAndSplitParaDom(
 
     const res = trySplitAtTarget(targetLines)
     if (res != null) return cacheAndReturn(res)
-    if (targetLines > 2) return cacheAndReturn(trySplitAtTarget(targetLines - 1))
+    if (targetLines > minFirst) return cacheAndReturn(trySplitAtTarget(targetLines - 1))
     return cacheAndReturn(null)
   } finally {
-    host.removeChild(el)
+    env.stage.removeChild(el)
   }
 }
 

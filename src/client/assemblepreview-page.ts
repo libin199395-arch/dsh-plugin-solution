@@ -981,7 +981,9 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
                 ...(rowCfg?.size != null ? { fontSize: String(rowCfg.size) + 'pt' } : {}),
                 ...(rowCfg?.lineSpacing != null ? { lineHeight: String(rowCfg.lineSpacing) } : {}),
               },
-              title: ent.targetPage != null ? '点击跳转到第 ' + String(ent.pageNum) + ' 页' : '点击跳转到该章节',
+              title: ent.targetPage != null
+                ? '点击跳转到第 ' + String(ent.pageNum) + ' 页'
+                : (ent.pageNum === 0 ? '正在计算页码…' : '点击跳转到该章节'),
               onClick: () => {
                 if (ent.targetPage != null) jumpToPage(ent.targetPage)
                 else jumpToNode(ent.id)
@@ -1003,7 +1005,7 @@ const locateCommentInCanvas = (c: ProjectCommentView): void => {
                     ...(tocPageNumStyle?.size != null ? { fontSize: String(tocPageNumStyle.size) + 'pt' } : {}),
                     ...(tocPageNumStyle?.bold != null ? { fontWeight: tocPageNumStyle.bold ? 700 : 400 } : {}),
                   },
-                }, String(ent.pageNum))
+                }, ent.pageNum > 0 ? String(ent.pageNum) : '…')
                 : null,
             )
           }),

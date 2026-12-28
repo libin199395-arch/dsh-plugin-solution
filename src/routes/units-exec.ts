@@ -280,11 +280,13 @@ export async function rejectProjectUnits(
           runs?.set(pk, { startedAt: now })
           void runWave(project, Math.max(1, autoRun.length), drv, autoRun)
             .then((x) => {
+              invalidateStateSnapshot(project)
               if (runs == null) return
               const cur = runs.get(pk) ?? { startedAt: now }
               runs.set(pk, { ...cur, runId: x.runId, finishedAt: new Date().toISOString(), result: x, error: x.error })
             })
             .catch((e: unknown) => {
+              invalidateStateSnapshot(project)
               if (runs == null) return
               const cur = runs.get(pk) ?? { startedAt: now }
               runs.set(pk, { ...cur, finishedAt: new Date().toISOString(), error: e instanceof Error ? e.message : String(e) })
@@ -701,11 +703,13 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           ...(scoped ? { scopeIds } : {}),
         })
           .then((r) => {
+            invalidateStateSnapshot(project)
             const cur = runs.get(pk) ?? { startedAt: new Date().toISOString() }
             runs.set(pk, { ...cur, runId: r.runId, finishedAt: new Date().toISOString(), result: r, error: r.error })
             deps.log('run done ' + r.runId + ' dispatched=' + r.dispatched.length + ' ok=' + r.results.filter((x) => x.ok).length)
           })
           .catch((e: unknown) => {
+            invalidateStateSnapshot(project)
             const cur = runs.get(pk) ?? { startedAt: new Date().toISOString() }
             runs.set(pk, { ...cur, finishedAt: new Date().toISOString(), error: e instanceof Error ? e.message : String(e) })
             deps.log('run crashed: ' + (e instanceof Error ? e.message : String(e)))
@@ -860,11 +864,13 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           // 立即返回，前端轮询 /state；count 至少给到批量个数，否则生成池容量会把后面的截掉
           void runWave(project, Math.max(1, eligible.length), drv, eligible)
             .then((r) => {
+              invalidateStateSnapshot(project)
               const cur = runs.get(pk) ?? { startedAt: new Date().toISOString() }
               runs.set(pk, { ...cur, runId: r.runId, finishedAt: new Date().toISOString(), result: r, error: r.error })
               deps.log('unit run done ' + r.runId + ' ids=' + eligible.join(',') + ' ok=' + (r.results[0]?.ok ?? false))
             })
             .catch((e: unknown) => {
+              invalidateStateSnapshot(project)
               const cur = runs.get(pk) ?? { startedAt: new Date().toISOString() }
               runs.set(pk, { ...cur, finishedAt: new Date().toISOString(), error: e instanceof Error ? e.message : String(e) })
               deps.log('unit run crashed ids=' + eligible.join(',') + ': ' + (e instanceof Error ? e.message : String(e)))
@@ -908,6 +914,7 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           if (!hasFreezeEvidence(node)) delete node.baseline
           node.updatedAt = new Date().toISOString()
           const saved = save(project, loaded.board, { actor: 'human:retry' })
+          invalidateStateSnapshot(project)
           clearUnitAlert(project, id)
           appendEvent(project, { kind: 'board_edit', id, fields: ['status'], note: '重试（blocked → planned）', version: saved.version })
           return sendJson(res, 200, { ok: true, id, status: node.status, attempts: node.attempts ?? 0 })
@@ -925,6 +932,7 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         const r = await abortWave(project, deps.driver)
         if (!r.ok) return sendErr(res, 409, r.error ?? '没有可中止的一轮')
         appendEvent(project, { kind: 'abort', units: r.units })
+        invalidateStateSnapshot(project)
         return sendJson(res, 200, { ok: true, aborted: r.aborted, units: r.units })
       },
     },
@@ -956,6 +964,7 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         const r = await abortUnit(project, id, deps.driver)
         if (!r.ok) return sendErr(res, 409, r.error ?? '这一节没在跑')
         appendEvent(project, { kind: 'abort_unit', id })
+        invalidateStateSnapshot(project)
         return sendJson(res, 200, { ok: true, id, aborted: r.aborted, ...(r.error != null ? { warning: r.error } : {}) })
       },
     },
@@ -1064,6 +1073,7 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           const r = reclaimUnits(loaded.board, { liveIds })
           if (r.changed.length > 0) {
             save(project, loaded.board, { actor: 'human:reclaim' })
+            invalidateStateSnapshot(project)
             for (const id of r.changed) clearUnitAlert(project, id)
           }
           appendEvent(project, { kind: 'lease_reclaim', ids: r.changed, skipped: r.skipped, by: 'human' })

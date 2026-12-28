@@ -29,33 +29,13 @@ export interface EditableBlockBase {
 
 export type BlockTextAlign = 'left' | 'center' | 'right' | 'justify'
 
-export interface EditableHeadingBlock extends EditableBlockBase {
-  kind: 'heading'
-  level: number
-  text: string
-  font?: string
-  size?: number
-  align?: BlockTextAlign
-  lineSpacing?: number
-  color?: string
-}
+interface EditableTextStyleFields { font?: string; size?: number; align?: BlockTextAlign; lineSpacing?: number; color?: string }
 
-export interface EditableParagraphBlock extends EditableBlockBase {
-  kind: 'paragraph'
-  text: string
-  font?: string
-  size?: number
-  align?: BlockTextAlign
-  firstLineIndent?: number
-  lineSpacing?: number
-  color?: string
-}
+export interface EditableHeadingBlock extends EditableBlockBase, EditableTextStyleFields { kind: 'heading'; level: number; text: string }
 
-export interface EditableCaptionBlock extends EditableBlockBase {
-  kind: 'caption'
-  tag: '表' | '图'
-  text: string
-}
+export interface EditableParagraphBlock extends EditableBlockBase, EditableTextStyleFields { kind: 'paragraph'; text: string; firstLineIndent?: number }
+
+export interface EditableCaptionBlock extends EditableBlockBase { kind: 'caption'; tag: '表' | '图'; text: string }
 
 export interface EditableTableBlock extends EditableBlockBase {
   kind: 'table'
@@ -113,19 +93,10 @@ export interface EditableImageBlock extends EditableBlockBase {
   align?: 'left' | 'center' | 'right'
 }
 
-export interface EditableAiBlock extends EditableBlockBase {
-  kind: 'ai'
-  aiKey: string
-  prompt: string
-  deps: string[]
+export interface EditableAiBlock extends EditableBlockBase, EditableTextStyleFields {
+  kind: 'ai'; aiKey: string; prompt: string; deps: string[]
   /** 已生成的正文内容（空字符串表示未生成占位态） */
-  text: string
-  font?: string
-  size?: number
-  align?: BlockTextAlign
-  firstLineIndent?: number
-  lineSpacing?: number
-  color?: string
+  text: string; firstLineIndent?: number
 }
 
 export interface EditableCodeBlock extends EditableBlockBase {
@@ -759,12 +730,40 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
   }
   let pendingFmt: PendingBlockFmt | null = null
   const hasBlockFmtFields = (p: ReturnType<typeof parseBlockStyleDirective>): boolean =>
-    p.font != null
-    || p.size != null
-    || p.align != null
-    || p.firstLineIndent != null
-    || p.lineSpacing != null
-    || p.color != null
+    p.font != null || p.size != null || p.align != null || p.firstLineIndent != null || p.lineSpacing != null || p.color != null
+  const stashPendingFmt = (p: ReturnType<typeof parseBlockStyleDirective>, start: number): void => {
+    if (!hasBlockFmtFields(p)) return
+    pendingFmt = {
+      ...(pendingFmt ?? { start }),
+      ...(p.font != null ? { font: p.font } : {}),
+      ...(p.size != null ? { size: p.size } : {}),
+      ...(p.align != null ? { align: p.align } : {}),
+      ...(p.firstLineIndent != null ? { firstLineIndent: p.firstLineIndent } : {}),
+      ...(p.lineSpacing != null ? { lineSpacing: p.lineSpacing } : {}),
+      ...(p.color != null ? { color: p.color } : {}),
+    }
+  }
+  const consumeBlockFmt = (p: ReturnType<typeof parseBlockStyleDirective>, fallbackStart: number, includeIndent: boolean) => {
+    const start = pendingFmt != null ? pendingFmt.start : fallbackStart
+    const font = p.font ?? pendingFmt?.font
+    const size = p.size ?? pendingFmt?.size
+    const align = p.align ?? pendingFmt?.align
+    const firstLineIndent = includeIndent ? (p.firstLineIndent ?? pendingFmt?.firstLineIndent) : undefined
+    const lineSpacing = p.lineSpacing ?? pendingFmt?.lineSpacing
+    const color = p.color ?? pendingFmt?.color
+    pendingFmt = null
+    return {
+      start,
+      style: {
+        ...(font != null ? { font } : {}),
+        ...(size != null ? { size } : {}),
+        ...(align != null ? { align } : {}),
+        ...(firstLineIndent != null ? { firstLineIndent } : {}),
+        ...(lineSpacing != null ? { lineSpacing } : {}),
+        ...(color != null ? { color } : {}),
+      },
+    }
+  }
   const STANDALONE_FMT_RE = /^<!--\s*(?:fmt|style):\s*[^>]+?\s*-->$/i
 
   const flushParagraph = (): void => {
@@ -781,42 +780,11 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     if (bodyRaw.trim() !== '') {
       const parsed = parseBlockStyleDirective(bodyRaw)
       if (parsed.text.trim() === '' && STANDALONE_FMT_RE.test(bodyRaw.trim())) {
-        if (hasBlockFmtFields(parsed)) {
-          pendingFmt = {
-            ...(pendingFmt ?? { start }),
-            ...(parsed.font != null ? { font: parsed.font } : {}),
-            ...(parsed.size != null ? { size: parsed.size } : {}),
-            ...(parsed.align != null ? { align: parsed.align } : {}),
-            ...(parsed.firstLineIndent != null ? { firstLineIndent: parsed.firstLineIndent } : {}),
-            ...(parsed.lineSpacing != null ? { lineSpacing: parsed.lineSpacing } : {}),
-            ...(parsed.color != null ? { color: parsed.color } : {}),
-          }
-        }
+        stashPendingFmt(parsed, start)
         return
       }
-      const effStart = pendingFmt != null ? pendingFmt.start : start
-      const effRaw = rawText.slice(effStart, end)
-      const effFont = parsed.font ?? pendingFmt?.font
-      const effSize = parsed.size ?? pendingFmt?.size
-      const effAlign = parsed.align ?? pendingFmt?.align
-      const effIndent = parsed.firstLineIndent ?? pendingFmt?.firstLineIndent
-      const effLine = parsed.lineSpacing ?? pendingFmt?.lineSpacing
-      const effColor = parsed.color ?? pendingFmt?.color
-      pendingFmt = null
-      out.push({
-        kind: 'paragraph',
-        id: nextId('p'),
-        start: effStart,
-        end,
-        raw: effRaw,
-        text: parsed.text,
-        ...(effFont != null ? { font: effFont } : {}),
-        ...(effSize != null ? { size: effSize } : {}),
-        ...(effAlign != null ? { align: effAlign } : {}),
-        ...(effIndent != null ? { firstLineIndent: effIndent } : {}),
-        ...(effLine != null ? { lineSpacing: effLine } : {}),
-        ...(effColor != null ? { color: effColor } : {}),
-      })
+      const { start: effStart, style } = consumeBlockFmt(parsed, start, true)
+      out.push({ kind: 'paragraph', id: nextId('p'), start: effStart, end, raw: rawText.slice(effStart, end), text: parsed.text, ...style })
     }
   }
 
@@ -938,14 +906,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     const aiTok = parseBodyAiToken(imgFmtParsed.text)
     if (aiTok != null) {
       flushParagraph()
-      const effStart = pendingFmt != null ? pendingFmt.start : span.start
-      const effFont = imgFmtParsed.font ?? pendingFmt?.font
-      const effSize = imgFmtParsed.size ?? pendingFmt?.size
-      const effAlign = imgFmtParsed.align ?? pendingFmt?.align
-      const effIndent = imgFmtParsed.firstLineIndent ?? pendingFmt?.firstLineIndent
-      const effLine = imgFmtParsed.lineSpacing ?? pendingFmt?.lineSpacing
-      const effColor = imgFmtParsed.color ?? pendingFmt?.color
-      pendingFmt = null
+      const { start: effStart, style } = consumeBlockFmt(imgFmtParsed, span.start, true)
       out.push({
         kind: 'ai',
         id: nextId('ai'),
@@ -956,12 +917,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
         prompt: aiTok.prompt,
         deps: aiTok.deps,
         text: '',
-        ...(effFont != null ? { font: effFont } : {}),
-        ...(effSize != null ? { size: effSize } : {}),
-        ...(effAlign != null ? { align: effAlign } : {}),
-        ...(effIndent != null ? { firstLineIndent: effIndent } : {}),
-        ...(effLine != null ? { lineSpacing: effLine } : {}),
-        ...(effColor != null ? { color: effColor } : {}),
+        ...style,
       })
       continue
     }
@@ -1016,17 +972,7 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     // 3.5 独占一行的 `<!-- fmt: ... -->`（不生成空段落，统一挂起到紧随其后的下一段正文或标题）
     if (imgFmtParsed.text.trim() === '' && STANDALONE_FMT_RE.test(trimmedDir)) {
       flushParagraph()
-      if (hasBlockFmtFields(imgFmtParsed)) {
-        pendingFmt = {
-          ...(pendingFmt ?? { start: span.start }),
-          ...(imgFmtParsed.font != null ? { font: imgFmtParsed.font } : {}),
-          ...(imgFmtParsed.size != null ? { size: imgFmtParsed.size } : {}),
-          ...(imgFmtParsed.align != null ? { align: imgFmtParsed.align } : {}),
-          ...(imgFmtParsed.firstLineIndent != null ? { firstLineIndent: imgFmtParsed.firstLineIndent } : {}),
-          ...(imgFmtParsed.lineSpacing != null ? { lineSpacing: imgFmtParsed.lineSpacing } : {}),
-          ...(imgFmtParsed.color != null ? { color: imgFmtParsed.color } : {}),
-        }
-      }
+      stashPendingFmt(imgFmtParsed, span.start)
       continue
     }
 
@@ -1034,28 +980,8 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     const blankSpaces = parseBlankParagraphMarker(imgFmtParsed.text)
     if (blankSpaces != null) {
       flushParagraph()
-      const effStart = pendingFmt != null ? pendingFmt.start : span.start
-      const effFont = imgFmtParsed.font ?? pendingFmt?.font
-      const effSize = imgFmtParsed.size ?? pendingFmt?.size
-      const effAlign = imgFmtParsed.align ?? pendingFmt?.align
-      const effIndent = imgFmtParsed.firstLineIndent ?? pendingFmt?.firstLineIndent
-      const effLine = imgFmtParsed.lineSpacing ?? pendingFmt?.lineSpacing
-      const effColor = imgFmtParsed.color ?? pendingFmt?.color
-      pendingFmt = null
-      out.push({
-        kind: 'paragraph',
-        id: nextId('p'),
-        start: effStart,
-        end: span.end,
-        raw: rawText.slice(effStart, span.end),
-        text: blankSpaces,
-        ...(effFont != null ? { font: effFont } : {}),
-        ...(effSize != null ? { size: effSize } : {}),
-        ...(effAlign != null ? { align: effAlign } : {}),
-        ...(effIndent != null ? { firstLineIndent: effIndent } : {}),
-        ...(effLine != null ? { lineSpacing: effLine } : {}),
-        ...(effColor != null ? { color: effColor } : {}),
-      })
+      const { start: effStart, style } = consumeBlockFmt(imgFmtParsed, span.start, true)
+      out.push({ kind: 'paragraph', id: nextId('p'), start: effStart, end: span.end, raw: rawText.slice(effStart, span.end), text: blankSpaces, ...style })
       continue
     }
 
@@ -1081,36 +1007,18 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
     if (hm != null) {
       flushParagraph()
       const parsed = parseBlockStyleDirective(hm[2])
-      const effStart = pendingFmt != null ? pendingFmt.start : span.start
-      const effFont = parsed.font ?? pendingFmt?.font
-      const effSize = parsed.size ?? pendingFmt?.size
-      const effAlign = parsed.align ?? pendingFmt?.align
-      const effLine = parsed.lineSpacing ?? pendingFmt?.lineSpacing
-      const effColor = parsed.color ?? pendingFmt?.color
-      pendingFmt = null
-      out.push({
-        kind: 'heading',
-        id: nextId('h'),
-        start: effStart,
-        end: span.end,
-        raw: rawText.slice(effStart, span.end),
-        level: hm[1].length,
-        text: parsed.text,
-        ...(effFont != null ? { font: effFont } : {}),
-        ...(effSize != null ? { size: effSize } : {}),
-        ...(effAlign != null ? { align: effAlign } : {}),
-        ...(effLine != null ? { lineSpacing: effLine } : {}),
-        ...(effColor != null ? { color: effColor } : {}),
-      })
+      const { start: effStart, style } = consumeBlockFmt(parsed, span.start, false)
+      out.push({ kind: 'heading', id: nextId('h'), start: effStart, end: span.end, raw: rawText.slice(effStart, span.end), level: hm[1].length, text: parsed.text, ...style })
       continue
     }
 
-    // 6. 可选 `【表格|列宽=...|行高=...】` + GFM 管道表
+    // 6. GFM 管道表（支持前置可选 `【表格|列宽=...|行高=...】` 元信息行）
     const tblMeta = parseTableMetaLine(line)
-    if (tblMeta != null && i + 1 < lines.length && isTableAt(lines, i + 1)) {
+    const hasMetaTable = tblMeta != null && i + 1 < lines.length && isTableAt(lines, i + 1)
+    if (hasMetaTable || isTableAt(lines, i)) {
       flushParagraph()
       pendingFmt = null
-      const tIdx = i + 1
+      const tIdx = hasMetaTable ? i + 1 : i
       const headerRaw = splitPipeRow(lines[tIdx].text)
       const sepRaw = splitPipeRow(lines[tIdx + 1].text)
       const dataRaw: string[][] = []
@@ -1147,56 +1055,11 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
         rows,
         rawRows,
         ...(colAligns != null ? { colAligns } : {}),
-        ...(tblMeta.tableStyle != null ? { tableStyle: tblMeta.tableStyle } : {}),
-        ...(tblMeta.fontSize != null ? { fontSize: tblMeta.fontSize } : {}),
-        ...(tblMeta.colWidths != null ? { colWidths: tblMeta.colWidths } : {}),
-        ...(tblMeta.rowHeights != null ? { rowHeights: tblMeta.rowHeights } : {}),
-        ...(tblMeta.formulas != null ? { formulas: tblMeta.formulas } : {}),
-      })
-      i = endLineIdx
-      continue
-    }
-
-    // 6b. GFM 管道表
-    if (isTableAt(lines, i)) {
-      flushParagraph()
-      pendingFmt = null
-      const headerRaw = splitPipeRow(line)
-      const sepRaw = splitPipeRow(lines[i + 1].text)
-      const dataRaw: string[][] = []
-      let j = i + 2
-      while (j < lines.length && lines[j].text.trim() !== '' && lines[j].text.includes('|')) {
-        dataRaw.push(splitPipeRow(lines[j].text))
-        j += 1
-      }
-      const endLineIdx = j - 1
-      let colCount = Math.max(headerRaw.length, sepRaw.length, 1)
-      for (const r of dataRaw) {
-        if (r.length > colCount) colCount = r.length
-      }
-      const headers: string[] = []
-      for (let c = 0; c < colCount; c += 1) headers.push(unescapeCell(headerRaw[c] ?? ''))
-      const aligns = parseMdAligns(sepRaw, colCount)
-      const colAligns = parsePreviewColAligns(sepRaw, colCount)
-      const rows = dataRaw.map((r) => {
-        const padded: string[] = []
-        for (let c = 0; c < colCount; c += 1) padded.push(unescapeCell(r[c] ?? ''))
-        return padded
-      })
-      const rawRows: string[][] = [headerRaw, ...dataRaw]
-      const start = lines[i].start
-      const end = lines[endLineIdx].end
-      out.push({
-        kind: 'table',
-        id: nextId('tbl'),
-        start,
-        end,
-        raw: rawText.slice(start, end),
-        headers,
-        aligns,
-        rows,
-        rawRows,
-        ...(colAligns != null ? { colAligns } : {}),
+        ...(hasMetaTable && tblMeta.tableStyle != null ? { tableStyle: tblMeta.tableStyle } : {}),
+        ...(hasMetaTable && tblMeta.fontSize != null ? { fontSize: tblMeta.fontSize } : {}),
+        ...(hasMetaTable && tblMeta.colWidths != null ? { colWidths: tblMeta.colWidths } : {}),
+        ...(hasMetaTable && tblMeta.rowHeights != null ? { rowHeights: tblMeta.rowHeights } : {}),
+        ...(hasMetaTable && tblMeta.formulas != null ? { formulas: tblMeta.formulas } : {}),
       })
       i = endLineIdx
       continue
@@ -1224,6 +1087,140 @@ export function parseEditableBlocks(rawText: string): EditableBlock[] {
 
   flushParagraph()
   return out
+}
+
+function isSafePatchedBlock(nb: EditableBlock): boolean {
+  if (nb.kind === 'code') {
+    const codeLines = splitLinesWithOffsets(nb.raw)
+    if (codeLines.length < 2) return false
+    const closeRe = new RegExp('^\\s{0,3}' + nb.fence[0] + '{' + String(nb.fence.length) + ',}\\s*$')
+    if (!closeRe.test(codeLines[codeLines.length - 1].text)) return false
+  }
+  if (nb.kind === 'paragraph') {
+    const pLines = splitLinesWithOffsets(nb.raw)
+    if (parseTableMetaLine(pLines[pLines.length - 1]?.text ?? '') != null) return false
+  }
+  return true
+}
+
+function assemblePatchedBlocks(
+  prevBlocks: readonly EditableBlock[],
+  replaceStartIdx: number,
+  replaceEndIdx: number,
+  insertedBlocks: readonly EditableBlock[],
+  delta: number,
+): EditableBlock[] {
+  const nextBlocks: EditableBlock[] = new Array(replaceStartIdx + insertedBlocks.length + (prevBlocks.length - (replaceEndIdx + 1)))
+  let outIdx = 0
+  for (let i = 0; i < replaceStartIdx; i += 1) nextBlocks[outIdx++] = prevBlocks[i]
+  for (let i = 0; i < insertedBlocks.length; i += 1) nextBlocks[outIdx++] = insertedBlocks[i]
+  for (let i = replaceEndIdx + 1; i < prevBlocks.length; i += 1) {
+    const cur = prevBlocks[i]
+    nextBlocks[outIdx++] = delta === 0 ? cur : ({ ...cur, start: cur.start + delta, end: cur.end + delta } as EditableBlock)
+  }
+  return nextBlocks
+}
+
+/** 增量单块重解析：仅替换目标块切片并平移后续块偏移；不满足安全条件时返回 `null` 回退全量解析。 */
+export function patchEditableBlocksIncremental(
+  prevText: string,
+  prevBlocks: readonly EditableBlock[],
+  nextText: string,
+  blockIdx: number,
+  nextBlockRaw: string,
+): EditableBlock[] | null {
+  const b = blockIdx >= 0 && blockIdx < prevBlocks.length ? prevBlocks[blockIdx] : null
+  if (b == null || nextBlockRaw === '' || b.kind === 'pagebreak' || b.kind === 'orientation') return null
+  const oldLen = b.end - b.start
+  if (oldLen !== b.raw.length || b.start < 0 || b.end > prevText.length) return null
+  if (b.start > 0 && prevText[b.start - 1] !== '\n') return null
+  if (b.end < prevText.length && prevText[b.end] !== '\n' && prevText[b.end] !== '\r') return null
+  const delta = nextBlockRaw.length - oldLen
+  if (nextText.length !== prevText.length + delta || !nextText.startsWith(nextBlockRaw, b.start)) return null
+  if (prevText.slice(0, b.start) !== nextText.slice(0, b.start) || prevText.slice(b.end) !== nextText.slice(b.start + nextBlockRaw.length)) return null
+  const partial = parseEditableBlocks(nextBlockRaw)
+  if (partial.length !== 1) return null
+  const nb = partial[0]
+  if (nb.kind !== b.kind || nb.start !== 0 || nb.end !== nextBlockRaw.length || nb.raw !== nextBlockRaw) return null
+  if (b.kind === 'heading' && (nb as EditableHeadingBlock).level !== b.level) return null
+  if (b.kind === 'caption' && (nb as EditableCaptionBlock).tag !== b.tag) return null
+  if (nb.kind !== 'ai' && nextBlockRaw.includes('<!--') && /<!--\s*ai-block\s*:/i.test(nextBlockRaw)) return null
+  if (!isSafePatchedBlock(nb)) return null
+  return assemblePatchedBlocks(prevBlocks, blockIdx, blockIdx, [{ ...nb, id: b.id, start: b.start, end: b.start + nextBlockRaw.length } as EditableBlock], delta)
+}
+
+/** 增量结构补丁（拆段/合并/插段/删块）：仅局部重解析替换区间，保留前序引用与后续块稳定 `id`；越界或不安全时返回 `null`。 */
+export function patchEditableBlocksStructural(
+  prevText: string,
+  prevBlocks: readonly EditableBlock[],
+  nextText: string,
+  replaceStartIdx: number,
+  replaceEndIdx: number,
+  nextSliceRaw: string,
+  allocId: (kindPrefix: string) => string,
+): EditableBlock[] | null {
+  if (replaceStartIdx < 0 || replaceEndIdx < replaceStartIdx || replaceEndIdx >= prevBlocks.length) return null
+  for (let i = replaceStartIdx; i <= replaceEndIdx; i += 1) {
+    const blk = prevBlocks[i]
+    if (blk == null || blk.kind === 'pagebreak' || blk.kind === 'orientation' || blk.kind === 'ai') return null
+    if (blk.start < 0 || blk.end < blk.start || blk.end > prevText.length || blk.end - blk.start !== blk.raw.length) return null
+  }
+  const firstOld = prevBlocks[replaceStartIdx]
+  const lastOld = prevBlocks[replaceEndIdx]
+  const hasPrev = replaceStartIdx > 0
+  const hasNext = replaceEndIdx + 1 < prevBlocks.length
+  const prevBoundary = hasPrev ? prevBlocks[replaceStartIdx - 1].end : 0
+  const nextBoundary = hasNext ? prevBlocks[replaceEndIdx + 1].start : prevText.length
+  if (prevBoundary > firstOld.start || nextBoundary < lastOld.end) return null
+  if (hasPrev && prevText[prevBoundary] !== '\n' && prevText[prevBoundary] !== '\r') return null
+  if (hasNext && prevText[nextBoundary - 1] !== '\n') return null
+  const suffixLen = prevText.length - nextBoundary
+  if (nextText.length < prevBoundary + suffixLen) return null
+  if (prevText.slice(0, prevBoundary) !== nextText.slice(0, prevBoundary) || prevText.slice(nextBoundary) !== nextText.slice(nextText.length - suffixLen)) return null
+
+  const exactMatch = nextText.length === prevText.length - (lastOld.end - firstOld.start) + nextSliceRaw.length
+    && nextText.startsWith(nextSliceRaw, firstOld.start)
+    && prevText.slice(0, firstOld.start) === nextText.slice(0, firstOld.start)
+    && prevText.slice(lastOld.end) === nextText.slice(firstOld.start + nextSliceRaw.length)
+  const nextSpan = nextText.slice(prevBoundary, nextText.length - suffixLen)
+  const blankLineRe = /\r?\n[ \t]*\r?\n/
+  let parseTarget: string
+  let baseOffset: number
+  if (exactMatch) {
+    parseTarget = nextSliceRaw
+    baseOffset = firstOld.start
+    const leadGap = prevText.slice(prevBoundary, firstOld.start) + (nextSliceRaw.match(/^(?:[ \t]*\r?\n)*/)?.[0] ?? '')
+    const trailGap = (nextSliceRaw.match(/(?:\r?\n[ \t]*)*$/)?.[0] ?? '') + prevText.slice(lastOld.end, nextBoundary)
+    if (nextSliceRaw.trim() === '') {
+      if (hasPrev && hasNext && !blankLineRe.test(nextSpan)) return null
+    } else if ((hasPrev && !blankLineRe.test(leadGap)) || (hasNext && !blankLineRe.test(trailGap))) {
+      return null
+    }
+  } else {
+    if (nextSpan.trim() !== nextSliceRaw.trim()) return null
+    parseTarget = nextSpan
+    baseOffset = prevBoundary
+    if (nextSpan.trim() === '') {
+      if ((hasPrev && hasNext && !blankLineRe.test(nextSpan)) || (!hasPrev && hasNext && nextSpan !== '' && !nextSpan.endsWith('\n'))) return null
+    } else if ((hasPrev && !/^\r?\n[ \t]*\r?\n/.test(nextSpan)) || (hasNext && !/\r?\n[ \t]*\r?\n$/.test(nextSpan))) {
+      return null
+    }
+  }
+  if (parseTarget.includes('<!--') && /<!--\s*(?:ai-block\s*:|pagebreak\b|orientation\b)/i.test(parseTarget)) return null
+  const partial = parseTarget.trim() === '' ? [] : parseEditableBlocks(parseTarget)
+  for (const nb of partial) {
+    if (nb.kind === 'pagebreak' || nb.kind === 'orientation' || nb.kind === 'ai' || !isSafePatchedBlock(nb)) return null
+  }
+  let reusedFirstOldId = false
+  const insertedBlocks: EditableBlock[] = partial.map((nb, idx) => {
+    const prefix = nb.id.split('-')[0] || 'p'
+    let id: string
+    if (idx === 0 && nb.kind === firstOld.kind) { id = firstOld.id; reusedFirstOldId = true }
+    else if (!reusedFirstOldId && idx === partial.length - 1 && nb.kind === firstOld.kind && nb.raw === firstOld.raw) { id = firstOld.id; reusedFirstOldId = true }
+    else id = allocId(prefix)
+    return { ...nb, id, start: nb.start + baseOffset, end: nb.end + baseOffset } as EditableBlock
+  })
+  return assemblePatchedBlocks(prevBlocks, replaceStartIdx, replaceEndIdx, insertedBlocks, nextText.length - prevText.length)
 }
 
 /** 检测文本主换行符（兼容 CRLF 与 LF） */
@@ -2255,6 +2252,17 @@ export function projectNodeMdToPreviewBlocks(
   let hSeq = 1
   const baseHeadingCounters = hasNodeHeading ? parseHeadingNumCounters(nodeHeading.headingNum) : []
   let subCounters: number[] | null = baseHeadingCounters.length > 0 ? [...baseHeadingCounters] : null
+  const pickBlockStyle = (
+    b: { font?: string; size?: number; align?: BlockTextAlign; firstLineIndent?: number; lineSpacing?: number; color?: string },
+    withIndent: boolean,
+  ) => ({
+    ...(b.font != null ? { font: b.font } : {}),
+    ...(b.size != null ? { size: b.size } : {}),
+    ...(b.align != null ? { align: b.align } : {}),
+    ...(withIndent && b.firstLineIndent != null ? { firstLineIndent: b.firstLineIndent } : {}),
+    ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
+    ...(b.color != null ? { color: b.color } : {}),
+  })
   for (let i = startIdx; i < parsed.length; i += 1) {
     if (consumedCapIdx.has(i)) continue
     const b = parsed[i]
@@ -2265,18 +2273,14 @@ export function projectNodeMdToPreviewBlocks(
     }
     if (b.kind === 'orientation') {
       out.push({
-        kind: 'orientation',
-        orientation: b.orientation,
+        kind: 'orientation', orientation: b.orientation,
         ...(b.paperSize != null ? { paperSize: b.paperSize } : {}),
-        sourceNodeId: nid,
-        sourceTitle: title,
-        sourceBlockIdx: i,
+        sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: i,
       })
       continue
     }
     if (b.kind === 'heading') {
-      const subIdx = hSeq - 1
-      const origSub = origSubHeadings[subIdx]
+      const origSub = origSubHeadings[hSeq - 1]
       const effLv = resolveEffectiveHeadingLevel(b.level, baseLevel, b.text)
       let computedHeadingNum: string | undefined
       if (subCounters != null) {
@@ -2286,36 +2290,15 @@ export function projectNodeMdToPreviewBlocks(
         computedHeadingNum = origSub.headingNum
       }
       out.push({
-        kind: 'heading',
-        level: effLv,
-        text: b.text,
-        ...(b.font != null ? { font: b.font } : {}),
-        ...(b.size != null ? { size: b.size } : {}),
-        ...(b.align != null ? { align: b.align } : {}),
-        ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
-        ...(b.color != null ? { color: b.color } : {}),
-        sourceNodeId: nid,
-        sourceTitle: title,
+        kind: 'heading', level: effLv, text: b.text, ...pickBlockStyle(b, false),
+        sourceNodeId: nid, sourceTitle: title,
         ...(computedHeadingNum != null && computedHeadingNum !== '' ? { headingNum: computedHeadingNum } : {}),
-        anchorId: nid + '#h' + String(hSeq++),
-        sourceBlockIdx: i,
+        anchorId: nid + '#h' + String(hSeq++), sourceBlockIdx: i,
       })
       continue
     }
     if (b.kind === 'paragraph') {
-      out.push({
-        kind: 'para',
-        text: b.text,
-        ...(b.font != null ? { font: b.font } : {}),
-        ...(b.size != null ? { size: b.size } : {}),
-        ...(b.align != null ? { align: b.align } : {}),
-        ...(b.firstLineIndent != null ? { firstLineIndent: b.firstLineIndent } : {}),
-        ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
-        ...(b.color != null ? { color: b.color } : {}),
-        sourceNodeId: nid,
-        sourceTitle: title,
-        sourceBlockIdx: i,
-      })
+      out.push({ kind: 'para', text: b.text, ...pickBlockStyle(b, true), sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: i })
       continue
     }
     if (b.kind === 'table') {
@@ -2324,8 +2307,7 @@ export function projectNodeMdToPreviewBlocks(
       const rawRows = [b.headers, ...b.rows]
       const merged = parseMerges != null ? parseMerges(rawRows) : { rows: rawRows, cells: undefined }
       out.push({
-        kind: 'table',
-        rows: merged.rows,
+        kind: 'table', rows: merged.rows,
         ...(merged.cells != null ? { cells: merged.cells } : {}),
         colAligns: b.colAligns,
         ...(b.colWidths != null ? { colWidths: b.colWidths } : {}),
@@ -2333,9 +2315,7 @@ export function projectNodeMdToPreviewBlocks(
         ...(b.tableStyle != null ? { style: b.tableStyle } : {}),
         ...(b.fontSize != null ? { fontSize: b.fontSize } : {}),
         ...(prevCap != null && prevCap !== '' ? { caption: prevCap } : {}),
-        sourceNodeId: nid,
-        sourceTitle: title,
-        sourceBlockIdx: i,
+        sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: i,
         ...(capIdx != null ? { captionSourceBlockIdx: capIdx } : {}),
       } as DocPreviewBlock)
       continue
@@ -2343,31 +2323,15 @@ export function projectNodeMdToPreviewBlocks(
     if (b.kind === 'ai') {
       if (b.text.trim() === '') {
         out.push({
-          kind: 'aiPlaceholder',
-          aiKey: b.aiKey,
+          kind: 'aiPlaceholder', aiKey: b.aiKey,
           ...(b.prompt !== '' ? { prompt: b.prompt } : {}),
-          sourceNodeId: nid,
-          sourceTitle: title,
-          sourceBlockIdx: i,
+          sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: i,
         })
       } else {
+        const aiStyle = pickBlockStyle(b, true)
         for (const para of b.text.split(/\r?\n\s*\r?\n/)) {
           const t = para.trim()
-          if (t === '') continue
-          out.push({
-            kind: 'para',
-            text: t,
-            ...(b.font != null ? { font: b.font } : {}),
-            ...(b.size != null ? { size: b.size } : {}),
-            ...(b.align != null ? { align: b.align } : {}),
-            ...(b.firstLineIndent != null ? { firstLineIndent: b.firstLineIndent } : {}),
-            ...(b.lineSpacing != null ? { lineSpacing: b.lineSpacing } : {}),
-            ...(b.color != null ? { color: b.color } : {}),
-            sourceNodeId: nid,
-            sourceTitle: title,
-            sourceBlockIdx: i,
-            aiKey: b.aiKey,
-          })
+          if (t !== '') out.push({ kind: 'para', text: t, ...aiStyle, sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: i, aiKey: b.aiKey })
         }
       }
       continue
@@ -2378,8 +2342,7 @@ export function projectNodeMdToPreviewBlocks(
       const origImg = origImgByPath.get(b.path)
         ?? Array.from(origImgByPath.values()).find((o) => o.path.endsWith('/' + b.path) || b.path.endsWith('/' + o.path))
       out.push({
-        kind: 'image',
-        path: origImg?.path ?? b.path,
+        kind: 'image', path: origImg?.path ?? b.path,
         ...(origImg?.widthPx != null && origImg.widthPx > 0 ? { widthPx: origImg.widthPx } : {}),
         ...(origImg?.heightPx != null && origImg.heightPx > 0 ? { heightPx: origImg.heightPx } : {}),
         ...(origImg?.svgText != null ? { svgText: origImg.svgText } : {}),
@@ -2387,9 +2350,7 @@ export function projectNodeMdToPreviewBlocks(
         ...(b.width != null ? { width: b.width } : {}),
         ...(b.align != null ? { align: b.align } : {}),
         ...(b.rotate != null && b.rotate !== 0 ? { rotate: b.rotate } : {}),
-        sourceNodeId: nid,
-        sourceTitle: title,
-        sourceBlockIdx: i,
+        sourceNodeId: nid, sourceTitle: title, sourceBlockIdx: i,
         ...(capIdx != null ? { captionSourceBlockIdx: capIdx } : {}),
       } as DocPreviewBlock)
       continue
@@ -2401,19 +2362,10 @@ export function projectNodeMdToPreviewBlocks(
   return out
 }
 
-/**
- * 极速跳转编辑态点击尚未完成前端投射的节点时，按点击文本/表格线索同步反查 `parseEditableBlocks(md)` 中的精确块下标。
- */
+/** 极速跳转编辑态点击尚未完成前端投射的节点时，按点击文本/表格线索同步反查 `parseEditableBlocks(md)` 中的精确块下标。 */
 export function resolveUnprojectedClickBlockIdx(
   md: string | null | undefined,
-  hint: {
-    isTable?: boolean
-    cellText?: string
-    headerTexts?: readonly string[]
-    clickedText?: string
-    isHeading?: boolean
-    isCaption?: boolean
-  },
+  hint: { isTable?: boolean; cellText?: string; headerTexts?: readonly string[]; clickedText?: string; isHeading?: boolean; isCaption?: boolean },
 ): number | null {
   if (md == null || md.trim() === '') return null
   const blocks = parseEditableBlocks(md)
@@ -2429,24 +2381,14 @@ export function resolveUnprojectedClickBlockIdx(
       if (b.kind !== 'table') continue
       tableIndices.push(i)
       const hdrs = b.headers.map((h) => norm(stripInlineFormatMd(h)))
-      const headerHit = wantHeaders.length > 0 && wantHeaders.every((wh, idx) => hdrs[idx] === wh || hdrs.includes(wh))
-      if (headerHit) {
-        if (wantCell === '') return i
-        const cellHit = hdrs.some((h) => h.includes(wantCell))
-          || b.rows.some((r) => r.some((c) => norm(stripInlineFormatMd(c)).includes(wantCell)))
-        if (cellHit) return i
+      if (wantHeaders.length > 0 && wantHeaders.every((wh, idx) => hdrs[idx] === wh || hdrs.includes(wh))) {
+        if (wantCell === '' || hdrs.some((h) => h.includes(wantCell)) || b.rows.some((r) => r.some((c) => norm(stripInlineFormatMd(c)).includes(wantCell)))) return i
       }
     }
     if (wantCell !== '') {
       for (const idx of tableIndices) {
         const b = blocks[idx]
-        if (b.kind !== 'table') continue
-        if (
-          b.headers.some((h) => norm(stripInlineFormatMd(h)).includes(wantCell))
-          || b.rows.some((r) => r.some((c) => norm(stripInlineFormatMd(c)).includes(wantCell)))
-        ) {
-          return idx
-        }
+        if (b.kind === 'table' && (b.headers.some((h) => norm(stripInlineFormatMd(h)).includes(wantCell)) || b.rows.some((r) => r.some((c) => norm(stripInlineFormatMd(c)).includes(wantCell))))) return idx
       }
     }
     return tableIndices.length === 1 ? tableIndices[0] : null
@@ -2457,15 +2399,9 @@ export function resolveUnprojectedClickBlockIdx(
   let fallbackIdx: number | null = null
   for (let i = 0; i < blocks.length; i += 1) {
     const b = blocks[i]
-    let txt = ''
-    if (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption' || b.kind === 'code' || b.kind === 'ai') {
-      txt = norm(stripInlineFormatMd(b.text))
-    } else {
-      continue
-    }
-    if (txt === '') continue
-    const matches = txt === want || txt.includes(want) || want.includes(txt)
-    if (!matches) continue
+    if (b.kind !== 'paragraph' && b.kind !== 'heading' && b.kind !== 'caption' && b.kind !== 'code' && b.kind !== 'ai') continue
+    const txt = norm(stripInlineFormatMd(b.text))
+    if (txt === '' || (txt !== want && !txt.includes(want) && !want.includes(txt))) continue
     if (hint.isHeading === true && b.kind === 'heading') return i
     if (hint.isCaption === true && b.kind === 'caption') return i
     if (hint.isHeading !== true && hint.isCaption !== true && (b.kind === 'paragraph' || b.kind === 'ai')) return i
@@ -2474,12 +2410,79 @@ export function resolveUnprojectedClickBlockIdx(
   return fallbackIdx
 }
 
-export {
-  fallbackMeasureCharWidthPx,
-  layoutParaLines,
-  estimateParaLines,
-  splitParaAtLines,
-  type ParaMeasureOpts,
-  type ParaVisualLine,
-  type ParaSplitResult,
-} from './doc-layout-measure.ts'
+export type BlockVirtualSegment = { kind: 'spacer'; height: number } | { kind: 'blocks'; start: number; end: number }
+export interface BlockVirtualWindow { renderStart: number; renderEnd: number; totalHeight: number; slotTops: number[]; segments: BlockVirtualSegment[] }
+
+const BLOCK_TBL_TAG_RE = /[【〖]\s*(?:底纹|背景|bg|框线|边框|对齐|垂直|字体|字号|不合并|合并列)\s*(?:[=:：＝][^】〗]*)?[】〗]|<\/?(?:u|s|b|i|em|strong|span|mark|sub|sup)\b[^>]*>|\*\*|__|~~|\{\/?color(?::[^}]*)?\}/gi
+const BLOCK_TBL_MERGE_RE = /^[【〖\[]\s*(?:合并上|合并|合并↑|向上合并|纵向合并|合并左|合并←|向左合并|横向合并)\s*[】〗\]]$/
+
+/** 估算单个可编辑块在编辑态画布中的像素高度（纯函数，零 DOM 依赖） */
+export function estimateEditableBlockHeightPx(b: EditableBlock): number {
+  if (b.kind === 'table') {
+    const hdrs = Array.isArray(b.headers) ? b.headers : []; const rows = Array.isArray(b.rows) ? b.rows : []
+    const fsPx = (b.fontSize != null && Number.isFinite(b.fontSize) && b.fontSize > 0 ? b.fontSize : 10.5) * (96 / 72)
+    const lineH = Math.round(fsPx * 1.42); const avail = Math.max(28, (554 / Math.max(1, hdrs.length, rows[0]?.length ?? 0)) - 14)
+    const fastLim = Math.max(2, Math.floor(avail / fsPx))
+    const rowPx = (row: readonly string[] | undefined, pt: number | null | undefined): number => {
+      if (pt != null && Number.isFinite(pt) && pt > 0) return Math.round(pt * (96 / 72))
+      if (!row?.length) return 34
+      let maxL = 1
+      for (const raw of row) {
+        const s = raw == null ? '' : String(raw)
+        if (!s || (s.length <= fastLim && !s.includes('\n') && !s.includes('<br') && !s.includes('<BR')) || BLOCK_TBL_MERGE_RE.test(s.trim())) continue
+        const cleaned = s.replace(BLOCK_TBL_TAG_RE, ''); if (!cleaned) continue
+        let lines = 0
+        for (const seg of cleaned.replace(/\r\n?/g, '\n').replace(/<br\s*\/?>/gi, '\n').split('\n')) {
+          let u = 0; for (let k = 0; k < seg.length; k += 1) u += seg.charCodeAt(k) <= 0x7f ? 0.55 : 1.0
+          lines += seg === '' ? 1 : Math.max(1, Math.ceil((u * fsPx) / avail))
+        }
+        if (lines > maxL) maxL = lines
+      }
+      return maxL <= 1 ? 34 : Math.round(Math.max(34, maxL * lineH + 14))
+    }
+    let sum = rowPx(hdrs, b.rowHeights?.[0]); for (let i = 0; i < rows.length; i += 1) sum += rowPx(rows[i], b.rowHeights?.[i + 1])
+    return Math.max(64, sum + 28)
+  }
+  if (b.kind === 'heading') return b.level <= 2 ? 48 : 40
+  if (b.kind === 'caption') return 30
+  if (b.kind === 'image') return 260
+  if (b.kind === 'pagebreak' || b.kind === 'orientation' || b.kind === 'pendingTip') return 44
+  if (b.kind === 'code') return Math.max(52, Math.max(1, String(b.text ?? '').split('\n').length) * 20 + 28)
+  const txt = String(b.text ?? ''); if (txt.trim() === '') return b.kind === 'ai' ? 64 : 28
+  let wrapped = 0; for (const line of txt.split('\n')) wrapped += Math.max(1, Math.ceil(line.length / 36))
+  return Math.max(28, wrapped * 26 + 12)
+}
+
+/** 纯函数：O(N) 前缀槽位 + O(log N) 二分定位 `RenderedBlockEditor` 可视块窗口，支持多区间 `pinnedIndices` 与 spacer 精确对齐 */
+export function computeBlockVirtualWindow(params: {
+  heights: readonly number[]; scrollTop: number; viewportHeight: number; overscanPx?: number; pinnedIndices?: ReadonlySet<number>
+}): BlockVirtualWindow {
+  const n = params.heights.length
+  if (n === 0) return { renderStart: 0, renderEnd: -1, totalHeight: 0, slotTops: [], segments: [] }
+  const slotTops = new Array<number>(n); const slotBottoms = new Array<number>(n); let acc = 0
+  for (let i = 0; i < n; i += 1) { slotTops[i] = acc; acc += Number.isFinite(params.heights[i]) && params.heights[i] > 0 ? params.heights[i] : 32; slotBottoms[i] = acc }
+  const vpH = Number.isFinite(params.viewportHeight) && params.viewportHeight > 0 ? params.viewportHeight : 0
+  if (vpH <= 0) return { renderStart: 0, renderEnd: n - 1, totalHeight: acc, slotTops, segments: [{ kind: 'blocks', start: 0, end: n - 1 }] }
+  const scrollTop = Number.isFinite(params.scrollTop) ? Math.max(0, params.scrollTop) : 0
+  const overscan = params.overscanPx != null && Number.isFinite(params.overscanPx) && params.overscanPx >= 0 ? params.overscanPx : 1200
+  const visTop = Math.max(0, scrollTop - overscan); const visBottom = scrollTop + vpH + overscan
+  let lo = 0; let hi = n - 1
+  while (lo < hi) { const mid = (lo + hi) >>> 1; if (slotBottoms[mid] <= visTop) lo = mid + 1; else hi = mid }
+  const renderStart = Math.max(0, Math.min(n - 1, lo)); lo = renderStart; hi = n - 1
+  while (lo < hi) { const mid = (lo + hi + 1) >>> 1; if (slotTops[mid] < visBottom) lo = mid; else hi = mid - 1 }
+  const renderEnd = Math.max(renderStart, Math.min(n - 1, lo))
+  const rawRanges: Array<{ start: number; end: number }> = [{ start: renderStart, end: renderEnd }]
+  if (params.pinnedIndices != null) { for (const idx of params.pinnedIndices) { if (Number.isInteger(idx) && idx >= 0 && idx < n) rawRanges.push({ start: idx, end: idx }) } }
+  rawRanges.sort((a, b) => a.start - b.start)
+  const mergedRanges: Array<{ start: number; end: number }> = []
+  for (const r of rawRanges) { const last = mergedRanges[mergedRanges.length - 1]; if (last != null && r.start <= last.end + 1) { if (r.end > last.end) last.end = r.end } else mergedRanges.push({ start: r.start, end: r.end }) }
+  const segments: BlockVirtualSegment[] = []; let cursor = 0
+  for (const r of mergedRanges) {
+    if (r.start > cursor) { const sh = Math.round(slotTops[r.start] - slotTops[cursor]); if (sh > 0) segments.push({ kind: 'spacer', height: sh }) }
+    segments.push({ kind: 'blocks', start: r.start, end: r.end }); cursor = r.end + 1
+  }
+  if (cursor < n) { const th = Math.round(acc - slotTops[cursor]); if (th > 0) segments.push({ kind: 'spacer', height: th }) }
+  return { renderStart, renderEnd, totalHeight: acc, slotTops, segments }
+}
+
+export { fallbackMeasureCharWidthPx, layoutParaLines, estimateParaLines, splitParaAtLines, type ParaMeasureOpts, type ParaVisualLine, type ParaSplitResult } from './doc-layout-measure.ts'

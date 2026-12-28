@@ -361,6 +361,23 @@ export interface OoxmlImageSkippedMeta {
   sourceTitle?: string
 }
 
+export interface OoxmlTocHeadingHint {
+  level: number
+  text: string
+  page: number
+}
+
+export interface OoxmlTocCaptionHint {
+  text: string
+  page: number
+}
+
+export interface OoxmlTocPageHints {
+  headings?: OoxmlTocHeadingHint[]
+  figures?: OoxmlTocCaptionHint[]
+  tables?: OoxmlTocCaptionHint[]
+}
+
 export interface OoxmlBuildOptions {
   /** 按路径读取图片二进制（PNG / JPEG / GIF / SVG / EMF / WMF / BMP）；返回 null/undefined 时跳过插图 */
   loadImage?: (src: string) => Uint8Array | null | undefined
@@ -372,6 +389,8 @@ export interface OoxmlBuildOptions {
   onImageSkipped?: (path: string, reason: string, meta?: OoxmlImageSkippedMeta) => void
   /** 可选回调：为无显式裁切的图片补充像素级非对称白边裁切（优先级：block.crop > resolveImageCrop > parsed.crop） */
   resolveImageCrop?: (imgPath: string, bytes: Uint8Array, parsed: ImageInfo) => ImageCropRect | undefined
+  /** 可选前端全书预览实测页码提示（经 1:1 标题/题注校验命中后直写目录 PAGEREF，不命中自动静默回落服务端离散估算器） */
+  tocPageHints?: OoxmlTocPageHints
 }
 
 /* ================================ 常量与换算 ================================ */

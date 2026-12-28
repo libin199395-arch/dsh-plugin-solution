@@ -219,6 +219,7 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
             : importPathsInto(project, node, paths, c.form === 'image' ? MATERIAL_HOW.clipImage : MATERIAL_HOW.clipFile)
           node.updatedAt = new Date().toISOString()
           const saved = save(project, loaded.board, { actor: 'human:clipboard' })
+          invalidateStateSnapshot(project)
           appendEvent(project, { kind: 'unit_import', id, via: 'clipboard', form: c.form, added: imp.added, failed: imp.failed, duplicates: imp.duplicates, noteAppended, version: saved.version })
           // stderr 有内容但形态识别成功 → 不当失败，但把它带回前端（诊断比静默好）
           const warn = String(r.stderr ?? '').replace(/\s+/g, ' ').trim()
@@ -730,6 +731,7 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
             }
             node.updatedAt = at
             const saved = save(project, loaded.board, { actor: 'human:form' })
+            invalidateStateSnapshot(project)
             const unlocked = loaded.board.nodes.filter((n) => (n.deps ?? []).includes(id) && (n.status === 'planned' || n.status === 'ready')).length
             const ready = readyUnits(loaded.board).length
             const outVer = node.outputVersion?.n ?? 0
@@ -794,6 +796,7 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
           node.updatedAt = at
 
           const saved = save(project, loaded.board, { actor: 'human:form' })
+          invalidateStateSnapshot(project)
           const outVer = arch.ok ? arch.n : (node.outputVersion?.n ?? 0)
           appendEvent(project, {
             kind: 'unit_form', id, keys: form.fields.map((f) => f.key), path: outRel, version: saved.version,
@@ -945,6 +948,7 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
           if (note.trim() !== '') node.note = note.slice(0, 4000)
           node.updatedAt = new Date().toISOString()
           const saved = save(project, loaded.board, { actor: 'human:note' })
+          invalidateStateSnapshot(project)
           appendEvent(project, { kind: 'unit_note', id, text: node.note, attachments, shared, version: saved.version })
           return sendJson(res, 200, {
             ok: true, note: node.note ?? '', version: saved.version, attachments, shared,
@@ -1041,11 +1045,13 @@ export function createUnitsFormFilesHandlers(ctx: UnitsFormFilesCtx): RouteHandl
           node.evidence.push({ check: 'file', path: rel, ok: true, at, note: 'upload · ' + String(buf.length) + 'B' })
           node.updatedAt = at
           const saved = save(project, loaded.board, { actor: 'human:upload' })
+          invalidateStateSnapshot(project)
           appendEvent(project, { kind: 'upload_artifact', id, bytes: buf.length, version: saved.version, n: arch.n })
           appendEvent(project, { kind: 'unit_version', id, n: arch.n, outcome: 'manual', unchanged: false, source: 'upload' })
           return sendJson(res, 200, {
             ok: true, id, bytes: buf.length, version: saved.version,
             n: arch.n, sha1: arch.sha1, outputVersion: node.outputVersion,
+            savedRel: rel, savedName: baseName(rel),
           })
         })
       },

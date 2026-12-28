@@ -35,7 +35,7 @@ import {
 } from './table-formula-bar.js'
 import { applyVerticalSameMerge, contrastTextColorForBg, extractCellAlign, extractCellBorders, extractCellFont, extractCellFontSize, extractCellShading, extractCellVAlign, parseTableMerges, setCellAlign, setCellBorders, setCellFont, setCellFontSize, setCellShading, setCellVAlign, type CellBorderSide, type CellBorderValue, type TableCellAlign, type TableCellBorders, type TableCellVAlign, type TableColAlign } from '../tablemerge.js'
 import { domToInlineMd } from './blockparse.js'
-import { cellBorderStylesOf, cssFontFamily, tableBorderStylesOf } from './doc-render.js'
+import { cellBorderStylesOf, cssFontFamily, renderInlineRich, tableBorderStylesOf } from './doc-render.js'
 import { ColorSwatchDropdown, FontColorPickerButton, FontSizeSelect, ToolbarDropdown, ToolbarSelect, detectExplicitSelectionColorHex, renderFormVarMenuItems, type FormVarMenuField } from './unified-toolbar.js'
 import { computeCellRectRange, stepRangeSelection } from './touch-gestures.js'
 import { isImeComposing, isModKey, shortcutKeyOf, stepFontSizePt, stripInlineMarkdownFormatting, toggleTextareaWrap } from './editor-shortcuts.js'
@@ -49,7 +49,21 @@ import {
   type FormatPainterSample,
 } from './editor-format-painter.js'
 import { applyTsvPasteToTable, computeTableWidthPct, deleteMdTableCols, deleteMdTableRows, distributeTableColsWidth, equalizeTableRowsHeight, insertMdTableCol, insertMdTableRow, isMergeLeftCell, isMergeUpCell, parseTsvClipboard, scaleTableColWidths, scaleTableRowHeights, setTableColsWidth, setTableRowsHeight, updateTableColWidth, updateTableRowHeight, type MdTable, type MdTableAlign, type MdTableStyle } from './mdtable.js'
-import { DEFAULT_TABLE_WIDTH_CM, placeCaretAtEnd, TABLE_FONT_OPTIONS, TABLE_SIZE_SELECT_OPTIONS, TABLE_STYLE_OPTIONS, TableCellEditable, tableCellMdToHtml } from './table-editor-cell.js'
+import {
+  computeUnifiedTableRowWindow,
+  DEFAULT_TABLE_WIDTH_CM,
+  estimateUnifiedTableRowHeightsPx,
+  placeCaretAtEnd,
+  TABLE_FONT_OPTIONS,
+  TABLE_SIZE_SELECT_OPTIONS,
+  TABLE_STYLE_OPTIONS,
+  TableCellEditable,
+  tableCellMdToHtml,
+  UNIFIED_TABLE_DEFAULT_OVERSCAN_ROWS,
+  UNIFIED_TABLE_DEFAULT_ROW_HEIGHT_PX,
+  UNIFIED_TABLE_VIRTUALIZE_ROW_THRESHOLD,
+  type UnifiedTableRowWindow,
+} from './table-editor-cell.js'
 export {
   applyTsvPasteToTable,
   computeTableWidthPct,
@@ -67,6 +81,8 @@ export {
   updateTableRowHeight,
 }
 export {
+  computeUnifiedTableRowWindow,
+  estimateUnifiedTableRowHeightsPx,
   tableCellMdToHtml,
 } from './table-editor-cell.js'
 export {
@@ -168,9 +184,51 @@ export interface UnifiedTableGridProps {
   onRemove?: () => void
   onDone?: () => void
   onSave?: () => void
+  /** 可选：显式注入行级虚拟滚动视口高度（px，供无头行为单测验证大表行裁剪） */
+  virtualViewportHeight?: number
+  /** 可选：显式注入行级虚拟滚动偏移（px，配合 virtualViewportHeight 供单测模拟滚动） */
+  virtualScrollTop?: number
+  /** 可选：静态表切换为活动表时交接的精确行高快照（px，按逻辑行下标对应） */
+  initialRowHeightsPx?: readonly number[] | null
 }
 
 const PT_PER_CM = 28.3465
+
+function isTableRealBrowserViewport(): boolean {
+  return typeof window !== 'undefined'
+    && typeof document !== 'undefined'
+    && typeof HTMLElement !== 'undefined'
+    && typeof window.innerHeight === 'number'
+    && window.innerHeight > 0
+}
+
+function findTableScrollHost(
+  tblEl: HTMLElement | null,
+  wrapEl: HTMLElement | null,
+  mode: 'inline' | 'modal',
+): HTMLElement | null {
+  const isVertScrollable = (el: HTMLElement): boolean => {
+    if (typeof el.clientHeight !== 'number' || el.clientHeight <= 0) return false
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const oy = window.getComputedStyle(el).overflowY
+      if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return true
+    }
+    return typeof el.scrollHeight === 'number' && el.scrollHeight > el.clientHeight + 2
+  }
+  if (mode === 'modal' && wrapEl != null && isVertScrollable(wrapEl)) return wrapEl
+  const startEl = tblEl ?? wrapEl
+  if (startEl == null) return null
+  if (typeof startEl.closest === 'function') {
+    const preferred = startEl.closest<HTMLElement>('.sw-edpane-prev, .sw-tbl-body, .sw-ap-canvas, .sw-vrender, .sw-rl-edit-scroll')
+    if (preferred != null && isVertScrollable(preferred)) return preferred
+  }
+  let cur: HTMLElement | null = startEl.parentElement ?? null
+  while (cur != null) {
+    if (isVertScrollable(cur)) return cur
+    cur = cur.parentElement ?? null
+  }
+  return null
+}
 
 export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const { table, format } = props
@@ -210,6 +268,18 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const [collapsedVarGroups, setCollapsedVarGroups] = useState<Record<string, boolean>>({})
   const draggingRef = useRef(false)
   const cellRefs = useRef<Map<string, HTMLDivElement>>(new Map())
+  const cellFlushMapRef = useRef<Map<string, () => void>>(new Map())
+  const pendingCellFlushRef = useRef<(() => void) | null>(null)
+  pendingCellFlushRef.current = () => {
+    for (const fn of cellFlushMapRef.current.values()) fn()
+  }
+  const focusedCellKeyRef = useRef<string | null>(null)
+  const pendingAutoFocusRef = useRef<string | null>(null)
+  const pendingScrollIntoViewRef = useRef<boolean>(false)
+  const syncFocusFormulaRef = useRef<(r: number, c: number) => void>(() => {})
+  const fmtRafRef = useRef<number | null>(null)
+  const rowVNodeCacheRef = useRef<Map<number, { globalSig: string; dataSig: string; uiSig: string; vnode: unknown }>>(new Map())
+  const tblObjIdRef = useRef<{ map: WeakMap<object, number>; seq: number }>({ map: new WeakMap(), seq: 0 })
   const savedCellRangeRef = useRef<{ key: string; range: Range } | null>(null)
   const savedCellColorRangeRef = useRef<{ key: string; range: Range } | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
@@ -396,6 +466,32 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     }
   }, [props.tableId, props.initialCell?.r, props.initialCell?.c])
 
+  useEffect(() => {
+    const wantKey = pendingAutoFocusRef.current
+    if (wantKey == null) return
+    const el = cellRefs.current.get(wantKey)
+    if (el != null) {
+      pendingAutoFocusRef.current = null
+      const shouldScroll = pendingScrollIntoViewRef.current
+      pendingScrollIntoViewRef.current = false
+      if (typeof document === 'undefined' || document.activeElement !== el) {
+        el.focus({ preventScroll: true })
+        placeCaretAtEnd(el)
+      }
+      if (shouldScroll) {
+        const trEl = typeof el.closest === 'function' ? el.closest('tr') : null
+        ;(trEl ?? el).scrollIntoView?.({ block: 'nearest' })
+      }
+    }
+  }, [anchor.r, anchor.c])
+
+  useEffect(() => () => {
+    if (fmtRafRef.current != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(fmtRafRef.current)
+      fmtRafRef.current = null
+    }
+  }, [])
+
   const focusCell = (r: number, c: number): void => {
     const rr = Math.max(0, Math.min(totalRows - 1, r))
     const cc = Math.max(0, Math.min(totalCols - 1, c))
@@ -403,13 +499,29 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     let tc = cc
     while (tc > 0 && cells[tr]?.[tc]?.merged === true) tc -= 1
     while (tr > 0 && cells[tr]?.[tc]?.vmerge === 'continue') tr -= 1
+    const targetKey = cellKey(tr, tc)
+    anchorRef.current = { r: tr, c: tc }
+    extentRef.current = { r: tr, c: tc }
+    focusedCellKeyRef.current = targetKey
+    pendingAutoFocusRef.current = targetKey
+    pendingScrollIntoViewRef.current = true
     setAnchor({ r: tr, c: tc })
     setExtent({ r: tr, c: tc })
+    syncFocusFormulaRef.current(tr, tc)
     const applyFocus = (): void => {
-      const el = cellRefs.current.get(cellKey(tr, tc))
+      const el = cellRefs.current.get(targetKey)
       if (el != null) {
-        el.focus({ preventScroll: true })
-        placeCaretAtEnd(el)
+        pendingAutoFocusRef.current = null
+        const shouldScroll = pendingScrollIntoViewRef.current
+        pendingScrollIntoViewRef.current = false
+        if (typeof document === 'undefined' || document.activeElement !== el) {
+          el.focus({ preventScroll: true })
+          placeCaretAtEnd(el)
+        }
+        if (shouldScroll) {
+          const trEl = typeof el.closest === 'function' ? el.closest('tr') : null
+          ;(trEl ?? el).scrollIntoView?.({ block: 'nearest' })
+        }
       }
     }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(applyFocus)
@@ -435,6 +547,18 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
           : next
       ))
     } catch { /* ignore */ }
+  }
+
+  const scheduleRefreshFmt = (): void => {
+    if (typeof requestAnimationFrame !== 'function') {
+      refreshFmt()
+      return
+    }
+    if (fmtRafRef.current != null) return
+    fmtRafRef.current = requestAnimationFrame(() => {
+      fmtRafRef.current = null
+      refreshFmt()
+    })
   }
 
   const { minR, maxR, minC, maxC } = computeCellRectRange(anchor, extent, totalRows, totalCols)
@@ -477,11 +601,11 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   }
 
   const updateCellText = (r: number, c: number, nextInlineMd: string): void => {
-    const g = cloneGrid()
-    const prevRaw = getRawCell(g, r, c)
+    const prevRaw = getRawCell(table, r, c)
     const cellMd = nextInlineMd.replace(/\r?\n/g, '<br>')
     const nextRaw = rebuildRawWithMeta(prevRaw, cellMd, r === 0)
     if (nextRaw === prevRaw) return
+    const g = cloneGrid()
     setRawCell(g, r, c, nextRaw)
     if (g.formulas != null && Object.keys(g.formulas).length > 0) {
       const recalc = recalculateTableGrid([g.headers, ...g.rows], g.formulas)
@@ -504,6 +628,16 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     onPlainTextChange: updateCellText,
     rebuildRawWithMeta,
   })
+  syncFocusFormulaRef.current = (r: number, c: number): void => {
+    const k = cellKey(r, c)
+    const coord = formatCellCoord(r, c)
+    const hasF = table.formulas?.[coord] != null || fx.getPendingFormulaDraft()?.key === k
+    if (hasF) {
+      if (fx.focusedCellKey !== k) fx.setFocusedCellKey(k)
+    } else if (fx.focusedCellKey != null) {
+      fx.setFocusedCellKey(null)
+    }
+  }
 
   const saveActiveCellSelection = (): void => {
     if (typeof window === 'undefined') return
@@ -599,6 +733,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   }
 
   const flushPendingEdits = (): MdTable => {
+    pendingCellFlushRef.current?.()
     let nextTable = table
     let changed = false
     const barSnap = fx.barHandleRef.current?.getEditSnapshot()
@@ -610,7 +745,7 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
       }
       fx.clearFormulaDraft()
     } else {
-      let targetKey: string | null = fx.focusedCellKey
+      let targetKey: string | null = fx.focusedCellKey ?? focusedCellKeyRef.current
       if (targetKey == null && typeof document !== 'undefined' && document.activeElement != null) {
         for (const [k, el] of cellRefs.current.entries()) {
           if (el === document.activeElement || el.contains(document.activeElement)) {
@@ -1238,20 +1373,488 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     if (rangeSelectMode) exitRangeSelectMode()
   }
 
-  const colWidths = table.colWidths != null && table.colWidths.length >= totalCols ? table.colWidths.slice(0, totalCols) : null
-  const colWidthSum = colWidths != null ? colWidths.reduce((a, b) => a + Math.max(0.5, b), 0) : 0
-  const colWidthPcts = colWidths != null && colWidthSum > 0
-    ? colWidths.map((w) => ((Math.max(0.5, w) / colWidthSum) * 100).toFixed(2) + '%')
-    : (!isFreeLayout && totalCols > 1
-      ? colWidthsCmToPcts(computeAutoTableColWidthsCm(table.rows, refContentWidthCm, {
+  // 大表行级窗口虚拟化（totalRows > 80 且存在真实滚动视口时仅挂载可见行 + pinned 行 + 完整纵向合并区间）
+  const vmergeSpans = useMemo<Array<{ startRow: number; endRow: number }>>(() => {
+    const out: Array<{ startRow: number; endRow: number }> = []
+    for (let r = 0; r < cells.length; r += 1) {
+      const row = cells[r]
+      for (let c = 0; c < row.length; c += 1) {
+        if (row[c]?.vmerge !== 'restart') continue
+        let end = r
+        while (cells[end + 1]?.[c]?.vmerge === 'continue') end += 1
+        if (end > r) out.push({ startRow: r, endRow: end })
+      }
+    }
+    return out
+  }, [cells])
+  const vmergeSpansRef = useRef(vmergeSpans)
+  vmergeSpansRef.current = vmergeSpans
+
+  const canVirtualizeRows = totalRows > UNIFIED_TABLE_VIRTUALIZE_ROW_THRESHOLD
+  const [rowViewport, setRowViewport] = useState<{ scrollTop: number; viewportHeight: number } | null>(() => {
+    if (props.virtualViewportHeight != null && Number.isFinite(props.virtualViewportHeight) && props.virtualViewportHeight > 0) {
+      return { scrollTop: Math.max(0, props.virtualScrollTop ?? 0), viewportHeight: props.virtualViewportHeight }
+    }
+    if (isTableRealBrowserViewport()) {
+      const vpH = Math.max(400, Math.round(window.innerHeight))
+      const initR = Math.max(0, Math.min(totalRows - 1, props.initialCell?.r ?? 0))
+      if (initR > 0) {
+        let estTop = 0
+        for (let i = 0; i < initR; i += 1) {
+          const initH = props.initialRowHeightsPx?.[i]
+          const pt = table.rowHeights?.[i]
+          if (pt != null && Number.isFinite(pt) && pt > 0) estTop += Math.round(pt * (96 / 72))
+          else if (initH != null && Number.isFinite(initH) && initH > 0) estTop += Math.round(initH)
+          else estTop += UNIFIED_TABLE_DEFAULT_ROW_HEIGHT_PX
+        }
+        return { scrollTop: Math.max(0, Math.round(estTop - vpH * 0.45)), viewportHeight: vpH }
+      }
+      return { scrollTop: 0, viewportHeight: vpH }
+    }
+    return null
+  })
+  const rowViewportRef = useRef(rowViewport)
+  rowViewportRef.current = rowViewport
+  const rowScrollHostRef = useRef<HTMLElement | null>(null)
+  const lastRowWinRef = useRef<UnifiedTableRowWindow | null>(null)
+  const liveTableScrollTopRef = useRef<number>(rowViewport?.scrollTop ?? 0)
+  const programmaticScrollLockRef = useRef<boolean>(false)
+  const effectiveRowViewport = rowScrollHostRef.current == null
+    && props.virtualViewportHeight != null
+    && Number.isFinite(props.virtualViewportHeight)
+    && props.virtualViewportHeight > 0
+    ? { scrollTop: Math.max(0, props.virtualScrollTop ?? 0), viewportHeight: props.virtualViewportHeight }
+    : rowViewport
+  const shouldVirtualizeRows = canVirtualizeRows && effectiveRowViewport != null && effectiveRowViewport.viewportHeight > 0
+
+  const colWidths = useMemo(
+    () => (table.colWidths != null && table.colWidths.length >= totalCols ? table.colWidths.slice(0, totalCols) : null),
+    [table.colWidths, totalCols],
+  )
+  const colWidthSum = useMemo(
+    () => (colWidths != null ? colWidths.reduce((a, b) => a + Math.max(0.5, b), 0) : 0),
+    [colWidths],
+  )
+  const colWidthPcts = useMemo(() => {
+    if (colWidths != null && colWidthSum > 0) {
+      return colWidths.map((w) => ((Math.max(0.5, w) / colWidthSum) * 100).toFixed(2) + '%')
+    }
+    if ((!isFreeLayout || shouldVirtualizeRows) && totalCols > 1) {
+      return colWidthsCmToPcts(computeAutoTableColWidthsCm(table.rows, refContentWidthCm, {
         cells,
         colCount: totalCols,
         fontSizePt: effSizePt,
         compact: effStyle === 'borderless',
       }))
-      : null)
+    }
+    return null
+  }, [colWidths, colWidthSum, isFreeLayout, shouldVirtualizeRows, totalCols, table.rows, refContentWidthCm, cells, effSizePt, effStyle])
   const tableWidthPct = computeTableWidthPct(colWidths, refContentWidthCm)
   const hasCustomDims = colWidths != null || (table.rowHeights != null && table.rowHeights.some((x) => x != null && x > 0))
+
+  const rowDataSigs = useMemo(() => {
+    const out: string[] = new Array(cells.length)
+    const hasFormulas = table.formulas != null && Object.keys(table.formulas).length > 0
+    for (let ri = 0; ri < cells.length; ri += 1) {
+      const row = cells[ri]
+      const rawRow = rawRows[ri]
+      const parts: string[] = [String(table.rowHeights?.[ri] ?? '')]
+      for (let ci = 0; ci < row.length; ci += 1) {
+        const cell = row[ci]
+        const rawStr = rawRow?.[ci] ?? ''
+        const span = cell.vmerge === 'restart' ? rowSpanOf(ri, ci) : 1
+        let item = rawStr + '\u0003' + (cell.merged === true ? '1' : '0') + ':' + (cell.vmerge ?? '') + ':' + String(cell.colspan ?? 1) + ':' + String(span)
+        if (hasFormulas) {
+          const coord = formatCellCoord(ri, ci)
+          const f = table.formulas?.[coord]
+          if (f != null) {
+            const res = fx.formulaResults[coord]
+            item += '\u0004' + f.f + '=' + String(res?.formatted ?? '') + '!' + String(res?.error ?? '')
+          }
+        }
+        parts.push(item)
+      }
+      out[ri] = parts.join('\u0002')
+    }
+    return out
+  }, [cells, rawRows, table.formulas, fx.formulaResults, table.rowHeights])
+
+  // 持久化实测行高缓存（行卸出视口不清空；仅表结构/列宽变化全清、单行内容变更单行失效）
+  const measuredRowHeightsRef = useRef<Map<number, number>>(new Map())
+  const [rowMeasureTick, setRowMeasureTick] = useState(0)
+  const tableRowHeightsRef = useRef(table.rowHeights)
+  tableRowHeightsRef.current = table.rowHeights
+  const colWidthSig = (colWidthPcts != null ? colWidthPcts.join(',') : (table.colWidths ?? []).join(','))
+    + '|' + String(effSizePt ?? '')
+    + '|' + String(refContentWidthCm)
+  const rowMeasureMetaRef = useRef<{
+    inited: boolean
+    tableId: string
+    totalRows: number
+    totalCols: number
+    colWidthSig: string
+    initHeightsRef: readonly number[] | null | undefined
+    prevRowSigs: readonly string[] | null
+  }>({
+    inited: false,
+    tableId: props.tableId,
+    totalRows,
+    totalCols,
+    colWidthSig,
+    initHeightsRef: undefined,
+    prevRowSigs: null,
+  })
+  const seedInitialHeights = (src: readonly number[] | null | undefined, overwrite: boolean): void => {
+    if (src == null || src.length === 0) return
+    const limit = Math.min(totalRows, src.length)
+    for (let ri = 0; ri < limit; ri += 1) {
+      const hPx = src[ri]
+      if (hPx != null && Number.isFinite(hPx) && hPx > 0) {
+        if (overwrite || !measuredRowHeightsRef.current.has(ri)) {
+          measuredRowHeightsRef.current.set(ri, Math.round(hPx))
+        }
+      }
+    }
+  }
+  const meta = rowMeasureMetaRef.current
+  if (
+    !meta.inited
+    || meta.tableId !== props.tableId
+    || meta.totalRows !== totalRows
+    || meta.totalCols !== totalCols
+    || meta.colWidthSig !== colWidthSig
+  ) {
+    measuredRowHeightsRef.current.clear()
+    seedInitialHeights(props.initialRowHeightsPx, true)
+    meta.inited = true
+    meta.tableId = props.tableId
+    meta.totalRows = totalRows
+    meta.totalCols = totalCols
+    meta.colWidthSig = colWidthSig
+    meta.initHeightsRef = props.initialRowHeightsPx
+    meta.prevRowSigs = rowDataSigs
+  } else {
+    if (meta.initHeightsRef !== props.initialRowHeightsPx) {
+      seedInitialHeights(props.initialRowHeightsPx, meta.initHeightsRef == null)
+      meta.initHeightsRef = props.initialRowHeightsPx
+    }
+    if (meta.prevRowSigs !== rowDataSigs) {
+      const prevSigs = meta.prevRowSigs
+      if (prevSigs != null) {
+        const limit = Math.min(prevSigs.length, rowDataSigs.length)
+        for (let ri = 0; ri < limit; ri += 1) {
+          if (prevSigs[ri] !== rowDataSigs[ri]) measuredRowHeightsRef.current.delete(ri)
+        }
+      }
+      meta.prevRowSigs = rowDataSigs
+    }
+  }
+
+  const estimatedRowHeightsPx = useMemo<number[]>(() => {
+    if (!canVirtualizeRows) return []
+    return estimateUnifiedTableRowHeightsPx({
+      rawRows,
+      explicitRowHeightsPt: table.rowHeights,
+      colWidthPcts,
+      contentWidthCm: refContentWidthCm,
+      fontSizePt: effSizePt,
+      defaultRowHeightPx: UNIFIED_TABLE_DEFAULT_ROW_HEIGHT_PX,
+    })
+  }, [canVirtualizeRows, rawRows, table.rowHeights, colWidthPcts, refContentWidthCm, effSizePt])
+
+  const effectiveRowHeightsPx = useMemo<number[]>(() => {
+    const out = new Array<number>(totalRows)
+    const measured = measuredRowHeightsRef.current
+    for (let i = 0; i < totalRows; i += 1) {
+      const pt = table.rowHeights?.[i]
+      if (pt != null && Number.isFinite(pt) && pt > 0) {
+        out[i] = Math.round(pt * (96 / 72))
+      } else {
+        const mh = measured.get(i)
+        out[i] = mh != null && Number.isFinite(mh) && mh > 0
+          ? mh
+          : (estimatedRowHeightsPx[i] ?? UNIFIED_TABLE_DEFAULT_ROW_HEIGHT_PX)
+      }
+    }
+    return out
+  }, [totalRows, table.rowHeights, estimatedRowHeightsPx, rowMeasureTick, props.tableId, props.initialRowHeightsPx])
+  const effectiveRowHeightsPxRef = useRef(effectiveRowHeightsPx)
+  effectiveRowHeightsPxRef.current = effectiveRowHeightsPx
+
+  const rowElsRef = useRef<Map<number, HTMLTableRowElement>>(new Map())
+  const rowElIdxMapRef = useRef<WeakMap<Element, number>>(new WeakMap())
+  const rowRoRef = useRef<ResizeObserver | null>(null)
+  const rowRefCallbacksRef = useRef<Map<number, (el: HTMLTableRowElement | null) => void>>(new Map())
+  const getRowRefCallback = (ri: number): ((el: HTMLTableRowElement | null) => void) => {
+    let cb = rowRefCallbacksRef.current.get(ri)
+    if (cb == null) {
+      cb = (el: HTMLTableRowElement | null) => {
+        const prevEl = rowElsRef.current.get(ri)
+        if (prevEl != null && prevEl !== el) {
+          rowRoRef.current?.unobserve(prevEl)
+          rowElsRef.current.delete(ri)
+        }
+        if (el != null) {
+          rowElsRef.current.set(ri, el)
+          rowElIdxMapRef.current.set(el, ri)
+          rowRoRef.current?.observe(el)
+        }
+      }
+      rowRefCallbacksRef.current.set(ri, cb)
+    }
+    return cb
+  }
+
+  const pinnedRows = useMemo<number[]>(() => {
+    if (!shouldVirtualizeRows) return []
+    const set = new Set<number>([0])
+    const a0 = Math.max(0, anchor.r - 2)
+    const a1 = Math.min(totalRows - 1, anchor.r + 2)
+    for (let r = a0; r <= a1; r += 1) set.add(r)
+    const s0 = Math.max(0, selRangeBox.selR0)
+    const s1 = Math.min(totalRows - 1, selRangeBox.selR1)
+    for (let r = s0; r <= s1; r += 1) set.add(r)
+    return Array.from(set)
+  }, [shouldVirtualizeRows, anchor.r, totalRows, selRangeBox.selR0, selRangeBox.selR1])
+  const pinnedRowsRef = useRef(pinnedRows)
+  pinnedRowsRef.current = pinnedRows
+
+  const rowWindow = useMemo<UnifiedTableRowWindow>(() => {
+    if (!shouldVirtualizeRows || effectiveRowViewport == null) {
+      return {
+        virtualized: false,
+        firstVis: 0,
+        lastVis: Math.max(0, totalRows - 1),
+        renderStart: 0,
+        renderEnd: Math.max(0, totalRows - 1),
+        totalHeight: 0,
+        rowTops: [],
+        segments: totalRows > 0 ? [{ kind: 'rows', start: 0, end: totalRows - 1 }] : [],
+      }
+    }
+    return computeUnifiedTableRowWindow({
+      totalRows,
+      rowHeightsPx: effectiveRowHeightsPx,
+      defaultRowHeightPx: UNIFIED_TABLE_DEFAULT_ROW_HEIGHT_PX,
+      scrollTop: effectiveRowViewport.scrollTop,
+      viewportHeight: effectiveRowViewport.viewportHeight,
+      overscanRows: UNIFIED_TABLE_DEFAULT_OVERSCAN_ROWS,
+      pinnedRows,
+      vmergeSpans,
+    })
+  }, [shouldVirtualizeRows, effectiveRowViewport, totalRows, effectiveRowHeightsPx, pinnedRows, vmergeSpans])
+  lastRowWinRef.current = rowWindow
+
+  useEffect(() => {
+    if (!canVirtualizeRows) {
+      rowScrollHostRef.current = null
+      setRowViewport((prev) => (prev == null ? prev : null))
+      return
+    }
+    const host = findTableScrollHost(tableRef.current, wrapRef.current, props.mode)
+    if (host == null) {
+      rowScrollHostRef.current = null
+      if (props.virtualViewportHeight != null && Number.isFinite(props.virtualViewportHeight) && props.virtualViewportHeight > 0) {
+        const next = { scrollTop: Math.max(0, props.virtualScrollTop ?? 0), viewportHeight: props.virtualViewportHeight }
+        liveTableScrollTopRef.current = next.scrollTop
+        setRowViewport((prev) => (prev != null && prev.scrollTop === next.scrollTop && prev.viewportHeight === next.viewportHeight ? prev : next))
+      } else {
+        setRowViewport((prev) => (prev == null ? prev : null))
+      }
+      return
+    }
+    rowScrollHostRef.current = host
+    const readTableViewport = (): { scrollTop: number; viewportHeight: number } => {
+      const tblEl = tableRef.current
+      const vpH = Math.max(120, Math.round(host.clientHeight || 0))
+      if (tblEl != null && typeof tblEl.getBoundingClientRect === 'function' && typeof host.getBoundingClientRect === 'function') {
+        const hRect = host.getBoundingClientRect()
+        const tRect = tblEl.getBoundingClientRect()
+        return { scrollTop: Math.max(0, Math.round(hRect.top - tRect.top)), viewportHeight: vpH }
+      }
+      return { scrollTop: Math.max(0, Math.round(host.scrollTop || 0)), viewportHeight: vpH }
+    }
+    const initialVp = readTableViewport()
+    liveTableScrollTopRef.current = initialVp.scrollTop
+    const curMountVp = rowViewportRef.current
+    const curMountWin = lastRowWinRef.current
+    const initWin = computeUnifiedTableRowWindow({
+      totalRows,
+      rowHeightsPx: effectiveRowHeightsPxRef.current,
+      defaultRowHeightPx: UNIFIED_TABLE_DEFAULT_ROW_HEIGHT_PX,
+      scrollTop: initialVp.scrollTop,
+      viewportHeight: initialVp.viewportHeight,
+      overscanRows: UNIFIED_TABLE_DEFAULT_OVERSCAN_ROWS,
+      pinnedRows: pinnedRowsRef.current,
+      vmergeSpans: vmergeSpansRef.current,
+    })
+    const alreadySafeOnMount = curMountVp != null
+      && curMountWin != null
+      && curMountWin.virtualized
+      && initWin.virtualized
+      && (curMountWin.renderStart === 0 || initWin.firstVis >= curMountWin.renderStart + 4)
+      && (curMountWin.renderEnd === totalRows - 1 || initWin.lastVis <= curMountWin.renderEnd - 4)
+      && Math.abs(initialVp.viewportHeight - curMountVp.viewportHeight) < 20
+    if (!alreadySafeOnMount) {
+      setRowViewport((prev) => (
+        prev != null && prev.scrollTop === initialVp.scrollTop && prev.viewportHeight === initialVp.viewportHeight
+          ? prev
+          : initialVp
+      ))
+    }
+    let rafId = 0
+    const flush = (): void => {
+      rafId = 0
+      if (programmaticScrollLockRef.current) return
+      const next = readTableViewport()
+      liveTableScrollTopRef.current = next.scrollTop
+      const prevVp = rowViewportRef.current
+      const prevWin = lastRowWinRef.current
+      const nextWin = computeUnifiedTableRowWindow({
+        totalRows,
+        rowHeightsPx: effectiveRowHeightsPxRef.current,
+        defaultRowHeightPx: UNIFIED_TABLE_DEFAULT_ROW_HEIGHT_PX,
+        scrollTop: next.scrollTop,
+        viewportHeight: next.viewportHeight,
+        overscanRows: UNIFIED_TABLE_DEFAULT_OVERSCAN_ROWS,
+        pinnedRows: pinnedRowsRef.current,
+        vmergeSpans: vmergeSpansRef.current,
+      })
+      // 窗口滞回死区：目标可视行仍安全落在已挂载窗口内且距非边界端保留 >= 4 行缓冲时跳过重切
+      const safeInsidePrev = prevVp != null
+        && prevWin != null
+        && prevWin.virtualized
+        && nextWin.virtualized
+        && (prevWin.renderStart === 0 || nextWin.firstVis >= prevWin.renderStart + 4)
+        && (prevWin.renderEnd === totalRows - 1 || nextWin.lastVis <= prevWin.renderEnd - 4)
+        && Math.abs(next.viewportHeight - prevVp.viewportHeight) < 20
+      if (safeInsidePrev) return
+      if (
+        prevVp == null
+        || prevWin == null
+        || !prevWin.virtualized
+        || prevWin.renderStart !== nextWin.renderStart
+        || prevWin.renderEnd !== nextWin.renderEnd
+        || prevWin.segments.length !== nextWin.segments.length
+        || Math.abs(next.viewportHeight - prevVp.viewportHeight) >= 20
+      ) {
+        setRowViewport(next)
+      }
+    }
+    const onScroll = (): void => {
+      if (programmaticScrollLockRef.current) return
+      if (rafId !== 0) return
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(flush)
+      } else {
+        flush()
+      }
+    }
+    host.addEventListener('scroll', onScroll, { passive: true })
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => onScroll())
+      ro.observe(host)
+    }
+    return () => {
+      if (rafId !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+      host.removeEventListener('scroll', onScroll)
+      ro?.disconnect()
+    }
+  }, [canVirtualizeRows, props.tableId, props.mode, totalRows, props.virtualViewportHeight, props.virtualScrollTop])
+
+  useEffect(() => {
+    if (!shouldVirtualizeRows || typeof ResizeObserver === 'undefined') {
+      rowRoRef.current?.disconnect()
+      rowRoRef.current = null
+      return
+    }
+    let tickRaf = 0
+    let lockRaf = 0
+    let pendingDeltaAbove = 0
+    const ro = new ResizeObserver((entries) => {
+      let changed = false
+      let deltaAbove = 0
+      const curTableScrollTop = liveTableScrollTopRef.current
+      const curRowTops = lastRowWinRef.current?.rowTops
+      const curEffHeights = effectiveRowHeightsPxRef.current
+      const explicitRowHeights = tableRowHeightsRef.current
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i]
+        let ri = rowElIdxMapRef.current.get(entry.target)
+        if (ri == null) {
+          const rawAttr = (entry.target as HTMLElement | null)?.getAttribute?.('data-tbl-row-idx')
+          if (rawAttr != null && rawAttr !== '') ri = Number(rawAttr)
+        }
+        if (ri == null || !Number.isInteger(ri) || ri < 0 || ri >= curEffHeights.length) continue
+        const explicitPt = explicitRowHeights?.[ri]
+        if (explicitPt != null && Number.isFinite(explicitPt) && explicitPt > 0) continue
+        const rawH = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect?.height ?? 0
+        const nextH = Math.round(rawH)
+        if (nextH <= 0) continue
+        const prevH = curEffHeights[ri] ?? UNIFIED_TABLE_DEFAULT_ROW_HEIGHT_PX
+        if (Math.abs(nextH - prevH) >= 2) {
+          measuredRowHeightsRef.current.set(ri, nextH)
+          changed = true
+          if (curRowTops != null && ri < curRowTops.length && curRowTops[ri] + prevH <= curTableScrollTop) {
+            deltaAbove += nextH - prevH
+          }
+        }
+      }
+      if (!changed) return
+      if (deltaAbove !== 0 && rowScrollHostRef.current != null) {
+        const host = rowScrollHostRef.current
+        programmaticScrollLockRef.current = true
+        host.scrollTop = Math.max(0, host.scrollTop + deltaAbove)
+        liveTableScrollTopRef.current = Math.max(0, liveTableScrollTopRef.current + deltaAbove)
+        if (rowViewportRef.current != null) {
+          rowViewportRef.current = {
+            ...rowViewportRef.current,
+            scrollTop: Math.max(0, rowViewportRef.current.scrollTop + deltaAbove),
+          }
+        }
+        pendingDeltaAbove += deltaAbove
+        if (lockRaf === 0) {
+          if (typeof requestAnimationFrame === 'function') {
+            lockRaf = requestAnimationFrame(() => {
+              lockRaf = 0
+              programmaticScrollLockRef.current = false
+            })
+          } else {
+            programmaticScrollLockRef.current = false
+          }
+        }
+      }
+      if (tickRaf === 0) {
+        const commitMeasure = (): void => {
+          tickRaf = 0
+          const d = pendingDeltaAbove
+          pendingDeltaAbove = 0
+          if (d !== 0) {
+            setRowViewport((prev) => (prev != null ? { ...prev, scrollTop: Math.max(0, prev.scrollTop + d) } : prev))
+          }
+          setRowMeasureTick((v) => v + 1)
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          tickRaf = requestAnimationFrame(commitMeasure)
+        } else {
+          commitMeasure()
+        }
+      }
+    })
+    rowRoRef.current = ro
+    for (const [ri, el] of rowElsRef.current.entries()) {
+      rowElIdxMapRef.current.set(el, ri)
+      ro.observe(el)
+    }
+    return () => {
+      if (tickRaf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(tickRaf)
+      if (lockRaf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(lockRaf)
+      programmaticScrollLockRef.current = false
+      ro.disconnect()
+      if (rowRoRef.current === ro) rowRoRef.current = null
+    }
+  }, [shouldVirtualizeRows, props.tableId])
 
   const startTableResize = (kind: 'table-se' | 'table-e' | 'table-s', e: PointerEvent): void => {
     e.preventDefault()
@@ -1304,15 +1907,23 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
       baseWidths = scaleTableColWidths(safePx, origTotalCm, 0.8)
     }
 
-    // 基线行高（pt）：使用未缩放 CSS px（offsetHeight）结合已有 rowHeights
-    const trEls = tblEl != null ? Array.from(tblEl.querySelectorAll('tbody > tr')) : []
+    // 基线行高（pt）：优先按 data-tbl-row-idx 匹配已挂载行，离屏虚拟化行回退已存行高或默认 24pt
+    const mountedTrByIdx = new Map<number, HTMLElement>()
+    if (tblEl != null) {
+      const trNodes = tblEl.querySelectorAll('tbody > tr[data-tbl-row-idx]')
+      trNodes.forEach((node) => {
+        const idx = Number((node as HTMLElement).getAttribute('data-tbl-row-idx'))
+        if (Number.isInteger(idx)) mountedTrByIdx.set(idx, node as HTMLElement)
+      })
+    }
     const baseRowPts: number[] = Array.from({ length: totalRows }, (_, ri) => {
-      const tr = trEls[ri] as HTMLElement | undefined
-      const cssH = tr != null && tr.offsetHeight > 0
-        ? tr.offsetHeight
-        : ((tr?.getBoundingClientRect().height ?? 28) / domScale)
-      const domPt = Math.max(14, Math.round(cssH * 0.75 * 10) / 10)
+      const tr = mountedTrByIdx.get(ri)
       const existing = table.rowHeights?.[ri]
+      if (tr == null) return existing != null && existing > 0 ? existing : 24
+      const cssH = tr.offsetHeight > 0
+        ? tr.offsetHeight
+        : ((tr.getBoundingClientRect().height || 28) / domScale)
+      const domPt = Math.max(14, Math.round(cssH * 0.75 * 10) / 10)
       return existing != null && existing > 0 ? Math.max(existing, domPt) : domPt
     })
     const origTotalPt = baseRowPts.reduce((a, b) => a + b, 0)
@@ -1346,37 +1957,54 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
   const measureDomRowPts = (): number[] => {
     const tblEl = tableRef.current
     const domScale = getDomScale()
-    const trEls = tblEl != null ? Array.from(tblEl.querySelectorAll('tbody > tr')) : []
+    const mountedTrByIdx = new Map<number, HTMLElement>()
+    if (tblEl != null) {
+      const trNodes = tblEl.querySelectorAll('tbody > tr[data-tbl-row-idx]')
+      trNodes.forEach((node) => {
+        const idx = Number((node as HTMLElement).getAttribute('data-tbl-row-idx'))
+        if (Number.isInteger(idx)) mountedTrByIdx.set(idx, node as HTMLElement)
+      })
+    }
     return Array.from({ length: totalRows }, (_, ri) => {
-      const tr = trEls[ri] as HTMLElement | undefined
-      const cssH = tr != null && tr.offsetHeight > 0
+      const tr = mountedTrByIdx.get(ri)
+      if (tr == null) {
+        const existing = table.rowHeights?.[ri]
+        return existing != null && existing > 0 ? Math.round(existing * 10) / 10 : 24
+      }
+      const cssH = tr.offsetHeight > 0
         ? tr.offsetHeight
-        : ((tr?.getBoundingClientRect().height ?? 32) / domScale)
+        : ((tr.getBoundingClientRect().height || 32) / domScale)
       return Math.round(Math.max(18, Math.min(360, cssH * 0.75)) * 10) / 10
     })
   }
 
-  useEffect(() => {
+  // 仅在用户实际展开「宽高 ▾」下拉菜单时按需同步当前选区行高/列宽，彻底消除每次点击换行的强制同步重排与二次渲染
+  const syncDimensionInputsFromSelection = (): void => {
     const firstR = selRangeBox.selR0
     const storedRow = table.rowHeights?.[firstR]
     if (storedRow != null && Number.isFinite(storedRow) && storedRow > 0) {
       setRowHeightInput(String(Math.round(storedRow * 10) / 10))
     } else {
       const tblEl = tableRef.current
-      const tr = tblEl?.querySelectorAll('tbody > tr')?.[firstR] as HTMLElement | undefined
-      const domScale = getDomScale()
-      const cssH = tr != null && tr.offsetHeight > 0
-        ? tr.offsetHeight
-        : ((tr?.getBoundingClientRect().height ?? 32) / domScale)
-      const pt = Math.round(Math.max(18, Math.min(360, cssH * 0.75)) * 10) / 10
-      setRowHeightInput(String(pt))
+      const tr = (tblEl?.querySelector?.('tbody > tr[data-tbl-row-idx="' + String(firstR) + '"]')
+        ?? tblEl?.querySelectorAll?.('tbody > tr')?.[firstR]) as HTMLElement | null | undefined
+      if (tr != null) {
+        const domScale = getDomScale()
+        const cssH = tr.offsetHeight > 0
+          ? tr.offsetHeight
+          : ((tr.getBoundingClientRect().height || 32) / domScale)
+        const pt = Math.round(Math.max(18, Math.min(360, cssH * 0.75)) * 10) / 10
+        setRowHeightInput(String(pt))
+      } else {
+        setRowHeightInput('24')
+      }
     }
     const firstC = selRangeBox.selC0
     const curColCm = colWidths != null && colWidths[firstC] > 0
       ? colWidths[firstC]
       : Math.round((refContentWidthCm / Math.max(1, totalCols)) * 100) / 100
     setColWidthInput(curColCm.toFixed(2))
-  }, [selRangeBox.selR0, selRangeBox.selR1, selRangeBox.selC0, selRangeBox.selC1, table.rowHeights, table.colWidths, totalCols, refContentWidthCm])
+  }
 
   const applySelectedRowsHeight = (): void => {
     const v = Number(rowHeightInput)
@@ -1412,6 +2040,9 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
       title: '统一调整所选行高/列宽、均分布列或重置宽高',
       btnClassName: btnCls,
       alignRight: true,
+      onOpenChange: (open: boolean) => {
+        if (open) syncDimensionInputsFromSelection()
+      },
     },
       h('div', {
         style: { minWidth: '216px', padding: '4px 6px', display: 'flex', flexDirection: 'column', gap: '8px' },
@@ -2282,6 +2913,254 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
     ...renderUnifiedTableToolbarItems(),
   )
 
+  const isLargeTable = totalRows * totalCols > 120
+  const deferCellInputMs = totalRows * totalCols >= 80 ? 140 : 0
+  const getTblObjId = (obj: unknown): number => {
+    if (obj == null || typeof obj !== 'object') return 0
+    const rec = tblObjIdRef.current
+    let id = rec.map.get(obj)
+    if (id == null) {
+      id = ++rec.seq
+      rec.map.set(obj, id)
+    }
+    return id
+  }
+
+  const rowActRef = useRef<{
+    selectEntireRow: (ri: number, shiftKey: boolean) => void
+    onCellMouseDown: (ri: number, ci: number, mountEditableRow: boolean, e: { shiftKey: boolean; preventDefault(): void }) => void
+    onCellMouseEnter: (ri: number, ci: number) => void
+    onCellClickRange: (ri: number, ci: number, e: { stopPropagation(): void }) => void
+    onCellFocus: (ri: number, ci: number, cKey: string) => void
+    onCellChangeMd: (ri: number, ci: number, cKey: string, nextMd: string) => void
+    onCellBlurCommit: (ri: number, ci: number, cKey: string, curMd: string) => void
+    onCellSelectionSync: () => void
+    onCellTsvPaste: (ri: number, ci: number, tsv: string[][]) => void
+    onCellKeyDown: (ri: number, ci: number, cKey: string, e: {
+      key: string
+      code?: string
+      ctrlKey: boolean
+      metaKey: boolean
+      altKey: boolean
+      shiftKey: boolean
+      preventDefault(): void
+      stopPropagation(): void
+    }) => void
+    onColResizePointerDown: (rightColIdx: number, e: PointerEvent) => void
+    onRowResizePointerDown: (bottomRowIdx: number, e: PointerEvent) => void
+    startFillDrag: (ri: number, ci: number) => void
+  }>(null!)
+  rowActRef.current = {
+    selectEntireRow: (ri, shiftKey) => selectEntireRow(ri, shiftKey),
+    onCellMouseDown: (ri, ci, mountEditableRow, e) => {
+      if (fx.tryStartRefPick(ri, ci)) {
+        e.preventDefault()
+        return
+      }
+      if (rangeSelectMode) {
+        e.preventDefault()
+        return
+      }
+      if (e.shiftKey) {
+        e.preventDefault()
+        setExtent({ r: ri, c: ci })
+        return
+      }
+      const curFp = getFormatPainterState()
+      const isPainting = curFp.mode !== 'off' && curFp.sample?.kind === 'table-cell'
+      if (isPainting) {
+        e.preventDefault()
+        painterBrushPendingRef.current = true
+      }
+      draggingRef.current = true
+      anchorRef.current = { r: ri, c: ci }
+      extentRef.current = { r: ri, c: ci }
+      if (!mountEditableRow && !isPainting) {
+        pendingAutoFocusRef.current = cellKey(ri, ci)
+      }
+      setAnchor({ r: ri, c: ci })
+      setExtent({ r: ri, c: ci })
+      syncFocusFormulaRef.current(ri, ci)
+    },
+    onCellMouseEnter: (ri, ci) => {
+      fx.extendRefPick(ri, ci)
+      fx.extendFillDrag(ri, ci)
+      if (!rangeSelectMode && draggingRef.current) setExtent({ r: ri, c: ci })
+    },
+    onCellClickRange: (ri, ci, e) => {
+      e.stopPropagation()
+      const step = stepRangeSelection(anchor, rangeAwaitingEnd, { r: ri, c: ci }, totalRows, totalCols)
+      setAnchor(step.anchor)
+      setExtent(step.extent)
+      setRangeAwaitingEnd(step.awaitingEnd)
+    },
+    onCellFocus: (ri, ci, cKey) => {
+      focusedCellKeyRef.current = cKey
+      const coord = formatCellCoord(ri, ci)
+      const hasF = table.formulas?.[coord] != null || fx.getPendingFormulaDraft()?.key === cKey
+      if (hasF) {
+        if (fx.focusedCellKey !== cKey) fx.setFocusedCellKey(cKey)
+      } else if (fx.focusedCellKey != null) {
+        fx.setFocusedCellKey(null)
+      }
+    },
+    onCellChangeMd: (ri, ci, cKey, nextMd) => {
+      const coord = formatCellCoord(ri, ci)
+      if (table.formulas?.[coord] != null || nextMd.trim().startsWith('=')) {
+        if (fx.focusedCellKey !== cKey) fx.setFocusedCellKey(cKey)
+        fx.setCellFormulaDraft(cKey, nextMd)
+        return
+      }
+      updateCellText(ri, ci, nextMd)
+    },
+    onCellBlurCommit: (ri, ci, cKey, curMd) => {
+      if (focusedCellKeyRef.current === cKey) focusedCellKeyRef.current = null
+      if (fx.focusedCellKey === cKey) {
+        fx.setFocusedCellKey((cur) => (cur === cKey ? null : cur))
+      }
+      fx.commitCellInput(ri, ci, curMd)
+    },
+    onCellSelectionSync: () => { saveActiveCellSelection(); scheduleRefreshFmt() },
+    onCellTsvPaste: (ri, ci, tsv) => props.onChange(applyTsvPasteToTable(table, ri, ci, tsv)),
+    onCellKeyDown: (ri, ci, cKey, e) => {
+      const k = shortcutKeyOf(e)
+      const coord = formatCellCoord(ri, ci)
+      const cellFormula = table.formulas?.[coord]
+      const flushPendingFormula = (): void => {
+        const curEl = cellRefs.current.get(cKey)
+        if (curEl == null) return
+        const curMd = domToInlineMd(curEl)
+        if (cellFormula != null || curMd.trim().startsWith('=')) {
+          fx.commitCellInput(ri, ci, curMd)
+        }
+      }
+      if (k === 'escape' && props.onDone != null) {
+        e.preventDefault()
+        e.stopPropagation()
+        fx.clearFormulaDraft()
+        props.onDone()
+        return
+      }
+      if (k === 'tab') {
+        e.preventDefault()
+        flushPendingFormula()
+        moveNextCell(e.shiftKey ? -1 : 1)
+        return
+      }
+      if (k === 'enter' && !e.shiftKey) {
+        e.preventDefault()
+        flushPendingFormula()
+        if (ri + 1 < totalRows) focusCell(ri + 1, ci)
+        else insertRowAt(table.rows.length)
+        return
+      }
+      if (e.key === 'ArrowDown' && !e.shiftKey) {
+        if (ri + 1 < totalRows) { e.preventDefault(); focusCell(ri + 1, ci) }
+        return
+      }
+      if (e.key === 'ArrowUp' && !e.shiftKey) {
+        if (ri > 0) { e.preventDefault(); focusCell(ri - 1, ci) }
+      }
+    },
+    onColResizePointerDown: (rightColIdx, e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      try { (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId) } catch { /* ignore */ }
+      const tblW = tableRef.current?.getBoundingClientRect().width ?? 560
+      const baseW = colWidths != null
+        ? [...colWidths]
+        : Array.from({ length: totalCols }, () => Math.round((refContentWidthCm / totalCols) * 100) / 100)
+      const { selC0, selC1 } = getSelectionBoxes()
+      const colIndices = selC1 > selC0 && rightColIdx >= selC0 && rightColIdx <= selC1
+        ? Array.from({ length: selC1 - selC0 + 1 }, (_, i) => selC0 + i)
+        : [rightColIdx]
+      resizeDragRef.current = {
+        kind: 'col',
+        colIdx: rightColIdx,
+        colIndices,
+        startX: e.clientX,
+        baseWidths: baseW,
+        tablePxW: tblW,
+        pointerId: e.pointerId,
+      }
+      const initCm = baseW[rightColIdx] ?? (refContentWidthCm / totalCols)
+      setResizeTip(
+        colIndices.length > 1
+          ? '已选 ' + String(colIndices.length) + ' 列 · 统一列宽 ' + initCm.toFixed(2) + 'cm'
+          : '列宽 ' + initCm.toFixed(2) + 'cm',
+      )
+    },
+    onRowResizePointerDown: (bottomRowIdx, e) => {
+      e.preventDefault()
+      e.stopPropagation()
+      try { (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId) } catch { /* ignore */ }
+      const domScale = getDomScale()
+      const trEl = (e.currentTarget as HTMLElement | null)?.closest('tr') as HTMLElement | null
+      const curHpx = trEl != null && trEl.offsetHeight > 0
+        ? trEl.offsetHeight
+        : ((trEl?.getBoundingClientRect().height ?? 28) / domScale)
+      const basePt = table.rowHeights?.[bottomRowIdx] ?? Math.round(curHpx * 0.75 * 10) / 10
+      const { selR0, selR1 } = getSelectionBoxes()
+      const rowIndices = selR1 > selR0 && bottomRowIdx >= selR0 && bottomRowIdx <= selR1
+        ? Array.from({ length: selR1 - selR0 + 1 }, (_, i) => selR0 + i)
+        : [bottomRowIdx]
+      resizeDragRef.current = {
+        kind: 'row',
+        rowIdx: bottomRowIdx,
+        rowIndices,
+        startY: e.clientY,
+        basePt,
+        baseRowHeights: table.rowHeights != null ? [...table.rowHeights] : undefined,
+        domScale,
+        pointerId: e.pointerId,
+      }
+      const initCm = basePt / PT_PER_CM
+      setResizeTip(
+        rowIndices.length > 1
+          ? '已选 ' + String(rowIndices.length) + ' 行 · 统一行高 ' + basePt.toFixed(1) + 'pt (' + initCm.toFixed(2) + 'cm)'
+          : '行高 ' + basePt.toFixed(1) + 'pt (' + initCm.toFixed(2) + 'cm)',
+      )
+    },
+    startFillDrag: (ri, ci) => fx.startFillDrag(ri, ci),
+  }
+
+  const refHlByRow = useMemo(() => {
+    const map = new Map<number, string>()
+    if (fx.refHighlights.size === 0) return map
+    const grouped = new Map<number, string[]>()
+    for (const [k, hl] of fx.refHighlights.entries()) {
+      const r = Number(k.split(':')[0])
+      if (!Number.isInteger(r)) continue
+      let list = grouped.get(r)
+      if (list == null) {
+        list = []
+        grouped.set(r, list)
+      }
+      list.push(k + ':' + String(hl.color) + ':' + (hl.top ? '1' : '0') + (hl.bottom ? '1' : '0') + (hl.left ? '1' : '0') + (hl.right ? '1' : '0'))
+    }
+    for (const [r, list] of grouped) {
+      map.set(r, list.sort().join(';'))
+    }
+    return map
+  }, [fx.refHighlights])
+
+  const tableGlobalRowSig = [
+    props.tableId,
+    String(getTblObjId(format)),
+    String(getTblObjId(props.colAligns)),
+    String(table.tableStyle ?? ''),
+    String(table.fontSize ?? ''),
+    isFreeLayout ? '1' : '0',
+    fx.showCoords ? '1' : '0',
+    rangeSelectMode ? '1' : '0',
+    isMultiCellSelected ? '1' : '0',
+    String(totalRows),
+    String(totalCols),
+    String(deferCellInputMs),
+    table.aligns.join(','),
+    (table.colWidths ?? []).join(','),
+  ].join('\u0001')
+
   const isTablePainting = formatPainter.mode !== 'off' && formatPainter.sample?.kind === 'table-cell'
   return h('div', {
     ref: containerRef,
@@ -2362,281 +3241,227 @@ export function UnifiedTableGrid(props: UnifiedTableGridProps): unknown {
             ),
           )
           : null,
-        h('tbody', null, cells.map((row, ri) => {
-          const rowH = table.rowHeights?.[ri]
-          return h('tr', {
-            key: props.tableId + '-er-' + String(ri),
-            style: rowH != null && rowH > 0 ? { height: String(rowH) + 'pt' } : undefined,
-          },
-            fx.showCoords
-              ? h('th', {
-                key: props.tableId + '-rn-' + String(ri),
-                className: 'sw-tbl-coord-rn' + (ri >= minR && ri <= maxR ? ' act' : ''),
-                title: '点击选中整行（Shift+点击连选多行）',
-                onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
-                onClick: (e: { shiftKey: boolean }) => selectEntireRow(ri, e.shiftKey),
-              }, String(ri + 1))
-              : null,
-            row.map((cell, ci) => {
-              if (cell.merged === true || cell.vmerge === 'continue') return null
-              const span = rowSpanOf(ri, ci)
-              const colSpan = Math.max(1, Number(cell.colspan) || 1)
-              const isHeader = ri === 0
-              const tag = isHeader ? 'th' : 'td'
-              const cKey = cellKey(ri, ci)
-              const isSelected = selRangeBox.owners.has(cKey)
-              const isAnchor = ri === anchor.r && ci === anchor.c
-              const cCoord = formatCellCoord(ri, ci)
-              const cellFormula = table.formulas?.[cCoord]
-              const cellFormulaRes = cellFormula != null ? fx.formulaResults[cCoord] : undefined
-              const cellFormulaErr = cellFormulaRes?.error
-              const isCellFocused = fx.focusedCellKey === cKey
-              const refHl = fx.refHighlights.get(cKey)
-              const inFillPreview = fx.fillPreview != null
-                && ri >= fx.fillPreview.r0 && ri <= fx.fillPreview.r1
-                && ci >= fx.fillPreview.c0 && ci <= fx.fillPreview.c1
-                && !(ri === fx.fillPreview.srcR && ci === fx.fillPreview.srcC)
-              const rawAlign = cell.align
-                ?? props.colAligns?.[ci]
-                ?? explicitMdAlign(table.aligns[ci])
-                ?? (isHeader ? format?.table.headerAlign : format?.table.align)
-                ?? 'left'
-              const align = rawAlign === 'both' ? 'justify' : rawAlign
-              const cellBg = cell.shading === 'none'
-                ? 'transparent'
-                : (cell.shading != null && cell.shading !== ''
-                  ? (cell.shading.startsWith('#') ? cell.shading : '#' + cell.shading)
-                  : (isHeader
-                    ? (isFreeLayout ? 'transparent' : (headerBg != null && headerBg !== '' ? headerBg : undefined))
-                    : undefined))
-              const cellFg = cellBg != null && cellBg !== 'transparent' ? contrastTextColorForBg(cellBg) : undefined
-              const rightColIdx = Math.min(totalCols - 1, ci + colSpan - 1)
-              const bottomRowIdx = Math.min(totalRows - 1, ri + span - 1)
-              const attrs: Record<string, unknown> = {
-                key: props.tableId + '-ec-' + String(ci),
-                'data-tbl-r': String(ri),
-                'data-tbl-c': String(ci),
-                ...(isAnchor ? { 'data-tbl-active': '1' } : {}),
-                ...(cellFormula != null
-                  ? { title: cellFormulaErr != null ? formulaErrorTooltip(cellFormulaErr) + ' · ' + cellFormula.f : '公式：' + cellFormula.f }
-                  : {}),
-                className: 'sw-be-tbl-cell sw-utbl-cell'
-                  + (isSelected && isMultiCellSelected ? ' sel' : '')
-                  + (isAnchor ? ' anc' : '')
-                  + (cellFormula != null ? ' has-formula' : '')
-                  + (cellFormulaErr != null ? ' has-formula-err' : '')
-                  + (inFillPreview ? ' fill-preview' : ''),
-                style: {
-                  ...(isHeader ? bdr.th : bdr.td),
-                  ...cellBorderStylesOf(cell.borders),
-                  ...(cellPad != null ? { padding: cellPad } : {}),
-                  verticalAlign: cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle',
+        h('tbody', null, (() => {
+          const renderTableRow = (ri: number): unknown => {
+            const row = cells[ri]
+            if (row == null) return null
+            const rowH = table.rowHeights?.[ri]
+            const mountEditableRow = !isLargeTable || ri === 0 || Math.abs(ri - anchor.r) <= 2
+            const mountResizeHandlesRow = !isLargeTable || ri === 0 || ri === anchor.r || (ri >= minR && ri <= maxR)
+            const rowInSel = ri >= minR && ri <= maxR
+            const rowInBox = ri >= selRangeBox.selR0 && ri <= selRangeBox.selR1
+            const anchorCol = ri === anchor.r ? anchor.c : -1
+            const focusedColSig = fx.focusedCellKey != null && fx.focusedCellKey.startsWith(String(ri) + ':')
+              ? fx.focusedCellKey
+              : ''
+            const refHlRowSig = refHlByRow.get(ri) ?? ''
+            const fillRowSig = fx.fillPreview != null && ri >= fx.fillPreview.r0 && ri <= fx.fillPreview.r1
+              ? `${fx.fillPreview.c0}:${fx.fillPreview.c1}:${fx.fillPreview.srcR}:${fx.fillPreview.srcC}`
+              : ''
+            const selRowSig = rowInSel || rowInBox
+              ? `${rowInSel ? '1' : '0'}:${selRangeBox.selC0}:${selRangeBox.selC1}:${isMultiCellSelected ? '1' : '0'}`
+              : '0'
+            const rowDataSig = rowDataSigs[ri] ?? ''
+            const rowUiSig = selRowSig
+              + '\u0005' + String(anchorCol)
+              + '\u0005' + (mountEditableRow ? '1' : '0') + (mountResizeHandlesRow ? '1' : '0')
+              + '\u0005' + focusedColSig
+              + '\u0005' + refHlRowSig
+              + '\u0005' + fillRowSig
+            const cachedRow = rowVNodeCacheRef.current.get(ri)
+            if (
+              cachedRow != null
+              && cachedRow.globalSig === tableGlobalRowSig
+              && cachedRow.dataSig === rowDataSig
+              && cachedRow.uiSig === rowUiSig
+            ) {
+              return cachedRow.vnode
+            }
+            const trNode = h('tr', {
+              key: props.tableId + '-er-' + String(ri),
+              ref: getRowRefCallback(ri),
+              'data-tbl-row-idx': String(ri),
+              style: rowH != null && rowH > 0 ? { height: String(rowH) + 'pt' } : undefined,
+            },
+              fx.showCoords
+                ? h('th', {
+                  key: props.tableId + '-rn-' + String(ri),
+                  className: 'sw-tbl-coord-rn' + (rowInSel ? ' act' : ''),
+                  title: '点击选中整行（Shift+点击连选多行）',
+                  onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(),
+                  onClick: (e: { shiftKey: boolean }) => rowActRef.current.selectEntireRow(ri, e.shiftKey),
+                }, String(ri + 1))
+                : null,
+              row.map((cell, ci) => {
+                if (cell.merged === true || cell.vmerge === 'continue') return null
+                const span = rowSpanOf(ri, ci)
+                const colSpan = Math.max(1, Number(cell.colspan) || 1)
+                const isHeader = ri === 0
+                const tag = isHeader ? 'th' : 'td'
+                const cKey = cellKey(ri, ci)
+                const isSelected = selRangeBox.owners.has(cKey)
+                const isAnchor = anchorCol === ci
+                const cCoord = formatCellCoord(ri, ci)
+                const cellFormula = table.formulas?.[cCoord]
+                const cellFormulaRes = cellFormula != null ? fx.formulaResults[cCoord] : undefined
+                const cellFormulaErr = cellFormulaRes?.error
+                const isCellFocused = fx.focusedCellKey === cKey
+                const refHl = fx.refHighlights.get(cKey)
+                const inFillPreview = fx.fillPreview != null
+                  && ri >= fx.fillPreview.r0 && ri <= fx.fillPreview.r1
+                  && ci >= fx.fillPreview.c0 && ci <= fx.fillPreview.c1
+                  && !(ri === fx.fillPreview.srcR && ci === fx.fillPreview.srcC)
+                const rawAlign = cell.align
+                  ?? props.colAligns?.[ci]
+                  ?? explicitMdAlign(table.aligns[ci])
+                  ?? (isHeader ? format?.table.headerAlign : format?.table.align)
+                  ?? 'left'
+                const align = rawAlign === 'both' ? 'justify' : rawAlign
+                const cellBg = cell.shading === 'none'
+                  ? 'transparent'
+                  : (cell.shading != null && cell.shading !== ''
+                    ? (cell.shading.startsWith('#') ? cell.shading : '#' + cell.shading)
+                    : (isHeader
+                      ? (isFreeLayout ? 'transparent' : (headerBg != null && headerBg !== '' ? headerBg : undefined))
+                      : undefined))
+                const cellFg = cellBg != null && cellBg !== 'transparent' ? contrastTextColorForBg(cellBg) : undefined
+                const rightColIdx = Math.min(totalCols - 1, ci + colSpan - 1)
+                const bottomRowIdx = Math.min(totalRows - 1, ri + span - 1)
+                const cellTextStyle: Record<string, string | number> = {
                   ...(align != null ? { textAlign: align } : {}),
                   ...(cell.font != null && cell.font !== '' ? { fontFamily: cssFontFamily(cell.font, format?.body.westFont) } : {}),
                   ...(cell.fontSize != null ? { fontSize: String(cell.fontSize) + 'pt' } : {}),
-                  ...(cellBg != null ? { backgroundColor: cellBg } : {}),
-                  ...(cellFg != null ? { color: cellFg } : {}),
-                  ...(isHeader ? { fontWeight: headerBold ? 700 : 400 } : {}),
-                  position: 'relative',
-                },
-                onMouseDown: (e: { shiftKey: boolean; preventDefault(): void }) => {
-                  if (fx.tryStartRefPick(ri, ci)) {
-                    e.preventDefault()
-                    return
-                  }
-                  if (rangeSelectMode) {
-                    e.preventDefault()
-                    return
-                  }
-                  if (e.shiftKey) {
-                    e.preventDefault()
-                    setExtent({ r: ri, c: ci })
-                    return
-                  }
-                  const curFp = getFormatPainterState()
-                  if (curFp.mode !== 'off' && curFp.sample?.kind === 'table-cell') {
-                    e.preventDefault()
-                    painterBrushPendingRef.current = true
-                  }
-                  draggingRef.current = true
-                  setAnchor({ r: ri, c: ci })
-                  setExtent({ r: ri, c: ci })
-                },
-                onMouseEnter: () => {
-                  fx.extendRefPick(ri, ci)
-                  fx.extendFillDrag(ri, ci)
-                  if (!rangeSelectMode && draggingRef.current) setExtent({ r: ri, c: ci })
-                },
-                onClick: rangeSelectMode
-                  ? (e: { stopPropagation(): void }) => {
-                    e.stopPropagation()
-                    const step = stepRangeSelection(anchor, rangeAwaitingEnd, { r: ri, c: ci }, totalRows, totalCols)
-                    setAnchor(step.anchor)
-                    setExtent(step.extent)
-                    setRangeAwaitingEnd(step.awaitingEnd)
-                  }
-                  : undefined,
-              }
-              if (span > 1) attrs.rowSpan = span
-              if (colSpan > 1) attrs.colSpan = colSpan
-              return h(tag, attrs,
-                h(TableCellEditable, {
-                  key: props.tableId + ':ed:' + String(ri) + ':' + String(ci),
-                  cellKey: props.tableId + ':' + String(ri) + ':' + String(ci),
-                  initialMd: isCellFocused && cellFormula != null ? cellFormula.f : cell.text,
-                  multiSelected: isMultiCellSelected,
+                  minHeight: '1.4em',
+                }
+                const attrs: Record<string, unknown> = {
+                  key: props.tableId + '-ec-' + String(ci),
+                  'data-tbl-r': String(ri),
+                  'data-tbl-c': String(ci),
+                  ...(isAnchor ? { 'data-tbl-active': '1' } : {}),
+                  ...(cellFormula != null
+                    ? { title: cellFormulaErr != null ? formulaErrorTooltip(cellFormulaErr) + ' · ' + cellFormula.f : '公式：' + cellFormula.f }
+                    : {}),
+                  className: 'sw-be-tbl-cell sw-utbl-cell'
+                    + (isSelected && isMultiCellSelected ? ' sel' : '')
+                    + (isAnchor ? ' anc' : '')
+                    + (cellFormula != null ? ' has-formula' : '')
+                    + (cellFormulaErr != null ? ' has-formula-err' : '')
+                    + (inFillPreview ? ' fill-preview' : ''),
                   style: {
+                    ...(isHeader ? bdr.th : bdr.td),
+                    ...cellBorderStylesOf(cell.borders),
+                    ...(cellPad != null ? { padding: cellPad } : {}),
+                    verticalAlign: cell.vAlign === 'top' ? 'top' : cell.vAlign === 'bottom' ? 'bottom' : 'middle',
                     ...(align != null ? { textAlign: align } : {}),
                     ...(cell.font != null && cell.font !== '' ? { fontFamily: cssFontFamily(cell.font, format?.body.westFont) } : {}),
                     ...(cell.fontSize != null ? { fontSize: String(cell.fontSize) + 'pt' } : {}),
-                    minHeight: '1.4em',
+                    ...(cellBg != null ? { backgroundColor: cellBg } : {}),
+                    ...(cellFg != null ? { color: cellFg } : {}),
+                    ...(isHeader ? { fontWeight: headerBold ? 700 : 400 } : {}),
+                    position: 'relative',
                   },
-                  editorRef: (el) => {
-                    if (el != null) cellRefs.current.set(cKey, el)
-                    else cellRefs.current.delete(cKey)
-                  },
-                  onFocus: () => fx.setFocusedCellKey(cKey),
-                  onChangeMd: (nextMd) => {
-                    if (cellFormula != null || nextMd.trim().startsWith('=')) {
-                      fx.setCellFormulaDraft(cKey, nextMd)
-                      return
-                    }
-                    updateCellText(ri, ci, nextMd)
-                  },
-                  onBlurCommit: (curMd) => {
-                    fx.setFocusedCellKey((cur) => (cur === cKey ? null : cur))
-                    fx.commitCellInput(ri, ci, curMd)
-                  },
-                  onSelectionSync: () => { saveActiveCellSelection(); refreshFmt() },
-                  onTsvPaste: (tsv) => props.onChange(applyTsvPasteToTable(table, ri, ci, tsv)),
-                  onKeyDown: (e) => {
-                    const k = shortcutKeyOf(e)
-                    const flushPendingFormula = (): void => {
-                      const curEl = cellRefs.current.get(cKey)
-                      if (curEl == null) return
-                      const curMd = domToInlineMd(curEl)
-                      if (cellFormula != null || curMd.trim().startsWith('=')) {
-                        fx.commitCellInput(ri, ci, curMd)
-                      }
-                    }
-                    if (k === 'escape' && props.onDone != null) {
-                      e.preventDefault()
-                      e.stopPropagation()
-                      fx.clearFormulaDraft()
-                      props.onDone()
-                      return
-                    }
-                    if (k === 'tab') {
-                      e.preventDefault()
-                      flushPendingFormula()
-                      moveNextCell(e.shiftKey ? -1 : 1)
-                      return
-                    }
-                    if (k === 'enter' && !e.shiftKey) {
-                      e.preventDefault()
-                      flushPendingFormula()
-                      if (ri + 1 < totalRows) focusCell(ri + 1, ci)
-                      else insertRowAt(table.rows.length)
-                      return
-                    }
-                    if (e.key === 'ArrowDown' && !e.shiftKey) {
-                      if (ri + 1 < totalRows) { e.preventDefault(); focusCell(ri + 1, ci) }
-                      return
-                    }
-                    if (e.key === 'ArrowUp' && !e.shiftKey) {
-                      if (ri > 0) { e.preventDefault(); focusCell(ri - 1, ci) }
-                    }
-                  },
+                  onMouseDown: (e: { shiftKey: boolean; preventDefault(): void }) => rowActRef.current.onCellMouseDown(ri, ci, mountEditableRow, e),
+                  onMouseEnter: () => rowActRef.current.onCellMouseEnter(ri, ci),
+                  onClick: rangeSelectMode
+                    ? (e: { stopPropagation(): void }) => rowActRef.current.onCellClickRange(ri, ci, e)
+                    : undefined,
+                }
+                if (span > 1) attrs.rowSpan = span
+                if (colSpan > 1) attrs.colSpan = colSpan
+                return h(tag, attrs,
+                  mountEditableRow
+                    ? h(TableCellEditable, {
+                      key: props.tableId + ':ed:' + String(ri) + ':' + String(ci),
+                      cellKey: props.tableId + ':' + String(ri) + ':' + String(ci),
+                      initialMd: isCellFocused && cellFormula != null ? cellFormula.f : cell.text,
+                      multiSelected: isMultiCellSelected,
+                      deferInputMs: deferCellInputMs,
+                      registerFlushPending: (fn) => {
+                        if (fn != null) cellFlushMapRef.current.set(cKey, fn)
+                        else cellFlushMapRef.current.delete(cKey)
+                      },
+                      style: cellTextStyle,
+                      editorRef: (el) => {
+                        if (el != null) cellRefs.current.set(cKey, el)
+                        else cellRefs.current.delete(cKey)
+                      },
+                      onFocus: () => rowActRef.current.onCellFocus(ri, ci, cKey),
+                      onChangeMd: (nextMd) => rowActRef.current.onCellChangeMd(ri, ci, cKey, nextMd),
+                      onBlurCommit: (curMd) => rowActRef.current.onCellBlurCommit(ri, ci, cKey, curMd),
+                      onSelectionSync: () => rowActRef.current.onCellSelectionSync(),
+                      onTsvPaste: (tsv) => rowActRef.current.onCellTsvPaste(ri, ci, tsv),
+                      onKeyDown: (e) => rowActRef.current.onCellKeyDown(ri, ci, cKey, e),
+                    })
+                    : h('div', {
+                      className: 'sw-be-rich',
+                      style: cellTextStyle,
+                    }, cell.text === '' ? '\u00a0' : renderInlineRich(cell.text.replace(/<br\s*\/?>/gi, '\n'))),
+                  // 列宽拖拽手柄（右边缘，PointerEvent 支持鼠标与触控；多选列时联动统一列宽）
+                  mountResizeHandlesRow
+                    ? h('span', {
+                      className: 'sw-utbl-col-hdl',
+                      title: '拖动调整列宽（框选多列时同步统一列宽）',
+                      style: { touchAction: 'none' },
+                      onPointerDown: (e: PointerEvent) => rowActRef.current.onColResizePointerDown(rightColIdx, e),
+                      onMouseDown: (e: { preventDefault(): void; stopPropagation(): void }) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                      },
+                      onClick: (e: { stopPropagation(): void }) => { e.stopPropagation() },
+                    })
+                    : null,
+                  // 行高拖拽手柄（底边缘，PointerEvent 支持鼠标与触控；多选行时联动统一行高）
+                  mountResizeHandlesRow
+                    ? h('span', {
+                      className: 'sw-utbl-row-hdl',
+                      title: '拖动调整行高（框选多行时同步统一行高）',
+                      style: { touchAction: 'none' },
+                      onPointerDown: (e: PointerEvent) => rowActRef.current.onRowResizePointerDown(bottomRowIdx, e),
+                      onMouseDown: (e: { preventDefault(): void; stopPropagation(): void }) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                      },
+                      onClick: (e: { stopPropagation(): void }) => { e.stopPropagation() },
+                    })
+                    : null,
+                  renderFormulaRefRing(refHl),
+                  isAnchor && !isMultiCellSelected && !rangeSelectMode
+                    ? renderTableFillHandle(() => rowActRef.current.startFillDrag(ri, ci))
+                    : null,
+                )
+              }),
+            )
+            rowVNodeCacheRef.current.set(ri, {
+              globalSig: tableGlobalRowSig,
+              dataSig: rowDataSig,
+              uiSig: rowUiSig,
+              vnode: trNode,
+            })
+            return trNode
+          }
+          const spacerColSpan = totalCols + (fx.showCoords ? 1 : 0)
+          const out: unknown[] = []
+          for (let si = 0; si < rowWindow.segments.length; si += 1) {
+            const seg = rowWindow.segments[si]
+            if (seg.kind === 'spacer') {
+              out.push(h('tr', {
+                key: props.tableId + '-vs-' + String(si),
+                className: 'sw-utbl-vspacer',
+                'aria-hidden': 'true',
+              },
+                h('td', {
+                  colSpan: spacerColSpan,
+                  style: { height: String(seg.height) + 'px', padding: 0, border: 'none' },
                 }),
-                // 列宽拖拽手柄（右边缘，PointerEvent 支持鼠标与触控；多选列时联动统一列宽）
-                h('span', {
-                  className: 'sw-utbl-col-hdl',
-                  title: '拖动调整列宽（框选多列时同步统一列宽）',
-                  style: { touchAction: 'none' },
-                  onPointerDown: (e: PointerEvent) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    try { (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId) } catch { /* ignore */ }
-                    const tblW = tableRef.current?.getBoundingClientRect().width ?? 560
-                    const baseW = colWidths != null
-                      ? [...colWidths]
-                      : Array.from({ length: totalCols }, () => Math.round((refContentWidthCm / totalCols) * 100) / 100)
-                    const { selC0, selC1 } = getSelectionBoxes()
-                    const colIndices = selC1 > selC0 && rightColIdx >= selC0 && rightColIdx <= selC1
-                      ? Array.from({ length: selC1 - selC0 + 1 }, (_, i) => selC0 + i)
-                      : [rightColIdx]
-                    resizeDragRef.current = {
-                      kind: 'col',
-                      colIdx: rightColIdx,
-                      colIndices,
-                      startX: e.clientX,
-                      baseWidths: baseW,
-                      tablePxW: tblW,
-                      pointerId: e.pointerId,
-                    }
-                    const initCm = baseW[rightColIdx] ?? (refContentWidthCm / totalCols)
-                    setResizeTip(
-                      colIndices.length > 1
-                        ? '已选 ' + String(colIndices.length) + ' 列 · 统一列宽 ' + initCm.toFixed(2) + 'cm'
-                        : '列宽 ' + initCm.toFixed(2) + 'cm',
-                    )
-                  },
-                  onMouseDown: (e: { preventDefault(): void; stopPropagation(): void }) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                  },
-                  onClick: (e: { stopPropagation(): void }) => { e.stopPropagation() },
-                }),
-                // 行高拖拽手柄（底边缘，PointerEvent 支持鼠标与触控；多选行时联动统一行高）
-                h('span', {
-                  className: 'sw-utbl-row-hdl',
-                  title: '拖动调整行高（框选多行时同步统一行高）',
-                  style: { touchAction: 'none' },
-                  onPointerDown: (e: PointerEvent) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    try { (e.currentTarget as HTMLElement | null)?.setPointerCapture?.(e.pointerId) } catch { /* ignore */ }
-                    const domScale = getDomScale()
-                    const trEl = (e.currentTarget as HTMLElement | null)?.closest('tr') as HTMLElement | null
-                    const curHpx = trEl != null && trEl.offsetHeight > 0
-                      ? trEl.offsetHeight
-                      : ((trEl?.getBoundingClientRect().height ?? 28) / domScale)
-                    const basePt = table.rowHeights?.[bottomRowIdx] ?? Math.round(curHpx * 0.75 * 10) / 10
-                    const { selR0, selR1 } = getSelectionBoxes()
-                    const rowIndices = selR1 > selR0 && bottomRowIdx >= selR0 && bottomRowIdx <= selR1
-                      ? Array.from({ length: selR1 - selR0 + 1 }, (_, i) => selR0 + i)
-                      : [bottomRowIdx]
-                    resizeDragRef.current = {
-                      kind: 'row',
-                      rowIdx: bottomRowIdx,
-                      rowIndices,
-                      startY: e.clientY,
-                      basePt,
-                      baseRowHeights: table.rowHeights != null ? [...table.rowHeights] : undefined,
-                      domScale,
-                      pointerId: e.pointerId,
-                    }
-                    const initCm = basePt / PT_PER_CM
-                    setResizeTip(
-                      rowIndices.length > 1
-                        ? '已选 ' + String(rowIndices.length) + ' 行 · 统一行高 ' + basePt.toFixed(1) + 'pt (' + initCm.toFixed(2) + 'cm)'
-                        : '行高 ' + basePt.toFixed(1) + 'pt (' + initCm.toFixed(2) + 'cm)',
-                    )
-                  },
-                  onMouseDown: (e: { preventDefault(): void; stopPropagation(): void }) => {
-                    e.preventDefault()
-                    e.stopPropagation()
-                  },
-                  onClick: (e: { stopPropagation(): void }) => { e.stopPropagation() },
-                }),
-                renderFormulaRefRing(refHl),
-                isAnchor && !isMultiCellSelected && !rangeSelectMode
-                  ? renderTableFillHandle(() => fx.startFillDrag(ri, ci))
-                  : null,
-              )
-            }),
-          )
-        })),
+              ))
+            } else {
+              for (let ri = seg.start; ri <= seg.end; ri += 1) {
+                out.push(renderTableRow(ri))
+              }
+            }
+          }
+          return out
+        })()),
       ),
       h('span', {
         className: 'sw-utbl-resize-e',

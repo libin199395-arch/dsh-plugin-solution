@@ -548,7 +548,7 @@ export interface WorkImBridge {
   onDockLayoutChange: (next: ImDockLayoutState) => void
   onFocusUnit: (uid: string, keepOpen?: boolean) => void
   onOpenVersionsCompare: (req: VersionsInitialCompareReq) => void
-  onPickFiles: (uid: string) => void
+  onPickFiles?: (uid: string) => void
   onRunUnit: (uid: string) => void
   onRerunUnit: (uid: string) => void
   onRefreshState: () => void

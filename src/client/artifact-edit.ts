@@ -280,6 +280,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const editRepInRef = useRef<HTMLInputElement | null>(null)
   const undoStackRef = useRef<Array<{ md: string; title: string }>>([])
   const redoStackRef = useRef<Array<{ md: string; title: string }>>([])
+  const lastTypingUndoRef = useRef<{ at: number; title: string } | null>(null)
   const draftRef = useRef<string>(draft)
   draftRef.current = draft
   const baseSha1Ref = useRef<string | undefined>(autoLoad ? undefined : props.initialSha1)
@@ -378,6 +379,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
         setEditingTitle(null)
         undoStackRef.current = []
         redoStackRef.current = []
+        lastTypingUndoRef.current = null
         const q = (props.initialQuery ?? '').trim()
         if (q !== '') {
           setBlockFocusSeq((n) => n + 1)
@@ -460,7 +462,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const effOrientation = normalizeDocOrientation(docFormat?.page?.orientation)
 
   const allSheetSegs = useMemo(() => {
-    if (isMobile) return [] as SheetSeg<EditableBlock>[]
+    if (isMobile || editView === 'edit') return [] as SheetSeg<EditableBlock>[]
     const blocks = parseEditableBlocks(draft)
     const rules = docFormat?.image?.pageRules
     return splitEditableBlocksIntoSheets(blocks, {
@@ -470,7 +472,30 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       matchTableRule: (cap) => matchStandalonePageRule('table', cap, undefined, rules),
       mapItem: (blk) => blk,
     })
-  }, [isMobile, draft, docFormat, effPaperSize, effOrientation])
+  }, [isMobile, editView, draft, docFormat, effPaperSize, effOrientation])
+
+  const estimateEditMaxSheetWidthPx = (md: string): number => {
+    let maxW = resolvePaperSizePx(effPaperSize, effOrientation).widthPx
+    const oriRe = /<!--\s*orientation\s*:\s*(portrait|landscape)(?:\s*;\s*size\s*=\s*(A3|A4))?\s*-->/gi
+    let m: RegExpExecArray | null
+    while ((m = oriRe.exec(md)) != null) {
+      const o = normalizeDocOrientation(m[1])
+      const s = m[2] != null ? normalizeDocPaperSize(m[2]) : effPaperSize
+      const w = resolvePaperSizePx(s, o).widthPx
+      if (w > maxW) maxW = w
+    }
+    const rules = docFormat?.image?.pageRules
+    if (Array.isArray(rules) && rules.length > 0) {
+      for (const rule of rules) {
+        if (rule == null) continue
+        const s = normalizeDocPaperSize(rule.size)
+        const o = normalizeDocOrientation(rule.orientation)
+        const w = resolvePaperSizePx(s, o).widthPx
+        if (w > maxW) maxW = w
+      }
+    }
+    return maxW
+  }
 
   const viewSheets = useMemo(() => {
     if (isMobile || editView !== 'view') return [] as Array<{
@@ -501,17 +526,44 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
 
   const maxSheetWidthPx = useMemo(() => {
     let maxW = resolvePaperSizePx(effPaperSize, effOrientation).widthPx
+    if (editView === 'edit') {
+      const rules = docFormat?.image?.pageRules
+      if (Array.isArray(rules) && rules.length > 0) {
+        for (const rule of rules) {
+          if (rule == null) continue
+          const w = resolvePaperSizePx(normalizeDocPaperSize(rule.size), normalizeDocOrientation(rule.orientation)).widthPx
+          if (w > maxW) maxW = w
+        }
+      }
+      return maxW
+    }
     for (const seg of allSheetSegs) {
       const w = resolvePaperSizePx(seg.paperSize, seg.orientation).widthPx
       if (w > maxW) maxW = w
     }
     return maxW
-  }, [allSheetSegs, effPaperSize, effOrientation])
+  }, [editView, allSheetSegs, docFormat?.image?.pageRules, effPaperSize, effOrientation])
 
   const computeFitWidthZoom = (): number => {
     const el = canvasRef.current
     const availW = el != null && el.clientWidth > 120 ? el.clientWidth - 48 : 820
-    return clampArtZoom(availW / maxSheetWidthPx)
+    let targetMaxW = maxSheetWidthPx
+    if (allSheetSegs.length === 0) {
+      let domMaxW = 0
+      if (el != null && typeof el.querySelectorAll === 'function') {
+        const sheets = el.querySelectorAll('.sw-be-sheet')
+        for (let i = 0; i < sheets.length; i += 1) {
+          const sw = (sheets[i] as HTMLElement).offsetWidth
+          if (Number.isFinite(sw) && sw > domMaxW) domMaxW = sw
+        }
+      }
+      if (domMaxW > 120) {
+        targetMaxW = domMaxW
+      } else if (editView === 'edit') {
+        targetMaxW = estimateEditMaxSheetWidthPx(draftRef.current)
+      }
+    }
+    return clampArtZoom(availW / targetMaxW)
   }
 
   useEffect(() => {
@@ -555,9 +607,10 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     }
   }, [autoLoad, saveBusy, props.initialText, props.initialOrig, props.initialSha1, editOrig])
 
-  const editMatches = editFindOpen && editFindQ !== ''
-    ? findAllMatchOffsets(draft, editFindQ, editFindCase)
-    : []
+  const editMatches = useMemo(
+    () => (editFindOpen && editFindQ !== '' ? findAllMatchOffsets(draft, editFindQ, editFindCase) : []),
+    [editFindOpen, editFindQ, editFindCase, draft],
+  )
   const editSafeIdx = editMatches.length > 0 ? Math.min(Math.max(0, editFindIdx), editMatches.length - 1) : 0
   const activeHlSpec: HighlightSpec | null = editFindOpen && editFindQ !== ''
     ? { query: editFindQ, caseSensitive: editFindCase, activeIndex: editSafeIdx }
@@ -582,9 +635,12 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   }, [activeHlSpec?.query, activeHlSpec?.caseSensitive, activeHlSpec?.activeIndex, editView, loading, draft])
 
   const jumpEditMatch = (delta: number): void => {
-    const matches = findAllMatchOffsets(draft, editFindQ, editFindCase)
+    editorFlushRef.current?.()
+    const curDraft = draftRef.current
+    const matches = findAllMatchOffsets(curDraft, editFindQ, editFindCase)
     if (matches.length === 0) return
-    const nextIdx = ((editSafeIdx + delta) % matches.length + matches.length) % matches.length
+    const baseIdx = Math.min(Math.max(0, editFindIdx), matches.length - 1)
+    const nextIdx = ((baseIdx + delta) % matches.length + matches.length) % matches.length
     setEditFindIdx(nextIdx)
   }
 
@@ -608,6 +664,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     const curNodeTitle = draftNodeTitleRef.current
     if (nextTitle === curNodeTitle) return false
     pushUndoSnapshot({ md: draftRef.current, title: curNodeTitle })
+    lastTypingUndoRef.current = null
     draftNodeTitleRef.current = nextTitle
     setDraftNodeTitle(nextTitle)
     setSaveErr('')
@@ -616,10 +673,28 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
 
   const flushEditingTitleSync = (): boolean => commitNodeTitleEdit(editingTitleRef.current)
 
-  const applyDraftEdit = (nextText: string): void => {
+  const applyDraftEdit = (nextText: string, opts?: { structural?: boolean }): void => {
     const cur = draftRef.current
     if (nextText === cur) return
-    pushUndoSnapshot({ md: cur, title: draftNodeTitleRef.current })
+    const now = Date.now()
+    const curTitle = draftNodeTitleRef.current
+    const prev = lastTypingUndoRef.current
+    const canCoalesce = opts?.structural !== true
+      && prev != null
+      && undoStackRef.current.length > 0
+      && (now - prev.at) <= 600
+      && prev.title === curTitle
+      && Math.abs(nextText.length - cur.length) <= 64
+    if (canCoalesce) {
+      if (redoStackRef.current.length > 0) {
+        redoStackRef.current = []
+        setHistTick((t) => t + 1)
+      }
+      lastTypingUndoRef.current = { at: now, title: curTitle }
+    } else {
+      pushUndoSnapshot({ md: cur, title: curTitle })
+      lastTypingUndoRef.current = opts?.structural === true ? null : { at: now, title: curTitle }
+    }
     draftRef.current = nextText
     setDraft(nextText)
   }
@@ -627,6 +702,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const undoEdit = (): void => {
     editorFlushRef.current?.()
     flushEditingTitleSync()
+    lastTypingUndoRef.current = null
     const stack = undoStackRef.current
     if (stack.length === 0) return
     const prev = stack.pop()!
@@ -641,6 +717,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const redoEdit = (): void => {
     editorFlushRef.current?.()
     flushEditingTitleSync()
+    lastTypingUndoRef.current = null
     const stack = redoStackRef.current
     if (stack.length === 0) return
     const next = stack.pop()!
@@ -653,12 +730,16 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   }
 
   const replaceEditCurrent = (): void => {
-    const matches = findAllMatchOffsets(draft, editFindQ, editFindCase)
+    if (editFindQ === '') return
+    editorFlushRef.current?.()
+    const curDraft = draftRef.current
+    const matches = findAllMatchOffsets(curDraft, editFindQ, editFindCase)
     if (matches.length === 0) return
-    const idx = editSafeIdx
+    const idx = Math.min(Math.max(0, editFindIdx), matches.length - 1)
     const [start, end] = matches[idx]
-    const nextDraft = draft.slice(0, start) + editRepText + draft.slice(end)
-    pushUndoSnapshot({ md: draft, title: draftNodeTitleRef.current })
+    const nextDraft = curDraft.slice(0, start) + editRepText + curDraft.slice(end)
+    lastTypingUndoRef.current = null
+    pushUndoSnapshot({ md: curDraft, title: draftNodeTitleRef.current })
     draftRef.current = nextDraft
     setDraft(nextDraft)
     const nextMatches = findAllMatchOffsets(nextDraft, editFindQ, editFindCase)
@@ -674,9 +755,12 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
 
   const replaceEditAll = (): void => {
     if (editFindQ === '') return
-    const { next, count } = replaceAllLiteral(draft, editFindQ, editRepText, editFindCase)
+    editorFlushRef.current?.()
+    const curDraft = draftRef.current
+    const { next, count } = replaceAllLiteral(curDraft, editFindQ, editRepText, editFindCase)
     if (count === 0) return
-    pushUndoSnapshot({ md: draft, title: draftNodeTitleRef.current })
+    lastTypingUndoRef.current = null
+    pushUndoSnapshot({ md: curDraft, title: draftNodeTitleRef.current })
     draftRef.current = next
     setDraft(next)
     setEditFindIdx(0)
@@ -691,12 +775,12 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     const latestMd = draftRef.current
     if (cur.range != null || cur.blockIdx != null) {
       const next = applyTableEditToNodeMd(latestMd, md, { blockIdx: cur.blockIdx, range: cur.range })
-      applyDraftEdit(next)
+      applyDraftEdit(next, { structural: true })
       return
     }
     if (cur.insertAfterBlock !== undefined) {
       const next = insertBlockAfter(latestMd, cur.insertAfterBlock, md)
-      applyDraftEdit(next)
+      applyDraftEdit(next, { structural: true })
     }
   }
 
@@ -761,23 +845,24 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   const uploadBlockImage = async (file: File, target: BlockImageUploadTarget): Promise<void> => {
     const res = await uploadImageToServer(file)
     if (res == null) return
+    const latestMd = draftRef.current
     if (typeof res.markdown === 'string' && res.markdown.trim() !== '') {
       const nextMd = target.mode === 'replace'
-        ? replaceBlockSlice(draft, target.block, res.markdown)
-        : insertBlockAfter(draft, target.block, res.markdown)
-      applyDraftEdit(nextMd)
+        ? replaceBlockSlice(latestMd, target.block, res.markdown)
+        : insertBlockAfter(latestMd, target.block, res.markdown)
+      applyDraftEdit(nextMd, { structural: true })
       props.toast(`已从 PDF 提取并插入 ${res.extractedCount ?? 1} 张页面图片`)
       return
     }
     if (target.mode === 'replace') {
       const nextAlt = target.block.alt !== '' ? target.block.alt : res.alt
       const md = '![' + nextAlt + '](' + res.relPath + ')'
-      applyDraftEdit(replaceBlockSlice(draft, target.block, md))
+      applyDraftEdit(replaceBlockSlice(latestMd, target.block, md), { structural: true })
       props.toast('已替换图片：' + res.relPath)
       return
     }
     const md = '![' + res.alt + '](' + res.relPath + ')'
-    applyDraftEdit(insertBlockAfter(draft, target.block, md))
+    applyDraftEdit(insertBlockAfter(latestMd, target.block, md), { structural: true })
     props.toast('已插入图片：' + res.relPath)
   }
 
@@ -817,6 +902,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       setEditOrig(loadedText)
       undoStackRef.current = []
       redoStackRef.current = []
+      lastTypingUndoRef.current = null
       setHistTick((t) => t + 1)
       setConflictState(null)
       props.toast('已重新加载该节最新正文')
@@ -907,6 +993,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
       setEditOrig(latestDraft)
       undoStackRef.current = []
       redoStackRef.current = []
+      lastTypingUndoRef.current = null
       setHistTick((t) => t + 1)
       setAskCancel(false)
       setNoteModalOpen(false)
@@ -950,6 +1037,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
           if (!ok) return
           undoStackRef.current = []
           redoStackRef.current = []
+          lastTypingUndoRef.current = null
           setHistTick((t) => t + 1)
           setAskCancel(false)
           props.toast('已更新标题')
@@ -989,81 +1077,83 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
   }
 
   // 全局快捷键：Ctrl+F / Ctrl+H 直接在渲染态呼出查找/替换、Ctrl+S 保存、Ctrl+Z/Y 撤销重做；preview 模式下同步接管 Esc
-  useEffect(() => {
-    if (typeof document === 'undefined') return
-    const onKey = (e: KeyboardEvent): void => {
-      const targetEl = e.target as HTMLElement | null
-      const inImPortal = targetEl != null && typeof targetEl.closest === 'function' && targetEl.closest('.sw-im-modal, .sw-im-portal, .sw-im-libpop, .sw-im-imgbox') != null
-      if (inImPortal) return
-      if (noteModalOpen || svgEditRel !== '') return
-      const k = shortcutKeyOf(e)
-      if (props.variant === 'preview' && k === 'escape') {
-        if (e.defaultPrevented) return
-        if (document.querySelector('.sw-be-ctx') != null) return
-        e.preventDefault()
-        e.stopPropagation()
-        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation()
-        handleEscape()
-        return
-      }
-      if (!isModKey(e)) return
-      if (!e.shiftKey && k === 's') {
+  const keydownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {})
+  keydownHandlerRef.current = (e: KeyboardEvent): void => {
+    const targetEl = e.target as HTMLElement | null
+    const inImPortal = targetEl != null && typeof targetEl.closest === 'function' && targetEl.closest('.sw-im-modal, .sw-im-portal, .sw-im-libpop, .sw-im-imgbox') != null
+    if (inImPortal) return
+    if (noteModalOpen || svgEditRel !== '') return
+    const k = shortcutKeyOf(e)
+    if (props.variant === 'preview' && k === 'escape') {
+      if (e.defaultPrevented) return
+      if (document.querySelector('.sw-be-ctx') != null) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation()
+      handleEscape()
+      return
+    }
+    if (!isModKey(e)) return
+    if (!e.shiftKey && k === 's') {
+      e.preventDefault()
+      e.stopPropagation()
+      editorFlushRef.current?.()
+      saveContent()
+      return
+    }
+    const tag = (targetEl?.tagName ?? '').toUpperCase()
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && tableModal == null) {
+      if (!e.shiftKey && k === 'z') {
         e.preventDefault()
         e.stopPropagation()
         editorFlushRef.current?.()
-        saveContent()
+        if (undoStackRef.current.length > 0) undoEdit()
         return
       }
-      const tag = (targetEl?.tagName ?? '').toUpperCase()
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && tableModal == null) {
-        if (!e.shiftKey && k === 'z') {
-          e.preventDefault()
-          e.stopPropagation()
-          editorFlushRef.current?.()
-          if (undoStackRef.current.length > 0) undoEdit()
-          return
-        }
-        if ((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) {
-          e.preventDefault()
-          e.stopPropagation()
-          if (redoStackRef.current.length > 0) redoEdit()
-          return
-        }
-      }
-      if (!e.shiftKey && (k === 'f' || k === 'h')) {
+      if ((k === 'y' && !e.shiftKey) || (e.shiftKey && k === 'z')) {
         e.preventDefault()
         e.stopPropagation()
-        let nextQ = editFindQ
-        const sel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
-        if (sel.length > 0 && sel.length <= 200 && !sel.includes('\n')) {
-          nextQ = sel
-          setEditFindQ(sel)
-          setEditFindIdx(0)
-        }
-        if (k === 'h') {
-          if (editView === 'view') setEditView('edit')
-          setEditFindOpen(true)
-          setEditFindRepOpen(true)
-        } else {
-          setEditFindOpen(true)
-          setEditFindRepOpen(false)
-        }
-        if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(() => {
-            if (k === 'h' && nextQ !== '' && editRepInRef.current != null) {
-              editRepInRef.current.focus()
-              editRepInRef.current.select()
-            } else {
-              editFindInRef.current?.focus()
-              editFindInRef.current?.select()
-            }
-          })
-        }
+        if (redoStackRef.current.length > 0) redoEdit()
+        return
       }
     }
+    if (!e.shiftKey && (k === 'f' || k === 'h')) {
+      e.preventDefault()
+      e.stopPropagation()
+      let nextQ = editFindQ
+      const sel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
+      if (sel.length > 0 && sel.length <= 200 && !sel.includes('\n')) {
+        nextQ = sel
+        setEditFindQ(sel)
+        setEditFindIdx(0)
+      }
+      if (k === 'h') {
+        if (editView === 'view') setEditView('edit')
+        setEditFindOpen(true)
+        setEditFindRepOpen(true)
+      } else {
+        setEditFindOpen(true)
+        setEditFindRepOpen(false)
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (k === 'h' && nextQ !== '' && editRepInRef.current != null) {
+            editRepInRef.current.focus()
+            editRepInRef.current.select()
+          } else {
+            editFindInRef.current?.focus()
+            editFindInRef.current?.select()
+          }
+        })
+      }
+    }
+  }
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onKey = (e: KeyboardEvent): void => keydownHandlerRef.current(e)
     document.addEventListener('keydown', onKey, true)
     return () => { document.removeEventListener('keydown', onKey, true) }
-  }, [editFindQ, editView, draft, editOrig, saveBusy, askCancel, tableModal, editFindOpen, loading, truncated, loadErr, props.variant, noteModalOpen, svgEditRel, isFullscreen])
+  }, [])
 
   const toggleFindOnly = (): void => {
     if (editFindOpen && !editFindRepOpen) {
@@ -1125,6 +1215,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
     setDraftNodeTitle(origNodeTitleRef.current)
     undoStackRef.current = []
     redoStackRef.current = []
+    lastTypingUndoRef.current = null
     setHistTick((t) => t + 1)
     setSaveErr('')
     setAskCancel(false)
@@ -1427,111 +1518,113 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
           saveBusy ? '保存中…' : '保存'),
         h('button', { className: 'sw-btn danger', disabled: saveBusy, onClick: props.onClose }, '放弃'))
       : null,
-    !loading && loadErr === '' && editFindOpen
-      ? h('div', { className: 'sw-edfind', role: 'search' },
-        h('div', { className: 'sw-edfind-row' },
-          h('input', {
-            ref: editFindInRef,
-            type: 'text',
-            className: 'sw-edfind-in',
-            value: editFindQ,
-            placeholder: '本节查找…（Enter 下一处，Shift+Enter 上一处）',
-            'aria-label': '本节查找',
-            onInput: (e: { target: { value: string } }) => {
-              const q = e.target.value
-              setEditFindQ(q)
-              setEditFindIdx(0)
-            },
-            onKeyDown: (e: { key: string; shiftKey: boolean; preventDefault(): void }) => {
-              if (e.key === 'Enter') {
-                e.preventDefault()
-                jumpEditMatch(e.shiftKey ? -1 : 1)
-              }
-            },
-          }),
-          h('span', { className: 'sw-edfind-cnt' + (editFindQ !== '' && editMatches.length === 0 ? ' none' : '') },
-            editFindQ === ''
-              ? '0/0'
-              : editMatches.length === 0
-                ? '第 0/0 处'
-                : '第 ' + String(editSafeIdx + 1) + '/' + String(editMatches.length) + ' 处',
-          ),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
-            disabled: editMatches.length === 0,
-            title: '上一处（Shift+Enter）',
-            onClick: () => jumpEditMatch(-1),
-          }, '上一处'),
-          h('button', {
-            type: 'button',
-            className: 'sw-mini',
-            disabled: editMatches.length === 0,
-            title: '下一处（Enter）',
-            onClick: () => jumpEditMatch(1),
-          }, '下一处'),
-          h('label', { className: 'sw-search-opt', title: '区分字母大小写' },
-            h('input', {
-              type: 'checkbox',
-              checked: editFindCase,
-              onChange: () => {
-                setEditFindCase((c) => !c)
-                setEditFindIdx(0)
-              },
-            }),
-            '区分大小写',
-          ),
-          h('button', {
-            type: 'button',
-            className: 'sw-x',
-            title: '关闭查找条（Esc）',
-            'aria-label': '关闭查找条',
-            onClick: () => { setEditFindOpen(false); setEditFindRepOpen(false) },
-          }, '×'),
-        ),
-        editFindRepOpen
-          ? h('div', { className: 'sw-edfind-row' },
-            h('input', {
-              ref: editRepInRef,
-              type: 'text',
-              className: 'sw-edfind-in',
-              value: editRepText,
-              placeholder: '替换为…（留空表示删除，按字面量替换）',
-              'aria-label': '本节替换为',
-              onInput: (e: { target: { value: string } }) => setEditRepText(e.target.value),
-              onKeyDown: (e: { key: string; preventDefault(): void }) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  replaceEditCurrent()
-                }
-              },
-            }),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: editMatches.length === 0,
-              title: '仅替换当前高亮的这一处',
-              onClick: replaceEditCurrent,
-            }, '替换当前'),
-            h('button', {
-              type: 'button',
-              className: 'sw-mini',
-              disabled: editMatches.length === 0,
-              title: '替换本节正文中所有命中处（共 ' + String(editMatches.length) + ' 处）',
-              onClick: replaceEditAll,
-            }, '全部替换（' + String(editMatches.length) + '）'),
-          )
-          : null,
-      )
-      : null,
     ribbon.topRibbonEl,
     loading
       ? h('div', { className: 'sw-vempty', style: { padding: '24px', textAlign: 'center' } }, '正在加载正文…')
       : loadErr !== ''
         ? h('div', { className: 'sw-warn', style: { margin: '14px' } }, loadErr)
         : h('div', { className: 'sw-edwork', ref: workRef },
+          editFindOpen
+            ? h('div', {
+              className: 'sw-ap-findbar',
+              role: 'search',
+              'aria-label': editFindRepOpen ? '本节内容替换' : '本节内容查找',
+            },
+              h('div', { className: 'sw-ap-findrow' },
+                h('input', {
+                  ref: editFindInRef,
+                  type: 'text',
+                  className: 'sw-ap-findin',
+                  value: editFindQ,
+                  placeholder: '查找本节…',
+                  'aria-label': '查找本节内容',
+                  onInput: (e: { target: { value: string } }) => {
+                    const q = e.target.value
+                    setEditFindQ(q)
+                    setEditFindIdx(0)
+                  },
+                  onKeyDown: (e: { key: string; shiftKey: boolean; preventDefault(): void }) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      jumpEditMatch(e.shiftKey ? -1 : 1)
+                    }
+                  },
+                }),
+                h('span', { className: 'sw-ap-findcnt' + (editFindQ !== '' && editMatches.length === 0 ? ' none' : '') },
+                  editMatches.length > 0 ? String(editSafeIdx + 1) + ' / ' + String(editMatches.length) : '0 / 0',
+                ),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini' + (editFindCase ? ' on' : ''),
+                  title: '区分大小写',
+                  'aria-label': '区分大小写',
+                  'aria-pressed': editFindCase,
+                  onClick: () => {
+                    setEditFindCase((c) => !c)
+                    setEditFindIdx(0)
+                  },
+                }, 'Aa'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini',
+                  disabled: editMatches.length === 0,
+                  title: '上一处（Shift+Enter）',
+                  'aria-label': '上一处',
+                  onClick: () => jumpEditMatch(-1),
+                }, '上一处'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini',
+                  disabled: editMatches.length === 0,
+                  title: '下一处（Enter）',
+                  'aria-label': '下一处',
+                  onClick: () => jumpEditMatch(1),
+                }, '下一处'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-x',
+                  title: '关闭查找（Esc）',
+                  'aria-label': '关闭查找',
+                  onClick: () => { setEditFindOpen(false); setEditFindRepOpen(false) },
+                }, '×'),
+              ),
+              editFindRepOpen
+                ? h('div', { className: 'sw-ap-findrow' },
+                  h('input', {
+                    ref: editRepInRef,
+                    type: 'text',
+                    className: 'sw-ap-findin',
+                    value: editRepText,
+                    placeholder: '替换为…',
+                    'aria-label': '替换为',
+                    onInput: (e: { target: { value: string } }) => setEditRepText(e.target.value),
+                    onKeyDown: (e: { key: string; preventDefault(): void }) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        replaceEditCurrent()
+                      }
+                    },
+                  }),
+                  h('button', {
+                    type: 'button',
+                    className: 'sw-mini',
+                    disabled: editFindQ === '' || editMatches.length === 0,
+                    title: '仅替换当前高亮的这一处匹配（Enter）',
+                    onClick: replaceEditCurrent,
+                  }, '替换本处'),
+                  h('button', {
+                    type: 'button',
+                    className: 'sw-mini pri',
+                    disabled: editFindQ === '' || editMatches.length === 0,
+                    title: '替换本节正文中全部匹配（共 ' + String(editMatches.length) + ' 处，可 Ctrl+Z 撤回）',
+                    onClick: replaceEditAll,
+                  }, '全部替换'),
+                )
+                : null,
+            )
+            : null,
           editView === 'edit'
-            ? h('div', { className: 'sw-edpane-prev is-paper-canvas', ref: canvasRef },
+            ? h('div', { className: 'sw-edpane-prev is-paper-canvas', 'data-sw-mq-ignore': '1', ref: canvasRef },
               h('div', { style: paperZoomStyle },
                 h(RenderedBlockEditor, {
                   value: draft,
@@ -1595,7 +1688,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
                 }),
               ),
             )
-            : h('div', { className: 'sw-edpane-prev' + (isMobile ? '' : ' is-paper-canvas'), ref: canvasRef },
+            : h('div', { className: 'sw-edpane-prev' + (isMobile ? '' : ' is-paper-canvas'), 'data-sw-mq-ignore': '1', ref: canvasRef },
               draft.trim() === ''
                 ? (isMobile
                   ? h('div', { className: 'sw-edpane-prev-empty' }, '当前正文为空，切换至「编辑」开始撰写')
@@ -1721,7 +1814,7 @@ export function ArtifactEditModal(props: ArtifactEditModalProps): unknown {
           editorFlushRef.current?.()
           const base = draftRef.current
           const sep = base.trim() === '' ? '' : (base.endsWith('\n\n') ? '' : (base.endsWith('\n') ? '\n' : '\n\n'))
-          applyDraftEdit(base + sep + snippetMd.trim() + '\n')
+          applyDraftEdit(base + sep + snippetMd.trim() + '\n', { structural: true })
           const rebaseTip = meta?.rebasedHeadings != null && meta.rebasedHeadings > 0
             ? `（已自动适配 ${String(meta.rebasedHeadings)} 处子标题，Ctrl+Z 可撤销）`
             : '（Ctrl+Z 可撤销）'

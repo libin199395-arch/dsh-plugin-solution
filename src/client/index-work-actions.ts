@@ -456,8 +456,8 @@ const canLeaveInline = (nextId: string | null): boolean => {
   return { focusUnitInTree, handleBack, pickSel }
 }
 
-export function buildWorkActionsBlock6(ctx: { all: any; closedRef: { current: boolean }; filter: FilterKey; path: any; pickSel: (id: string | null) => void; searchCase: boolean; searchQuery: string; searchRes: SearchResult | null; searchSeqRef: { current: number }; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setFilter: (value: (FilterKey) | ((prev: FilterKey) => FilterKey)) => void; setPicking: (value: ({ id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) | ((prev: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null) => { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; state: RState | null }) {
-  const { all, closedRef, filter, path, pickSel, searchCase, searchQuery, searchRes, searchSeqRef, setActiveSearch, setCollapsed, setFilter, setPicking, setSearchOpen, setSel, state } = ctx
+export function buildWorkActionsBlock6(ctx: { all: any; closedRef: { current: boolean }; filter: FilterKey; path: any; pickSel: (id: string | null) => void; searchCase: boolean; searchQuery: string; searchRes: SearchResult | null; searchSeqRef: { current: number }; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setFilter: (value: (FilterKey) | ((prev: FilterKey) => FilterKey)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; state: RState | null }) {
+  const { closedRef, filter, path, pickSel, searchCase, searchQuery, searchRes, searchSeqRef, setActiveSearch, setCollapsed, setFilter, setSearchOpen, setSel, state } = ctx
 const pickSearchHit = (item: SearchResultItem, occurrence: number): void => {
     const rawById = new Map((state?.nodes ?? []).map((n) => [n.id, n]))
     const ancestors: string[] = []
@@ -512,16 +512,10 @@ const pickSearchHit = (item: SearchResultItem, occurrence: number): void => {
     return (state?.nodes ?? []).filter((n) => n.type === 'module').map((n) => ({ id: n.id, title: n.title, depth: depthOf(n.id) }))
   })()
 
-  /** 打开「素材库」弹层：带上这个节点的补充内容（文件）明细（版本/来源）与全部 inputs */
-  const openPick = (id: string, pasteHint?: boolean): void => {
-    const node = all.find((x) => x.id === id)
-    if (node == null) return
-    setPicking({ id: node.id, title: node.title, materials: node.materials ?? [], inputs: node.inputs ?? [], pasteHint })
-  }
-  return { closeSel, lastSelId, moduleOptions, openPick, pickSearchHit }
+  return { closeSel, lastSelId, moduleOptions, pickSearchHit }
 }
 
-export function buildWorkDerivedViewState(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; complete: (id: string) => void; coverRevSeq?: number; detailExpanded: boolean; detailRef: { current: HTMLDivElement | null }; detailW: number | null; docFormat: DocFormatRecord | null; filter: FilterKey; gen: (id: string) => void; imDockSide?: ImDockSide | null; imDockWidth: number; inlineDirtyRef: { current: boolean }; isMobileViewport: any; lastSelId: string; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mods: Mod[]; narrow: boolean; nodes: any; openIm: any; openPick: (id: string, pasteHint?: boolean) => void; openSessionApi: any; openVersionsModal: any; outlineOpen: boolean; path: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; picking: { id: string; title: string; materials?: MaterialCard[]; inputs?: string[]; pasteHint?: boolean } | null; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
+export function buildWorkDerivedViewState(ctx: { activeSearch: ActiveSearch | null; all: any; audit: AuditData | null; auditErr: string; busyAny: any; complete: (id: string) => void; coverRevSeq?: number; detailExpanded: boolean; detailRef: { current: HTMLDivElement | null }; detailW: number | null; docFormat: DocFormatRecord | null; filter: FilterKey; gen: (id: string) => void; imDockSide?: ImDockSide | null; imDockWidth: number; inlineDirtyRef: { current: boolean }; isMobileViewport: any; lastSelId: string; layoutMode: 'desktop' | 'tablet' | 'mobile'; mediaRevSeq: number; mods: Mod[]; narrow: boolean; nodes: any; openIm: any; openSessionApi: any; openVersionsModal: any; outlineOpen: boolean; path: any; pending: Record<string, boolean>; pickSel: (id: string | null) => void; post: (sub: string, body?: Record<string, unknown>) => Promise<boolean>; props: {
   dir: string
   name: string
   toast: (s: string) => void
@@ -537,8 +531,8 @@ export function buildWorkDerivedViewState(ctx: { activeSearch: ActiveSearch | nu
   themePref?: SwThemePref
   hostDark?: boolean
   onChangeThemePref?: (next: SwThemePref) => void
-}; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; run: any; sel: string | null; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setDelivInitId: any; setDelivOpen: any; setDetailExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobilePane: (value: ('tree' | 'detail') | ((prev: 'tree' | 'detail') => 'tree' | 'detail')) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; sign: (id: string) => void; state: RState | null; units: any; usage: Record<string, TokUsage>; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string, tab?: ProjectNodeManagerTab) => void; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void; projectRunActions?: unknown }) {
-  const { activeSearch, all, audit, auditErr, busyAny, complete, coverRevSeq, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockSide, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, openIm, openPick, openSessionApi, openVersionsModal, outlineOpen, path, pickSel, picking, post, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, sign, state, usage, onManageChapterKnowledge, onOpenDepsConfig, onCoverChanged, onOpenAssemblePreview, projectRunActions } = ctx
+}; refresh: () => Promise<void>; refreshAfterLocalMutation: () => Promise<void>; refreshRevisionCount: () => void; regenBy: (id: string, by: 'config' | 'deps' | 'manual') => void; reject: (id: string, reason: string) => void; reloadAudit: () => Promise<void>; run: any; sel: string | null; setActiveSearch: (value: (ActiveSearch | null) | ((prev: ActiveSearch | null) => ActiveSearch | null)) => void; setCollapsed: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setDelivInitId: any; setDelivOpen: any; setDetailExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobilePane: (value: ('tree' | 'detail') | ((prev: 'tree' | 'detail') => 'tree' | 'detail')) => void; setOutlineOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearchOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSel: (value: (string | null) | ((prev: string | null) => string | null)) => void; sign: (id: string) => void; state: RState | null; units: any; usage: Record<string, TokUsage>; onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void; onOpenDepsConfig?: (unitId: string, tab?: ProjectNodeManagerTab) => void; onCoverChanged?: (summary: ProjectCoverSummary, opts?: { refreshWork?: boolean }) => void; onOpenAssemblePreview?: () => void; previewSuspended?: boolean; projectRunActions?: unknown }) {
+  const { activeSearch, all, audit, auditErr, busyAny, complete, coverRevSeq, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockSide, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, openIm, openSessionApi, openVersionsModal, outlineOpen, path, pickSel, post, previewSuspended, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, sign, state, usage, onManageChapterKnowledge, onOpenDepsConfig, onCoverChanged, onOpenAssemblePreview, projectRunActions } = ctx
 const selNode = all.find((n) => n.id === sel) ?? null
   /**
    * 会挡合稿的受影响节（只算 content/missing，按节去重）。
@@ -629,25 +623,11 @@ const selNode = all.find((n) => n.id === sel) ?? null
   const editUnit = (id: string, fields: UnitPatch, opts?: { syncMergedParent?: boolean }): Promise<boolean> =>
     post('/unit/edit', opts?.syncMergedParent === true ? { id, fields, syncMergedParent: true } : { id, fields })
 
-  /** 移除补充内容（文件）：V1.0 材料在「素材库」，由调用处从 m.rel 提取真实相对键直接传，兼容根目录 / <unitId>/<file> / 跨节点共享 */
-  const removeInput = (libKey: string): Promise<boolean> => post('/unit/material/delete', { name: libKey })
-
   /** 新增节点：弹层表单（Electron 里 window.prompt 不可用，之前点了没反应就是这个原因） */
   const allModules = (state?.nodes ?? []).filter((n) => n.type === 'module').map((n) => ({ id: n.id, title: n.title, parent: n.parent ?? null, doc: n.doc }))
 
   /** 合稿是否在跑（服务端 finishedAt 为空即视为进行中） */
   const assembling = state?.lastAssemble != null && state.lastAssemble.finishedAt == null
-
-  /**
-   * P8：补充内容（文件）弹层的目标节点每次渲染都取当前 /state 的数据（不是打开那一刻的快照）——
-   * 关联成功后徽标立刻变「已关联」，不用关掉重开。
-   */
-  const pickUnit = picking == null
-    ? null
-    : (() => {
-      const live = all.find((n) => n.id === picking.id)
-      return { ...picking, materials: live?.materials ?? picking.materials, inputs: live?.inputs ?? picking.inputs }
-    })()
 
   /**
    * 详情栏（v0.16.2 移到最左）：宽屏常驻，没选中给空态；窄屏不渲染它，改用 .sw-main 里的抽屉。
@@ -722,7 +702,7 @@ const selNode = all.find((n) => n.id === sel) ?? null
         })
         : selNode == null
           ? h(DetailEmpty, { nodes: all, last: lastSelId, onPick: pickSel, projectRunActions, tabletExpandBtn })
-          : h(UnitPanel, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, onRemoveInput: removeInput, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onPickFiles: (o?: { pasteHint?: boolean }) => { openPick(selNode.id, o?.pasteHint === true) }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, tabletExpandBtn, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, projectRunActions }),
+          : h(UnitPanel, { key: path + ':' + selNode.id, n: selNode, headingNum: state?.headingNums?.detail?.[selNode.id], headingNums: state?.headingNums?.detail, nodes, depsPool: all, busy: busyAny, toast: props.toast, onWatch: openOne, onOpenIm: (uid: string) => openIm('unit:' + uid), onOpenImReview: (uid: string) => openIm('review:' + uid), onSign: sign, onGen: gen, onReject: reject, onRegen: regenBy, onComplete: complete, onEdit: editUnit, dir: path, docFormat, externalMediaRev: mediaRevSeq, activeSearch, onReopenSearch: () => setSearchOpen(true), onClearSearch: () => setActiveSearch(null), onInlineDirtyChange: (d: boolean) => { inlineDirtyRef.current = d }, onManageChapterKnowledge, onOpenDepsConfig, onOpenVersions: (id: string) => openVersionsModal(id), onOpenDeliverable: (id: string) => { setDelivInitId(id); setDelivOpen(true) }, onDone: refreshAfterLocalMutation, onRevisionChanged: refreshRevisionCount, audit: audit?.units[selNode.id] ?? null, auditErr, onAuditRetry: () => { void reloadAudit() }, tabletExpandBtn, onBackToTree, onOpenOutline: showOutlineDrawerBtn ? openOutlineDrawer : undefined, outlineOpen, previewSuspended, projectRunActions }),
     )
 
   const navIcon = (paths: string[]): unknown => h('svg', {
@@ -752,5 +732,5 @@ const selNode = all.find((n) => n.id === sel) ?? null
       '--sw-im-dock-reserve-r': imDockSide === 'left' ? '0px' : String(imDockWidth) + 'px',
     }
     : undefined
-  return { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, onBackToTree, openOne, openOutlineDrawer, pausedUnits, pickUnit, ready, removeInput, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes }
+  return { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, dispatchable, editUnit, navIcon, onBackToTree, openOne, openOutlineDrawer, pausedUnits, ready, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes }
 }

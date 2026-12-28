@@ -27,6 +27,29 @@ import { splitPendingTips } from '../pendingtips.js'
 
 export { isImageOutput }
 
+/**
+ * 计算节点产物与媒体缓存的同步签名：
+ * 同一节点下状态、产物路径、版本元信息或正文指纹/字节数变化时，用于主动推进图片 `&v=` 缓存版本。
+ */
+export function buildUnitMediaSyncKey(
+  n: Pick<Node, 'id' | 'status' | 'output' | 'outputVersion'>,
+  artSha1?: string,
+  artBytes = 0,
+): string {
+  const ov = n.outputVersion
+  return [
+    String(n.id ?? ''),
+    String(n.status ?? ''),
+    String(n.output ?? ''),
+    String(ov?.n ?? 0),
+    String(ov?.sha1 ?? ''),
+    String(ov?.at ?? ''),
+    String(ov?.bytes ?? 0),
+    String(artSha1 ?? ''),
+    String(artBytes),
+  ].join('\0')
+}
+
 /** Prompt 575：节点详情正文区标题文案（表单节点保持「已填写内容」，其余统一为「节点内容」） */
 export function resolveUnitContentHeading(isForm: boolean): string {
   return isForm ? '已填写内容' : '节点内容'
@@ -136,6 +159,8 @@ export type UnitContentProps = {
   actionRef?: { current: UnitContentActionHandle | null }
   /** Prompt 595：正文编辑弹层开关态变更回传（供外层按钮禁用态同步） */
   onEditingChange?: (editing: boolean) => void
+  /** 外层全屏覆盖弹层遮挡时挂起后台只读预览 DOM（避免大节点拖垮顶层弹层样式重算） */
+  suspended?: boolean
 }
 
 export function UnitContent(p: UnitContentProps): unknown {
@@ -268,6 +293,18 @@ export function UnitContent(p: UnitContentProps): unknown {
     prevExternalMediaRevRef.current = nextRev
     setMediaRev((r) => Math.max(r + 1, Date.now()))
   }, [p.externalMediaRev])
+  const unitMediaSyncKey = buildUnitMediaSyncKey(n, p.artSha1, p.artBytes)
+  const prevUnitMediaRef = useRef<{ id: string; key: string }>({ id: n.id, key: unitMediaSyncKey })
+  useEffect(() => {
+    const prev = prevUnitMediaRef.current
+    if (prev.id !== n.id) {
+      prevUnitMediaRef.current = { id: n.id, key: unitMediaSyncKey }
+      return
+    }
+    if (prev.key === unitMediaSyncKey) return
+    prevUnitMediaRef.current = { id: n.id, key: unitMediaSyncKey }
+    setMediaRev((r) => Math.max(r + 1, Date.now()))
+  }, [n.id, unitMediaSyncKey])
   /** Prompt 266：.xlsx 产物 0 Token 在线表格编辑弹窗开关 */
   const [xlsxEditing, setXlsxEditing] = useState(false)
   const [depositKbOpen, setDepositKbOpen] = useState(false)
@@ -328,11 +365,26 @@ export function UnitContent(p: UnitContentProps): unknown {
    * 但图本身还在磁盘上，走 /content/media 就能显示；SVG 则可读文本、也能当图渲染。
    * 2026-11-24 起文件卡 + 这张图并存（卡片给名称/类型/打开方式，下面看图）。
    */
+  const artImgSrc = contentMediaUrl(p.dir, n.output, mediaRev)
   const artFigure = h('figure', { className: 'sw-md-fig' },
     h('img', {
-      className: 'sw-md-img', src: contentMediaUrl(p.dir, n.output, mediaRev), alt: n.title, loading: 'lazy',
+      key: 'art-img:' + artImgSrc,
+      className: 'sw-md-img', src: artImgSrc, alt: n.title, loading: 'lazy',
       title: '点一下看原图',
       style: { cursor: 'zoom-in' },
+      onLoad: (e: { currentTarget?: HTMLImageElement | null }) => {
+        const img = e?.currentTarget
+        if (img == null) return
+        if (img.style != null) img.style.display = ''
+        const box = typeof img.closest === 'function' ? (img.closest('figure') ?? img.parentElement) : img.parentElement
+        if (box != null) {
+          if (typeof box.querySelectorAll === 'function') {
+            for (const stale of Array.from(box.querySelectorAll('.sw-md-img-vector'))) stale.remove()
+          } else if (typeof box.querySelector === 'function') {
+            box.querySelector('.sw-md-img-vector')?.remove()
+          }
+        }
+      },
       onError: isWordNativeVectorPath(n.output)
         ? (e: { currentTarget: HTMLImageElement }) => {
           const img = e.currentTarget
@@ -345,7 +397,7 @@ export function UnitContent(p: UnitContentProps): unknown {
           box.insertBefore(tip, img.nextSibling)
         }
         : undefined,
-      onClick: () => setArtZoom(contentMediaUrl(p.dir, n.output, mediaRev)),
+      onClick: () => setArtZoom(artImgSrc),
     }),
     h('figcaption', { className: 'sw-md-cap' }, n.title))
 
@@ -495,7 +547,7 @@ export function UnitContent(p: UnitContentProps): unknown {
         // 2026-11-24（老板：图片也加上去，放在生成内容最上方）：图片产物把图放最上面，
         // 文件条（名称/类型/大小/打开文件）退到图下面；其它文件条仍在最上面。
         showArtImage
-          ? h('div', { className: 'sw-art-view' }, artFigure)
+          ? h('div', { className: 'sw-art-view', 'data-sw-mq-ignore': '1' }, artFigure)
           : null,
         // 非 Markdown 纯二进制文件产物（如 .xlsx / .docx）保留通用文件卡；图片不再挂打开文件/编辑 SVG/回填按钮
         showFileCard && !isImageOutput(n.output)
@@ -547,23 +599,30 @@ export function UnitContent(p: UnitContentProps): unknown {
                       ? '这一节没有正文节点内容：关键信息在上方「' + primary.label + '」里填写。'
                       : '这一节还没有节点内容。点上方「' + primary.label + '」派工，或在下方「附件管理」添加附件后再生成。')
                   : h('div', null,
-                    h('div', {
-                      className: 'sw-art-view',
-                      ref: viewRef,
-                    },
-                      h(ArtPreview, {
-                        text: displayBody ?? '',
-                        dir: p.dir,
-                        docFormat: p.docFormat ?? null,
-                        onPreview: setArtZoom,
-                        rev: mediaRev,
-                        highlight: hlSpec,
-                        density: 'sidebar',
-                        chapterNum: p.headingNum,
-                        figureOffset: p.figureOffset,
-                        tableOffset: p.tableOffset,
-                        captionNumbering: p.captionNumbering,
-                      })),
+                    editing || p.suspended === true
+                      ? h('div', {
+                        className: 'sw-art-view sw-art-view-suspended',
+                        'data-sw-mq-ignore': '1',
+                        ref: viewRef,
+                      })
+                      : h('div', {
+                        className: 'sw-art-view',
+                        'data-sw-mq-ignore': '1',
+                        ref: viewRef,
+                      },
+                        h(ArtPreview, {
+                          text: displayBody ?? '',
+                          dir: p.dir,
+                          docFormat: p.docFormat ?? null,
+                          onPreview: setArtZoom,
+                          rev: mediaRev,
+                          highlight: hlSpec,
+                          density: 'sidebar',
+                          chapterNum: p.headingNum,
+                          figureOffset: p.figureOffset,
+                          tableOffset: p.tableOffset,
+                          captionNumbering: p.captionNumbering,
+                        })),
                   )),
       // v0.35.4：图片点开看原图（与补充内容的缩略图预览共用同一个遮罩）
       h(ImageLightbox, { src: artZoom, onClose: () => setArtZoom('') }),
@@ -667,15 +726,140 @@ export function ArtifactUpload(props: {
   )
 }
 
+/** 单次直接上传节点产物的最大允许体积（200 MiB，与服务端 /unit/upload-artifact 保持一致） */
+export const ARTIFACT_UPLOAD_MAX_BYTES = 200 * 1024 * 1024
+
+export type ArtifactUploadStatus = 'idle' | 'ready' | 'empty' | 'too_large' | 'ext_mismatch'
+
+export type ArtifactUploadSelection = {
+  targetPath: string
+  targetDir: string
+  targetName: string
+  targetExt: string
+  fileName: string
+  fileSize: number
+  fileExt: string
+  status: ArtifactUploadStatus
+  canUpload: boolean
+  willAutoRename: boolean
+  error: string
+}
+
+function extractExtNoDot(filePath: string): string {
+  const norm = String(filePath ?? '').replace(/\\/g, '/')
+  const slash = norm.lastIndexOf('/')
+  const base = slash >= 0 ? norm.slice(slash + 1) : norm
+  const dot = base.lastIndexOf('.')
+  if (dot <= 0 || dot === base.length - 1) return ''
+  return base.slice(dot + 1).toLowerCase()
+}
+
 /**
- * 直接上传节点产物（2026-11-24，老板：点了打开类似「附件管理」的界面，里面选文件，
- * 并提示要修改成什么名称）。
- *
- * 三条口径：
- *  - 服务端按节点 `output` 落盘，**不看**上传文件叫什么 —— 所以界面要明确写出「上传后会存成什么名」，
- *    并建议先把本地文件改成这个名字（扩展名不对会被服务端拒）；
- *  - 会覆盖现有产物：旧版先进「版本记录」再写盘（服务端 archiveVersion），这里提前说清；
- *  - 正在跑时服务端会 409 拒掉，提示先「中止本节」。
+ * 解析「直接上传节点产物」的选中文件校验与自动重命名状态（纯函数，零 DOM/React 依赖）：
+ * - 空文件（0 B）、超 200 MiB、扩展名不匹配均前置拦截；
+ * - 扩展名大小写归一（如 .XLSX 与 .xlsx 视为同格式）；
+ * - 异名同格式为正常合法态（willAutoRename: true），上传时自动按目标产物路径保存。
+ */
+export function resolveArtifactUploadSelection(
+  outputPath: string,
+  file: { name: string; size: number } | null,
+): ArtifactUploadSelection {
+  const targetPath = typeof outputPath === 'string' ? outputPath.trim() : ''
+  const normTarget = targetPath.replace(/\\/g, '/')
+  const slash = normTarget.lastIndexOf('/')
+  const targetDir = slash >= 0 ? normTarget.slice(0, slash + 1) : ''
+  const targetName = slash >= 0 ? normTarget.slice(slash + 1) : normTarget
+  const targetExt = extractExtNoDot(targetName)
+
+  if (file == null) {
+    return {
+      targetPath,
+      targetDir,
+      targetName,
+      targetExt,
+      fileName: '',
+      fileSize: 0,
+      fileExt: '',
+      status: 'idle',
+      canUpload: false,
+      willAutoRename: false,
+      error: '',
+    }
+  }
+
+  const fileName = String(file.name ?? '')
+  const fileSize = Number.isFinite(file.size) ? file.size : 0
+  const fileExt = extractExtNoDot(fileName)
+
+  if (fileSize <= 0) {
+    return {
+      targetPath,
+      targetDir,
+      targetName,
+      targetExt,
+      fileName,
+      fileSize,
+      fileExt,
+      status: 'empty',
+      canUpload: false,
+      willAutoRename: false,
+      error: '文件为空（0 B），无法上传',
+    }
+  }
+
+  if (fileSize > ARTIFACT_UPLOAD_MAX_BYTES) {
+    return {
+      targetPath,
+      targetDir,
+      targetName,
+      targetExt,
+      fileName,
+      fileSize,
+      fileExt,
+      status: 'too_large',
+      canUpload: false,
+      willAutoRename: false,
+      error: '文件超过 200 MB 上限，请精简后再上传',
+    }
+  }
+
+  if (targetExt !== '' && fileExt !== targetExt) {
+    const actualDesc = fileExt !== '' ? '.' + fileExt : '无扩展名'
+    return {
+      targetPath,
+      targetDir,
+      targetName,
+      targetExt,
+      fileName,
+      fileSize,
+      fileExt,
+      status: 'ext_mismatch',
+      canUpload: false,
+      willAutoRename: false,
+      error: '文件格式不匹配：本节产物需要 .' + targetExt + ' 文件，当前为 ' + actualDesc + '，请重新选择或拖入对应格式文件',
+    }
+  }
+
+  return {
+    targetPath,
+    targetDir,
+    targetName,
+    targetExt,
+    fileName,
+    fileSize,
+    fileExt,
+    status: 'ready',
+    canUpload: true,
+    willAutoRename: targetName !== '' && fileName !== targetName,
+    error: '',
+  }
+}
+
+/**
+ * 直接上传节点产物弹层：
+ *  - 支持点击选择与整区拖拽导入（嵌套 dragDepth 防闪烁、拖入替换、多文件取首个并提示）；
+ *  - 无需手动本地改名，只要扩展名与本节产物一致即可自动重命名落盘；
+ *  - 覆盖现有产物前服务端会自动将旧版归档至「版本管理」。
  */
 export function ArtifactUploadSheet(props: {
   dir: string; id: string; output: string; title: string
@@ -687,33 +871,154 @@ export function ArtifactUploadSheet(props: {
   const [reading, setReading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const [multiNotice, setMultiNotice] = useState('')
   const [note, setNote] = useState('')
-  const targetName = props.output === '' ? '' : (props.output.split(/[\\/]/).pop() ?? '')
-  const targetExt = (/\.([a-z0-9]+)$/i.exec(props.output)?.[1] ?? '').toLowerCase()
-  const fileExt = file == null ? '' : (/\.([a-z0-9]+)$/i.exec(file.name)?.[1] ?? '').toLowerCase()
-  const extOk = targetExt === '' || fileExt === targetExt
-  const nameOk = file != null && file.name === targetName
+  const [dragOver, setDragOver] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const dragDepthRef = useRef(0)
+  const readSeqRef = useRef(0)
 
-  const onPick = (e: { target?: { files?: ArrayLike<File> | null; value?: string } }): void => {
-    const f = e.target?.files?.[0] ?? null
-    if (e.target != null) e.target.value = ''
-    if (f == null) return
+  useEffect(() => () => {
+    readSeqRef.current += 1
+  }, [])
+
+  const selection = resolveArtifactUploadSelection(props.output, file)
+  const noteInputId = 'sw-artup-note-' + props.id
+
+  const acceptPickedFiles = (fileList: ArrayLike<File> | null | undefined): void => {
+    if (busy || fileList == null || fileList.length === 0) return
+    const picked = fileList[0]
+    if (picked == null) return
+    setMultiNotice(fileList.length > 1 ? '本节仅支持 1 份产物，已选用首个文件：' + picked.name : '')
     setErr('')
-    setFile(f)
+    setFile(picked)
+    const nextSel = resolveArtifactUploadSelection(props.output, picked)
+    readSeqRef.current += 1
+    const seq = readSeqRef.current
+    if (!nextSel.canUpload) {
+      setData('')
+      setReading(false)
+      return
+    }
+    setData('')
     setReading(true)
-    const reader = new FileReader()
-    reader.onload = () => { setData(String(reader.result ?? '')); setReading(false) }
-    reader.onerror = () => { setErr('读取文件失败'); setReading(false) }
-    reader.readAsDataURL(f)
+    try {
+      const reader = new FileReader()
+      reader.onload = () => {
+        if (readSeqRef.current !== seq) return
+        setData(String(reader.result ?? ''))
+        setReading(false)
+      }
+      reader.onerror = () => {
+        if (readSeqRef.current !== seq) return
+        setData('')
+        setErr('读取文件失败，请重试或重新选择文件')
+        setReading(false)
+      }
+      reader.readAsDataURL(picked)
+    } catch (e) {
+      if (readSeqRef.current !== seq) return
+      setData('')
+      setErr('读取文件失败：' + (e instanceof Error ? e.message : String(e)))
+      setReading(false)
+    }
   }
 
+  const openFilePicker = (): void => {
+    if (busy) return
+    fileInputRef.current?.click()
+  }
+
+  const clearFile = (): void => {
+    if (busy) return
+    readSeqRef.current += 1
+    setFile(null)
+    setData('')
+    setReading(false)
+    setErr('')
+    setMultiNotice('')
+  }
+
+  type DragEventLike = {
+    preventDefault(): void
+    stopPropagation?: () => void
+    dataTransfer?: {
+      dropEffect?: string
+      types?: ArrayLike<string> | null
+      files?: ArrayLike<File> | null
+    } | null
+  }
+
+  const isFileDrag = (dt: DragEventLike['dataTransfer']): boolean => {
+    if (dt == null) return true
+    if (dt.files != null && dt.files.length > 0) return true
+    if (dt.types == null || dt.types.length === 0) return true
+    for (let i = 0; i < dt.types.length; i += 1) {
+      if (dt.types[i] === 'Files') return true
+    }
+    return false
+  }
+
+  const handleDragEnter = (e: DragEventLike): void => {
+    if (!isFileDrag(e.dataTransfer)) return
+    e.preventDefault()
+    e.stopPropagation?.()
+    if (busy) return
+    dragDepthRef.current += 1
+    setDragOver(true)
+  }
+
+  const handleDragOver = (e: DragEventLike): void => {
+    if (!isFileDrag(e.dataTransfer)) return
+    e.preventDefault()
+    e.stopPropagation?.()
+    if (busy) return
+    if (e.dataTransfer != null) {
+      try { e.dataTransfer.dropEffect = 'copy' } catch { /* 只读 dataTransfer 忽略 */ }
+    }
+    setDragOver(true)
+  }
+
+  const handleDragLeave = (e: DragEventLike): void => {
+    if (!isFileDrag(e.dataTransfer)) return
+    e.preventDefault()
+    e.stopPropagation?.()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setDragOver(false)
+  }
+
+  const handleDrop = (e: DragEventLike): void => {
+    if (!isFileDrag(e.dataTransfer)) return
+    e.preventDefault()
+    e.stopPropagation?.()
+    dragDepthRef.current = 0
+    setDragOver(false)
+    if (busy) return
+    acceptPickedFiles(e.dataTransfer?.files)
+  }
+
+  const canSubmit = !busy && !reading && file != null && selection.canUpload && data !== '' && selection.targetPath !== ''
+  const submitTitle = selection.targetPath === ''
+    ? '当前节点未配置产物路径'
+    : (file == null
+      ? '请先选择或拖入文件'
+      : (!selection.canUpload
+        ? selection.error
+        : (reading
+          ? '正在读取文件…'
+          : (selection.willAutoRename
+            ? '上传并自动保存为「' + selection.targetName + '」'
+            : '上传并覆盖本节产物'))))
+
   const submit = async (): Promise<void> => {
-    if (file == null || data === '' || busy) return
+    if (!canSubmit || file == null) return
     setBusy(true); setErr('')
     try {
       const trimmedNote = note.trim()
       if (trimmedNote !== '') pushRecentVersionNote(trimmedNote)
-      const j = await apiPost<{ ok?: boolean; error?: string; bytes?: number; n?: number }>(API + '/unit/upload-artifact', {
+      const j = await apiPost<{
+        ok?: boolean; error?: string; bytes?: number; n?: number; savedRel?: string; savedName?: string
+      }>(API + '/unit/upload-artifact', {
         dialog: props.dir,
         id: props.id,
         name: file.name,
@@ -728,9 +1033,19 @@ export function ArtifactUploadSheet(props: {
         return
       }
       const vn = typeof j.n === 'number' && Number.isInteger(j.n) && j.n > 0 ? j.n : 0
-      props.toast(vn > 0
-        ? '产物上传完成：已生成 v' + String(vn) + '（' + sizeText(Number(j.bytes ?? 0)) + '）'
-        : '产物上传完成：' + sizeText(Number(j.bytes ?? 0)))
+      const bytesText = sizeText(Number(j.bytes ?? file.size ?? 0))
+      const savedName = typeof j.savedName === 'string' && j.savedName.trim() !== ''
+        ? j.savedName.trim()
+        : selection.targetName
+      if (selection.willAutoRename && savedName !== '') {
+        props.toast(vn > 0
+          ? '已自动保存为「' + savedName + '」（v' + String(vn) + ' · ' + bytesText + '）'
+          : '已自动保存为「' + savedName + '」（' + bytesText + '）')
+      } else {
+        props.toast(vn > 0
+          ? '产物上传完成：v' + String(vn) + '（' + bytesText + '）'
+          : '产物上传完成：' + bytesText)
+      }
       await Promise.resolve(props.onDone?.())
       props.onClose()
     } catch (e) {
@@ -740,61 +1055,180 @@ export function ArtifactUploadSheet(props: {
     }
   }
 
+  const pickedKind = file != null ? materialFileKind(file.name) : null
+  const dropClassName = 'sw-artup-drop'
+    + (dragOver ? ' is-over' : '')
+    + (file != null ? ' has-file' : '')
+    + (file != null && !selection.canUpload ? ' is-error' : '')
+
   return h(Sheet, {
     key: 'art-up',
     title: '直接上传节点产物',
     sub: props.title,
+    className: 'sw-artup-sheet',
     wrapClassName: props.overSheet === true ? 'sw-asm-over' : undefined,
     onClose: props.onClose,
-    footer: h('div', { className: 'sw-sheet-f' },
-      h('span', { className: 'sw-hint' }, '上传 = 直接覆盖这一节的产物；旧版仍留在「版本记录」里。'),
+    footer: h('div', { className: 'sw-sheet-f sw-artup-foot' },
+      h('span', { className: 'sw-hint sw-artup-foot-hint' }, '覆盖当前产物，旧版自动保留在「版本管理」中'),
       h('span', { className: 'sw-grow' }),
-      h('button', { className: 'sw-btn', disabled: busy, onClick: props.onClose }, '取消'),
+      h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: props.onClose }, '取消'),
       h('button', {
+        type: 'button',
         className: 'sw-btn pri',
-        disabled: busy || reading || file == null || data === '' || !extOk,
-        title: !extOk ? '扩展名必须与产物一致' : (file == null ? '先选一个文件' : '写成这一节的产物'),
+        disabled: !canSubmit,
+        title: submitTitle,
         onClick: () => { void submit() },
-      }, busy ? '上传中…' : '上传到该节点'),
+      },
+        busy ? h('span', { className: 'sw-spin', 'aria-hidden': 'true' }) : h(UiIcon, { name: 'upload', size: 14 }),
+        busy ? '上传中…' : '上传到该节点',
+      ),
     ),
   },
-    h('div', { className: 'sw-artup' },
-      // ① 目标：写成哪个文件（服务端按这个路径落盘，不看上传文件叫什么）
-      h('div', { className: 'sw-artup-block' },
-        h('div', { className: 'sw-artup-h' }, '这一节的产物'),
-        h('div', { className: 'sw-artup-name' }, props.output === '' ? '（没有产物路径）' : props.output),
-        h('div', { className: 'sw-form-hint' },
-          '上传的文件会**按这个路径**存成产物（服务端不看上传文件叫什么）。'
-            + (targetName === '' ? '' : '建议先把本地文件改名为「' + targetName + '」，扩展名必须是 .' + targetExt + '。')),
-      ),
-      // ② 选文件
-      h('div', { className: 'sw-artup-block' },
-        h('div', { className: 'sw-artup-h' }, '选择文件'),
-        h('div', { className: 'sw-artup-row' },
-          h('label', { className: 'sw-btn', style: { display: 'inline-flex' } },
-            reading ? '读取中…' : (file == null ? '选择文件…' : '重新选择…'),
-            h('input', { type: 'file', style: { display: 'none' }, disabled: busy || reading, onChange: onPick }),
+    h('div', {
+      className: 'sw-artup' + (dragOver ? ' is-drag-active' : ''),
+      onDragEnter: handleDragEnter,
+      onDragOver: handleDragOver,
+      onDragLeave: handleDragLeave,
+      onDrop: handleDrop,
+    },
+      h('input', {
+        ref: fileInputRef,
+        type: 'file',
+        accept: selection.targetExt !== '' ? '.' + selection.targetExt : undefined,
+        style: { display: 'none' },
+        disabled: busy,
+        onChange: (e: { target?: { files?: ArrayLike<File> | null; value?: string } }) => {
+          const files = e.target?.files ?? null
+          if (e.target != null) e.target.value = ''
+          acceptPickedFiles(files)
+        },
+      }),
+      // ① 顶部目标摘要卡
+      h('div', { className: 'sw-artup-target' },
+        h('div', { className: 'sw-artup-target-h' },
+          h('span', { className: 'sw-artup-target-t' }, '目标保存位置'),
+          h('div', { className: 'sw-artup-badges' },
+            selection.targetExt !== ''
+              ? h('span', { className: 'sw-artup-badge is-ext' }, '.' + selection.targetExt)
+              : null,
+            h('span', { className: 'sw-artup-badge is-auto' }, '自动改名'),
           ),
-          file == null
-            ? h('span', { className: 'sw-dim' }, '还没有选文件')
-            : h('span', { className: 'sw-artup-file' }, file.name + ' · ' + sizeText(file.size)),
         ),
-        // ③ 名称提示：不一致就说清要改成什么
-        file != null && !nameOk
-          ? h('div', { className: 'sw-warn' },
-            '文件名和产物不一致：建议改名为「' + targetName + '」再传。服务端仍会存成「' + props.output
-              + '」，但之后在资源管理器 / 附件管理里容易认错。')
-          : null,
-        file != null && !extOk
-          ? h('div', { className: 'sw-warn' }, '扩展名不对：产物是 .' + targetExt + '，你选的是 .' + fileExt + '，服务端会拒。请换文件或先改扩展名。')
-          : null,
+        h('div', { className: 'sw-artup-path' },
+          selection.targetPath === ''
+            ? h('span', { className: 'sw-artup-path-dir' }, '（未配置产物路径）')
+            : [
+              selection.targetDir !== ''
+                ? h('span', { key: 'dir', className: 'sw-artup-path-dir' }, selection.targetDir)
+                : null,
+              h('span', { key: 'name', className: 'sw-artup-path-name' }, selection.targetName),
+            ],
+        ),
+        h('div', { className: 'sw-artup-target-desc' },
+          selection.targetExt !== ''
+            ? '选择或拖入任意名称的 .' + selection.targetExt + ' 文件即可，上传时将自动重命名为上述目标文件。'
+            : '选择或拖入任意名称的文件即可，上传时将自动重命名为上述目标文件。',
+        ),
       ),
-      h('div', { className: 'sw-artup-block' },
-        h('div', { className: 'sw-artup-h' }, '修改备注（选填）'),
+      // ② 核心拖拽上传区
+      h('div', {
+        className: dropClassName,
+        role: file == null ? 'button' : undefined,
+        tabIndex: file == null ? (busy ? -1 : 0) : undefined,
+        'aria-label': file == null ? '点击选择文件，或将文件拖拽到此处' : undefined,
+        onClick: file == null ? () => openFilePicker() : undefined,
+        onKeyDown: file == null
+          ? (e: { key: string; preventDefault(): void }) => {
+            if ((e.key === 'Enter' || e.key === ' ') && !busy) {
+              e.preventDefault()
+              openFilePicker()
+            }
+          }
+          : undefined,
+        onDragEnter: handleDragEnter,
+        onDragOver: handleDragOver,
+        onDragLeave: handleDragLeave,
+        onDrop: handleDrop,
+      },
+        file == null
+          ? [
+            h('span', { key: 'ico', className: 'sw-artup-drop-ico', 'aria-hidden': 'true' },
+              h(UiIcon, { name: 'upload', size: 20 }),
+            ),
+            h('div', { key: 't', className: 'sw-artup-drop-t' },
+              dragOver ? '松开鼠标立即导入' : '点击选择文件，或将文件拖拽到此处',
+            ),
+            h('div', { key: 's', className: 'sw-artup-drop-s' },
+              selection.targetExt !== ''
+                ? '自动重命名保存 · 仅限 .' + selection.targetExt + ' 格式（上限 200 MB）'
+                : '自动重命名保存 · 支持任意格式（上限 200 MB）',
+            ),
+          ]
+          : [
+            h('div', { key: 'card', className: 'sw-artup-filecard' },
+              h('span', { className: 'sw-artup-fileico', 'aria-hidden': 'true' }, pickedKind?.ico ?? '📦'),
+              h('div', { className: 'sw-artup-filemeta' },
+                h('div', { className: 'sw-artup-filename', title: file.name }, file.name),
+                h('div', { className: 'sw-artup-filesub' },
+                  h('span', null, sizeText(file.size)),
+                  pickedKind != null ? h('span', null, '· ' + pickedKind.label) : null,
+                  reading
+                    ? h('span', { className: 'sw-artup-reading' },
+                      h('span', { className: 'sw-spin', 'aria-hidden': 'true' }),
+                      '读取中…',
+                    )
+                    : null,
+                ),
+              ),
+              h('div', { className: 'sw-artup-fileacts' },
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini sw-artup-act',
+                  disabled: busy,
+                  onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); openFilePicker() },
+                }, '更换文件'),
+                h('button', {
+                  type: 'button',
+                  className: 'sw-mini sw-artup-act is-remove',
+                  disabled: busy,
+                  onClick: (e: { stopPropagation(): void }) => { e.stopPropagation(); clearFile() },
+                }, '移除'),
+              ),
+            ),
+            selection.canUpload && selection.willAutoRename
+              ? h('div', { key: 'rename', className: 'sw-artup-rename', role: 'status' },
+                h('span', { className: 'sw-artup-badge is-auto' }, '自动改名'),
+                h('span', { className: 'sw-artup-rename-map' },
+                  h('span', { className: 'sw-artup-rename-src', title: file.name }, file.name),
+                  h('span', { className: 'sw-artup-rename-arrow', 'aria-hidden': 'true' }, '→'),
+                  h('span', { className: 'sw-artup-rename-dst', title: selection.targetName }, selection.targetName),
+                ),
+              )
+              : null,
+            selection.canUpload && !selection.willAutoRename
+              ? h('div', { key: 'ok', className: 'sw-artup-ok', role: 'status' },
+                h('span', { className: 'sw-artup-ok-ico', 'aria-hidden': 'true' }, h(UiIcon, { name: 'check', size: 14 })),
+                h('span', null, '文件名与格式已匹配，可直接上传'),
+              )
+              : null,
+            !selection.canUpload
+              ? h('div', { key: 'valerr', className: 'sw-artup-err', role: 'alert' }, selection.error)
+              : null,
+            multiNotice !== ''
+              ? h('div', { key: 'multi', className: 'sw-artup-multi', role: 'status' }, multiNotice)
+              : null,
+            h('div', { key: 'hint', className: 'sw-artup-drop-hint' },
+              dragOver ? '松开鼠标立即替换当前文件' : '也可直接将新文件拖入此处替换',
+            ),
+          ],
+      ),
+      // ③ 版本备注输入区
+      h('div', { className: 'sw-artup-note' },
+        h('label', { className: 'sw-artup-note-lbl', htmlFor: noteInputId }, '修改备注（选填）'),
         h('input', {
+          id: noteInputId,
           type: 'text',
-          className: 'sw-input',
-          style: { width: '100%', boxSizing: 'border-box' },
+          className: 'sw-input sw-artup-note-in',
           maxLength: 500,
           disabled: busy,
           value: note,
@@ -803,7 +1237,7 @@ export function ArtifactUploadSheet(props: {
           onChange: (e: { target: { value: string } }) => setNote(e.target.value),
         }),
       ),
-      err === '' ? null : h('div', { className: 'sw-err' }, err),
+      err === '' ? null : h('div', { className: 'sw-artup-err', role: 'alert' }, err),
     ),
   )
 }

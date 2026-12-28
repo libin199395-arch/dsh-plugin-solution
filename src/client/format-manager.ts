@@ -37,6 +37,7 @@ import {
   diffFormatOverrides,
   FORMAT_SECTION_KEYS,
   FORMAT_SECTION_LABELS,
+  hasUnsavedFormatChanges,
   resolveEffectiveFormat,
   type FormatSectionKey,
 } from '../formatmerge.js'
@@ -293,6 +294,7 @@ export function FormatLibraryModal(props: {
   const [defaultFormat, setDefaultFormat] = useState<DocFormatRecord | null>(null)
   const [selectedId, setSelectedId] = useState<string>('')
   const [draft, setDraft] = useState<DocFormatRecord | null>(null)
+  const [baselineDraft, setBaselineDraft] = useState<DocFormatRecord | null>(null)
   const [showAllHeadings, setShowAllHeadings] = useState(false)
   const [expandedHeadings, setExpandedHeadings] = useState<Record<number, boolean>>({})
   const [tocStylesOpen, setTocStylesOpen] = useState(false)
@@ -333,7 +335,18 @@ export function FormatLibraryModal(props: {
   const [pendingAction, setPendingAction] = useState<(() => void) | null>(null)
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState<{ tone: 'ok' | 'err' | 'info'; text: string } | null>(null)
-  const [dirty, setDirty] = useState(false)
+  const isEditingDefault = !isProjectMode && draft != null && draft.id === defaultId
+  const dirty = useMemo<boolean>(() => hasUnsavedFormatChanges({
+    draft,
+    baseline: baselineDraft,
+    isProjectMode,
+    projectBaseFormat,
+    defaultFormat,
+    isEditingDefault,
+  }), [draft, baselineDraft, isProjectMode, projectBaseFormat, defaultFormat, isEditingDefault])
+  useEffect(() => {
+    if (!dirty && pendingAction != null) setPendingAction(null)
+  }, [dirty, pendingAction])
   const [listSearch, setListSearch] = useState('')
   const [rowMenuId, setRowMenuId] = useState('')
   const [rowDelConfirmId, setRowDelConfirmId] = useState('')
@@ -397,7 +410,7 @@ export function FormatLibraryModal(props: {
     if (!id) {
       if (mountedRef.current) {
         setDraft(null)
-        setDirty(false)
+        setBaselineDraft(null)
       }
       return
     }
@@ -409,7 +422,7 @@ export function FormatLibraryModal(props: {
         return
       }
       setDraft(r.item)
-      setDirty(false)
+      setBaselineDraft(r.item)
       const defId = r.defaultId || curDefaultId || defaultId
       if (defId && r.item.id === defId) setDefaultFormat(r.item)
     } catch (e) {
@@ -462,7 +475,7 @@ export function FormatLibraryModal(props: {
         selectedIdRef.current = ''
         setSelectedId('')
         setDraft(null)
-        setDirty(false)
+        setBaselineDraft(null)
       }
     } catch (e) {
       if (!isLatestRequest({ mounted: mountedRef.current, latestSeq: listReqSeqRef.current }, listSeq)) {
@@ -497,11 +510,12 @@ export function FormatLibraryModal(props: {
       if (projRes.ok === true && projRes.effectiveFormat != null) {
         const base = projRes.baseFormat ?? projRes.effectiveFormat
         const customSecs = Array.isArray(projRes.customSections) ? projRes.customSections : []
+        const nextDraft: DocFormatRecord = { ...projRes.effectiveFormat, overrides: [...customSecs] }
         setProjectBaseFormat(base)
         selectedIdRef.current = base.id
         setSelectedId(base.id)
-        setDraft({ ...projRes.effectiveFormat, overrides: [...customSecs] })
-        setDirty(false)
+        setDraft(nextDraft)
+        setBaselineDraft(nextDraft)
       } else {
         setMsg('加载本项目排版格式失败：' + String(projRes.error ?? '未知错误'), 'err')
       }
@@ -583,7 +597,6 @@ export function FormatLibraryModal(props: {
     guardUnsaved(() => props.onClose())
   }
 
-  const isEditingDefault = !isProjectMode && draft != null && draft.id === defaultId
   const effectiveDraft = useMemo<DocFormatRecord | null>(() => {
     if (draft == null) return null
     if (isProjectMode) return resolveProjectDraftPreview(draft, projectBaseFormat)
@@ -594,6 +607,10 @@ export function FormatLibraryModal(props: {
     if (!isProjectMode || effectiveDraft == null || projectBaseFormat == null) return []
     return diffFormatOverrides(effectiveDraft, projectBaseFormat)
   }, [isProjectMode, effectiveDraft, projectBaseFormat])
+  const activeGlobalDiffSections = useMemo<FormatSectionKey[]>(() => {
+    if (isProjectMode || isEditingDefault || effectiveDraft == null || defaultFormat == null) return []
+    return diffFormatOverrides(effectiveDraft, defaultFormat)
+  }, [isProjectMode, isEditingDefault, effectiveDraft, defaultFormat])
 
   const isSectionOverridden = (sec: FormatSectionKey): boolean => {
     if (draft == null) return false
@@ -601,10 +618,20 @@ export function FormatLibraryModal(props: {
     return draft.overrides.includes(sec)
   }
 
+  const isSectionEffectivelyCustomized = (sec: FormatSectionKey): boolean => {
+    if (draft == null || isEditingDefault) return false
+    if (isProjectMode) return activeProjectCustomSections.includes(sec)
+    if (defaultFormat != null && effectiveDraft != null) {
+      const persistedOvr = baselineDraft != null
+        && (baselineDraft.overrides == null || baselineDraft.overrides.includes(sec))
+      return activeGlobalDiffSections.includes(sec) || (persistedOvr && isSectionOverridden(sec))
+    }
+    return isSectionOverridden(sec)
+  }
+
   function patchDraft(updater: (prev: DocFormatRecord) => DocFormatRecord) {
     draftEditVerRef.current += 1
     setDraft((prev) => (prev ? updater(prev) : prev))
-    setDirty(true)
   }
 
   function enableSectionOverride(sec: FormatSectionKey) {
@@ -614,18 +641,47 @@ export function FormatLibraryModal(props: {
       const nextOverrides = p.overrides == null
         ? undefined
         : FORMAT_SECTION_KEYS.filter((k) => k === sec || p.overrides!.includes(k))
-      const basePatch: Partial<DocFormatRecord> =
-        sec === 'page' ? { page: { ...eff.page, margins: { ...eff.page.margins } } }
-          : sec === 'body' ? { body: { ...eff.body } }
-            : sec === 'headings' ? { headings: eff.headings.map((x) => ({ ...x })), headingNumbering: eff.headingNumbering }
-              : sec === 'table' ? { table: { ...eff.table } }
-                : sec === 'media' ? {
-                  image: { ...eff.image, ...(eff.image.pageRules ? { pageRules: eff.image.pageRules.map((r) => ({ ...r })) } : {}) },
-                  figureCaption: { ...eff.figureCaption },
-                  tableCaption: { ...eff.tableCaption },
-                }
-                  : sec === 'hf' ? { header: { ...eff.header }, footer: { ...eff.footer } }
-                    : { toc: { ...eff.toc, ...(eff.toc.styles ? { styles: { ...eff.toc.styles } } : {}) } }
+      let basePatch: Partial<DocFormatRecord>
+      if (sec === 'page') {
+        basePatch = { page: { ...eff.page, margins: { ...eff.page.margins } } }
+      } else if (sec === 'body') {
+        basePatch = { body: { ...eff.body } }
+      } else if (sec === 'headings') {
+        basePatch = { headings: eff.headings.map((x) => ({ ...x })), headingNumbering: eff.headingNumbering }
+      } else if (sec === 'table') {
+        basePatch = { table: { ...eff.table } }
+      } else if (sec === 'media') {
+        basePatch = {
+          image: { ...eff.image, ...(eff.image.pageRules ? { pageRules: eff.image.pageRules.map((r) => ({ ...r })) } : {}) },
+          figureCaption: { ...eff.figureCaption },
+          tableCaption: { ...eff.tableCaption },
+        }
+      } else if (sec === 'hf') {
+        const nextToc: DocFormatRecord['toc'] = { ...p.toc }
+        if (eff.toc.pageNumber !== undefined) nextToc.pageNumber = eff.toc.pageNumber
+        else delete nextToc.pageNumber
+        if (eff.toc.pageNumberStart !== undefined) nextToc.pageNumberStart = eff.toc.pageNumberStart
+        else delete nextToc.pageNumberStart
+        if (eff.toc.footer !== undefined) nextToc.footer = { ...eff.toc.footer }
+        else delete nextToc.footer
+        basePatch = { header: { ...eff.header }, footer: { ...eff.footer }, toc: nextToc }
+      } else {
+        const nextToc: DocFormatRecord['toc'] = {
+          ...eff.toc,
+          ...(eff.toc.footer != null ? { footer: { ...eff.toc.footer } } : {}),
+          ...(eff.toc.styles != null
+            ? {
+              styles: {
+                ...(eff.toc.styles.heading != null ? { heading: { ...eff.toc.styles.heading } } : {}),
+                ...(Array.isArray(eff.toc.styles.levels) ? { levels: eff.toc.styles.levels.map((l) => ({ ...l })) } : {}),
+                ...(eff.toc.styles.figureTable != null ? { figureTable: { ...eff.toc.styles.figureTable } } : {}),
+                ...(eff.toc.styles.pageNumber != null ? { pageNumber: { ...eff.toc.styles.pageNumber } } : {}),
+              },
+            }
+            : {}),
+        }
+        basePatch = { toc: nextToc }
+      }
       return { ...p, ...basePatch, ...(nextOverrides !== undefined ? { overrides: nextOverrides } : {}) }
     })
   }
@@ -696,7 +752,7 @@ export function FormatLibraryModal(props: {
       setItems(r.items)
       if (draft?.id === r.item.id) {
         setDraft(r.item)
-        setDirty(false)
+        setBaselineDraft(r.item)
       }
       setMsg(`已将「${r.item.name}」设为全局默认样式`, 'ok')
       notifyFormatChanged()
@@ -714,7 +770,10 @@ export function FormatLibraryModal(props: {
     setBusy(true)
     try {
       const r = await apiPost<{ ok: boolean; item: DocFormatRecord }>(API + '/formats/update', { id, name })
-      if (draft?.id === id) setDraft((p) => (p ? { ...p, name: r.item.name } : p))
+      if (draft?.id === id) {
+        setDraft((p) => (p ? { ...p, name: r.item.name } : p))
+        setBaselineDraft((p) => (p && p.id === id ? { ...p, name: r.item.name } : p))
+      }
       if (defaultFormat?.id === id) setDefaultFormat((p) => (p ? { ...p, name: r.item.name } : p))
       await loadList(id)
       setMsg(`已重命名为「${r.item.name}」`, 'ok')
@@ -779,9 +838,12 @@ export function FormatLibraryModal(props: {
         })
         if (commit.canApplyMeta && itemReqSeqRef.current === savingItemSeq) {
           setProjectBaseFormat(nextBase)
+          const savedDraft: DocFormatRecord = { ...r.effectiveFormat, overrides: [...nextCustomSecs] }
           if (commit.canOverwriteDraft) {
-            setDraft({ ...r.effectiveFormat, overrides: [...nextCustomSecs] })
-            setDirty(false)
+            setDraft(savedDraft)
+            setBaselineDraft(savedDraft)
+          } else {
+            setBaselineDraft(savedDraft)
           }
         }
         setMsg(
@@ -793,7 +855,21 @@ export function FormatLibraryModal(props: {
         notifyFormatChanged(props.projectDir)
         return
       }
-      const r = await apiPost<{ ok: boolean; item: DocFormatRecord }>(API + '/formats/update', draft)
+      let draftToSave: DocFormatRecord = draft
+      if (!isEditingDefault && draft.overrides != null && defaultFormat != null) {
+        const eff = effectiveDraft ?? draft
+        const diffSecs = new Set<FormatSectionKey>(diffFormatOverrides(eff, defaultFormat))
+        const baseOvr = baselineDraft == null
+          ? new Set<FormatSectionKey>()
+          : (baselineDraft.overrides == null
+            ? new Set<FormatSectionKey>(FORMAT_SECTION_KEYS)
+            : new Set<FormatSectionKey>(baselineDraft.overrides))
+        const cleanedOverrides = draft.overrides.filter((sec) => baseOvr.has(sec) || diffSecs.has(sec))
+        if (cleanedOverrides.length !== draft.overrides.length) {
+          draftToSave = { ...draft, overrides: cleanedOverrides }
+        }
+      }
+      const r = await apiPost<{ ok: boolean; item: DocFormatRecord }>(API + '/formats/update', draftToSave)
       if (!mountedRef.current) return
       if (r.item.id === defaultId) setDefaultFormat(r.item)
       const commit = shouldCommitSaveResult({
@@ -805,8 +881,10 @@ export function FormatLibraryModal(props: {
       })
       if (commit.canOverwriteDraft && itemReqSeqRef.current === savingItemSeq) {
         setDraft(r.item)
-        setDirty(false)
+        setBaselineDraft(r.item)
         await loadList(r.item.id)
+      } else if (commit.canApplyMeta && itemReqSeqRef.current === savingItemSeq) {
+        setBaselineDraft(r.item)
       }
       setMsg(`已保存「${r.item.name}」`, 'ok')
       // 三处预览共用同一份生效格式：保存后广播，节点正文/合稿预览不用刷新页面也能重拉
@@ -840,11 +918,12 @@ export function FormatLibraryModal(props: {
       }
       const nextBase = r.baseFormat ?? r.effectiveFormat
       const nextCustomSecs = Array.isArray(r.customSections) ? r.customSections : []
+      const nextDraft: DocFormatRecord = { ...r.effectiveFormat, overrides: [...nextCustomSecs] }
       setProjectBaseFormat(nextBase)
       selectedIdRef.current = nextBase.id
       setSelectedId(nextBase.id)
-      setDraft({ ...r.effectiveFormat, overrides: [...nextCustomSecs] })
-      setDirty(false)
+      setDraft(nextDraft)
+      setBaselineDraft(nextDraft)
       setResetProjectConfirm(false)
       setMsg(`已切换本项目基准格式为《${nextBase.name}》`, 'ok')
       notifyFormatChanged(props.projectDir)
@@ -873,9 +952,10 @@ export function FormatLibraryModal(props: {
         return
       }
       const nextBase = r.baseFormat ?? r.effectiveFormat
+      const nextDraft: DocFormatRecord = { ...r.effectiveFormat, overrides: [] }
       setProjectBaseFormat(nextBase)
-      setDraft({ ...r.effectiveFormat, overrides: [] })
-      setDirty(false)
+      setDraft(nextDraft)
+      setBaselineDraft(nextDraft)
       setMsg(`已恢复完全继承基准格式《${nextBase.name}》`, 'ok')
       notifyFormatChanged(props.projectDir)
     } catch (e) {
@@ -1119,7 +1199,18 @@ export function FormatLibraryModal(props: {
       h('div', null, '当前格式有未保存修改：先「保存格式」或「放弃修改」。'),
       h('div', { className: 'sw-covlib-delacts' },
         h('button', { type: 'button', className: 'sw-btn', disabled: busy, onClick: () => setPendingAction(null) }, '继续编辑'),
-        h('button', { type: 'button', className: 'sw-btn danger', disabled: busy, onClick: () => { const act = pendingAction; setPendingAction(null); setDirty(false); act?.() } }, '放弃修改'),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn danger',
+          disabled: busy,
+          onClick: () => {
+            const act = pendingAction
+            headerBgDirtyRef.current = null
+            if (baselineDraft != null) setDraft(baselineDraft)
+            setPendingAction(null)
+            act?.()
+          },
+        }, '放弃修改'),
         h('button', { type: 'button', className: 'sw-btn pri', disabled: busy || !draft, onClick: () => { const act = pendingAction; setPendingAction(null); void onSave().then(() => act?.()) } }, '保存格式'),
       ),
     )
@@ -1273,21 +1364,26 @@ export function FormatLibraryModal(props: {
         }, '自定义'),
       )
     }
+    const customized = !isEditingDefault && isSectionEffectivelyCustomized(sec)
     return h('div', { id, key: id, className: 'sw-fmt-card' },
       h('div', { className: 'sw-fmt-card-h' },
         h('span', { className: 'sw-fmt-card-t' }, title),
-        !isEditingDefault ? h('span', { className: 'sw-fmt-ovr-tag' }, isProjectMode ? '本项目定制' : '已自定义') : null,
+        customized ? h('span', { className: 'sw-fmt-ovr-tag' }, isProjectMode ? '本项目定制' : '已自定义') : null,
         h('span', { className: 'sw-grow' }),
         headerExtra ?? null,
         !isEditingDefault
           ? h('button', {
             type: 'button',
             className: 'sw-mini',
-            title: isProjectMode
-              ? '放弃本项目在此模块的定制，恢复继承基准格式'
-              : '放弃本模块的自定义设置，恢复实时继承全局默认样式',
+            title: customized
+              ? (isProjectMode
+                ? '放弃本项目在此模块的定制，恢复继承基准格式'
+                : '放弃本模块的自定义设置，恢复实时继承全局默认样式')
+              : (isProjectMode
+                ? '收起参数卡片，保持沿用基准格式'
+                : '收起参数卡片，保持沿用全局默认样式'),
             onClick: () => resetSectionOverride(sec),
-          }, isProjectMode ? '恢复沿用基准' : '恢复沿用默认')
+          }, customized ? (isProjectMode ? '恢复沿用基准' : '恢复沿用默认') : '收起')
           : null,
       ),
       bodyFn(draft),
@@ -1969,7 +2065,9 @@ export function FormatLibraryModal(props: {
                     if (hex != null) {
                       headerBgDirtyRef.current = null
                       recordRecentColor(hex)
-                      if (hex !== v) patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: hex } }))
+                      if (hex.toLowerCase() !== v.trim().toLowerCase()) {
+                        patchDraft((p) => ({ ...p, table: { ...p.table, headerBg: hex } }))
+                      }
                     }
                   }
                   return h('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
@@ -2008,7 +2106,7 @@ export function FormatLibraryModal(props: {
                   h('button', {
                     key: c.label,
                     type: 'button',
-                    className: 'sw-fmt-swatchbtn' + ((d.table.headerBg ?? '') === c.val ? ' on' : ''),
+                    className: 'sw-fmt-swatchbtn' + ((d.table.headerBg ?? '').trim().toUpperCase() === c.val ? ' on' : ''),
                     onClick: () => {
                       headerBgDirtyRef.current = null
                       if (c.val !== '') recordRecentColor(c.val)
@@ -2807,7 +2905,7 @@ export function FormatLibraryModal(props: {
     draft != null
       ? h('div', { key: 'anchors', ref: anchorBarRef, className: 'sw-fmt-main-anchors', role: 'navigation', 'aria-label': '排版分区快捷跳转' },
         ...GROUPS.map((g) => {
-          const activeOvr = !isEditingDefault && isSectionOverridden(g.sec)
+          const activeOvr = !isEditingDefault && isSectionEffectivelyCustomized(g.sec)
           return h('button', {
             key: g.id,
             type: 'button',
@@ -3043,7 +3141,7 @@ export function FormatLibraryModal(props: {
             ? h('div', { ref: midRef, className: 'sw-fmt-mid', style: { display: 'flex', flexDirection: 'column', minHeight: 0 } },
               h('div', { ref: anchorBarRef, className: 'sw-fmt-anchors' },
                 ...GROUPS.map((g) => {
-                  const activeOvr = !isEditingDefault && isSectionOverridden(g.sec)
+                  const activeOvr = !isEditingDefault && isSectionEffectivelyCustomized(g.sec)
                   return h('button', {
                     key: g.id,
                     type: 'button',

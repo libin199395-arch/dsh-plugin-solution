@@ -50,10 +50,13 @@ export {
   type OoxmlTableBlock,
   type OoxmlTableCellSpec,
   type OoxmlTableOfFiguresStyle,
+  type OoxmlTocCaptionHint,
   type OoxmlTocConfig,
   type OoxmlTocFooterStyle,
+  type OoxmlTocHeadingHint,
   type OoxmlTocHeadingStyle,
   type OoxmlTocLevelStyle,
+  type OoxmlTocPageHints,
   type OoxmlTocPageNumberStyle,
   type OoxmlTocStyles,
   packZip,
@@ -105,3 +108,13 @@ export {
   buildDocx,
   type TocEntryItem,
 } from './ooxml/document-builder.js'
+export {
+  applyOoxmlTocPageHints,
+  type ApplyTocPageHintsResult,
+  type ApplyTocPageHintsTargets,
+  type EstimatedOoxmlTocPages,
+  estimateOoxmlTocPages,
+  type EstimateOoxmlTocPagesOpts,
+  estimateTextLinesPt,
+  type ResolvedOoxmlImageEstimate,
+} from './ooxml/toc-page-estimator.js'

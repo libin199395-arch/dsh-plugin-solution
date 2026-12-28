@@ -17,6 +17,7 @@ import {
   formatOriginalBytes,
   matchesOriginalKindFilter,
   originalKindBadgeMeta,
+  validateOriginalUploadFile,
 } from './originals-logic.js'
 import { UiBadge } from './ui-primitives.js'
 import { UnifiedPaperZoomBar, clampPaperZoom, usePaperWheelZoom } from './unified-doc-shell.js'
@@ -26,6 +27,7 @@ import {
   InfoHelpButton,
   SW_LIBRARY_MUTATED_EVENT,
   Sheet,
+  fileDataUrl,
   useMobileNarrow,
   type MaterialCard,
 } from './ui-shared.js'
@@ -204,7 +206,7 @@ export function QuickOriginalPreviewSheet(props: {
   )
 }
 
-/* ---------------- 1. 紧凑型全局原件多选弹窗 ---------------- */
+/* ---------------- 1. 紧凑型全局原件多选与原地上传弹窗 ---------------- */
 
 export function OriginalMultiPickerSheet(props: {
   title?: string
@@ -213,6 +215,7 @@ export function OriginalMultiPickerSheet(props: {
   items?: OriginalItemMeta[]
   confirmText?: string
   busy?: boolean
+  toast?: (s: string) => void
   onConfirm: (nextIds: string[]) => void | Promise<void>
   onClose: () => void
 }): unknown {
@@ -222,29 +225,47 @@ export function OriginalMultiPickerSheet(props: {
   const [q, setQ] = useState('')
   const [kindFilter, setKindFilter] = useState('all')
   const [tagFilter, setTagFilter] = useState('')
+  const [uploading, setUploading] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState('')
+  const [uploadError, setUploadError] = useState('')
+  const [uploadNotice, setUploadNotice] = useState('')
+  const [dragOver, setDragOver] = useState(false)
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const dragDepthRef = useRef(0)
+  const selfBroadcastRef = useRef(false)
+  const hasLoadedRef = useRef(props.items != null)
 
   useEffect(() => {
     if (props.items != null) {
       setLoadedItems(props.items)
+      hasLoadedRef.current = true
       setLoading(false)
       return
     }
     let alive = true
-    const fetchList = (): void => {
-      setLoading(true)
+    const fetchList = (silent: boolean): void => {
+      if (!silent && !hasLoadedRef.current) setLoading(true)
       void apiGet<OriginalListResponse & { error?: string }>(API + '/originals/list')
         .then((j) => {
           if (!alive) return
-          if (j.ok === true && Array.isArray(j.items)) setLoadedItems(j.items)
+          if (j.ok === true && Array.isArray(j.items)) {
+            setLoadedItems(j.items)
+            hasLoadedRef.current = true
+          }
         })
         .catch(() => {})
         .finally(() => { if (alive) setLoading(false) })
     }
-    fetchList()
-    if (typeof window !== 'undefined') window.addEventListener(SW_LIBRARY_MUTATED_EVENT, fetchList)
+    fetchList(false)
+    const onMutated = (): void => {
+      if (selfBroadcastRef.current) return
+      fetchList(true)
+    }
+    if (typeof window !== 'undefined') window.addEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
     return () => {
       alive = false
-      if (typeof window !== 'undefined') window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, fetchList)
+      if (typeof window !== 'undefined') window.removeEventListener(SW_LIBRARY_MUTATED_EVENT, onMutated)
     }
   }, [props.items])
 
@@ -267,17 +288,164 @@ export function OriginalMultiPickerSheet(props: {
       .sort(compareOriginalsByPinyin)
   }, [loadedItems, kindFilter, tagFilter, terms])
 
+  const busyAll = props.busy === true || uploading
+
   const toggle = (id: string): void => {
+    if (busyAll) return
     setDraftIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
   }
 
-  const sheetTitle = props.title ?? '从文件库选择（零拷贝只读关联）'
-  const helpSub = props.sub ?? '勾选后将文件库中的文件以只读引用（orig:<id>）挂载到当前节点，不复制文件；派工时自动放行给写手读取（含高清原图直接复用）。'
+  const handleUploadFiles = async (rawList: FileList | File[] | null): Promise<void> => {
+    const arr = rawList == null ? [] : Array.from(rawList)
+    if (arr.length === 0 || busyAll) return
+    setUploadError('')
+    setUploadNotice('')
+
+    const validFiles: File[] = []
+    const preErrors: string[] = []
+    for (const f of arr) {
+      const errMsg = validateOriginalUploadFile(f)
+      if (errMsg != null) {
+        preErrors.push(errMsg)
+        props.toast?.(errMsg)
+      } else {
+        validFiles.push(f)
+      }
+    }
+    if (preErrors.length > 0) setUploadError(preErrors.join('；'))
+    if (validFiles.length === 0) return
+
+    setUploading(true)
+    let newCount = 0
+    let dupCount = 0
+    const failErrors: string[] = []
+    try {
+      for (let i = 0; i < validFiles.length; i += 1) {
+        const f = validFiles[i]
+        setUploadProgress(
+          validFiles.length > 1
+            ? `上传中 (${String(i + 1)}/${String(validFiles.length)})…`
+            : '上传中…',
+        )
+        const dataUrl = await fileDataUrl(f)
+        const j = await apiPost<{
+          ok?: boolean
+          item?: OriginalItemMeta
+          duplicateOf?: { id: string; title: string }
+          error?: string
+        }>(API + '/originals/upload', {
+          fileName: f.name,
+          data: dataUrl,
+          deduplicate: true,
+          ...(tagFilter !== '' ? { tags: [tagFilter] } : {}),
+        })
+        if (j.ok !== true || j.item == null) {
+          const msg = `上传「${f.name}」失败：${String(j.error ?? '未知错误')}`
+          failErrors.push(msg)
+          props.toast?.(msg)
+          continue
+        }
+        const saved = j.item
+        if (j.duplicateOf != null) dupCount += 1
+        else newCount += 1
+        hasLoadedRef.current = true
+        setLoading(false)
+        setLoadedItems((prev) => {
+          const idx = prev.findIndex((x) => x.id === saved.id)
+          if (idx >= 0) {
+            const next = prev.slice()
+            next[idx] = saved
+            return next
+          }
+          return [saved, ...prev]
+        })
+        setDraftIds((prev) => (prev.includes(saved.id) ? prev : [...prev, saved.id]))
+      }
+
+      const combinedErrors = [...preErrors, ...failErrors]
+      if (combinedErrors.length > 0) setUploadError(combinedErrors.join('；'))
+
+      const totalOk = newCount + dupCount
+      if (totalOk > 0) {
+        const okMsg = newCount > 0 && dupCount === 0
+          ? `已上传 ${String(newCount)} 份文件并自动勾选`
+          : newCount === 0 && dupCount === 1
+            ? '已复用文件管理中同内容文件并自动勾选'
+            : newCount === 0
+              ? `已复用文件管理中 ${String(dupCount)} 份同内容文件并自动勾选`
+              : `已上传 ${String(newCount)} 份新文件、复用 ${String(dupCount)} 份同内容文件并自动勾选`
+        setUploadNotice(okMsg)
+        props.toast?.(okMsg)
+        if (typeof window !== 'undefined') {
+          selfBroadcastRef.current = true
+          try {
+            window.dispatchEvent(new CustomEvent(SW_LIBRARY_MUTATED_EVENT))
+          } finally {
+            selfBroadcastRef.current = false
+          }
+        }
+      }
+    } catch (e) {
+      const msg = '上传文件失败：' + (e instanceof Error ? e.message : String(e))
+      setUploadError([...preErrors, ...failErrors, msg].join('；'))
+      props.toast?.(msg)
+    } finally {
+      setUploading(false)
+      setUploadProgress('')
+    }
+  }
+
+  const isFileDrag = (dt: DataTransfer | null | undefined): boolean => {
+    if (dt == null) return false
+    if (dt.types != null) {
+      const list = Array.from(dt.types)
+      if (list.includes('Files')) return true
+    }
+    return (dt.files?.length ?? 0) > 0
+  }
+
+  const onDragEnter = (e: { preventDefault?: () => void; stopPropagation?: () => void; dataTransfer?: DataTransfer | null }): void => {
+    if (busyAll || !isFileDrag(e.dataTransfer)) return
+    e.preventDefault?.()
+    e.stopPropagation?.()
+    dragDepthRef.current += 1
+    setDragOver(true)
+  }
+
+  const onDragOver = (e: { preventDefault?: () => void; stopPropagation?: () => void; dataTransfer?: DataTransfer | null }): void => {
+    if (busyAll || !isFileDrag(e.dataTransfer)) return
+    e.preventDefault?.()
+    e.stopPropagation?.()
+    if (e.dataTransfer != null) {
+      try { e.dataTransfer.dropEffect = 'copy' } catch { /* ignore */ }
+    }
+    if (!dragOver) setDragOver(true)
+  }
+
+  const onDragLeave = (e: { preventDefault?: () => void; stopPropagation?: () => void }): void => {
+    e.preventDefault?.()
+    e.stopPropagation?.()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setDragOver(false)
+  }
+
+  const onDrop = (e: { preventDefault?: () => void; stopPropagation?: () => void; dataTransfer?: DataTransfer | null }): void => {
+    e.preventDefault?.()
+    e.stopPropagation?.()
+    dragDepthRef.current = 0
+    setDragOver(false)
+    if (busyAll) return
+    const files = e.dataTransfer?.files
+    if (files != null && files.length > 0) void handleUploadFiles(files)
+  }
+
+  const sheetTitle = props.title ?? '选择或上传参考文件（文件管理）'
+  const helpSub = props.sub ?? '勾选已有文件或直接上传/拖拽本地文件存入全局「文件管理」，以只读引用（orig:<id>）挂载到当前节点；派工时自动放行给写手读取（含高清原图直接复用）。'
 
   return h(Sheet, {
     title: sheetTitle,
     wrapClassName: 'sw-asm-over',
-    onClose: () => { if (props.busy !== true) props.onClose() },
+    onClose: () => { if (!busyAll) props.onClose() },
     headAction: h(InfoHelpButton, {
       title: sheetTitle + '说明',
       align: 'right',
@@ -289,7 +457,7 @@ export function OriginalMultiPickerSheet(props: {
         ? h('button', {
           type: 'button',
           className: 'sw-mini',
-          disabled: props.busy === true,
+          disabled: busyAll,
           onClick: () => setDraftIds([]),
         }, '清空已选')
         : null,
@@ -297,25 +465,50 @@ export function OriginalMultiPickerSheet(props: {
       h('button', {
         type: 'button',
         className: 'sw-btn',
-        disabled: props.busy === true,
+        disabled: busyAll,
         onClick: props.onClose,
       }, '取消'),
       h('button', {
         type: 'button',
         className: 'sw-btn pri',
-        disabled: props.busy === true,
+        disabled: busyAll,
         onClick: () => { void props.onConfirm(draftIds) },
       }, props.busy === true ? '保存中…' : (props.confirmText ?? '确认关联')),
     ),
   },
-    h('div', { style: { padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: '10px', maxHeight: '66vh', overflow: 'auto' } },
+    h('div', {
+      className: 'sw-orig-pick-body',
+      onDragEnter,
+      onDragOver,
+      onDragLeave,
+      onDrop,
+    },
       h('input', {
-        className: 'sw-input',
-        value: q,
-        placeholder: '搜索文件标题 / 文件名 / 标签 / 拼音首字母…',
-        'aria-label': '搜索文件库',
-        onChange: (e: { target: { value: string } }) => setQ(e.target.value),
+        ref: fileInputRef,
+        type: 'file',
+        multiple: true,
+        style: { display: 'none' },
+        onChange: (e: { target: { files?: FileList | null; value: string } }) => {
+          const files = e.target.files != null ? Array.from(e.target.files) : []
+          e.target.value = ''
+          if (files.length > 0) void handleUploadFiles(files)
+        },
       }),
+      h('div', { className: 'sw-orig-pick-toolbar' },
+        h('input', {
+          className: 'sw-input sw-orig-pick-search',
+          value: q,
+          placeholder: '搜索文件标题 / 文件名 / 标签 / 拼音首字母…',
+          'aria-label': '搜索文件库',
+          onChange: (e: { target: { value: string } }) => setQ(e.target.value),
+        }),
+        h('button', {
+          type: 'button',
+          className: 'sw-btn pri sw-orig-pick-upbtn',
+          disabled: busyAll,
+          onClick: () => fileInputRef.current?.click(),
+        }, uploading ? (uploadProgress || '上传中…') : '上传本地文件'),
+      ),
       h('div', { className: 'sw-orig-pick-kinds', role: 'tablist', 'aria-label': '按文件类型筛选' },
         ...ORIGINAL_KIND_FILTER_OPTIONS.map((opt) => h('button', {
           key: 'ok-' + opt.key,
@@ -342,55 +535,81 @@ export function OriginalMultiPickerSheet(props: {
           }, `${tg} (${String(cnt)})`)),
         )
         : null,
-      loading
-        ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } }, '正在读取文件库…')
-        : filtered.length === 0
-          ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } },
-            loadedItems.length === 0
-              ? '文件库暂无文件，请先前往『文件管理』上传文件。'
-              : '没有匹配的文件')
-          : filtered.map((it) => {
-            const on = draftIds.includes(it.id)
-            const badge = originalKindBadgeMeta(it.kind)
-            return h('div', {
-              key: 'omp-' + it.id,
-              className: 'sw-kb-pickcard' + (on ? ' on' : ''),
-              onClick: () => toggle(it.id),
-            },
-              h('div', { className: 'sw-kb-pickcard-h' },
-                h('input', { type: 'checkbox', checked: on, onChange: () => {} }),
-                h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
-                h('span', {
-                  className: 'sw-orig-pick-title sw-mq-wrap is-inline',
-                  'data-sw-mq-auto': '1',
-                  title: it.title,
-                }, h('span', { className: 'sw-mq-inner' }, it.title)),
-                h('span', { className: 'sw-dim' }, formatOriginalBytes(it.bytes)),
-              ),
-              h('div', { className: 'sw-kb-pickcard-sum' },
-                it.note !== '' ? `${it.fileName} · ${it.note}` : it.fileName,
-              ),
-              (it.tags?.length ?? 0) > 0
-                ? h('div', { className: 'sw-kb-pickcard-meta' },
-                  ...(it.tags ?? []).map((tg) => h('span', { key: tg, className: 'sw-nlm-tag', title: tg },
-                    h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
-                      h('span', { className: 'sw-mq-inner' }, tg),
-                    ),
-                  )))
-                : null,
-            )
-          }),
+      uploadError !== ''
+        ? h('div', { className: 'sw-orig-pick-notice is-err', role: 'alert' }, uploadError)
+        : null,
+      uploadNotice !== ''
+        ? h('div', { className: 'sw-orig-pick-notice is-ok', role: 'status', 'aria-live': 'polite' }, uploadNotice)
+        : null,
+      loadedItems.length > 0
+        ? h('div', { className: 'sw-orig-pick-dropbar' },
+          '支持将本地文件拖拽到弹窗任意位置直接上传至「文件管理」并自动勾选（单文件上限 50MB）')
+        : null,
+      h('div', { className: 'sw-orig-pick-list' },
+        loading && loadedItems.length === 0
+          ? h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } }, '正在读取文件库…')
+          : filtered.length === 0
+            ? (loadedItems.length === 0
+              ? h('button', {
+                type: 'button',
+                className: 'sw-orig-pick-empty-drop',
+                disabled: busyAll,
+                onClick: () => fileInputRef.current?.click(),
+              },
+                h('span', { className: 'sw-orig-pick-empty-title' }, '点击上传或拖拽本地文件至此'),
+                h('span', { className: 'sw-orig-pick-empty-sub' },
+                  '文件管理暂无文件，点击此处或将本地文件拖拽至此，上传后自动归档到『文件管理』并勾选关联（单文件上限 50MB）'),
+              )
+              : h('div', { className: 'sw-dim', style: { padding: '18px', textAlign: 'center' } }, '没有匹配的文件'))
+            : filtered.map((it) => {
+              const on = draftIds.includes(it.id)
+              const badge = originalKindBadgeMeta(it.kind)
+              return h('div', {
+                key: 'omp-' + it.id,
+                className: 'sw-kb-pickcard' + (on ? ' on' : ''),
+                onClick: () => toggle(it.id),
+              },
+                h('div', { className: 'sw-kb-pickcard-h' },
+                  h('input', { type: 'checkbox', checked: on, onChange: () => {} }),
+                  h('span', { className: 'sw-orig-badge ' + badge.cls }, badge.label),
+                  h('span', {
+                    className: 'sw-orig-pick-title sw-mq-wrap is-inline',
+                    'data-sw-mq-auto': '1',
+                    title: it.title,
+                  }, h('span', { className: 'sw-mq-inner' }, it.title)),
+                  h('span', { className: 'sw-dim' }, formatOriginalBytes(it.bytes)),
+                ),
+                h('div', { className: 'sw-kb-pickcard-sum' },
+                  it.note !== '' ? `${it.fileName} · ${it.note}` : it.fileName,
+                ),
+                (it.tags?.length ?? 0) > 0
+                  ? h('div', { className: 'sw-kb-pickcard-meta' },
+                    ...(it.tags ?? []).map((tg) => h('span', { key: tg, className: 'sw-nlm-tag', title: tg },
+                      h('span', { className: 'sw-mq-wrap is-inline sw-pill-mq', 'data-sw-mq-auto': '1' },
+                        h('span', { className: 'sw-mq-inner' }, tg),
+                      ),
+                    )))
+                  : null,
+              )
+            }),
+      ),
+      dragOver
+        ? h('div', { className: 'sw-orig-dropmask', 'aria-live': 'polite' },
+          h('div', { className: 'sw-orig-dropmask-box' }, '松开鼠标，上传文件到『文件管理』并自动勾选关联'),
+        )
+        : null,
     ),
   )
 }
 
-/* ---------------- 2. 节点配置面板内「关联全局参考原件（零拷贝只读）」 ---------------- */
+/* ---------------- 2. 节点配置面板内「参考文件（文件管理）」 ---------------- */
 
 export function UnitOriginalRefsSection(props: {
   dir: string
   unitId: string
   inputs?: string[]
   mats: MaterialCard[]
+  isFirst?: boolean
   toast: (s: string) => void
   onChanged: () => void
 }): unknown {
@@ -455,24 +674,24 @@ export function UnitOriginalRefsSection(props: {
     }
   }
 
-  return h('div', { className: 'sw-cfg-lf-sec sw-cfg-lf-sep' },
+  return h('div', { className: props.isFirst === true ? 'sw-cfg-lf-sec' : 'sw-cfg-lf-sec sw-cfg-lf-sep' },
     h('div', { className: 'sw-cfg-lf-row' },
       h('div', { className: 'sw-cfg-lf-meta' },
         h('div', { className: 'sw-cfg-lf-title' },
-          '关联文件库参考文件',
+          '参考文件（文件管理）',
           boundIds.length > 0
             ? h('span', { className: 'sw-cfg-lf-cnt' }, `已关联 ${String(boundIds.length)} 份`)
             : null,
         ),
         h('div', { className: 'sw-form-hint sw-cfg-lf-hint' },
-          '零拷贝只读挂载文件库文件（资质证明、政策文件、高清架构图等），派工时自动纳入写手只读参考材料范围。'),
+          '从全局「文件管理」勾选或直接上传本地文件（表格、政策文档、高清图等），以只读引用挂载到本节；点击 × 仅解除本节关联，不删除文件管理原文件。'),
       ),
       h('button', {
         type: 'button',
         className: 'sw-btn',
         disabled: saving,
         onClick: () => setPickerOpen(true),
-      }, '从文件库选择'),
+      }, '选择 / 上传参考文件'),
     ),
 
     boundIds.length > 0
@@ -525,7 +744,7 @@ export function UnitOriginalRefsSection(props: {
                 type: 'button',
                 className: 'sw-mini sw-orig-ref-unbind',
                 disabled: saving,
-                title: '解除本节对该文件的关联（不删除文件库文件）',
+                title: '解除本节对该文件的关联（不删除文件管理原文件）',
                 'aria-label': '解除关联 ' + title,
                 onClick: () => { void applyRefs(boundIds.filter((x) => x !== id)) },
               }, '×'),
@@ -537,10 +756,11 @@ export function UnitOriginalRefsSection(props: {
 
     pickerOpen
       ? h(OriginalMultiPickerSheet, {
-        title: '从文件库选择参考文件',
+        title: '选择或上传参考文件（文件管理）',
         selectedIds: boundIds,
         confirmText: '确认关联',
         busy: saving,
+        toast: props.toast,
         onConfirm: applyRefs,
         onClose: () => setPickerOpen(false),
       })

@@ -437,6 +437,7 @@ export function createMaterialsHandlers(ctx: MaterialsCtx): MaterialsHandler[] {
             }
           }
           const movedRel = join('素材库', LIB_TRASH, movedName)
+          invalidateStateSnapshot(project)
           recordFlow(project, {
             action: MATERIAL_ACTION.remove, file: key, nodeId: inputsRemoved.join('、'),
             how: MATERIAL_HOW.panel, originPath: movedRel,

@@ -249,6 +249,8 @@ export type UnitPanelProps = {
   onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void
   /** 打开项目级「节点管理」弹窗并定位到指定节点与页签 */
   onOpenDepsConfig?: (unitId: string, tab?: ProjectNodeManagerTab) => void
+  /** 全屏覆盖弹层打开时挂起后台正文只读视图，消除跨界面 DOM 与样式重算拖累 */
+  previewSuspended?: boolean
   /** Prompt 605：上提至右侧第 1 行核心区的项目级运行按钮（开工 / 暂停 / 中止及异常恢复） */
   projectRunActions?: unknown
 }
@@ -541,6 +543,52 @@ export function AbortUnitButton(props: { dir: string; id: string; toast: (s: str
   }, busy ? '中止中…' : '中止本节')
 }
 
+/**
+ * 计算单节点拉取 `GET /artifact` 的完整同步签名：
+ * 覆盖外部媒体刷新、消息中心节点改盘事件、节点状态/阶段/重试次数/产物路径与版本元信息；
+ * 空闲轮询各字段不变时签名恒定（零多余请求）。
+ */
+export function buildUnitArtifactSyncKey(
+  dir: string,
+  n: Pick<Node, 'id' | 'status' | 'stage' | 'attempts' | 'output' | 'outputVersion'>,
+  artSeq: number,
+  externalMediaRev = 0,
+  imRefreshSeq = 0,
+): string {
+  const ov = n.outputVersion
+  return [
+    String(dir ?? ''),
+    String(n.id ?? ''),
+    String(artSeq),
+    String(externalMediaRev),
+    String(imRefreshSeq),
+    String(n.status ?? ''),
+    String(n.stage ?? ''),
+    String(n.attempts ?? 0),
+    String(n.output ?? ''),
+    String(ov?.n ?? 0),
+    String(ov?.sha1 ?? ''),
+    String(ov?.at ?? ''),
+    String(ov?.bytes ?? 0),
+  ].join('\0')
+}
+
+/**
+ * 判断 `solution:im-unit-updated` 自定义事件是否命中当前项目与当前节点。
+ */
+export function matchesImUnitUpdatedEvent(detail: unknown, dir: string, unitId: string): boolean {
+  if (detail == null || typeof detail !== 'object') return false
+  const rec = detail as { project?: unknown; unitId?: unknown }
+  const evUnitId = typeof rec.unitId === 'string' ? rec.unitId.trim() : ''
+  if (evUnitId === '' || unitId === '' || evUnitId !== unitId) return false
+  const evProj = typeof rec.project === 'string' ? rec.project.trim() : ''
+  if (evProj !== '') {
+    const norm = (p: string): string => String(p ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    if (norm(evProj) !== norm(dir)) return false
+  }
+  return true
+}
+
 /** 节详情：宽屏是常驻右栏（overlay=false），窄屏由 Drawer 包成叠层。 */
 export function UnitPanel(props: UnitPanelProps): unknown {
   const n = props.n
@@ -558,6 +606,9 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const contentActRef = useRef<UnitContentActionHandle | null>(null)
   const [contentEditing, setContentEditing] = useState(false)
   const [artSeq, setArtSeq] = useState(0)
+  const [imRefreshSeq, setImRefreshSeq] = useState(0)
+  const [unitMediaSeq, setUnitMediaSeq] = useState(0)
+  const artReqSeqRef = useRef(0)
   const boxRef = useRef<HTMLDivElement | null>(null)
   const regenBtnRef = useRef<HTMLButtonElement | null>(null)
   const regenPopRef = useRef<HTMLDivElement | null>(null)
@@ -565,7 +616,26 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const drawerDown = useRef(false)
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    const onImUnitUpdated = (rawEv: Event): void => {
+      const detail = (rawEv as CustomEvent<unknown>).detail
+      if (matchesImUnitUpdatedEvent(detail, props.dir, n.id)) {
+        setImRefreshSeq((x) => x + 1)
+      }
+    }
+    window.addEventListener('solution:im-unit-updated', onImUnitUpdated)
+    return () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('solution:im-unit-updated', onImUnitUpdated)
+      }
+    }
+  }, [props.dir, n.id])
+
+  const artSyncKey = buildUnitArtifactSyncKey(props.dir, n, artSeq, props.externalMediaRev ?? 0, imRefreshSeq)
+
+  useEffect(() => {
     let alive = true
+    const reqSeq = ++artReqSeqRef.current
     const curArtKey = props.dir + '\0' + n.id
     const nodeChanged = lastArtKeyRef.current !== curArtKey
     lastArtKeyRef.current = curArtKey
@@ -587,7 +657,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       captionNumbering?: 'seq' | 'chapter' | 'field'
     }>(API + '/artifact?dialog=' + encodeURIComponent(props.dir) + '&unit=' + encodeURIComponent(n.id) + '&full=1')
       .then((j) => {
-        if (!alive) return
+        if (!alive || artReqSeqRef.current !== reqSeq) return
         setArtHeadingNum(typeof j.headingNum === 'string' ? j.headingNum : '')
         setArtFigureOffset(typeof j.chapterFigureOffset === 'number' && Number.isFinite(j.chapterFigureOffset) ? Math.max(0, Math.floor(j.chapterFigureOffset)) : 0)
         setArtTableOffset(typeof j.chapterTableOffset === 'number' && Number.isFinite(j.chapterTableOffset) ? Math.max(0, Math.floor(j.chapterTableOffset)) : 0)
@@ -598,17 +668,21 @@ export function UnitPanel(props: UnitPanelProps): unknown {
           setArtErr(String(j.error ?? '读不到生成内容'))
           setArtBinary(j.binary === true)
           setArtBytes(Number(j.bytes ?? 0))
+          if (!nodeChanged && j.binary === true) setUnitMediaSeq((x) => x + 1)
         } else {
           setArt(String(j.text ?? ''))
           setArtSha1(typeof j.sha1 === 'string' ? j.sha1 : undefined)
           setArtBinary(false)
           setArtBytes(Number(j.bytes ?? 0))
           setArtErr(j.truncated === true ? '内容超过 8MB，面板只显示前 8MB；请用「版本记录」或外部编辑器处理' : '')
+          if (!nodeChanged) setUnitMediaSeq((x) => x + 1)
         }
       })
-      .catch((e: unknown) => { if (alive) setArtErr(e instanceof Error ? e.message : String(e)) })
+      .catch((e: unknown) => {
+        if (alive && artReqSeqRef.current === reqSeq) setArtErr(e instanceof Error ? e.message : String(e))
+      })
     return () => { alive = false }
-  }, [props.dir, n.id, artSeq, n.outputVersion?.n, n.outputVersion?.sha1])
+  }, [artSyncKey])
 
   useEffect(() => {
     setContentEditing(false)
@@ -769,6 +843,13 @@ export function UnitPanel(props: UnitPanelProps): unknown {
       : '',
   }
 
+  const handleLocalUnitDone = (): void => {
+    setArtSeq((x) => x + 1)
+    props.onDone?.()
+  }
+  const effectiveMediaRev = (props.externalMediaRev ?? 0) + unitMediaSeq + imRefreshSeq
+  const auxRefreshSeq = artSeq + effectiveMediaRev
+
   const box = h('div', { className: 'sw-panel', onClick: stop, ref: boxRef },
     // 上方控制浮岛（与左侧 .sw-left-ctrl-island 严格对称：第 1 行 54px + 第 2 行 42px）
     h('div', { className: 'sw-detail-ctrl-island' },
@@ -780,7 +861,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         canReject, busy: props.busy, hasSession,
         dir: props.dir,
         toast: props.toast,
-        onUnitDone: props.onDone,
+        onUnitDone: handleLocalUnitDone,
         onFill: () => setFilling(true),
         onWatch: () => props.onWatch?.(String(n.childId)),
         onOpenIm: props.onOpenIm != null ? () => props.onOpenIm?.(n.id) : undefined,
@@ -817,7 +898,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
             busy: props.busy,
             dir: props.dir,
             toast: props.toast,
-            onUnitDone: props.onDone,
+            onUnitDone: handleLocalUnitDone,
             onFill: () => setFilling(true),
             onComplete: () => props.onComplete(n.id),
             onSign: () => props.onSign(n.id),
@@ -902,7 +983,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
           isForm,
           art,
           sectionTitle,
-          refreshSeq: artSeq,
+          refreshSeq: auxRefreshSeq,
           toast: props.toast,
           onOpenImReview: props.onOpenImReview,
           onWatch: props.onWatch,
@@ -937,13 +1018,14 @@ export function UnitPanel(props: UnitPanelProps): unknown {
           captionNumbering: artCaptionNumbering,
           dir: props.dir, toast: props.toast,
           docFormat: props.docFormat ?? null,
-          externalMediaRev: props.externalMediaRev,
+          externalMediaRev: effectiveMediaRev,
           activeSearch: props.activeSearch,
           onReopenSearch: props.onReopenSearch,
           onClearSearch: props.onClearSearch,
           onInlineDirtyChange: props.onInlineDirtyChange,
           onOpenVersions: props.onOpenVersions != null ? () => props.onOpenVersions?.(n.id) : undefined,
-          onContentChanged: () => { setArtSeq((x) => x + 1); props.onDone?.() },
+          onContentChanged: handleLocalUnitDone,
+          suspended: props.previewSuspended,
         }),
       ),
     ),
@@ -1034,7 +1116,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         key: 'form',
         dir: props.dir,
         n,
-        onDone: () => props.onDone?.(),
+        onDone: handleLocalUnitDone,
         onClose: () => setFilling(false),
         toast: props.toast,
       })

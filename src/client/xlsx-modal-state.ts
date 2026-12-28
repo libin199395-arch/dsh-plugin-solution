@@ -406,3 +406,92 @@ export function computeXlsxAutoSumFormula(
   }
   return null
 }
+
+/* ================================ 大表行窗口虚拟化纯函数 ================================ */
+
+export const XLSX_VIRTUALIZE_ROW_THRESHOLD = 80
+export const XLSX_DEFAULT_ROW_HEIGHT_PX = 31
+export const XLSX_DEFAULT_OVERSCAN_ROWS = 16
+
+export interface XlsxVisibleRowWindowInput {
+  rowCount: number
+  scrollTop: number
+  viewportHeight: number
+  estRowHeight?: number
+  overscan?: number
+  merges?: ReadonlyArray<{ s: { r: number }; e: { r: number } }>
+}
+
+export interface XlsxVisibleRowWindow {
+  start: number
+  end: number
+  topSpacerPx: number
+  bottomSpacerPx: number
+  virtualized: boolean
+}
+
+/**
+ * 纯函数：计算在线 Excel 网格的可视行窗口与上下占位高度。
+ *  - 小表（rowCount <= 80）直接返回全量区间且 virtualized=false；
+ *  - 大表按 scrollTop / viewportHeight / estRowHeight + overscan 裁剪；
+ *  - 若存在纵向合并格（m.e.r > m.s.r）跨越窗口边界，自动向外迭代扩展至完整包含，避免拆断 rowSpan。
+ */
+export function computeXlsxVisibleRowWindow(input: XlsxVisibleRowWindowInput): XlsxVisibleRowWindow {
+  const rowCount = Math.max(0, Math.floor(Number(input.rowCount) || 0))
+  if (rowCount <= XLSX_VIRTUALIZE_ROW_THRESHOLD) {
+    return {
+      start: 0,
+      end: Math.max(0, rowCount - 1),
+      topSpacerPx: 0,
+      bottomSpacerPx: 0,
+      virtualized: false,
+    }
+  }
+  const estRowH = input.estRowHeight != null && Number.isFinite(input.estRowHeight) && input.estRowHeight > 0
+    ? input.estRowHeight
+    : XLSX_DEFAULT_ROW_HEIGHT_PX
+  const vpH = input.viewportHeight != null && Number.isFinite(input.viewportHeight) && input.viewportHeight > 0
+    ? input.viewportHeight
+    : 600
+  const overscan = input.overscan != null && Number.isFinite(input.overscan) && input.overscan >= 0
+    ? Math.floor(input.overscan)
+    : XLSX_DEFAULT_OVERSCAN_ROWS
+  const scrollTop = Number.isFinite(input.scrollTop) ? Math.max(0, input.scrollTop) : 0
+
+  const firstVisible = Math.floor(scrollTop / estRowH)
+  const visibleCount = Math.max(1, Math.ceil(vpH / estRowH))
+  let start = Math.max(0, Math.min(rowCount - 1, firstVisible - overscan))
+  let end = Math.max(start, Math.min(rowCount - 1, firstVisible + visibleCount + overscan))
+
+  const merges = input.merges
+  if (merges != null && merges.length > 0) {
+    const vertMerges = merges.filter((m) => m.e.r > m.s.r)
+    if (vertMerges.length > 0) {
+      let expanded = true
+      while (expanded) {
+        expanded = false
+        for (const m of vertMerges) {
+          const ms = Math.max(0, Math.min(rowCount - 1, Math.floor(m.s.r)))
+          const me = Math.max(ms, Math.min(rowCount - 1, Math.floor(m.e.r)))
+          if (me < start || ms > end) continue
+          if (ms < start) {
+            start = ms
+            expanded = true
+          }
+          if (me > end) {
+            end = me
+            expanded = true
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    start,
+    end,
+    topSpacerPx: start * estRowH,
+    bottomSpacerPx: Math.max(0, rowCount - 1 - end) * estRowH,
+    virtualized: true,
+  }
+}

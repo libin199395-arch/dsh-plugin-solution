@@ -34,15 +34,17 @@ import {
   type TextInlineStyleSample,
 } from './editor-format-painter.js'
 import { deleteSelectionRangeFromMarkdown, resolveBlockEditorSelection, type BlockEditorSelBarState, type BlockSelectionSpec } from './block-selection-delete.js'
-import { buildDirectiveInsertionForBlock, deleteBlockSlice, domToInlineMd, findAdjacentNavigableBlockIndex, formatBlockWithStyle, formatStandaloneImageRuleLabel, formatStandalonePageRuleLabel, hasAutoPageRuleBlocks, hasAutoPageRuleImageBlocks, insertBlockAfter, mergeParagraphWithPrev, parseBlockStyleDirective, parseEditableBlocks, removeDirectiveBlockSmart, replaceBlockSlice, resolveCaptionLinkedBlockRange, resolveImageBlockCaption, resolveTableBlockCaption, serializeBodyAiBlock, serializeParagraphBlock, splitEditableBlocksIntoSheets, splitParagraphAtCaret, splitParagraphWithDirectives, splitPastedParagraphs, toggleZhuBold, wrapBlockRangeWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta, type BlockTextAlign, type EditableAiBlock, type EditableBlock, type EditableCaptionBlock, type EditableCodeBlock, type EditableHeadingBlock, type EditableImageBlock, type EditableOrientationBlock, type EditablePageBreakBlock, type EditableParagraphBlock, type EditablePendingTipBlock, type EditableTableBlock, type ImagePageRuleMatcher, type TablePageRuleMatcher, type InlineDomNode, type SheetSeg, type SplitOriginRecord } from './blockparse.js'
+import { buildDirectiveInsertionForBlock, computeBlockVirtualWindow, deleteBlockSlice, domToInlineMd, estimateEditableBlockHeightPx, findAdjacentNavigableBlockIndex, formatBlockWithStyle, formatStandaloneImageRuleLabel, formatStandalonePageRuleLabel, hasAutoPageRuleBlocks, hasAutoPageRuleImageBlocks, insertBlockAfter, mergeParagraphWithPrev, parseBlockStyleDirective, parseEditableBlocks, patchEditableBlocksIncremental, patchEditableBlocksStructural, removeDirectiveBlockSmart, replaceBlockSlice, resolveCaptionLinkedBlockRange, resolveImageBlockCaption, resolveTableBlockCaption, serializeBodyAiBlock, serializeParagraphBlock, splitEditableBlocksIntoSheets, splitParagraphAtCaret, splitParagraphWithDirectives, splitPastedParagraphs, toggleZhuBold, wrapBlockRangeWithDirectives, wrapBlockWithDirectives, type BlockStyleMeta, type BlockTextAlign, type BlockVirtualSegment, type BlockVirtualWindow, type EditableAiBlock, type EditableBlock, type EditableCaptionBlock, type EditableCodeBlock, type EditableHeadingBlock, type EditableImageBlock, type EditableOrientationBlock, type EditablePageBreakBlock, type EditableParagraphBlock, type EditablePendingTipBlock, type EditableTableBlock, type ImagePageRuleMatcher, type TablePageRuleMatcher, type InlineDomNode, type SheetSeg, type SplitOriginRecord } from './blockparse.js'
 import { autoResizeTextarea, type BlockImageUploadTarget, escapeHtmlText, findNormalizedMatchRange, placeCaretAtEnd, placeCaretAtTextOffset, type RenderedBlockEditorProps, selectQueryInElement } from './blockeditor-inline.js'
 import { renderNonEmptyBlockEditorView } from './blockeditor-render.js'
 import type { UnifiedTableGridHandle } from './table-editor.js'
 
 export {
   buildDirectiveInsertionForBlock,
+  computeBlockVirtualWindow,
   deleteBlockSlice,
   domToInlineMd,
+  estimateEditableBlockHeightPx,
   formatBlockWithStyle,
   formatStandaloneImageRuleLabel,
   formatStandalonePageRuleLabel,
@@ -52,6 +54,8 @@ export {
   mergeParagraphWithPrev,
   parseBlockStyleDirective,
   parseEditableBlocks,
+  patchEditableBlocksIncremental,
+  patchEditableBlocksStructural,
   removeDirectiveBlockSmart,
   replaceBlockSlice,
   resolveImageBlockCaption,
@@ -62,6 +66,8 @@ export {
   splitPastedParagraphs,
   toggleZhuBold,
   type BlockTextAlign,
+  type BlockVirtualSegment,
+  type BlockVirtualWindow,
   type EditableBlock,
   type EditableCaptionBlock,
   type EditableCodeBlock,
@@ -98,8 +104,124 @@ export function mdHasAutoPageRuleImage(
   )
 }
 
+function isBlockEditorRealBrowserViewport(): boolean {
+  return typeof window !== 'undefined'
+    && typeof document !== 'undefined'
+    && typeof HTMLElement !== 'undefined'
+    && typeof window.innerHeight === 'number'
+    && window.innerHeight > 0
+}
+
+function findBlockEditorScrollHost(rootEl: HTMLElement | null, isDocked: boolean): HTMLElement | null {
+  if (rootEl == null) return null
+  if (isDocked && typeof rootEl.querySelector === 'function') {
+    const dockBody = rootEl.querySelector<HTMLElement>('.sw-be-dock-body')
+    if (dockBody != null && typeof dockBody.clientHeight === 'number' && dockBody.clientHeight > 0) {
+      return dockBody
+    }
+  }
+  if (typeof rootEl.closest === 'function') {
+    const preferred = rootEl.closest<HTMLElement>('.sw-edpane-prev, .sw-vrender, .sw-rl-edit-scroll, .sw-ap-canvas')
+    if (preferred != null && typeof preferred.clientHeight === 'number' && preferred.clientHeight > 0) {
+      return preferred
+    }
+  }
+  let cur: HTMLElement | null = rootEl.parentElement ?? null
+  while (cur != null) {
+    if (typeof cur.clientHeight === 'number' && cur.clientHeight > 0) {
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const oy = window.getComputedStyle(cur).overflowY
+        if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return cur
+      }
+    }
+    cur = cur.parentElement ?? null
+  }
+  return null
+}
+
 export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
-  const blocks = useMemo(() => parseEditableBlocks(props.value), [props.value])
+  const blocksCacheRef = useRef<{ value: string; blocks: EditableBlock[] } | null>(null)
+  const structIdSeqRef = useRef(0)
+  const allocStructId = (prefix: string): string => prefix + '-s' + String(++structIdSeqRef.current)
+  const pendingPatchHintRef = useRef<
+    | {
+      kind: 'single'
+      prevValue: string
+      nextValue: string
+      blockIdx: number
+      nextBlockRaw: string
+    }
+    | {
+      kind: 'structural'
+      prevValue: string
+      nextValue: string
+      replaceStartIdx: number
+      replaceEndIdx: number
+      nextSliceRaw: string
+    }
+    | null
+  >(null)
+  const staticBlockCacheRef = useRef<Map<string, {
+    raw: string
+    globalSig: string
+    land: boolean
+    effLv: number
+    hPrefix: string
+    capPrefix: string
+    standaloneSig: string
+    menuOpen: boolean
+    isHlTable: boolean
+    isFrozen: boolean
+    isAiGen: boolean
+    vnode: unknown
+  }>>(new Map())
+  const objIdRef = useRef<{ map: WeakMap<object, number>; seq: number }>({ map: new WeakMap(), seq: 0 })
+  const pendingRichFlushRef = useRef<(() => void) | null>(null)
+  const cancelPendingRichTimerRef = useRef<(() => void) | null>(null)
+  const registerPendingRichFlush = (fn: (() => void) | null): void => {
+    pendingRichFlushRef.current = fn
+  }
+  const registerCancelPendingRichTimer = (fn: (() => void) | null): void => {
+    cancelPendingRichTimerRef.current = fn
+  }
+  const propsRef = useRef(props)
+  propsRef.current = props
+  const blocks = useMemo(() => {
+    const cached = blocksCacheRef.current
+    if (cached != null && cached.value === props.value) return cached.blocks
+    const hint = pendingPatchHintRef.current
+    if (cached != null && hint != null) {
+      if (hint.prevValue === cached.value && hint.nextValue === props.value) {
+        pendingPatchHintRef.current = null
+        const patched = hint.kind === 'single'
+          ? patchEditableBlocksIncremental(
+            hint.prevValue,
+            cached.blocks,
+            props.value,
+            hint.blockIdx,
+            hint.nextBlockRaw,
+          )
+          : patchEditableBlocksStructural(
+            hint.prevValue,
+            cached.blocks,
+            props.value,
+            hint.replaceStartIdx,
+            hint.replaceEndIdx,
+            hint.nextSliceRaw,
+            allocStructId,
+          )
+        if (patched != null) {
+          blocksCacheRef.current = { value: props.value, blocks: patched }
+          return patched
+        }
+      } else if (hint.nextValue !== props.value) {
+        pendingPatchHintRef.current = null
+      }
+    }
+    const parsed = parseEditableBlocks(props.value)
+    blocksCacheRef.current = { value: props.value, blocks: parsed }
+    return parsed
+  }, [props.value])
   const blockIsLandscape = useMemo(() => {
     const out: boolean[] = []
     let curLand = props.paperVisual?.initialOrientation === 'landscape' || props.landscape === true
@@ -118,6 +240,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const [barFlipBelow, setBarFlipBelow] = useState(false)
   const [hlTableId] = useState<string>('')
   const [pendingTableCell, setPendingTableCell] = useState<{ r: number; c: number } | null>(null)
+  const pendingTableInitHeightsRef = useRef<{ blockId: string; heights: number[] } | null>(null)
   const [autoFormat, setAutoFormat] = useState<DocFormatRecord | null>(null)
   const [ctxMenu, setCtxMenu] = useState<{
     x: number
@@ -148,6 +271,8 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const activeAiAnchorRef = useRef<HTMLDivElement | null>(null)
   const [polishBusy, setPolishBusy] = useState(false)
   const polishingBlockId = polishTarget != null ? polishTarget.block.id : ''
+  const polishingBlockIdRef = useRef(polishingBlockId)
+  polishingBlockIdRef.current = polishingBlockId
   const rootRef = useRef<HTMLDivElement | null>(null)
   const blocksRef = useRef(blocks)
   blocksRef.current = blocks
@@ -262,35 +387,48 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const commentTargetOpenRef = useRef(false)
   commentTargetOpenRef.current = commentTarget != null
 
-  const refreshFmtState = (): void => {
-    if (typeof document === 'undefined') return
+  const snapshotRichCaret = (): void => {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return
     const richEl = activeRichRef.current
-    const curBlk = safeActiveIdx != null ? blocks[safeActiveIdx] : null
-    if (richEl != null && curBlk != null && (curBlk.kind === 'paragraph' || curBlk.kind === 'heading' || curBlk.kind === 'caption') && typeof window !== 'undefined') {
-      try {
-        const sel = window.getSelection?.()
-        if (sel != null && sel.rangeCount > 0) {
-          const selRange = sel.getRangeAt(0)
-          if (richEl.contains(selRange.startContainer)) {
-            const beforeRange = document.createRange()
-            beforeRange.setStart(richEl, 0)
-            beforeRange.setEnd(selRange.startContainer, selRange.startOffset)
-            const beforeBox = document.createElement('div')
-            beforeBox.appendChild(beforeRange.cloneContents())
-            const afterRange = document.createRange()
-            afterRange.setStart(selRange.startContainer, selRange.startOffset)
-            afterRange.setEnd(richEl, richEl.childNodes.length)
-            const afterBox = document.createElement('div')
-            afterBox.appendChild(afterRange.cloneContents())
-            lastRichCaretRef.current = {
-              blockId: curBlk.id,
-              beforeMd: domToInlineMd(beforeBox as unknown as InlineDomNode),
-              afterMd: domToInlineMd(afterBox as unknown as InlineDomNode),
-            }
+    const curIdx = safeActiveIdxRef.current
+    const curBlk = curIdx != null ? blocksRef.current[curIdx] : null
+    if (richEl == null || curBlk == null) return
+    if (curBlk.kind !== 'paragraph' && curBlk.kind !== 'heading' && curBlk.kind !== 'caption') return
+    try {
+      const sel = window.getSelection?.()
+      if (sel != null && sel.rangeCount > 0) {
+        const selRange = sel.getRangeAt(0)
+        if (richEl.contains(selRange.startContainer)) {
+          const beforeRange = document.createRange()
+          beforeRange.setStart(richEl, 0)
+          beforeRange.setEnd(selRange.startContainer, selRange.startOffset)
+          const beforeBox = document.createElement('div')
+          beforeBox.appendChild(beforeRange.cloneContents())
+          const afterRange = document.createRange()
+          afterRange.setStart(selRange.startContainer, selRange.startOffset)
+          afterRange.setEnd(richEl, richEl.childNodes.length)
+          const afterBox = document.createElement('div')
+          afterBox.appendChild(afterRange.cloneContents())
+          lastRichCaretRef.current = {
+            blockId: curBlk.id,
+            beforeMd: domToInlineMd(beforeBox as unknown as InlineDomNode),
+            afterMd: domToInlineMd(afterBox as unknown as InlineDomNode),
           }
         }
-      } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+  }
+
+  const fmtRafRef = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (fmtRafRef.current != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(fmtRafRef.current)
+      fmtRafRef.current = null
     }
+  }, [])
+
+  const refreshFmtState = (): void => {
+    if (typeof document === 'undefined') return
     if (typeof document.queryCommandState !== 'function') return
     try {
       const next = {
@@ -308,6 +446,18 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
           : next
       ))
     } catch { /* ignore */ }
+  }
+
+  const scheduleRefreshFmtState = (): void => {
+    if (typeof requestAnimationFrame !== 'function') {
+      refreshFmtState()
+      return
+    }
+    if (fmtRafRef.current != null) return
+    fmtRafRef.current = requestAnimationFrame(() => {
+      fmtRafRef.current = null
+      refreshFmtState()
+    })
   }
 
   const isSingleBlockMode = props.onlyBlockIndex != null && props.onlyBlockIndex >= 0
@@ -333,6 +483,13 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   }, [activeBlockId])
 
   const selectActiveIdx = (next: number | null, caretOffset?: number | null): void => {
+    if (next !== safeActiveIdxRef.current) {
+      pendingRichFlushRef.current?.()
+      const nextBlock = next != null ? blocksRef.current[next] : null
+      if (nextBlock == null || nextBlock.kind !== 'table' || pendingTableInitHeightsRef.current?.blockId !== nextBlock.id) {
+        pendingTableInitHeightsRef.current = null
+      }
+    }
     if (next != null && caretOffset != null) {
       pendingCaretOffsetRef.current = { blockIdx: next, offset: caretOffset }
     }
@@ -483,6 +640,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       if (root == null) return
       const sel = window.getSelection?.()
       if (sel == null || sel.isCollapsed || sel.rangeCount === 0) {
+        if (selBarRef.current == null && selHideTimerRef.current == null) return
         if (selHideTimerRef.current != null) clearTimeout(selHideTimerRef.current)
         selHideTimerRef.current = setTimeout(() => {
           selHideTimerRef.current = null
@@ -499,7 +657,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       const focusEl = focusNode != null
         ? (focusNode.nodeType === 1 ? (focusNode as HTMLElement) : focusNode.parentElement)
         : null
-      if (anchorEl != null && anchorEl.closest('.sw-flt-bar, .sw-be-ctx, .sw-ap-polish, .sw-sel-ribbon, .sw-be-dock') != null) return
+      if (anchorEl != null && anchorEl.closest('.sw-flt-bar, .sw-be-ctx, .sw-ap-polish, .sw-sel-ribbon, .sw-be-dock, .sw-ap-findbar') != null) return
       const anchorInRoot = anchorEl != null && root.contains(anchorEl)
       const focusInRoot = focusEl != null && root.contains(focusEl)
       // 全文预览内嵌单块模式下若选区拖出当前块编辑器，交由 AssemblePreviewModal 接管跨块胶囊
@@ -586,7 +744,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
         ? (sel.focusNode.nodeType === 1 ? (sel.focusNode as HTMLElement) : sel.focusNode.parentElement)
         : null
       if (anchorEl == null || focusEl == null || !root.contains(anchorEl) || !root.contains(focusEl)) return
-      if (anchorEl.closest('.sw-flt-bar, .sw-be-ctx, .sw-ap-polish, .sw-sel-ribbon, .sw-be-dock') != null) return
+      if (anchorEl.closest('.sw-flt-bar, .sw-be-ctx, .sw-ap-polish, .sw-sel-ribbon, .sw-be-dock, .sw-ap-findbar') != null) return
       const resolved = resolveBlockEditorSelection(root, blocksRef.current, sel.getRangeAt(0))
       if (resolved == null || !resolved.canDelete || resolved.isInsideSingleEditable) return
       e.preventDefault()
@@ -630,6 +788,8 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     return () => { scrollHost?.removeEventListener('scroll', checkPos) }
   }, [safeActiveIdx, useFixedBar])
 
+  const scrollVirtualBlockRef = useRef<(targetIdx: number) => void>(() => {})
+
   // 初始聚焦处理（包括表格在内均直接在原位进入编辑）
   useEffect(() => {
     if (appliedInitRef.current) return
@@ -637,6 +797,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     const init = props.initialActiveIndex
     if (init == null || init < 0 || init >= blocks.length) return
     setActiveIdx(init)
+    if (init > 0) scrollVirtualBlockRef.current(init)
   }, [props.initialActiveIndex, blocks.length])
 
   // 响应外部 focusQuery / focusTableHint + focusSeq：查找首个匹配块（表格直接激活目标单元格 UnifiedTableGrid，不丢焦点）
@@ -716,6 +877,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
         lastFocusKeyRef.current = key
         setPendingTableCell({ r: bestR, c: bestC })
         setActiveIdx(bestIdx)
+        if (props.scrollOnFocusQuery !== false) scrollVirtualBlockRef.current(bestIdx)
         return
       }
     }
@@ -755,6 +917,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     if (hit.kind === 'table') {
       setPendingTableCell(hitTableCell ?? { r: 0, c: 0 })
       setActiveIdx(hitIdx)
+      if (props.scrollOnFocusQuery !== false) scrollVirtualBlockRef.current(hitIdx)
       return
     }
     pendingSelectRef.current = hitRange != null ? { blockIdx: hitIdx, start: hitRange[0], end: hitRange[1], query: q } : null
@@ -798,6 +961,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       return
     }
     setActiveIdx(hitIdx)
+    if (props.scrollOnFocusQuery !== false) scrollVirtualBlockRef.current(hitIdx)
   }, [props.focusQuery, props.focusTableHint, props.focusSeq, props.scrollOnFocusQuery, blocks])
 
   // 切换激活块或切换块类型（如 正文 → 图注/表注/标题）时自动聚焦（统一 preventScroll: true；仅外部检索跳转允许 scrollIntoView，直接点击严禁滚动画布）
@@ -909,6 +1073,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       if (isModKey(e) && !e.shiftKey && shortcutKeyOf(e) === 's') {
         e.preventDefault()
         e.stopPropagation()
+        pendingRichFlushRef.current?.()
         props.onSave?.()
       }
     }
@@ -926,7 +1091,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     const onDown = (e: MouseEvent): void => {
       const t = e.target as HTMLElement | null
       if (t == null) return
-      if (t.closest('.sw-be-item, .sw-ribbon-slot, .sw-ribbon-bar, .sw-ribbon-scroll-wrap, .sw-hscroll-arrow, .sw-float-fmt-card, .sw-ed-ribbon, .sw-ap-ribbon, .sw-covlib-ribbon, .sw-ribbon-drag, .sw-tblayout-btn, .sw-ap-errbar, .sw-be-dock, .sw-flt-dropmenu, .sw-flt-color-pop, .sw-be-ctx, .sw-ap-polish, .sw-sel-ribbon, .sw-tbl-bar, .sw-sheet-f, .sw-ap-editft, .sw-cov-edwrap, .sw-cov-edtbl, .sw-covpage, .sw-cov-ai-pop, [data-sw-ai-cfg-trigger]') != null) return
+      if (t.closest('.sw-be-item, .sw-ribbon-slot, .sw-ribbon-bar, .sw-ribbon-scroll-wrap, .sw-hscroll-arrow, .sw-float-fmt-card, .sw-ed-ribbon, .sw-ap-ribbon, .sw-covlib-ribbon, .sw-ribbon-drag, .sw-tblayout-btn, .sw-ap-errbar, .sw-be-dock, .sw-flt-dropmenu, .sw-flt-color-pop, .sw-be-ctx, .sw-ap-polish, .sw-sel-ribbon, .sw-ap-findbar, .sw-tbl-bar, .sw-sheet-f, .sw-ap-editft, .sw-cov-edwrap, .sw-cov-edtbl, .sw-covpage, .sw-cov-ai-pop, [data-sw-ai-cfg-trigger]') != null) return
       if (isSingleBlockMode && t.closest('[data-block-idx], .sw-ap-h-editable, .sw-ap-emptysec, .sw-ap-pagegap') != null) return
       if (t.closest('.sw-edpane-prev, .sw-ap-canvas, .sw-be-sheets, .sw-be') != null) {
         selectActiveIdx(null)
@@ -942,86 +1107,231 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     fileInputRef.current?.click()
   }
 
+  const commitStructuralChange = (
+    curVal: string,
+    curBlocks: EditableBlock[],
+    nextMd: string,
+    replaceStartIdx: number,
+    replaceEndIdx: number,
+    nextSliceRaw: string,
+  ): EditableBlock[] => {
+    if (replaceStartIdx >= 0 && replaceEndIdx >= replaceStartIdx && replaceEndIdx < curBlocks.length) {
+      pendingPatchHintRef.current = {
+        kind: 'structural',
+        prevValue: curVal,
+        nextValue: nextMd,
+        replaceStartIdx,
+        replaceEndIdx,
+        nextSliceRaw,
+      }
+      const patched = patchEditableBlocksStructural(
+        curVal,
+        curBlocks,
+        nextMd,
+        replaceStartIdx,
+        replaceEndIdx,
+        nextSliceRaw,
+        allocStructId,
+      )
+      const nextBlocks = patched ?? parseEditableBlocks(nextMd)
+      valueRef.current = nextMd
+      blocksRef.current = nextBlocks
+      blocksCacheRef.current = { value: nextMd, blocks: nextBlocks }
+      onChangeRef.current(nextMd)
+      return nextBlocks
+    }
+    pendingPatchHintRef.current = null
+    valueRef.current = nextMd
+    blocksCacheRef.current = null
+    onChangeRef.current(nextMd)
+    return parseEditableBlocks(nextMd)
+  }
+
   const updateBlock = (block: EditableBlock, nextMarkdown: string): void => {
+    cancelPendingRichTimerRef.current?.()
     clearSelectionTracking()
-    props.onChange(replaceBlockSlice(props.value, block, nextMarkdown))
+    const curVal = valueRef.current
+    const curBlocks = blocksRef.current
+    const activeI = safeActiveIdxRef.current
+    const blockIdx = activeI != null && curBlocks[activeI]?.id === block.id
+      ? activeI
+      : curBlocks.findIndex((x) => x.id === block.id)
+    const effBlock = blockIdx >= 0 ? curBlocks[blockIdx] : block
+    const nextMd = replaceBlockSlice(curVal, effBlock, nextMarkdown)
+    if (blockIdx >= 0) {
+      pendingPatchHintRef.current = {
+        kind: 'single',
+        prevValue: curVal,
+        nextValue: nextMd,
+        blockIdx,
+        nextBlockRaw: nextMarkdown,
+      }
+      const patched = patchEditableBlocksIncremental(curVal, curBlocks, nextMd, blockIdx, nextMarkdown)
+      const nextBlocks = patched ?? parseEditableBlocks(nextMd)
+      valueRef.current = nextMd
+      blocksRef.current = nextBlocks
+      blocksCacheRef.current = { value: nextMd, blocks: nextBlocks }
+    } else {
+      pendingPatchHintRef.current = null
+      valueRef.current = nextMd
+      blocksCacheRef.current = null
+    }
+    onChangeRef.current(nextMd)
   }
 
   const splitParagraphBlock = (idx: number, beforeMd: string, afterMd: string): void => {
+    cancelPendingRichTimerRef.current?.()
     clearSelectionTracking()
     setInsertMenuIdx(null)
-    const res = splitParagraphAtCaret(props.value, blocks, idx, beforeMd, afterMd)
+    const curVal = valueRef.current
+    const curBlocks = blocksRef.current
+    const res = splitParagraphAtCaret(curVal, curBlocks, idx, beforeMd, afterMd)
     if (res == null) return
-    props.onChange(res.next)
+    const curr = curBlocks[idx]
+    const nextSliceRaw = curr != null
+      ? res.next.slice(curr.start, res.next.length - (curVal.length - curr.end))
+      : ''
+    commitStructuralChange(curVal, curBlocks, res.next, idx, idx, nextSliceRaw)
     selectActiveIdx(res.nextBlockIdx, res.nextCaretOffset)
   }
 
   const pasteParagraphMultiline = (idx: number, beforeMd: string, pastedText: string, afterMd: string): void => {
+    cancelPendingRichTimerRef.current?.()
     clearSelectionTracking()
     setInsertMenuIdx(null)
-    const res = splitPastedParagraphs(props.value, blocks, idx, beforeMd, pastedText, afterMd)
+    const curVal = valueRef.current
+    const curBlocks = blocksRef.current
+    const res = splitPastedParagraphs(curVal, curBlocks, idx, beforeMd, pastedText, afterMd)
     if (res == null) return
-    props.onChange(res.next)
+    const curr = curBlocks[idx]
+    const nextSliceRaw = curr != null
+      ? res.next.slice(curr.start, res.next.length - (curVal.length - curr.end))
+      : ''
+    commitStructuralChange(curVal, curBlocks, res.next, idx, idx, nextSliceRaw)
     selectActiveIdx(res.nextBlockIdx, res.nextCaretOffset)
   }
 
   const removeBlock = (block: EditableBlock): void => {
-    selectActiveIdx(null)
+    const curActiveIdx = safeActiveIdxRef.current
+    const curActiveBlk = curActiveIdx != null ? blocksRef.current[curActiveIdx] : null
+    if (curActiveBlk != null && curActiveBlk.id === block.id) {
+      cancelPendingRichTimerRef.current?.()
+    } else {
+      pendingRichFlushRef.current?.()
+    }
+    setActiveIdx(null)
+    if (isSingleBlockMode) props.onActiveBlockIndexChange?.(null, null)
     setInsertMenuIdx(null)
-    if (block.kind === 'pagebreak' || block.kind === 'orientation') {
-      const idx = blocks.findIndex((x) => x.id === block.id)
-      if (idx >= 0) {
-        const res = removeDirectiveBlockSmart(props.value, blocks, idx, splitOriginRef.current)
+    const curVal = valueRef.current
+    const curBlocks = blocksRef.current
+    const targetIdx = curBlocks.findIndex((x) => x.id === block.id)
+    const effBlock = targetIdx >= 0 ? curBlocks[targetIdx] : block
+    if (effBlock.kind === 'pagebreak' || effBlock.kind === 'orientation') {
+      if (targetIdx >= 0) {
+        pendingPatchHintRef.current = null
+        const res = removeDirectiveBlockSmart(curVal, curBlocks, targetIdx, splitOriginRef.current)
         if (res.consumedOriginIdx >= 0) splitOriginRef.current.splice(res.consumedOriginIdx, 1)
-        props.onChange(res.next)
+        valueRef.current = res.next
+        blocksCacheRef.current = null
+        onChangeRef.current(res.next)
         return
       }
     }
-    props.onChange(deleteBlockSlice(props.value, block))
+    const next = deleteBlockSlice(curVal, effBlock)
+    commitStructuralChange(curVal, curBlocks, next, targetIdx, targetIdx, '')
   }
 
   const insertParagraphAfter = (block: EditableBlock | null, idx: number | null): void => {
+    pendingRichFlushRef.current?.()
     setInsertMenuIdx(null)
-    const next = insertBlockAfter(props.value, block, '请输入段落内容')
-    props.onChange(next)
+    const curVal = valueRef.current
+    const curBlocks = blocksRef.current
+    const targetIdx = block != null
+      ? (idx != null && curBlocks[idx]?.id === block.id ? idx : curBlocks.findIndex((x) => x.id === block.id))
+      : -1
+    const effBlock = targetIdx >= 0 ? curBlocks[targetIdx] : block
+    const next = insertBlockAfter(curVal, effBlock, '请输入段落内容')
+    if (effBlock != null && targetIdx >= 0) {
+      const nextSliceRaw = next.slice(effBlock.start, next.length - (curVal.length - effBlock.end))
+      commitStructuralChange(curVal, curBlocks, next, targetIdx, targetIdx, nextSliceRaw)
+      selectActiveIdx(targetIdx + 1)
+      return
+    }
+    pendingPatchHintRef.current = null
+    valueRef.current = next
+    blocksCacheRef.current = null
+    onChangeRef.current(next)
     selectActiveIdx(idx == null ? 0 : idx + 1)
   }
 
   const insertParagraphBefore = (block: EditableBlock, idx: number): void => {
+    pendingRichFlushRef.current?.()
     setInsertMenuIdx(null)
-    const eol = props.value.includes('\r\n') ? '\r\n' : '\n'
-    const prefix = props.value.slice(0, block.start)
-    const suffix = props.value.slice(block.start)
+    const curVal = valueRef.current
+    const curBlocks = blocksRef.current
+    const targetIdx = curBlocks[idx]?.id === block.id ? idx : curBlocks.findIndex((x) => x.id === block.id)
+    const effBlock = targetIdx >= 0 ? curBlocks[targetIdx] : block
+    const eol = curVal.includes('\r\n') ? '\r\n' : '\n'
+    const prefix = curVal.slice(0, effBlock.start)
+    const suffix = curVal.slice(effBlock.start)
     const lead = prefix === '' ? '' : (prefix.endsWith(eol + eol) ? '' : (prefix.endsWith(eol) ? eol : eol + eol))
-    props.onChange(prefix + lead + '请输入段落内容' + eol + eol + suffix)
+    const next = prefix + lead + '请输入段落内容' + eol + eol + suffix
+    if (targetIdx >= 0) {
+      const nextSliceRaw = '请输入段落内容' + eol + eol + effBlock.raw
+      commitStructuralChange(curVal, curBlocks, next, targetIdx, targetIdx, nextSliceRaw)
+      selectActiveIdx(targetIdx)
+      return
+    }
+    pendingPatchHintRef.current = null
+    valueRef.current = next
+    blocksCacheRef.current = null
+    onChangeRef.current(next)
     selectActiveIdx(idx)
   }
 
   const insertCaptionAfter = (block: EditableBlock | null, idx: number | null, tag: '图' | '表'): void => {
+    pendingRichFlushRef.current?.()
     setInsertMenuIdx(null)
+    const curVal = valueRef.current
+    const curBlocks = blocksRef.current
+    const effBlock = block != null
+      ? (idx != null && curBlocks[idx]?.id === block.id ? curBlocks[idx] : (curBlocks.find((x) => x.id === block.id) ?? block))
+      : null
     const { snippet, placeholder } = buildCaptionSnippet(tag)
-    const next = insertBlockAfter(props.value, block, snippet)
+    const next = insertBlockAfter(curVal, effBlock, snippet)
     const targetIdx = idx == null ? 0 : idx + 1
     pendingSelectRef.current = { blockIdx: targetIdx, start: 0, end: placeholder.length, query: placeholder }
-    props.onChange(next)
+    pendingPatchHintRef.current = null
+    valueRef.current = next
+    onChangeRef.current(next)
     selectActiveIdx(targetIdx)
   }
 
   const addOrFocusFigureCaption = (idx: number): void => {
+    pendingRichFlushRef.current?.()
     setInsertMenuIdx(null)
-    const res = resolveFigureCaptionAction(props.value, blocks, idx)
+    const res = resolveFigureCaptionAction(valueRef.current, blocksRef.current, idx)
     if (res == null) return
     pendingSelectRef.current = { blockIdx: res.targetIdx, start: 0, end: res.selectText.length, query: res.selectText }
-    if (res.action === 'insert') props.onChange(res.nextMd)
+    if (res.action === 'insert') {
+      pendingPatchHintRef.current = null
+      valueRef.current = res.nextMd
+      onChangeRef.current(res.nextMd)
+    }
     selectActiveIdx(res.targetIdx)
   }
 
   const addOrFocusTableCaption = (idx: number): void => {
+    pendingRichFlushRef.current?.()
     setInsertMenuIdx(null)
-    const res = resolveTableCaptionAction(props.value, blocks, idx)
+    const res = resolveTableCaptionAction(valueRef.current, blocksRef.current, idx)
     if (res == null) return
     pendingSelectRef.current = { blockIdx: res.targetIdx, start: 0, end: res.selectText.length, query: res.selectText }
-    if (res.action === 'insert') props.onChange(res.nextMd)
+    if (res.action === 'insert') {
+      pendingPatchHintRef.current = null
+      valueRef.current = res.nextMd
+      onChangeRef.current(res.nextMd)
+    }
     selectActiveIdx(res.targetIdx)
   }
 
@@ -1030,8 +1340,9 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     nextRaw: string
     richBaseline?: { blockId: string; domMd: string }
   } | null => {
-    if (safeActiveIdx == null) return null
-    const curB = blocks[safeActiveIdx]
+    const curActiveIdx = safeActiveIdxRef.current
+    if (curActiveIdx == null) return null
+    const curB = blocksRef.current[curActiveIdx]
     if (curB == null) return null
     if (activeRichRef.current != null && (curB.kind === 'paragraph' || curB.kind === 'heading' || curB.kind === 'caption' || (curB.kind === 'ai' && curB.text.trim() !== ''))) {
       const raw = domToInlineMd(activeRichRef.current)
@@ -1060,7 +1371,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     if (activeTaRef.current != null && (curB.kind === 'code' || curB.kind === 'pendingTip')) {
       const val = activeTaRef.current.value
       const normVal = val.replace(/\r\n/g, '\n')
-      const eol = props.value.includes('\r\n') ? '\r\n' : '\n'
+      const eol = valueRef.current.includes('\r\n') ? '\r\n' : '\n'
       if (curB.kind === 'pendingTip') {
         if (normVal === curB.raw.replace(/\r\n/g, '\n')) return null
         const next = eol === '\r\n' ? normVal.replace(/\n/g, '\r\n') : normVal
@@ -1080,9 +1391,10 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   }
 
   const computeFlushedMarkdown = (): { md: string; changed: boolean } => {
+    pendingRichFlushRef.current?.()
     const flushed = resolveActiveBlockFlush()
-    if (flushed == null) return { md: props.value, changed: false }
-    return { md: replaceBlockSlice(props.value, flushed.block, flushed.nextRaw), changed: true }
+    if (flushed == null) return { md: valueRef.current, changed: false }
+    return { md: replaceBlockSlice(valueRef.current, flushed.block, flushed.nextRaw), changed: true }
   }
 
   const insertAiBlockAfter = (block: EditableBlock | null, idx: number | null): void => {
@@ -1257,6 +1569,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     opts?: { fromToolbarMore?: boolean },
   ): void => {
     if (polishTarget != null || polishTargetRef.current != null) return
+    snapshotRichCaret()
     const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
     const resolvedSel = resolvePolishTargetText(liveSel, lastSelectionRef.current, b.id, '')
     let rangeParts: { beforeMd: string; selectedMd: string; afterMd: string } | null = null
@@ -1459,18 +1772,22 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   const bindBlockLongPress = (b: EditableBlock, idx: number) => ({
     onTouchStart: (e: { touches?: ArrayLike<{ clientX: number; clientY: number }>; target?: EventTarget | null }) => {
       cancelLongPress()
-      if (polishTarget != null || polishTargetRef.current != null) return
+      if (polishTargetRef.current != null) return
       if (e.touches == null || e.touches.length !== 1) return
       const targetEl = e.target as HTMLElement | null
       if (targetEl?.closest?.('[contenteditable="true"], textarea, input, .sw-be-rich, .sw-md-p, .sw-md-h, .sw-md-cap, button, select, .sw-flt-bar, .sw-be-acts, .sw-be-insmenu, .sw-be-ctx') != null) return
       const t = e.touches[0]
       longPressRef.current.startX = t.clientX
       longPressRef.current.startY = t.clientY
+      const targetBlockId = b.id
       longPressRef.current.timer = setTimeout(() => {
         longPressRef.current.timer = null
         if (polishTargetRef.current != null) return
         if (typeof window !== 'undefined' && (window.getSelection?.()?.toString() ?? '').trim() !== '') return
-        openBlockContextMenuAt(longPressRef.current.startX, longPressRef.current.startY, b, idx)
+        const list = blocksRef.current
+        const liveIdx = list[idx]?.id === targetBlockId ? idx : list.findIndex((x) => x.id === targetBlockId)
+        const cur = liveIdx >= 0 ? list[liveIdx] : null
+        if (cur != null) openBlockContextMenuAtRef.current(longPressRef.current.startX, longPressRef.current.startY, cur, liveIdx)
       }, LONG_PRESS_DELAY_MS)
     },
     onTouchMove: (e: { touches?: ArrayLike<{ clientX: number; clientY: number }> }) => {
@@ -1486,20 +1803,37 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   })
 
   const insertDirectiveAfter = (block: EditableBlock | null, rawDirective: string): void => {
+    pendingRichFlushRef.current?.()
     setInsertMenuIdx(null)
-    props.onChange(insertBlockAfter(props.value, block, rawDirective))
+    const curVal = valueRef.current
+    const curBlocks = blocksRef.current
+    const effBlock = block != null
+      ? (curBlocks.find((x) => x.id === block.id) ?? block)
+      : null
+    const next = insertBlockAfter(curVal, effBlock, rawDirective)
+    pendingPatchHintRef.current = null
+    valueRef.current = next
+    onChangeRef.current(next)
     selectActiveIdx(null)
   }
 
   /** 光标感知插入分页/页面方向指令：段落支持段中拆分、段首插上方、段尾插下方；标题/题注支持段首插上方、段中/段尾插下方并保留 DOM 最新文字 */
   const insertDirectiveAtCaret = (b: EditableBlock | null, directive: string): void => {
+    snapshotRichCaret()
+    pendingRichFlushRef.current?.()
     setInsertMenuIdx(null)
-    if (b == null) {
-      props.onChange(insertBlockAfter(props.value, null, directive))
+    const curVal = valueRef.current
+    const curBlocks = blocksRef.current
+    const effB = b != null ? (curBlocks.find((x) => x.id === b.id) ?? b) : null
+    if (effB == null) {
+      const next = insertBlockAfter(curVal, null, directive)
+      pendingPatchHintRef.current = null
+      valueRef.current = next
+      onChangeRef.current(next)
       selectActiveIdx(null)
       return
     }
-    if (b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption') {
+    if (effB.kind === 'paragraph' || effB.kind === 'heading' || effB.kind === 'caption') {
       const richEl = activeRichRef.current
       let beforeMd: string | null = null
       let afterMd: string | null = null
@@ -1527,53 +1861,95 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       }
       if (beforeMd == null || afterMd == null) {
         const cached = lastRichCaretRef.current
-        if (cached != null && cached.blockId === b.id) {
+        if (cached != null && cached.blockId === effB.id) {
           beforeMd = cached.beforeMd
           afterMd = cached.afterMd
         }
       }
       if (beforeMd != null && afterMd != null) {
-        const eol = props.value.includes('\r\n') ? '\r\n' : '\n'
-        const built = buildDirectiveInsertionForBlock(b, beforeMd, afterMd, directive, eol)
+        const eol = curVal.includes('\r\n') ? '\r\n' : '\n'
+        const built = buildDirectiveInsertionForBlock(effB, beforeMd, afterMd, directive, eol)
         if (built.splitOrigin != null) {
           splitOriginRef.current.push(built.splitOrigin)
           if (splitOriginRef.current.length > 50) splitOriginRef.current.shift()
         }
-        props.onChange(replaceBlockSlice(props.value, b, built.replacement))
+        const next = replaceBlockSlice(curVal, effB, built.replacement)
+        pendingPatchHintRef.current = null
+        valueRef.current = next
+        onChangeRef.current(next)
         selectActiveIdx(null)
         return
       }
     }
-    props.onChange(insertBlockAfter(props.value, b, directive))
+    const next = insertBlockAfter(curVal, effB, directive)
+    pendingPatchHintRef.current = null
+    valueRef.current = next
+    onChangeRef.current(next)
     selectActiveIdx(null)
   }
 
   const activateBlock = (block: EditableBlock, idx: number, tableCell?: { r: number; c: number }): void => {
-    props.onActivate?.()
+    if (safeActiveIdxRef.current != null && safeActiveIdxRef.current !== idx) {
+      pendingRichFlushRef.current?.()
+    }
+    propsRef.current.onActivate?.()
     setInsertMenuIdx(null)
+    const curBlock = blocksRef.current[idx]?.id === block.id ? blocksRef.current[idx] : block
     // 格式刷激活态点击目标文本块：直接刷写块级排版与行内样式（完整进入撤销栈）
     const fp = getFormatPainterState()
     if (
       fp.mode !== 'off'
       && fp.sample?.kind === 'text-block'
-      && (block.kind === 'paragraph' || block.kind === 'heading' || block.kind === 'caption')
+      && (curBlock.kind === 'paragraph' || curBlock.kind === 'heading' || curBlock.kind === 'caption')
     ) {
-      updateBlock(block, applyTextBlockFormatToBlock(block, fp.sample))
+      updateBlock(curBlock, applyTextBlockFormatToBlock(curBlock, fp.sample))
       consumeSharedFormatPainter()
       if (fp.mode === 'locked') return
     }
     // 全块类型（段落/标题/题注/表格/图片等）激活前统一记录滚动容器位置与点击块视口偏移，激活后立即补偿防止跳动
-    const blockEl = blockElsRef.current.get(block.id) ?? null
-    const scrollHost = blockEl?.closest<HTMLElement>('.sw-ap-canvas, .sw-edpane-prev, .sw-vrender, .sw-rl-edit-scroll, .sw-sheet-bd') ?? null
+    const blockEl = blockElsRef.current.get(curBlock.id) ?? null
+    const scrollHost = scrollHostRef.current
+      ?? blockEl?.closest<HTMLElement>('.sw-ap-canvas, .sw-edpane-prev, .sw-vrender, .sw-rl-edit-scroll, .sw-sheet-bd, .sw-panel-b')
+      ?? findBlockEditorScrollHost(rootRef.current, isDocked)
+      ?? null
     const savedScrollTop = scrollHost?.scrollTop ?? null
     const origTop = blockEl != null && scrollHost != null
       ? blockEl.getBoundingClientRect().top - scrollHost.getBoundingClientRect().top
       : null
-    setPendingTableCell(block.kind === 'table' ? (tableCell ?? { r: 0, c: 0 }) : null)
+    let origRowTop: number | null = null
+    const targetRow = curBlock.kind === 'table' ? (tableCell?.r ?? null) : null
+    if (curBlock.kind === 'table' && blockEl != null && typeof blockEl.querySelectorAll === 'function') {
+      const staticTrs = blockEl.querySelectorAll<HTMLTableRowElement>('table > tbody > tr')
+      if (staticTrs.length > 0) {
+        const heights = Array.from(staticTrs, (tr) => Math.round(tr.getBoundingClientRect().height || 0))
+        pendingTableInitHeightsRef.current = { blockId: curBlock.id, heights }
+        if (scrollHost != null && targetRow != null && staticTrs[targetRow] != null) {
+          origRowTop = staticTrs[targetRow].getBoundingClientRect().top - scrollHost.getBoundingClientRect().top
+        }
+      } else {
+        pendingTableInitHeightsRef.current = null
+      }
+    } else {
+      pendingTableInitHeightsRef.current = null
+    }
+    setPendingTableCell(curBlock.kind === 'table' ? (tableCell ?? { r: 0, c: 0 }) : null)
     setActiveIdx(idx)
     if (scrollHost != null && savedScrollTop != null && typeof requestAnimationFrame === 'function') {
       requestAnimationFrame(() => {
-        const nextEl = blockElsRef.current.get(block.id)
+        const nextEl = blockElsRef.current.get(curBlock.id)
+        if (nextEl != null && origRowTop != null && targetRow != null && typeof nextEl.querySelector === 'function') {
+          const nextRowEl = nextEl.querySelector<HTMLElement>('tr[data-tbl-row-idx="' + String(targetRow) + '"]')
+            ?? nextEl.querySelector<HTMLElement>('td[data-tbl-r="' + String(targetRow) + '"], th[data-tbl-r="' + String(targetRow) + '"]')?.closest<HTMLElement>('tr')
+            ?? null
+          if (nextRowEl != null) {
+            const nextRowTop = nextRowEl.getBoundingClientRect().top - scrollHost.getBoundingClientRect().top
+            const rowDelta = nextRowTop - origRowTop
+            if (Math.abs(rowDelta) > 1) {
+              scrollHost.scrollTop = Math.max(0, scrollHost.scrollTop + rowDelta)
+            }
+            return
+          }
+        }
         if (nextEl != null && origTop != null) {
           const nextTop = nextEl.getBoundingClientRect().top - scrollHost.getBoundingClientRect().top
           const delta = nextTop - origTop
@@ -1585,6 +1961,23 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       })
     }
   }
+
+  const activateBlockRef = useRef(activateBlock)
+  activateBlockRef.current = activateBlock
+  const openBlockContextMenuRef = useRef(openBlockContextMenu)
+  openBlockContextMenuRef.current = openBlockContextMenu
+  const openBlockContextMenuAtRef = useRef(openBlockContextMenuAt)
+  openBlockContextMenuAtRef.current = openBlockContextMenuAt
+  const removeBlockRef = useRef(removeBlock)
+  removeBlockRef.current = removeBlock
+  const insertParagraphAfterRef = useRef(insertParagraphAfter)
+  insertParagraphAfterRef.current = insertParagraphAfter
+  const insertDirectiveAfterRef = useRef(insertDirectiveAfter)
+  insertDirectiveAfterRef.current = insertDirectiveAfter
+  const updateBlockRef = useRef(updateBlock)
+  updateBlockRef.current = updateBlock
+  const triggerUploadRef = useRef(triggerUpload)
+  triggerUploadRef.current = triggerUpload
 
   const handleCommonKeyDown = (e: {
     key: string
@@ -1617,6 +2010,7 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
       if (props.onSave != null) {
         e.preventDefault()
         e.stopPropagation()
+        pendingRichFlushRef.current?.()
         props.onSave()
       }
       return
@@ -1691,14 +2085,17 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
             pre.setStart(richEl, 0)
             pre.setEnd(range.startContainer, range.startOffset)
             if (pre.toString().length === 0) {
+              pendingRichFlushRef.current?.()
+              const liveVal = valueRef.current
+              const liveBlocks = blocksRef.current
+              const liveCurr = liveBlocks[safeActiveIdx]
               if (safeActiveIdx === 0) {
                 // 首块显式空段再按 Backspace：干净删除该空段（有后续块时聚焦到新首块，否则清空退出）
-                if (curr.text === '') {
+                if (liveCurr?.kind === 'paragraph' && liveCurr.text === '') {
                   e.preventDefault()
                   e.stopPropagation()
-                  const nextMd = deleteBlockSlice(props.value, curr)
-                  props.onChange(nextMd)
-                  const nextBlocks = parseEditableBlocks(nextMd)
+                  const nextMd = deleteBlockSlice(liveVal, liveCurr)
+                  const nextBlocks = commitStructuralChange(liveVal, liveBlocks, nextMd, 0, 0, '')
                   if (nextBlocks.length > 0 && (nextBlocks[0].kind === 'paragraph' || nextBlocks[0].kind === 'heading' || nextBlocks[0].kind === 'caption')) {
                     selectActiveIdx(0, 0)
                   } else {
@@ -1707,13 +2104,16 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
                 }
                 return
               }
-              const prev = blocks[safeActiveIdx - 1]
+              const prev = liveBlocks[safeActiveIdx - 1]
               if (prev?.kind === 'pagebreak' || prev?.kind === 'orientation') {
                 e.preventDefault()
                 e.stopPropagation()
-                const res = removeDirectiveBlockSmart(props.value, blocks, safeActiveIdx - 1, splitOriginRef.current)
+                const res = removeDirectiveBlockSmart(liveVal, liveBlocks, safeActiveIdx - 1, splitOriginRef.current)
                 if (res.consumedOriginIdx >= 0) splitOriginRef.current.splice(res.consumedOriginIdx, 1)
-                props.onChange(res.next)
+                pendingPatchHintRef.current = null
+                valueRef.current = res.next
+                blocksCacheRef.current = null
+                onChangeRef.current(res.next)
                 if (res.merged) {
                   selectActiveIdx(safeActiveIdx - 2, res.joinTextOffset)
                 } else {
@@ -1724,9 +2124,12 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
               if (prev?.kind === 'paragraph') {
                 e.preventDefault()
                 e.stopPropagation()
-                const res = mergeParagraphWithPrev(props.value, blocks, safeActiveIdx)
+                const res = mergeParagraphWithPrev(liveVal, liveBlocks, safeActiveIdx)
                 if (res != null) {
-                  props.onChange(res.next)
+                  const nextSliceRaw = liveCurr != null
+                    ? res.next.slice(prev.start, res.next.length - (liveVal.length - liveCurr.end))
+                    : ''
+                  commitStructuralChange(liveVal, liveBlocks, res.next, safeActiveIdx - 1, safeActiveIdx, nextSliceRaw)
                   selectActiveIdx(res.prevIdx, res.joinTextOffset)
                 }
                 return
@@ -1764,8 +2167,10 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   useEffect(() => {
     if (props.flushRef == null) return
     props.flushRef.current = () => {
-      if (safeActiveIdx == null) return
-      const b = blocks[safeActiveIdx]
+      pendingRichFlushRef.current?.()
+      const curActiveIdx = safeActiveIdxRef.current
+      if (curActiveIdx == null) return
+      const b = blocksRef.current[curActiveIdx]
       if (b == null) return
       const flushed = resolveActiveBlockFlush()
       if (flushed != null) {
@@ -1950,6 +2355,385 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     return () => { document.removeEventListener('keydown', onFmtKey, true) }
   }, [])
 
+  // 大节点真窗口化 DOM 虚拟化（仅渲染可视视口附近块 + pinned 活动/润色/配置块，离屏块卸载为轻量 spacer）
+  const totalTableRows = useMemo(() => {
+    let sum = 0
+    for (let i = 0; i < blocks.length; i += 1) {
+      const b = blocks[i]
+      if (b.kind === 'table') sum += b.rows.length + 1
+    }
+    return sum
+  }, [blocks])
+  const hasActiveHighlight = props.highlight != null && props.highlight.query !== ''
+  const canVirtualizeBlocks = !isSingleBlockMode && !hasActiveHighlight && (blocks.length >= 80 || totalTableRows >= 150)
+
+  const measuredBlockHeightsRef = useRef<Map<string, number>>(new Map())
+  const [blockMeasureTick, setBlockMeasureTick] = useState(0)
+  const scrollHostRef = useRef<HTMLElement | null>(null)
+  const blockRoRef = useRef<ResizeObserver | null>(null)
+  const blockElIdMapRef = useRef<WeakMap<Element, string>>(new WeakMap())
+  const lastBlockVirtualWinRef = useRef<BlockVirtualWindow | null>(null)
+  const programmaticScrollLockRef = useRef<boolean>(false)
+  const [virtualViewport, setVirtualViewport] = useState<{ relScrollTop: number; viewportHeight: number } | null>(() => {
+    if (props.virtualViewportHeight != null && Number.isFinite(props.virtualViewportHeight) && props.virtualViewportHeight > 0) {
+      return { relScrollTop: Math.max(0, props.virtualScrollTop ?? 0), viewportHeight: props.virtualViewportHeight }
+    }
+    if (isBlockEditorRealBrowserViewport()) {
+      return { relScrollTop: 0, viewportHeight: Math.max(400, Math.round(window.innerHeight)) }
+    }
+    return null
+  })
+  const virtualViewportRef = useRef(virtualViewport)
+  virtualViewportRef.current = virtualViewport
+
+  const pinnedBlockIndices = useMemo<ReadonlySet<number>>(() => {
+    const set = new Set<number>()
+    if (safeActiveIdx != null && safeActiveIdx >= 0 && safeActiveIdx < blocks.length) set.add(safeActiveIdx)
+    if (insertMenuIdx != null && insertMenuIdx >= 0 && insertMenuIdx < blocks.length) set.add(insertMenuIdx)
+    if (polishingBlockId !== '') {
+      const pi = blocks.findIndex((b) => b.id === polishingBlockId)
+      if (pi >= 0) set.add(pi)
+    }
+    if (aiConfigOpenId != null && aiConfigOpenId !== '') {
+      const ai = blocks.findIndex((b) => b.id === aiConfigOpenId)
+      if (ai >= 0) set.add(ai)
+    }
+    if (aiGeneratingId != null && aiGeneratingId !== '') {
+      const gi = blocks.findIndex((b) => b.id === aiGeneratingId)
+      if (gi >= 0) set.add(gi)
+    }
+    return set
+  }, [blocks, safeActiveIdx, insertMenuIdx, polishingBlockId, aiConfigOpenId, aiGeneratingId])
+  const pinnedBlockIndicesRef = useRef(pinnedBlockIndices)
+  pinnedBlockIndicesRef.current = pinnedBlockIndices
+
+  const blockHeights = useMemo<number[]>(() => {
+    if (!canVirtualizeBlocks) return []
+    const measured = measuredBlockHeightsRef.current
+    if (measured.size > blocks.length + 128) {
+      const liveIds = new Set<string>()
+      for (let i = 0; i < blocks.length; i += 1) liveIds.add(blocks[i].id)
+      for (const k of Array.from(measured.keys())) {
+        if (!liveIds.has(k)) measured.delete(k)
+      }
+    }
+    const out = new Array<number>(blocks.length)
+    for (let i = 0; i < blocks.length; i += 1) {
+      const b = blocks[i]
+      const mh = measured.get(b.id)
+      out[i] = mh != null && mh > 0 ? mh : estimateEditableBlockHeightPx(b)
+    }
+    return out
+  }, [canVirtualizeBlocks, blocks, blockMeasureTick])
+  const blockHeightsRef = useRef(blockHeights)
+  blockHeightsRef.current = blockHeights
+
+  const effectiveVirtualViewport = scrollHostRef.current == null
+    && props.virtualViewportHeight != null
+    && Number.isFinite(props.virtualViewportHeight)
+    && props.virtualViewportHeight > 0
+    ? { relScrollTop: Math.max(0, props.virtualScrollTop ?? 0), viewportHeight: props.virtualViewportHeight }
+    : virtualViewport
+  const useVirtualWindow = canVirtualizeBlocks && effectiveVirtualViewport != null && effectiveVirtualViewport.viewportHeight > 0
+  const blockVirtualWindow = useMemo<BlockVirtualWindow | null>(() => {
+    if (!useVirtualWindow || effectiveVirtualViewport == null) return null
+    return computeBlockVirtualWindow({
+      heights: blockHeights,
+      scrollTop: effectiveVirtualViewport.relScrollTop,
+      viewportHeight: effectiveVirtualViewport.viewportHeight,
+      overscanPx: 1200,
+      pinnedIndices: pinnedBlockIndices,
+    })
+  }, [useVirtualWindow, blockHeights, effectiveVirtualViewport, pinnedBlockIndices])
+  lastBlockVirtualWinRef.current = blockVirtualWindow
+
+  scrollVirtualBlockRef.current = (targetIdx: number): void => {
+    if (!canVirtualizeBlocks || targetIdx < 0 || targetIdx >= blocksRef.current.length) return
+    const host = scrollHostRef.current ?? findBlockEditorScrollHost(rootRef.current, isDocked)
+    if (host == null) return
+    scrollHostRef.current = host
+    const curHeights = blockHeightsRef.current
+    let slotTop = 0
+    const winTops = lastBlockVirtualWinRef.current?.slotTops
+    if (winTops != null && targetIdx < winTops.length) {
+      slotTop = winTops[targetIdx]
+    } else {
+      for (let i = 0; i < targetIdx && i < curHeights.length; i += 1) {
+        slotTop += curHeights[i]
+      }
+    }
+    const vpH = Math.max(120, Math.round(host.clientHeight || 0))
+    const targetRel = Math.max(0, Math.round(slotTop - Math.round(vpH * 0.2)))
+    let rootOffsetInHost = 0
+    const rootEl = rootRef.current
+    if (rootEl != null && typeof rootEl.getBoundingClientRect === 'function' && typeof host.getBoundingClientRect === 'function') {
+      rootOffsetInHost = rootEl.getBoundingClientRect().top - host.getBoundingClientRect().top + host.scrollTop
+    }
+    host.scrollTop = Math.max(0, Math.round(rootOffsetInHost + targetRel))
+    setVirtualViewport({ relScrollTop: targetRel, viewportHeight: vpH })
+  }
+
+  const onBlockElMountChangeRef = useRef<(id: string, el: HTMLDivElement | null) => void>(() => {})
+  onBlockElMountChangeRef.current = (id: string, el: HTMLDivElement | null): void => {
+    const ro = blockRoRef.current
+    if (ro == null) return
+    if (el != null) {
+      blockElIdMapRef.current.set(el, id)
+      ro.observe(el)
+    }
+  }
+
+  useEffect(() => {
+    if (!canVirtualizeBlocks) {
+      scrollHostRef.current = null
+      return
+    }
+    const host = findBlockEditorScrollHost(rootRef.current, isDocked)
+    if (host == null) {
+      scrollHostRef.current = null
+      if (props.virtualViewportHeight != null && Number.isFinite(props.virtualViewportHeight) && props.virtualViewportHeight > 0) {
+        const next = { relScrollTop: Math.max(0, props.virtualScrollTop ?? 0), viewportHeight: props.virtualViewportHeight }
+        setVirtualViewport((prev) => (prev != null && prev.relScrollTop === next.relScrollTop && prev.viewportHeight === next.viewportHeight ? prev : next))
+      } else {
+        setVirtualViewport((prev) => (prev == null ? prev : null))
+      }
+      return
+    }
+    scrollHostRef.current = host
+    const readViewport = (): { relScrollTop: number; viewportHeight: number } => {
+      const rootEl = rootRef.current
+      const vpH = Math.max(120, Math.round(host.clientHeight || 0))
+      if (rootEl != null && typeof rootEl.getBoundingClientRect === 'function' && typeof host.getBoundingClientRect === 'function') {
+        const hRect = host.getBoundingClientRect()
+        const rRect = rootEl.getBoundingClientRect()
+        return { relScrollTop: Math.max(0, Math.round(hRect.top - rRect.top)), viewportHeight: vpH }
+      }
+      return { relScrollTop: Math.max(0, Math.round(host.scrollTop || 0)), viewportHeight: vpH }
+    }
+    const initialVp = readViewport()
+    setVirtualViewport((prev) => (
+      prev != null && prev.relScrollTop === initialVp.relScrollTop && prev.viewportHeight === initialVp.viewportHeight
+        ? prev
+        : initialVp
+    ))
+    let rafId = 0
+    const flush = (): void => {
+      rafId = 0
+      if (programmaticScrollLockRef.current) return
+      const next = readViewport()
+      const prevVp = virtualViewportRef.current
+      const prevWin = lastBlockVirtualWinRef.current
+      const nextWin = computeBlockVirtualWindow({
+        heights: blockHeightsRef.current,
+        scrollTop: next.relScrollTop,
+        viewportHeight: next.viewportHeight,
+        overscanPx: 1200,
+        pinnedIndices: pinnedBlockIndicesRef.current,
+      })
+      if (
+        prevVp == null
+        || prevWin == null
+        || prevWin.renderStart !== nextWin.renderStart
+        || prevWin.renderEnd !== nextWin.renderEnd
+        || prevWin.segments.length !== nextWin.segments.length
+        || Math.abs(next.viewportHeight - prevVp.viewportHeight) >= 20
+      ) {
+        setVirtualViewport(next)
+      }
+    }
+    const onScroll = (): void => {
+      if (programmaticScrollLockRef.current) return
+      if (rafId !== 0) return
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(flush)
+      } else {
+        flush()
+      }
+    }
+    host.addEventListener('scroll', onScroll, { passive: true })
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => onScroll())
+      ro.observe(host)
+    }
+    return () => {
+      if (rafId !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+      host.removeEventListener('scroll', onScroll)
+      ro?.disconnect()
+    }
+  }, [canVirtualizeBlocks, isDocked, props.dir, props.nodeId, props.virtualViewportHeight, props.virtualScrollTop])
+
+  useEffect(() => {
+    if (!useVirtualWindow || typeof ResizeObserver === 'undefined') {
+      blockRoRef.current?.disconnect()
+      blockRoRef.current = null
+      return
+    }
+    let tickRaf = 0
+    let lockRaf = 0
+    let pendingDeltaAbove = 0
+    const ro = new ResizeObserver((entries) => {
+      let changed = false
+      let deltaAbove = 0
+      const curScroll = virtualViewportRef.current?.relScrollTop ?? 0
+      const curTops = lastBlockVirtualWinRef.current?.slotTops
+      const curBlocks = blocksRef.current
+      const curActiveIdx = safeActiveIdxRef.current
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i]
+        const id = blockElIdMapRef.current.get(entry.target)
+          ?? (entry.target as HTMLElement | null)?.getAttribute?.('data-be-block-id')
+          ?? null
+        if (id == null) continue
+        const rawH = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect?.height ?? 0
+        const nextH = Math.round(rawH)
+        if (nextH <= 0) continue
+        const prevMeasured = measuredBlockHeightsRef.current.get(id)
+        const idx = curBlocks.findIndex((x) => x.id === id)
+        if (idx < 0) continue
+        const prevH = prevMeasured ?? estimateEditableBlockHeightPx(curBlocks[idx])
+        if (Math.abs(nextH - prevH) >= 4) {
+          measuredBlockHeightsRef.current.set(id, nextH)
+          changed = true
+          // 活动块内部行高变化已由 UnifiedTableGrid 精准补偿，跳过块级 deltaAbove 防双重叠加
+          if (
+            idx !== curActiveIdx
+            && curTops != null
+            && idx < curTops.length
+            && curTops[idx] + prevH <= curScroll
+          ) {
+            deltaAbove += nextH - prevH
+          }
+        }
+      }
+      if (!changed) return
+      if (deltaAbove !== 0 && scrollHostRef.current != null) {
+        programmaticScrollLockRef.current = true
+        scrollHostRef.current.scrollTop = Math.max(0, scrollHostRef.current.scrollTop + deltaAbove)
+        if (virtualViewportRef.current != null) {
+          virtualViewportRef.current = {
+            ...virtualViewportRef.current,
+            relScrollTop: Math.max(0, virtualViewportRef.current.relScrollTop + deltaAbove),
+          }
+        }
+        pendingDeltaAbove += deltaAbove
+        if (lockRaf === 0) {
+          if (typeof requestAnimationFrame === 'function') {
+            lockRaf = requestAnimationFrame(() => {
+              lockRaf = 0
+              programmaticScrollLockRef.current = false
+            })
+          } else {
+            programmaticScrollLockRef.current = false
+          }
+        }
+      }
+      if (tickRaf === 0) {
+        const commitMeasure = (): void => {
+          tickRaf = 0
+          const d = pendingDeltaAbove
+          pendingDeltaAbove = 0
+          if (d !== 0) {
+            setVirtualViewport((prev) => (prev != null ? { ...prev, relScrollTop: Math.max(0, prev.relScrollTop + d) } : prev))
+          }
+          setBlockMeasureTick((v) => v + 1)
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          tickRaf = requestAnimationFrame(commitMeasure)
+        } else {
+          commitMeasure()
+        }
+      }
+    })
+    blockRoRef.current = ro
+    for (const [id, el] of blockElsRef.current.entries()) {
+      blockElIdMapRef.current.set(el, id)
+      ro.observe(el)
+    }
+    return () => {
+      if (tickRaf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(tickRaf)
+      if (lockRaf !== 0 && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(lockRaf)
+      programmaticScrollLockRef.current = false
+      ro.disconnect()
+      if (blockRoRef.current === ro) blockRoRef.current = null
+    }
+  }, [useVirtualWindow])
+
+  // 大节点首屏渐进挂载（无真实滚动容器时回退此路径；已启用真窗口化虚拟滚动时不再把全量块塞入活 DOM）
+  const initialTargetIdx = props.initialActiveIndex != null && props.initialActiveIndex >= 0 ? props.initialActiveIndex : 0
+  const revealDocKey = props.dir + '\u0000' + (props.nodeId ?? '')
+  const lastRevealDocKeyRef = useRef<string>(revealDocKey)
+  const canScheduleIdleReveal = typeof requestIdleCallback === 'function' || typeof requestAnimationFrame === 'function'
+  const [revealedBlockCount, setRevealedBlockCount] = useState<number>(() => (
+    !isSingleBlockMode && blocks.length > 60 && canScheduleIdleReveal
+      ? Math.max(48, initialTargetIdx + 24)
+      : blocks.length
+  ))
+  const hasForceRevealSignal = isSingleBlockMode
+    || blocks.length <= 60
+    || !canScheduleIdleReveal
+    || (props.highlight != null && props.highlight.query !== '')
+    || (props.focusQuery != null && props.focusQuery.trim() !== '')
+    || props.focusTableHint != null
+    || (safeActiveIdx != null && safeActiveIdx >= revealedBlockCount)
+  const effectiveRevealedCount = hasForceRevealSignal
+    ? blocks.length
+    : Math.min(blocks.length, Math.max(48, revealedBlockCount))
+
+  useEffect(() => {
+    if (lastRevealDocKeyRef.current !== revealDocKey) {
+      lastRevealDocKeyRef.current = revealDocKey
+      measuredBlockHeightsRef.current.clear()
+      lastBlockVirtualWinRef.current = null
+      if (!isSingleBlockMode && blocks.length > 60 && canScheduleIdleReveal) {
+        setRevealedBlockCount(Math.max(48, initialTargetIdx + 24))
+        return
+      }
+    }
+    if (useVirtualWindow) return
+    if (hasForceRevealSignal) {
+      if (revealedBlockCount < blocks.length) setRevealedBlockCount(blocks.length)
+      return
+    }
+    if (revealedBlockCount >= blocks.length) return
+    if (typeof requestIdleCallback === 'function') {
+      const idleId = requestIdleCallback(() => {
+        setRevealedBlockCount((prev) => Math.min(blocks.length, prev + 48))
+      }, { timeout: 120 })
+      return () => {
+        if (typeof cancelIdleCallback === 'function') cancelIdleCallback(idleId)
+      }
+    }
+    const timerId = setTimeout(() => {
+      setRevealedBlockCount((prev) => Math.min(blocks.length, prev + 48))
+    }, 16)
+    return () => { clearTimeout(timerId) }
+  }, [revealDocKey, isSingleBlockMode, useVirtualWindow, hasForceRevealSignal, revealedBlockCount, blocks.length, initialTargetIdx])
+
+  // 纸面拆页记忆化（避免 render 层每轮重复调用两次 splitEditableBlocksIntoSheets）
+  const effBasePaperSize: 'A4' | 'A3' = (props.paperVisual?.initialPaperSize ?? effFormat?.page?.size) === 'A3' ? 'A3' : 'A4'
+  const effBaseOrientation: 'portrait' | 'landscape' = (props.paperVisual?.initialOrientation ?? effFormat?.page?.orientation) === 'landscape' ? 'landscape' : 'portrait'
+  const hasPageDirective = useMemo(
+    () => blocks.some((b) => b.kind === 'pagebreak' || b.kind === 'orientation') || standaloneImageRuleByIdx.size > 0,
+    [blocks, standaloneImageRuleByIdx],
+  )
+  const usePaperSheets = !isSingleBlockMode && !isDocked && props.paperVisual?.enabled === true
+    && (props.paperVisual.alwaysSheet === true || hasPageDirective)
+  const indexedSheets = useMemo<SheetSeg<{ block: EditableBlock; idx: number }>[]>(() => {
+    if (!usePaperSheets || blocks.length === 0) return []
+    return splitEditableBlocksIntoSheets(blocks, {
+      initialPaperSize: effBasePaperSize,
+      initialOrientation: effBaseOrientation,
+      matchRule: (cap, p) => matchStandalonePageRule('image', cap, p, imagePageRules),
+      matchTableRule: (cap) => matchStandalonePageRule('table', cap, undefined, imagePageRules),
+      mapItem: (block, idx) => ({ block, idx }),
+    })
+  }, [usePaperSheets, blocks, effBasePaperSize, effBaseOrientation, imagePageRules])
+
+  const effectiveDeferInputMs = props.deferInputMs != null
+    ? props.deferInputMs
+    : (!isSingleBlockMode && blocks.length >= 25 ? 160 : 0)
+
   // 空正文入口（开启 hidePendingTips 时仅含 pendingTip 也视作空正文，绝不暴露提示块编辑框）
   const renderEmptyBodyView = (): unknown => {
     const emptyInsertBar = h(DocInsertToolbar, {
@@ -1987,7 +2771,10 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
     const wrapInSheet = !isSingleBlockMode && !isDocked && props.paperVisual?.enabled === true && props.paperVisual.alwaysSheet === true
     const emptyPaperSize: 'A4' | 'A3' = props.paperVisual?.initialPaperSize ?? (effFormat?.page?.size === 'A3' ? 'A3' : 'A4')
     const emptyLandscape = (props.paperVisual?.initialOrientation ?? effFormat?.page?.orientation) === 'landscape'
-    return h('div', { className: 'sw-be' + (useFixedBar ? ' is-quiet' : '') + (wrapInSheet ? ' has-sheets sw-md-paper' : '') },
+    return h('div', {
+      className: 'sw-be' + (useFixedBar ? ' is-quiet' : '') + (wrapInSheet ? ' has-sheets sw-md-paper' : ''),
+      'data-sw-mq-ignore': '1',
+    },
       hiddenFileInput,
       useRibbonPortal
         ? createPortal(h(RibbonPlaceholderBar, { extraActions: emptyInsertBar }), props.toolbarPortalTarget!)
@@ -2005,5 +2792,5 @@ export function RenderedBlockEditor(props: RenderedBlockEditorProps): unknown {
   if (blocks.length === 0) return renderEmptyBodyView()
   if (isEffectivelyEmpty) return renderEmptyBodyView()
 
-  return renderNonEmptyBlockEditorView({ activateBlock, activeAiAnchorRef, activeInputRef, activeIsTable, activeRichBaselineRef, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, baseHeadingDepth, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingEffLevels, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pasteParagraphMultiline, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, syncActiveRichBaseline, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal })
+  return renderNonEmptyBlockEditorView({ activateBlock, activateBlockRef, activeAiAnchorRef, activeInputRef, activeIsTable, activeRichBaselineRef, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, baseHeadingDepth, bindBlockLongPress, blockElsRef, blockHeights, blockIsLandscape, blockVirtualWindow, blocks, blocksRef, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, effectiveDeferInputMs, effectiveRevealedCount, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingEffLevels, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, indexedSheets, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAfterRef, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphAfterRef, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, objIdRef, onBlockElMountChangeRef, openBlockContextMenu, openBlockContextMenuRef, openBlockPolish, pasteParagraphMultiline, pendingTableCell, pendingTableInitHeightsRef, polishBusy, polishTarget, polishingBlockId, polishingBlockIdRef, props, propsRef, refreshFmtState, scheduleRefreshFmtState, registerCancelPendingRichTimer, registerPendingRichFlush, removeBlock, removeBlockRef, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotRichCaret, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, staticBlockCacheRef, syncActiveRichBaseline, triggerBlockPolish, triggerUpload, triggerUploadRef, updateBlock, updateBlockRef, useFixedBar, usePaperSheets, useRibbonPortal })
 }

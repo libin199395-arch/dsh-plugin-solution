@@ -179,7 +179,7 @@ export const WORK_CSS = `
 .sw-aux-cmt-form .sw-ucmt-ta{background:#ffffff;color:#0f172a;border-color:#cbd5e1;color-scheme:light}
 .sw-aux-cmt-form .sw-ucmt-ta::placeholder{color:#94a3b8}
 .sw-aux-cmt-form .sw-mini.pri:disabled{background:#e2e8f0;border-color:#cbd5e1;color:var(--sw-mut,#64748b);opacity:1}
-.sw-panel-b{padding:0 12px 10px;overflow-y:auto;overflow-x:hidden;flex:1;min-height:0;overscroll-behavior:contain;padding-bottom:calc(24px + env(safe-area-inset-bottom, 0px))}
+.sw-panel-b{padding:0 12px 10px;overflow-y:auto;overflow-x:hidden;overflow-anchor:none;flex:1;min-height:0;overscroll-behavior:contain;padding-bottom:calc(24px + env(safe-area-inset-bottom, 0px))}
 /* 2026-11-25（老板：标题上方露出一条被裁的正文，很难受）：滚动容器的上内边距会把 sticky 表头
    顶下去，正文从 padding 区露出来。上内边距改由可滚走的 ::before 承担，sticky 表头贴在 0，
    滚动时不再露出被裁的半行。 */
@@ -394,13 +394,74 @@ export const WORK_CSS = `
 .sw-art-edit{display:flex;flex-direction:column;gap:6px}
 /* v0.35.4：编辑生成内容改成弹窗（大小同「与上一版比较」），正文区自己占满 */
 .sw-art-editmodal{padding:0 14px;display:flex;flex-direction:column;gap:8px}
-/* 2026-11-24（老板：直接上传节点产物 → 点开是类似「附件管理」的界面）：弹层里两块 —— 产物路径 / 选择文件 */
-.sw-artup{padding:0 14px 4px;display:flex;flex-direction:column;gap:10px}
-.sw-artup-block{border:1px solid var(--sw-line);border-radius:8px;padding:8px 10px;background:#fff;display:flex;flex-direction:column;gap:6px}
-.sw-artup-h{font-size:13px;font-weight:600;color:var(--sw-ink)}
-.sw-artup-name{font:12.5px/1.6 var(--sw-font-mono);color:var(--sw-ink);word-break:break-all}
-.sw-artup-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.sw-artup-file{font-size:12.5px;color:var(--sw-ink);word-break:break-all}
+/* 直接上传节点产物弹层（目标路径摘要卡 + 全区拖拽导入 + 自动改名映射 + 版本备注） */
+.sw-artup-sheet{width:min(580px,94vw);max-height:min(86vh,680px)}
+.sw-artup{padding:12px 16px 6px;display:flex;flex-direction:column;gap:12px;box-sizing:border-box;min-width:0}
+.sw-artup-target{border:1px solid var(--sw-hairline,var(--sw-line));border-radius:10px;padding:11px 13px;background:var(--sw-modal-side,var(--sw-soft,#f8fafc));display:flex;flex-direction:column;gap:7px;min-width:0;box-sizing:border-box}
+.sw-artup-target-h{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-width:0}
+.sw-artup-target-t{font-size:12.5px;font-weight:600;color:var(--sw-ink2,#475569)}
+.sw-artup-badges{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.sw-artup-badge{display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:999px;border:1px solid transparent;font-size:12px;font-weight:600;line-height:1;white-space:nowrap;flex:none}
+.sw-artup-badge.is-ext{background:var(--sw-pill-neutral-bg,rgba(15,23,42,.055));color:var(--sw-pill-neutral-fg,var(--sw-ink2,#475569));font-family:var(--sw-font-mono)}
+.sw-artup-badge.is-auto{background:var(--sw-pill-blue-bg,rgba(37,99,235,.10));color:var(--sw-pill-blue-fg,#1d4ed8)}
+.sw-artup-path{font:12.5px/1.55 var(--sw-font-mono);padding:7px 10px;border-radius:8px;border:1px solid var(--sw-hairline,var(--sw-line));background:var(--sw-modal-card,var(--sw-card,#ffffff));overflow-wrap:anywhere;word-break:break-word;min-width:0}
+.sw-artup-path-dir{color:var(--sw-mut)}
+.sw-artup-path-name{color:var(--sw-ink);font-weight:650}
+.sw-artup-target-desc{font-size:12.5px;line-height:1.5;color:var(--sw-mut)}
+.sw-artup-drop{border:1.5px dashed #cbd5e1;border-radius:10px;padding:26px 18px;text-align:center;background:var(--sw-modal-side,var(--sw-soft,#f8fafc));cursor:pointer;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;min-width:0;box-sizing:border-box;transition:border-color .15s ease,background-color .15s ease,box-shadow .15s ease;outline:none}
+.sw-artup-drop:hover{border-color:#2563eb;background:#eff6ff}
+.sw-artup-drop:focus-visible{border-color:#2563eb;box-shadow:0 0 0 3px rgba(37,99,235,.16)}
+.sw-artup-drop.has-file,.sw-artup-drop.has-file:hover{padding:13px 14px;text-align:left;align-items:stretch;cursor:default;border-style:solid;border-color:var(--sw-hairline,var(--sw-line));background:var(--sw-modal-side,var(--sw-soft,#f8fafc))}
+.sw-artup-drop.is-error,.sw-artup-drop.is-error:hover{border-color:#fca5a5;background:#fef2f2}
+.sw-artup-drop.is-over,.sw-artup-drop.has-file.is-over,.sw-artup-drop.is-error.is-over{border-style:dashed;border-color:#2563eb;background:#eff6ff;box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+.sw-artup-drop-ico{width:42px;height:42px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;background:var(--sw-pill-blue-bg,rgba(37,99,235,.10));color:var(--sw-pill-blue-fg,#1d4ed8);transition:transform .15s ease,background-color .15s ease}
+.sw-artup-drop:hover .sw-artup-drop-ico,.sw-artup-drop.is-over .sw-artup-drop-ico{transform:translateY(-1px);background:rgba(37,99,235,.16)}
+.sw-artup-drop-t{font-size:14px;font-weight:600;color:var(--sw-ink);line-height:1.45}
+.sw-artup-drop-s{font-size:12.5px;color:var(--sw-mut);line-height:1.5}
+.sw-artup-filecard{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:9px;border:1px solid var(--sw-hairline,var(--sw-line));background:var(--sw-modal-card,var(--sw-card,#ffffff));min-width:0;box-sizing:border-box}
+.sw-artup-drop.is-error .sw-artup-filecard{border-color:#fecaca}
+.sw-artup-fileico{width:34px;height:34px;border-radius:8px;flex:none;display:inline-flex;align-items:center;justify-content:center;font-size:17px;line-height:1;background:var(--sw-pill-neutral-bg,rgba(15,23,42,.055))}
+.sw-artup-filemeta{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
+.sw-artup-filename{font-size:13.5px;font-weight:600;color:var(--sw-ink);line-height:1.4;min-width:0;overflow-wrap:anywhere;word-break:break-word}
+.sw-artup-filesub{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:var(--sw-mut);font-variant-numeric:tabular-nums;line-height:1.4}
+.sw-artup-reading{display:inline-flex;align-items:center;gap:5px;color:var(--sw-pill-blue-fg,#1d4ed8);font-weight:500}
+.sw-artup-fileacts{display:inline-flex;align-items:center;gap:6px;flex:none}
+.sw-artup-act.is-remove:hover:not(:disabled){color:#b91c1c;border-color:#fecaca;background:#fef2f2}
+.sw-artup-rename{display:flex;align-items:flex-start;gap:8px;padding:8px 10px;border-radius:8px;background:var(--sw-pill-blue-bg,rgba(37,99,235,.08));color:var(--sw-pill-blue-fg,#1d4ed8);font-size:12.5px;line-height:1.5;min-width:0;box-sizing:border-box}
+.sw-artup-rename-map{flex:1 1 auto;min-width:0;display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 6px;font-family:var(--sw-font-mono);font-size:12px;overflow-wrap:anywhere;word-break:break-word}
+.sw-artup-rename-src{color:var(--sw-ink2,#475569)}
+.sw-artup-rename-arrow{color:var(--sw-pill-blue-fg,#1d4ed8);font-weight:700;flex:none}
+.sw-artup-rename-dst{color:var(--sw-pill-blue-fg,#1d4ed8);font-weight:650}
+.sw-artup-ok{display:flex;align-items:center;gap:7px;padding:8px 10px;border-radius:8px;background:var(--sw-pill-green-bg,rgba(5,150,105,.10));color:var(--sw-pill-green-fg,#047857);font-size:12.5px;font-weight:500;line-height:1.45}
+.sw-artup-ok-ico{display:inline-flex;align-items:center;justify-content:center;flex:none}
+.sw-artup-err{padding:8px 10px;border-radius:8px;border:1px solid #fecaca;background:#fef2f2;color:#b91c1c;font-size:12.5px;line-height:1.5;overflow-wrap:anywhere;word-break:break-word}
+.sw-artup-multi{font-size:12px;line-height:1.45;color:var(--sw-ink2,#475569);padding:2px 2px 0;overflow-wrap:anywhere}
+.sw-artup-drop-hint{font-size:12px;color:var(--sw-mut);text-align:center;padding-top:2px;line-height:1.4}
+.sw-artup-note{display:flex;flex-direction:column;gap:6px;min-width:0}
+.sw-artup-note-lbl{font-size:12.5px;font-weight:600;color:var(--sw-ink)}
+.sw-artup-note-in{width:100%;box-sizing:border-box}
+.sw-artup-foot-hint{font-size:12px;color:var(--sw-mut);min-width:0;line-height:1.4}
+@media (max-width:768px){
+  .sw-artup-sheet{width:min(580px,calc(100vw - 16px));max-height:calc(100dvh - 20px)}
+  .sw-artup{padding:10px 12px 6px;gap:10px}
+  .sw-artup-target{padding:10px 11px}
+  .sw-artup-drop{padding:20px 14px}
+  .sw-artup-drop.has-file,.sw-artup-drop.has-file:hover{padding:10px 11px}
+  .sw-artup-filecard{flex-wrap:wrap;align-items:flex-start;padding:9px 10px}
+  .sw-artup-filemeta{min-width:0;flex:1 1 160px}
+  .sw-artup-fileacts{width:100%;justify-content:flex-end;padding-top:6px;border-top:1px solid var(--sw-hairline,var(--sw-line))}
+  .sw-artup-rename{flex-direction:column;gap:5px}
+  .sw-artup-foot{gap:6px 8px}
+  .sw-artup-foot-hint{flex:1 1 100%;order:0}
+  .sw-artup-foot>.sw-grow{display:none}
+}
+@media (max-width:960px) and (max-height:520px){
+  .sw-artup-sheet{width:min(560px,calc(100vw - 20px));max-height:calc(100dvh - 16px)}
+  .sw-artup{padding:8px 12px 4px;gap:8px}
+  .sw-artup-target{padding:8px 11px;gap:5px}
+  .sw-artup-drop{padding:14px 14px;gap:5px}
+  .sw-artup-drop-ico{width:34px;height:34px}
+}
 /* 2026-11-25（老板：图片用 Visio 改完，保存时还得自己找产物目录）：回填弹层 ——
    上面列自动找到的同名新图，下面给「拖进来 / 选文件」；写回路径在页脚写明。 */
 /* v0.34.0：与上一版比较弹窗 —— RedlineView 是 flex 列（自己滚），必须给确定高度 */
@@ -615,6 +676,7 @@ label.sw-edit-l{cursor:pointer}
 .sw-cfg-lf-body{display:flex;flex-direction:column;gap:0;padding:10px 12px}
 .sw-cfg-lf-sec{display:flex;flex-direction:column;gap:8px;min-width:0}
 .sw-cfg-lf-sep{margin-top:10px;padding-top:10px;border-top:1px solid var(--sw-line)}
+.sw-cfg-lf-body>.sw-cfg-lf-sec:first-child{margin-top:0;padding-top:0;border-top:none}
 .sw-cfg-lf-row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;min-width:0}
 .sw-cfg-lf-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 220px}
 .sw-cfg-lf-title{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;color:var(--sw-ink);line-height:1.4}

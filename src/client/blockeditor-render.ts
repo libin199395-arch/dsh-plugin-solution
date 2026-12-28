@@ -6,7 +6,7 @@ import { createPortal } from 'react-dom'
 import { hashesForTargetHeadingLevel, resolveEffectiveHeadingLevel, stripLeadingHeadingNumber } from '../headingnum.js'
 import { computeStandaloneImageMaxHeightPx, DOC_METRICS_CM_TO_PX, formatPageBadgeSuffix, formatSectionDirectiveComment, normalizeDocOrientation, normalizeDocPaperSize, wordAutoLineHeightCss } from '../doc-metrics.js'
 import { applySingleSheetSetupMd } from './section-pagesetup.js'
-import { matchStandalonePageRule, type DocFormatImagePageRule } from '../imagepagerule.js'
+import type { DocFormatImagePageRule } from '../imagepagerule.js'
 import { contentMediaUrl, isWordNativeVectorPath, wordVectorFallbackText } from './mdview.js'
 import { RotatedImage } from './ui-shared.js'
 import { ResizableImageFrame } from './resizable-image-frame.js'
@@ -26,17 +26,17 @@ import {
 } from './editor-format-painter.js'
 import { UnifiedTableGrid, type UnifiedTableGridHandle } from './table-editor.js'
 import { serializeMdTable, type MdTable } from './mdtable.js'
-import { domToInlineMd, formatBlockWithStyle, formatImageBlock, serializeBodyAiBlock, serializeParagraphBlock, splitEditableBlocksIntoSheets, stripInlineFormatMd, type BlockTextAlign, type EditableAiBlock, type EditableBlock, type EditableCaptionBlock, type EditableHeadingBlock, type EditableParagraphBlock, type SheetSeg } from './blockparse.js'
+import { domToInlineMd, formatBlockWithStyle, formatImageBlock, serializeBodyAiBlock, serializeParagraphBlock, stripInlineFormatMd, type BlockTextAlign, type BlockVirtualWindow, type EditableAiBlock, type EditableBlock, type EditableCaptionBlock, type EditableHeadingBlock, type EditableParagraphBlock, type SheetSeg } from './blockparse.js'
 import { autoResizeTextarea, type BlockImageUploadTarget, bodyParaStyleOf, captionStyleOf, escapeHtmlText, findNormalizedMatchRange, headingStyleOf, type RenderedBlockEditorProps, renderMergedTable, RichInlineEditable } from './blockeditor-inline.js'
 import type { BlockEditorSelBarState, BlockSelectionSpec } from './block-selection-delete.js'
 import { buildMultiSelectionSummary } from './selection-ribbon-helpers.js'
 
-export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: EditableBlock, idx: number, tableCell?: { r: number; c: number }) => void; activeAiAnchorRef: { current: HTMLDivElement | null }; activeInputRef: { current: HTMLInputElement | null }; activeIsTable: any; activeRichBaselineRef: { current: { blockId: string; domMd: string } | null }; activeRichRef: { current: HTMLDivElement | null }; activeTaRef: { current: HTMLTextAreaElement | null }; activeTableCmdRef: { current: UnifiedTableGridHandle | null }; addOrFocusFigureCaption: (idx: number) => void; addOrFocusTableCaption: (idx: number) => void; aiConfigOpenId: string | null; aiGeneratingId: string | null; applyCtxDirective: (ctx: {
+export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: EditableBlock, idx: number, tableCell?: { r: number; c: number }) => void; activateBlockRef: { current: (block: EditableBlock, idx: number, tableCell?: { r: number; c: number }) => void }; activeAiAnchorRef: { current: HTMLDivElement | null }; activeInputRef: { current: HTMLInputElement | null }; activeIsTable: any; activeRichBaselineRef: { current: { blockId: string; domMd: string } | null }; activeRichRef: { current: HTMLDivElement | null }; activeTaRef: { current: HTMLTextAreaElement | null }; activeTableCmdRef: { current: UnifiedTableGridHandle | null }; addOrFocusFigureCaption: (idx: number) => void; addOrFocusTableCaption: (idx: number) => void; aiConfigOpenId: string | null; aiGeneratingId: string | null; applyCtxDirective: (ctx: {
       block: EditableBlock
       idx: number
       selectedText: string
       rangeParts?: { beforeMd: string; selectedMd: string; afterMd: string } | null
-    }, beforeDirective: string, afterDirective?: string) => void; applyPainterToRichSelection: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock) => boolean; barClamp: any; barFlipBelow: boolean; baseHeadingDepth: number; bindBlockLongPress: any; blockElsRef: { current: Map<string, HTMLDivElement> }; blockIsLandscape: any; blocks: any; captionPrefixes: any; clearSelectionTracking: () => void; commentTarget: { x: number; y: number; selectedText: string } | null; ctxMenu: {
+    }, beforeDirective: string, afterDirective?: string) => void; applyPainterToRichSelection: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock) => boolean; barClamp: any; barFlipBelow: boolean; baseHeadingDepth: number; bindBlockLongPress: any; blockElsRef: { current: Map<string, HTMLDivElement> }; blockHeights?: readonly number[]; blockIsLandscape: any; blockVirtualWindow?: BlockVirtualWindow | null; blocks: EditableBlock[]; blocksRef: { current: EditableBlock[] }; captionPrefixes: any; clearSelectionTracking: () => void; commentTarget: { x: number; y: number; selectedText: string } | null; ctxMenu: {
     x: number
     y: number
     block: EditableBlock
@@ -44,7 +44,7 @@ export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: Edit
     selectedText: string
     rangeParts?: { beforeMd: string; selectedMd: string; afterMd: string } | null
     fromToolbarMore?: boolean
-  } | null; ctxMenuRef: { current: HTMLDivElement | null }; deleteSelectedRange: (explicitSpec?: BlockSelectionSpec) => boolean; effFormat: any; fltBarRef: { current: HTMLDivElement | null }; fmtState: { bold: boolean; italic: boolean; underline: boolean; strike: boolean; color: string }; formatPainter: FormatPainterState; handleCommonKeyDown: (e: {
+  } | null; ctxMenuRef: { current: HTMLDivElement | null }; deleteSelectedRange: (explicitSpec?: BlockSelectionSpec) => boolean; effFormat: any; effectiveDeferInputMs: number; effectiveRevealedCount: number; fltBarRef: { current: HTMLDivElement | null }; fmtState: { bold: boolean; italic: boolean; underline: boolean; strike: boolean; color: string }; formatPainter: FormatPainterState; handleCommonKeyDown: (e: {
     key: string
     code?: string
     keyCode?: number
@@ -56,13 +56,13 @@ export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: Edit
     shiftKey: boolean
     preventDefault(): void
     stopPropagation(): void
-  }) => void; generateBodyAiBlock: (b: EditableAiBlock) => Promise<void>; headingEffLevels: Map<string, number>; headingPrefixes: Map<string, string>; hiddenFileInput: any; hlTableId: string; imagePageRules: any; insertAiBlockAfter: (block: EditableBlock | null, idx: number | null) => void; insertCaptionAfter: (block: EditableBlock | null, idx: number | null, tag: '图' | '表') => void; insertDirectiveAfter: (block: EditableBlock | null, rawDirective: string) => void; insertDirectiveAtCaret: (b: EditableBlock | null, directive: string) => void; insertMenuIdx: number | null; insertParagraphAfter: (block: EditableBlock | null, idx: number | null) => void; insertParagraphBefore: (block: EditableBlock, idx: number) => void; isDocked: boolean; isSingleBlockMode: any; lastSelectionRef: { current: CachedTextSelection | null }; openBlockContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }, b: EditableBlock, idx: number, opts?: { fromToolbarMore?: boolean }) => void; openBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock, x: number, y: number, targetText: string, isPartial: boolean) => void; pasteParagraphMultiline: (idx: number, beforeMd: string, pastedText: string, afterMd: string) => void; pendingTableCell: { r: number; c: number } | null; polishBusy: boolean; polishTarget: {
+  }) => void; generateBodyAiBlock: (b: EditableAiBlock) => Promise<void>; headingEffLevels: Map<string, number>; headingPrefixes: Map<string, string>; hiddenFileInput: any; hlTableId: string; imagePageRules: any; indexedSheets: SheetSeg<{ block: EditableBlock; idx: number }>[]; insertAiBlockAfter: (block: EditableBlock | null, idx: number | null) => void; insertCaptionAfter: (block: EditableBlock | null, idx: number | null, tag: '图' | '表') => void; insertDirectiveAfter: (block: EditableBlock | null, rawDirective: string) => void; insertDirectiveAfterRef: { current: (block: EditableBlock | null, rawDirective: string) => void }; insertDirectiveAtCaret: (b: EditableBlock | null, directive: string) => void; insertMenuIdx: number | null; insertParagraphAfter: (block: EditableBlock | null, idx: number | null) => void; insertParagraphAfterRef: { current: (block: EditableBlock | null, idx: number | null) => void }; insertParagraphBefore: (block: EditableBlock, idx: number) => void; isDocked: boolean; isSingleBlockMode: any; lastSelectionRef: { current: CachedTextSelection | null }; objIdRef: { current: { map: WeakMap<object, number>; seq: number } }; onBlockElMountChangeRef?: { current: (id: string, el: HTMLDivElement | null) => void }; openBlockContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }, b: EditableBlock, idx: number, opts?: { fromToolbarMore?: boolean }) => void; openBlockContextMenuRef: { current: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }, b: EditableBlock, idx: number, opts?: { fromToolbarMore?: boolean }) => void }; openBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock, x: number, y: number, targetText: string, isPartial: boolean) => void; pasteParagraphMultiline: (idx: number, beforeMd: string, pastedText: string, afterMd: string) => void; pendingTableCell: { r: number; c: number } | null; pendingTableInitHeightsRef?: { current: { blockId: string; heights: number[] } | null }; polishBusy: boolean; polishTarget: {
     x: number
     y: number
     block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock
     selectedText: string
     isPartial?: boolean
-  } | null; polishingBlockId: any; props: RenderedBlockEditorProps; refreshFmtState: () => void; removeBlock: (block: EditableBlock) => void; renderInBodyPortal: (node: unknown) => unknown; rootRef: { current: HTMLDivElement | null }; safeActiveIdx: any; sampleActiveTextBlockFormat: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock) => FormatPainterSample; savedColorRangeRef: { current: Range | null }; selBar: BlockEditorSelBarState | null; selectActiveIdx: (next: number | null, caretOffset?: number | null) => void; setActiveIdx: (value: (number | null) | ((prev: number | null) => number | null)) => void; setAiConfigOpenId: (value: (string | null) | ((prev: string | null) => string | null)) => void; setCommentTarget: (value: ({ x: number; y: number; selectedText: string } | null) | ((prev: { x: number; y: number; selectedText: string } | null) => { x: number; y: number; selectedText: string } | null)) => void; setCtxMenu: (value: ({
+  } | null; polishingBlockId: any; polishingBlockIdRef: { current: string }; props: RenderedBlockEditorProps; propsRef: { current: RenderedBlockEditorProps }; refreshFmtState: () => void; scheduleRefreshFmtState: () => void; registerCancelPendingRichTimer: (fn: (() => void) | null) => void; registerPendingRichFlush: (fn: (() => void) | null) => void; removeBlock: (block: EditableBlock) => void; removeBlockRef: { current: (block: EditableBlock) => void }; renderInBodyPortal: (node: unknown) => unknown; rootRef: { current: HTMLDivElement | null }; safeActiveIdx: any; sampleActiveTextBlockFormat: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock) => FormatPainterSample; savedColorRangeRef: { current: Range | null }; selBar: BlockEditorSelBarState | null; selectActiveIdx: (next: number | null, caretOffset?: number | null) => void; setActiveIdx: (value: (number | null) | ((prev: number | null) => number | null)) => void; setAiConfigOpenId: (value: (string | null) | ((prev: string | null) => string | null)) => void; setCommentTarget: (value: ({ x: number; y: number; selectedText: string } | null) | ((prev: { x: number; y: number; selectedText: string } | null) => { x: number; y: number; selectedText: string } | null)) => void; setCtxMenu: (value: ({
     x: number
     y: number
     block: EditableBlock
@@ -104,11 +104,25 @@ export function renderNonEmptyBlockEditorView(ctx: { activateBlock: (block: Edit
     block: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock
     selectedText: string
     isPartial?: boolean
-  } | null)) => void; snapshotSelectionForBlock: (blockId: string) => void; splitParagraphBlock: (idx: number, beforeMd: string, afterMd: string) => void; standaloneImageRuleByIdx: any; syncActiveRichBaseline: (domMd: string, blockId: string) => void; triggerBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock, anchorEl?: HTMLElement | null) => void; triggerUpload: (target: BlockImageUploadTarget) => void; updateBlock: (block: EditableBlock, nextMarkdown: string) => void; useFixedBar: any; useRibbonPortal: boolean }): any {
-  const { activateBlock, activeAiAnchorRef, activeIsTable, activeRichBaselineRef, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, baseHeadingDepth, bindBlockLongPress, blockElsRef, blockIsLandscape, blocks, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingEffLevels, headingPrefixes, hiddenFileInput, hlTableId, imagePageRules, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, openBlockContextMenu, openBlockPolish, pasteParagraphMultiline, pendingTableCell, polishBusy, polishTarget, polishingBlockId, props, refreshFmtState, removeBlock, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, syncActiveRichBaseline, triggerBlockPolish, triggerUpload, updateBlock, useFixedBar, useRibbonPortal } = ctx
+  } | null)) => void; snapshotRichCaret: () => void; snapshotSelectionForBlock: (blockId: string) => void; splitParagraphBlock: (idx: number, beforeMd: string, afterMd: string) => void; standaloneImageRuleByIdx: any; staticBlockCacheRef: { current: Map<string, {
+    raw: string
+    globalSig: string
+    land: boolean
+    effLv: number
+    hPrefix: string
+    capPrefix: string
+    standaloneSig: string
+    menuOpen: boolean
+    isHlTable: boolean
+    isFrozen: boolean
+    isAiGen: boolean
+    vnode: unknown
+  }> }; syncActiveRichBaseline: (domMd: string, blockId: string) => void; triggerBlockPolish: (b: EditableParagraphBlock | EditableHeadingBlock | EditableCaptionBlock | EditableAiBlock, anchorEl?: HTMLElement | null) => void; triggerUpload: (target: BlockImageUploadTarget) => void; triggerUploadRef: { current: (target: BlockImageUploadTarget) => void }; updateBlock: (block: EditableBlock, nextMarkdown: string) => void; updateBlockRef: { current: (block: EditableBlock, nextMarkdown: string) => void }; useFixedBar: any; usePaperSheets: boolean; useRibbonPortal: boolean }): any {
+  const { activateBlock, activateBlockRef, activeAiAnchorRef, activeIsTable, activeRichBaselineRef, activeRichRef, activeTaRef, activeTableCmdRef, addOrFocusFigureCaption, addOrFocusTableCaption, aiConfigOpenId, aiGeneratingId, applyCtxDirective, applyPainterToRichSelection, barClamp, barFlipBelow, baseHeadingDepth, bindBlockLongPress, blockElsRef, blockHeights, blockIsLandscape, blockVirtualWindow, blocks, blocksRef, captionPrefixes, clearSelectionTracking, commentTarget, ctxMenu, ctxMenuRef, deleteSelectedRange, effFormat, effectiveDeferInputMs, effectiveRevealedCount, fltBarRef, fmtState, formatPainter, generateBodyAiBlock, handleCommonKeyDown, headingEffLevels, headingPrefixes, hiddenFileInput, hlTableId, indexedSheets, insertAiBlockAfter, insertCaptionAfter, insertDirectiveAfter, insertDirectiveAfterRef, insertDirectiveAtCaret, insertMenuIdx, insertParagraphAfter, insertParagraphAfterRef, insertParagraphBefore, isDocked, isSingleBlockMode, lastSelectionRef, objIdRef, onBlockElMountChangeRef, openBlockContextMenu, openBlockContextMenuRef, openBlockPolish, pasteParagraphMultiline, pendingTableCell, pendingTableInitHeightsRef, polishBusy, polishTarget, polishingBlockId, polishingBlockIdRef, props, propsRef, refreshFmtState, scheduleRefreshFmtState, registerCancelPendingRichTimer, registerPendingRichFlush, removeBlock, removeBlockRef, renderInBodyPortal, rootRef, safeActiveIdx, sampleActiveTextBlockFormat, savedColorRangeRef, selBar, selectActiveIdx, setActiveIdx, setAiConfigOpenId, setCommentTarget, setCtxMenu, setInsertMenuIdx, setPolishBusy, setPolishTarget, snapshotRichCaret, snapshotSelectionForBlock, splitParagraphBlock, standaloneImageRuleByIdx, staticBlockCacheRef, syncActiveRichBaseline, triggerBlockPolish, triggerUpload, triggerUploadRef, updateBlock, updateBlockRef, useFixedBar, usePaperSheets, useRibbonPortal } = ctx
 const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     if (el != null) blockElsRef.current.set(id, el)
     else blockElsRef.current.delete(id)
+    onBlockElMountChangeRef?.current(id, el)
   }
   const bindRichEditorRef = (blockId: string) => (el: HTMLDivElement | null): void => {
     activeRichRef.current = el
@@ -393,6 +407,15 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     }
   }
 
+  const readLiveRichMd = (fallback: string, singleLine = false, disallowDoubleNewline = false): string => {
+    const el = activeRichRef.current
+    if (el == null) return fallback
+    const raw = domToInlineMd(el)
+    if (singleLine) return raw.replace(/\r?\n/g, ' ')
+    if (disallowDoubleNewline) return raw.replace(/\n(?:[ \t]*\n)+/g, '\n')
+    return raw
+  }
+
   const renderMoreBtn = (b: EditableBlock, idx: number): unknown => h('button', {
     key: 'bar-more',
     type: 'button',
@@ -401,12 +424,15 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     title: '更多块操作',
     onMouseDown: (e: { preventDefault(): void }) => {
       e.preventDefault()
+      snapshotRichCaret()
       snapshotSelectionForBlock(b.id)
     },
     onTouchStart: () => {
+      snapshotRichCaret()
       snapshotSelectionForBlock(b.id)
     },
     onPointerDown: (e: { preventDefault(): void }) => {
+      snapshotRichCaret()
       snapshotSelectionForBlock(b.id)
       e.preventDefault()
     },
@@ -495,19 +521,19 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           blockType: {
             value: 'para',
             options: BODY_BLOCK_TYPE_OPTIONS,
-            onChange: (t) => convertBlockType(b, b.text, t, { font: b.font, align: b.align }),
+            onChange: (t) => convertBlockType(b, readLiveRichMd(b.text, false, true), t, { font: b.font, align: b.align }),
           },
           font: {
             value: b.font ?? '',
             defaultLabel: '跟随格式',
             options: FONT_OPTIONS,
             title: '块级字体覆盖（同时生效于直编、预览与 Word 出稿）',
-            onChange: (font) => savePara(b.text, { ...curStyle, font }),
+            onChange: (font) => savePara(readLiveRichMd(b.text, false, true), { ...curStyle, font }),
           },
           fontSize: {
             value: b.size,
             defaultSizePt: curStyle.size ?? effFormat?.body.size ?? 12,
-            onChange: (size) => savePara(b.text, { ...curStyle, size }),
+            onChange: (size) => savePara(readLiveRichMd(b.text, false, true), { ...curStyle, size }),
           },
           inline: {
             boldActive: fmtState.bold,
@@ -533,16 +559,16 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             value: b.align,
             toggleOff: true,
             justifyValue: 'justify',
-            onChange: (align) => savePara(b.text, { ...curStyle, align: align as BlockTextAlign | undefined }),
+            onChange: (align) => savePara(readLiveRichMd(b.text, false, true), { ...curStyle, align: align as BlockTextAlign | undefined }),
           },
           firstLineIndent: {
             value: b.firstLineIndent,
             defaultChars: effFormat?.body.firstLineIndent ?? 0,
-            onChange: (firstLineIndent) => savePara(b.text, { ...curStyle, firstLineIndent }),
+            onChange: (firstLineIndent) => savePara(readLiveRichMd(b.text, false, true), { ...curStyle, firstLineIndent }),
           },
           lineSpacing: {
             value: b.lineSpacing,
-            onChange: (lineSpacing) => savePara(b.text, { ...curStyle, lineSpacing }),
+            onChange: (lineSpacing) => savePara(readLiveRichMd(b.text, false, true), { ...curStyle, lineSpacing }),
           },
           clearFormat: {
             title: '清除格式（Ctrl+\\，清除行内格式并重置块级样式为跟随格式）',
@@ -576,19 +602,19 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           blockType: {
             value: 'h' + String(effLv),
             options: BODY_BLOCK_TYPE_OPTIONS,
-            onChange: (t) => convertBlockType(b, b.text, t, { font: b.font, align: b.align }),
+            onChange: (t) => convertBlockType(b, readLiveRichMd(b.text, true), t, { font: b.font, align: b.align }),
           },
           font: {
             value: b.font ?? '',
             defaultLabel: '跟随格式',
             options: FONT_OPTIONS,
             title: '块级字体覆盖（同时生效于直编、预览与 Word 出稿）',
-            onChange: (font) => saveHeading(b.text, { ...curHStyle, font }),
+            onChange: (font) => saveHeading(readLiveRichMd(b.text, true), { ...curHStyle, font }),
           },
           fontSize: {
             value: b.size,
             defaultSizePt: curHStyle.size ?? defaultHeadingSizePt(effLv),
-            onChange: (size) => saveHeading(b.text, { ...curHStyle, size }),
+            onChange: (size) => saveHeading(readLiveRichMd(b.text, true), { ...curHStyle, size }),
           },
           inline: {
             boldActive: fmtState.bold,
@@ -614,11 +640,11 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             value: b.align,
             toggleOff: true,
             justifyValue: 'justify',
-            onChange: (align) => saveHeading(b.text, { ...curHStyle, align: align as BlockTextAlign | undefined }),
+            onChange: (align) => saveHeading(readLiveRichMd(b.text, true), { ...curHStyle, align: align as BlockTextAlign | undefined }),
           },
           lineSpacing: {
             value: b.lineSpacing,
-            onChange: (lineSpacing) => saveHeading(b.text, { ...curHStyle, lineSpacing }),
+            onChange: (lineSpacing) => saveHeading(readLiveRichMd(b.text, true), { ...curHStyle, lineSpacing }),
           },
           clearFormat: {
             title: '清除格式（Ctrl+\\）',
@@ -649,7 +675,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           blockType: {
             value: b.tag === '图' ? 'cap-fig' : 'cap-tbl',
             options: BODY_BLOCK_TYPE_OPTIONS,
-            onChange: (t) => convertBlockType(b, b.text, t),
+            onChange: (t) => convertBlockType(b, readLiveRichMd(b.text, true), t),
           },
           inline: {
             boldActive: fmtState.bold,
@@ -689,7 +715,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     }
     if (b.kind === 'ai') {
       const saveAi = (patch: Partial<EditableAiBlock>): void => {
-        updateBlock(b, serializeBodyAiBlock({ ...b, ...patch }))
+        const latestText = 'text' in patch ? patch.text : (b.text.trim() !== '' ? readLiveRichMd(b.text, false) : b.text)
+        updateBlock(b, serializeBodyAiBlock({ ...b, ...patch, ...(latestText !== undefined ? { text: latestText } : {}) }))
       }
       const configOpen = aiConfigOpenId === b.id
       const generating = aiGeneratingId === b.id
@@ -906,13 +933,6 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     return nodes
   }
 
-  const readLiveRichMd = (fallback: string, singleLine = false): string => {
-    const el = activeRichRef.current
-    if (el == null) return fallback
-    const raw = domToInlineMd(el)
-    return singleLine ? raw.replace(/\r?\n/g, ' ') : raw
-  }
-
   const renderActiveEditor = (b: EditableBlock, idx: number): unknown => {
     // 1. 段落就地富文本编辑（所见即所得 contentEditable，紧凑工具栏含类型/字体/对齐/B·I·U·S）
     if (b.kind === 'paragraph') {
@@ -943,16 +963,20 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             blockKey: b.id,
             initialMd: b.text,
             disallowDoubleNewline: true,
+            deferInputMs: effectiveDeferInputMs,
             className: 'sw-be-rich sw-md-p',
             style: pStyle,
             placeholder: '输入段落内容',
             editorRef: bindRichEditorRef(b.id),
             onBaselineSync: syncActiveRichBaseline,
+            onBeforeBlur: snapshotRichCaret,
+            registerFlushPending: registerPendingRichFlush,
+            registerCancelPending: registerCancelPendingRichTimer,
             onChangeMd: (nextMd) => { if (!isFrozen) savePara(nextMd) },
             onSplitAtCaret: (beforeMd, afterMd) => { if (!isFrozen) splitParagraphBlock(idx, beforeMd, afterMd) },
             onPasteMultiline: (beforeMd, pastedText, afterMd) => { if (!isFrozen) pasteParagraphMultiline(idx, beforeMd, pastedText, afterMd) },
             onKeyDown: handleCommonKeyDown,
-            onSelectionSync: refreshFmtState,
+            onSelectionSync: scheduleRefreshFmtState,
             onClearFormat: () => {
               if (isFrozen) return
               clearRichFormatting(
@@ -1008,14 +1032,18 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               blockKey: b.id,
               initialMd: b.text,
               singleLine: true,
+              deferInputMs: effectiveDeferInputMs,
               className: 'sw-be-rich sw-md-h sw-md-h' + String(Math.min(6, effLv)),
               style: hInnerStyle,
               placeholder: '输入标题文字',
               editorRef: bindRichEditorRef(b.id),
               onBaselineSync: syncActiveRichBaseline,
+              onBeforeBlur: snapshotRichCaret,
+              registerFlushPending: registerPendingRichFlush,
+              registerCancelPending: registerCancelPendingRichTimer,
               onChangeMd: (nextMd) => saveHeading(nextMd),
               onKeyDown: handleCommonKeyDown,
-              onSelectionSync: refreshFmtState,
+              onSelectionSync: scheduleRefreshFmtState,
               onClearFormat: () => {
                 if (isFrozen) return
                 clearRichFormatting(
@@ -1065,14 +1093,18 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               blockKey: b.id,
               initialMd: b.text,
               singleLine: true,
+              deferInputMs: effectiveDeferInputMs,
               className: 'sw-be-rich sw-md-cap',
               style: captionStyleOf(effFormat, b.tag),
               placeholder: '输入题注文字',
               editorRef: bindRichEditorRef(b.id),
               onBaselineSync: syncActiveRichBaseline,
+              onBeforeBlur: snapshotRichCaret,
+              registerFlushPending: registerPendingRichFlush,
+              registerCancelPending: registerCancelPendingRichTimer,
               onChangeMd: saveCaption,
               onKeyDown: handleCommonKeyDown,
-              onSelectionSync: refreshFmtState,
+              onSelectionSync: scheduleRefreshFmtState,
               onClearFormat: () => {
                 if (isFrozen) return
                 clearRichFormatting(saveCaption, true)
@@ -1092,7 +1124,8 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       const generating = aiGeneratingId === b.id
       const hasGenerated = b.text.trim() !== ''
       const saveAi = (patch: Partial<EditableAiBlock>): void => {
-        updateBlock(b, serializeBodyAiBlock({ ...b, ...patch }))
+        const latestText = 'text' in patch ? patch.text : (b.text.trim() !== '' ? readLiveRichMd(b.text, false) : b.text)
+        updateBlock(b, serializeBodyAiBlock({ ...b, ...patch, ...(latestText !== undefined ? { text: latestText } : {}) }))
       }
       const cfgBadge = h('button', {
         type: 'button',
@@ -1140,13 +1173,17 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           ? h(RichInlineEditable, {
             blockKey: b.id,
             initialMd: b.text,
+            deferInputMs: effectiveDeferInputMs,
             className: 'sw-be-rich sw-md-p',
             style: aiStyle,
             placeholder: '输入正文内容',
             editorRef: bindRichEditorRef(b.id),
             onBaselineSync: syncActiveRichBaseline,
+            onBeforeBlur: snapshotRichCaret,
+            registerFlushPending: registerPendingRichFlush,
+            registerCancelPending: registerCancelPendingRichTimer,
             onChangeMd: (nextMd) => saveAi({ text: nextMd }),
-            onSelectionSync: refreshFmtState,
+            onSelectionSync: scheduleRefreshFmtState,
             onKeyDown: handleCommonKeyDown,
           })
           : h('div', {
@@ -1350,6 +1387,10 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           barStyle,
           toolbarPortalTarget: props.toolbarPortalTarget,
           initialCell: pendingTableCell ?? (isSingleBlockMode ? (props.initialTableCell ?? null) : null),
+          initialRowHeightsPx: pendingTableInitHeightsRef?.current?.blockId === b.id
+            && pendingTableInitHeightsRef.current.heights.length === b.rows.length + 1
+            ? pendingTableInitHeightsRef.current.heights
+            : null,
           hasTableCaption: hasTableCaptionAbove(blocks, idx),
           onAddTableCaption: () => addOrFocusTableCaption(idx),
           toast: props.toast,
@@ -1402,26 +1443,89 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
   }
 
   const hlCounter = { n: 0 }
+  const hasActiveHighlight = props.highlight != null && props.highlight.query !== ''
+  const getObjId = (obj: unknown): number => {
+    if (obj == null || typeof obj !== 'object') return 0
+    const rec = objIdRef.current
+    let id = rec.map.get(obj)
+    if (id == null) {
+      id = ++rec.seq
+      rec.map.set(obj, id)
+    }
+    return id
+  }
+  const effFormatId = getObjId(effFormat)
+  const bodyStyleOverrideSig = props.bodyStyleOverride != null ? JSON.stringify(props.bodyStyleOverride) : ''
+  const hasOnEditSvg = props.onEditSvg != null
+  const globalStaticSig = [
+    useFixedBar ? '1' : '0',
+    props.imgBusy === true ? '1' : '0',
+    String(props.rev ?? 0),
+    props.dir,
+    String(effFormatId),
+    bodyStyleOverrideSig,
+    effBasePaperSize,
+    effBaseOrientation,
+    hasOnEditSvg ? '1' : '0',
+  ].join('\u0001')
   const renderBlockRich = (text: string, keyPrefix: string): unknown => {
-    if (props.highlight != null && props.highlight.query !== '') {
+    if (hasActiveHighlight && props.highlight != null) {
       return renderInlineRichHighlighted(text, props.highlight, hlCounter, keyPrefix)
     }
     return renderInlineRich(text)
   }
 
+  const resolveLiveIdx = (blockId: string, fallbackIdx: number): number => {
+    const list = blocksRef.current
+    if (fallbackIdx >= 0 && fallbackIdx < list.length && list[fallbackIdx]?.id === blockId) {
+      return fallbackIdx
+    }
+    return list.findIndex((x) => x.id === blockId)
+  }
+
   const renderStaticBlock = (b: EditableBlock, idx: number): unknown => {
     const isPolishLocked = polishTarget != null && polishTarget.block.id === b.id
+    const menuOpen = insertMenuIdx === idx
+    const isHlTable = b.kind === 'table' && hlTableId === b.id
+    const isFrozen = polishingBlockId === b.id
+    const isAiGen = aiGeneratingId === b.id
+    const isLand = blockIsLandscape[idx] === true
+    const effLv = b.kind === 'heading' ? effHeadingLevelOf(b) : 0
+    const hPrefix = b.kind === 'heading' ? (headingPrefixes.get(b.id) ?? '') : ''
+    const capPrefix = b.kind === 'caption' ? (captionPrefixes.get(b.id) ?? '') : ''
+    const standaloneRule = standaloneImageRuleByIdx.get(idx) as DocFormatImagePageRule | undefined
+    const standaloneSig = standaloneRule != null
+      ? standaloneRule.size + ':' + standaloneRule.orientation + ':' + (b.kind === 'image' && findAdjacentFigureCaptionIdx(blocks, idx) >= 0 ? '1' : '0')
+      : ''
+    const canUseCache = !hasActiveHighlight && !isPolishLocked
+    if (canUseCache) {
+      const cached = staticBlockCacheRef.current.get(b.id)
+      if (
+        cached != null
+        && cached.raw === b.raw
+        && cached.globalSig === globalStaticSig
+        && cached.land === isLand
+        && cached.effLv === effLv
+        && cached.hPrefix === hPrefix
+        && cached.capPrefix === capPrefix
+        && cached.standaloneSig === standaloneSig
+        && cached.menuOpen === menuOpen
+        && cached.isHlTable === isHlTable
+        && cached.isFrozen === isFrozen
+        && cached.isAiGen === isAiGen
+      ) {
+        return cached.vnode
+      }
+    }
+    const blockId = b.id
     let content: unknown
     if (b.kind === 'heading') {
-      const effLv = effHeadingLevelOf(b)
-      const hPrefix = headingPrefixes.get(b.id) ?? ''
       const hTxt = hPrefix !== '' ? stripLeadingHeadingNumber(b.text) : b.text
       content = h('div', {
         className: 'sw-md-h sw-md-h' + String(Math.min(6, effLv)),
         style: mergeBlockStyle(headingStyleOf(effFormat, effLv), b.font, b.align, undefined, b.size, b.lineSpacing, b.color),
       }, hPrefix !== '' ? h('span', { 'data-be-prefix': 'true' }, hPrefix) : null, isPolishLocked ? renderPolishLockedRich(hTxt, polishTarget.selectedText, b.id) : renderBlockRich(hTxt, b.id + '-h'))
     } else if (b.kind === 'caption') {
-      const capPrefix = captionPrefixes.get(b.id) ?? ''
       content = h('div', {
         className: 'sw-md-cap',
         style: captionStyleOf(effFormat, b.tag),
@@ -1429,21 +1533,29 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     } else if (b.kind === 'code') {
       content = h('pre', { className: 'sw-md-code' }, b.text)
     } else if (b.kind === 'table') {
-      content = renderMergedTable(b, b.id, effFormat, (r, c) => activateBlock(b, idx, { r, c }), blockIsLandscape[idx], props.highlight, hlCounter)
+      content = renderMergedTable(b, b.id, effFormat, (r, c) => {
+        const liveIdx = resolveLiveIdx(blockId, idx)
+        const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+        if (cur != null) activateBlockRef.current(cur, liveIdx, { r, c })
+      }, blockIsLandscape[idx], props.highlight, hlCounter)
     } else if (b.kind === 'ai') {
       const baseParaStyle = props.bodyStyleOverride != null
         ? { ...(bodyParaStyleOf(effFormat) ?? {}), ...props.bodyStyleOverride }
         : bodyParaStyleOf(effFormat)
       const aiStyle = mergeBlockStyle(baseParaStyle, b.font, b.align, b.firstLineIndent, b.size, b.lineSpacing, b.color)
-      const generating = aiGeneratingId === b.id
+      const generating = isAiGen
       if (b.text.trim() === '') {
         content = h('div', {
           className: 'sw-cov-ai-placeholder',
           title: '点击配置提示词并生成正文',
           onClick: (e: { stopPropagation(): void }) => {
             e.stopPropagation()
-            setAiConfigOpenId(b.id)
-            activateBlock(b, idx)
+            const liveIdx = resolveLiveIdx(blockId, idx)
+            const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+            if (cur != null) {
+              setAiConfigOpenId(cur.id)
+              activateBlockRef.current(cur, liveIdx)
+            }
           },
         },
           h('span', { className: 'sw-cov-ai-ph-key' }, '✨ {{AI段落：' + b.aiKey + '}}'),
@@ -1461,8 +1573,12 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             onMouseDown: (e: { preventDefault(): void; stopPropagation(): void }) => { e.preventDefault(); e.stopPropagation() },
             onClick: (e: { stopPropagation(): void }) => {
               e.stopPropagation()
-              setAiConfigOpenId(b.id)
-              activateBlock(b, idx)
+              const liveIdx = resolveLiveIdx(blockId, idx)
+              const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+              if (cur != null) {
+                setAiConfigOpenId(cur.id)
+                activateBlockRef.current(cur, liveIdx)
+              }
             },
           }, generating ? 'AI 生成中…' : '✨ AI段落配置'),
           h('div', { className: 'sw-md-p', style: aiStyle },
@@ -1472,8 +1588,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       }
     } else if (b.kind === 'image') {
       const src = contentMediaUrl(props.dir, b.path, props.rev)
-      const isSvgEditable = !/^https?:/i.test(b.path) && props.dir !== '' && props.onEditSvg != null && /\.svg$/i.test(b.path)
-      const standaloneRule = standaloneImageRuleByIdx.get(idx) as DocFormatImagePageRule | undefined
+      const isSvgEditable = !/^https?:/i.test(b.path) && props.dir !== '' && hasOnEditSvg && /\.svg$/i.test(b.path)
       const isStandaloneRuleImg = standaloneRule != null
       const rulePaperSize = standaloneRule?.size ?? effBasePaperSize
       const ruleOrientation = standaloneRule?.orientation ?? (blockIsLandscape[idx] ? 'landscape' : effBaseOrientation)
@@ -1517,7 +1632,12 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             ...(isSvgEditable ? { cursor: 'pointer' } : {}),
           },
           onDoubleClick: isSvgEditable
-            ? (e: { stopPropagation(): void }) => { e.stopPropagation(); props.onEditSvg?.(b.path) }
+            ? (e: { stopPropagation(): void }) => {
+              e.stopPropagation()
+              const liveIdx = resolveLiveIdx(blockId, idx)
+              const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+              if (cur != null && cur.kind === 'image') propsRef.current.onEditSvg?.(cur.path)
+            }
             : undefined,
           onError: isWordNativeVectorPath(b.path)
             ? (e: { currentTarget: HTMLImageElement }) => {
@@ -1558,8 +1678,12 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               className: 'sw-be-btn',
               onClick: (e: { stopPropagation(): void }) => {
                 e.stopPropagation()
-                const nextOri = b.orientation === 'landscape' ? 'portrait' : 'landscape'
-                updateBlock(b, formatSectionDirectiveComment(nextOri, b.paperSize))
+                const liveIdx = resolveLiveIdx(blockId, idx)
+                const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+                if (cur != null && cur.kind === 'orientation') {
+                  const nextOri = cur.orientation === 'landscape' ? 'portrait' : 'landscape'
+                  updateBlockRef.current(cur, formatSectionDirectiveComment(nextOri, cur.paperSize))
+                }
               },
             }, b.orientation === 'landscape' ? '切为纵向' : '切为横向')
             : null,
@@ -1568,7 +1692,9 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             className: 'sw-be-btn danger',
             onClick: (e: { stopPropagation(): void }) => {
               e.stopPropagation()
-              removeBlock(b)
+              const liveIdx = resolveLiveIdx(blockId, idx)
+              const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+              if (cur != null) removeBlockRef.current(cur)
             },
           }, '删除'),
         ),
@@ -1589,22 +1715,25 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
       }, isPolishLocked ? renderPolishLockedRich(b.text, polishTarget.selectedText, b.id) : (b.text === '' ? '\u00a0' : renderBlockRich(displayParaText, b.id + '-p')))
     }
 
-    const menuOpen = insertMenuIdx === idx
-    const isHlTable = b.kind === 'table' && hlTableId === b.id
-    const isFrozen = polishingBlockId === b.id
     const isStaticTextBlock = b.kind === 'paragraph' || b.kind === 'heading' || b.kind === 'caption'
-    return h('div', {
+    const vnode = h('div', {
       className: 'sw-be-item' + (b.kind === 'table' ? ' is-table' : '') + (isHlTable ? ' hl-hit' : '') + (isFrozen ? ' sw-be-frozen' : ''),
-      'data-be-block-id': b.id,
-      key: b.id,
-      ref: bindBlockRef(b.id),
+      'data-be-block-id': blockId,
+      key: blockId,
+      ref: bindBlockRef(blockId),
       onClick: () => {
-        if (isFrozen) return
+        if (polishingBlockIdRef.current === blockId) return
         const liveSel = typeof window !== 'undefined' ? (window.getSelection?.()?.toString() ?? '').trim() : ''
         if (liveSel !== '') return
-        activateBlock(b, idx)
+        const liveIdx = resolveLiveIdx(blockId, idx)
+        const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+        if (cur != null) activateBlockRef.current(cur, liveIdx)
       },
-      onContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }) => openBlockContextMenu(e, b, idx),
+      onContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }) => {
+        const liveIdx = resolveLiveIdx(blockId, idx)
+        const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+        if (cur != null) openBlockContextMenuRef.current(e, cur, liveIdx)
+      },
       ...(!isStaticTextBlock ? bindBlockLongPress(b, idx) : {}),
     },
       isFrozen
@@ -1623,20 +1752,31 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
               type: 'button',
               className: 'sw-be-act',
               title: b.kind === 'table' ? '打开可视化表格编辑器' : '编辑本块',
-              onClick: () => activateBlock(b, idx),
+              onClick: () => {
+                const liveIdx = resolveLiveIdx(blockId, idx)
+                const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+                if (cur != null) activateBlockRef.current(cur, liveIdx)
+              },
             }, '✎ 编辑')
             : null,
           h('button', {
             type: 'button',
             className: 'sw-be-act' + (menuOpen ? ' on' : ''),
             title: '在下方插入新块',
-            onClick: () => setInsertMenuIdx(menuOpen ? null : idx),
+            onClick: () => {
+              const liveIdx = resolveLiveIdx(blockId, idx)
+              if (liveIdx >= 0) setInsertMenuIdx((prev) => (prev === liveIdx ? null : liveIdx))
+            },
           }, '＋ 插块'),
           h('button', {
             type: 'button',
             className: 'sw-be-act danger',
             title: '删除本块',
-            onClick: () => removeBlock(b),
+            onClick: () => {
+              const liveIdx = resolveLiveIdx(blockId, idx)
+              const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+              if (cur != null) removeBlockRef.current(cur)
+            },
           }, '🗑 删除'),
         )
         : null,
@@ -1645,55 +1785,192 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           className: 'sw-be-insmenu',
           onClick: (e: { stopPropagation(): void }) => e.stopPropagation(),
         },
-          h('button', { type: 'button', className: 'sw-be-btn', onClick: () => insertParagraphAfter(b, idx) }, '＋ 段落'),
-          h('button', { type: 'button', className: 'sw-be-btn', onClick: () => { setInsertMenuIdx(null); props.onInsertTableAfter(b) } }, '＋ 表格'),
+          h('button', {
+            type: 'button',
+            className: 'sw-be-btn',
+            onClick: () => {
+              const liveIdx = resolveLiveIdx(blockId, idx)
+              const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+              if (cur != null) insertParagraphAfterRef.current(cur, liveIdx)
+            },
+          }, '＋ 段落'),
+          h('button', {
+            type: 'button',
+            className: 'sw-be-btn',
+            onClick: () => {
+              setInsertMenuIdx(null)
+              const liveIdx = resolveLiveIdx(blockId, idx)
+              const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+              if (cur != null) propsRef.current.onInsertTableAfter(cur)
+            },
+          }, '＋ 表格'),
           h('button', {
             type: 'button',
             className: 'sw-be-btn',
             disabled: props.imgBusy === true,
-            onClick: () => { setInsertMenuIdx(null); triggerUpload({ mode: 'insertAfter', block: b }) },
+            onClick: () => {
+              setInsertMenuIdx(null)
+              const liveIdx = resolveLiveIdx(blockId, idx)
+              const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+              if (cur != null) triggerUploadRef.current({ mode: 'insertAfter', block: cur })
+            },
           }, '＋ 图片'),
-          h('button', { type: 'button', className: 'sw-be-btn', onMouseDown: (e: { preventDefault(): void }) => e.preventDefault(), onClick: () => insertDirectiveAfter(b, '<!-- pagebreak -->') }, '＋ 分页符'),
-          h('button', { type: 'button', className: 'sw-be-btn', onClick: () => insertDirectiveAfter(b, '<!-- orientation: landscape -->') }, '＋ 切横向'),
+          h('button', {
+            type: 'button',
+            className: 'sw-be-btn',
+            onMouseDown: (e: { preventDefault(): void }) => { e.preventDefault(); snapshotRichCaret() },
+            onClick: () => {
+              const liveIdx = resolveLiveIdx(blockId, idx)
+              const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+              if (cur != null) insertDirectiveAfterRef.current(cur, '<!-- pagebreak -->')
+            },
+          }, '＋ 分页符'),
+          h('button', {
+            type: 'button',
+            className: 'sw-be-btn',
+            onMouseDown: (e: { preventDefault(): void }) => { e.preventDefault(); snapshotRichCaret() },
+            onClick: () => {
+              const liveIdx = resolveLiveIdx(blockId, idx)
+              const cur = liveIdx >= 0 ? blocksRef.current[liveIdx] : null
+              if (cur != null) insertDirectiveAfterRef.current(cur, '<!-- orientation: landscape -->')
+            },
+          }, '＋ 切横向'),
         )
         : null,
       content,
     )
+    if (canUseCache) {
+      staticBlockCacheRef.current.set(blockId, {
+        raw: b.raw,
+        globalSig: globalStaticSig,
+        land: isLand,
+        effLv,
+        hPrefix,
+        capPrefix,
+        standaloneSig,
+        menuOpen,
+        isHlTable,
+        isFrozen,
+        isAiGen,
+        vnode,
+      })
+    }
+    return vnode
   }
 
   const activeBlk = safeActiveIdx != null ? (blocks[safeActiveIdx] ?? null) : null
   const hideTips = props.hidePendingTips === true
-  const renderedBlocks = isSingleBlockMode
-    ? (activeBlk != null && safeActiveIdx != null && !(hideTips && activeBlk.kind === 'pendingTip') ? [renderActiveEditor(activeBlk, safeActiveIdx)] : [])
-    : blocks.map((b, idx) => (hideTips && b.kind === 'pendingTip' ? null : (idx === safeActiveIdx ? renderActiveEditor(b, idx) : renderStaticBlock(b, idx))))
+  const revealLimit = isSingleBlockMode ? blocks.length : Math.min(blocks.length, effectiveRevealedCount)
+  const renderBlockAt = (idx: number): unknown => {
+    const b = blocks[idx]
+    if (b == null) return null
+    return hideTips && b.kind === 'pendingTip'
+      ? null
+      : (idx === safeActiveIdx ? renderActiveEditor(b, idx) : renderStaticBlock(b, idx))
+  }
+  const activeVirtualWin = !isSingleBlockMode && blockVirtualWindow != null ? blockVirtualWindow : null
+  let renderedBlocks: unknown[]
+  if (isSingleBlockMode) {
+    renderedBlocks = activeBlk != null && safeActiveIdx != null && !(hideTips && activeBlk.kind === 'pendingTip')
+      ? [renderActiveEditor(activeBlk, safeActiveIdx)]
+      : []
+  } else if (activeVirtualWin != null && !usePaperSheets) {
+    renderedBlocks = []
+    for (let si = 0; si < activeVirtualWin.segments.length; si += 1) {
+      const seg = activeVirtualWin.segments[si]
+      if (seg.kind === 'spacer') {
+        renderedBlocks.push(h('div', {
+          key: 'vspacer-' + String(si),
+          className: 'sw-be-vspacer',
+          'aria-hidden': 'true',
+          style: { height: String(seg.height) + 'px' },
+        }))
+      } else {
+        for (let idx = seg.start; idx <= seg.end; idx += 1) {
+          renderedBlocks.push(renderBlockAt(idx))
+        }
+      }
+    }
+  } else if (activeVirtualWin != null && usePaperSheets) {
+    // 纸页模式下按纸页内区间直接裁剪渲染，跳过构建整表数组
+    renderedBlocks = []
+  } else {
+    renderedBlocks = new Array(revealLimit)
+    for (let idx = 0; idx < revealLimit; idx += 1) {
+      renderedBlocks[idx] = renderBlockAt(idx)
+    }
+  }
+  if (staticBlockCacheRef.current.size > blocks.length + 128) {
+    const liveIds = new Set<string>()
+    for (let i = 0; i < blocks.length; i += 1) liveIds.add(blocks[i].id)
+    for (const k of Array.from(staticBlockCacheRef.current.keys())) {
+      if (!liveIds.has(k)) staticBlockCacheRef.current.delete(k)
+    }
+  }
   const insertAnchorBlk = activeBlk ?? (blocks.length > 0 ? blocks[blocks.length - 1] : null)
   const insertAnchorIdx = safeActiveIdx ?? (blocks.length > 0 ? blocks.length - 1 : null)
 
-  const hasPageDirective = blocks.some((b) => b.kind === 'pagebreak' || b.kind === 'orientation')
-    || standaloneImageRuleByIdx.size > 0
-  const usePaperSheets = !isSingleBlockMode && !isDocked && props.paperVisual?.enabled === true && (props.paperVisual.alwaysSheet === true || hasPageDirective)
   let bodyContent: unknown = renderedBlocks
   if (usePaperSheets) {
     const initOri = effBaseOrientation
-    const rawSheets: SheetSeg<EditableBlock>[] = splitEditableBlocksIntoSheets(blocks, {
-      initialPaperSize: effBasePaperSize,
-      initialOrientation: initOri,
-      matchRule: (cap, p) => matchStandalonePageRule('image', cap, p, imagePageRules),
-      matchTableRule: (cap) => matchStandalonePageRule('table', cap, undefined, imagePageRules),
-    })
-    const sheets: SheetSeg<unknown>[] = splitEditableBlocksIntoSheets(blocks, {
-      initialPaperSize: effBasePaperSize,
-      initialOrientation: initOri,
-      matchRule: (cap, p) => matchStandalonePageRule('image', cap, p, imagePageRules),
-      matchTableRule: (cap) => matchStandalonePageRule('table', cap, undefined, imagePageRules),
-      mapItem: (_blk, idx) => renderedBlocks[idx],
-    })
-    const visibleSheetIndices = sheets
-      .map((s, i) => (s.items.length === 0 && sheets.length > 1 ? -1 : i))
+    const visibleSheetIndices = indexedSheets
+      .map((s, i) => (s.items.length === 0 && indexedSheets.length > 1 ? -1 : i))
       .filter((i) => i >= 0)
+    const winRanges = activeVirtualWin != null
+      ? activeVirtualWin.segments.filter((s): s is { kind: 'blocks'; start: number; end: number } => s.kind === 'blocks')
+      : null
+    const renderVirtualSheetItems = (
+      items: ReadonlyArray<{ block: EditableBlock; idx: number }>,
+      sheetKey: string,
+    ): unknown[] => {
+      const out: unknown[] = []
+      const ranges = winRanges ?? []
+      let spacerAcc = 0
+      let spacerSeq = 0
+      const flushSpacer = (): void => {
+        if (spacerAcc > 0) {
+          out.push(h('div', {
+            key: sheetKey + '-vs-' + String(spacerSeq++),
+            className: 'sw-be-vspacer',
+            'aria-hidden': 'true',
+            style: { height: String(Math.round(spacerAcc)) + 'px' },
+          }))
+          spacerAcc = 0
+        }
+      }
+      let ri = 0
+      for (let ii = 0; ii < items.length; ii += 1) {
+        const idx = items[ii].idx
+        while (ri < ranges.length && ranges[ri].end < idx) ri += 1
+        const inWindow = ri < ranges.length && idx >= ranges[ri].start && idx <= ranges[ri].end
+        if (inWindow) {
+          flushSpacer()
+          out.push(renderBlockAt(idx))
+        } else {
+          spacerAcc += blockHeights?.[idx] ?? 32
+        }
+      }
+      flushSpacer()
+      return out
+    }
     const sheetNodes: unknown[] = []
-    for (let si = 0; si < sheets.length; si += 1) {
-      const seg = sheets[si]
+    for (let si = 0; si < indexedSheets.length; si += 1) {
+      const seg = indexedSheets[si]
+      let revealedItems: unknown[]
+      if (activeVirtualWin != null) {
+        revealedItems = renderVirtualSheetItems(seg.items, 'sheet-' + String(si))
+      } else {
+        revealedItems = []
+        for (let ii = 0; ii < seg.items.length; ii += 1) {
+          const entry = seg.items[ii]
+          if (entry.idx < revealLimit) {
+            revealedItems.push(renderedBlocks[entry.idx])
+          }
+        }
+        if (si > 0 && revealedItems.length === 0 && revealLimit < blocks.length) {
+          continue
+        }
+      }
       if (seg.divider != null) {
         const divBlk = seg.divider
         const isPb = divBlk.kind === 'pagebreak'
@@ -1743,7 +2020,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
           ),
         ))
       }
-      if (seg.items.length === 0 && sheets.length > 1) continue
+      if (seg.items.length === 0 && indexedSheets.length > 1) continue
       const visOrder = visibleSheetIndices.indexOf(si)
       const sheetPageNum = (visOrder >= 0 ? visOrder : si) + 1
       const sheetSuffix = formatPageBadgeSuffix(seg.paperSize, seg.orientation, effBasePaperSize, effBaseOrientation)
@@ -1751,6 +2028,10 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
         ? '第 ' + String(sheetPageNum) + ' 页 / 共 ' + String(visibleSheetIndices.length) + ' 页' + sheetSuffix
         : '第 1 页' + sheetSuffix
       const applySheetSetup = (nextSize: 'A4' | 'A3', nextOri: 'portrait' | 'landscape', mode: 'set' | 'clear' = 'set'): void => {
+        const rawSheets: SheetSeg<EditableBlock>[] = indexedSheets.map((s) => ({
+          ...s,
+          items: s.items.map((x) => x.block),
+        }))
         const nextMd = applySingleSheetSetupMd(props.value, {
           sheets: rawSheets,
           sheetIdx: si,
@@ -1806,7 +2087,7 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
             h('span', { className: 'sw-covbadge' }, sheetPageBadge),
           )
           : null,
-        seg.items,
+        revealedItems,
       ))
     }
     bodyContent = h('div', {
@@ -1882,11 +2163,14 @@ const bindBlockRef = (id: string) => (el: HTMLDivElement | null): void => {
     : null
 
   const isTextPainting = formatPainter.mode !== 'off' && formatPainter.sample?.kind === 'text-block'
+  const isLargeDoc = !isSingleBlockMode && activeVirtualWin == null && blocks.length >= 80
   return h('div', {
     ref: rootRef,
+    'data-sw-mq-ignore': '1',
     className: (isDocked ? 'sw-be sw-be-docked' : 'sw-be sw-md' + (usePaperSheets ? ' sw-md-paper' : ''))
       + (useFixedBar ? ' is-quiet' : '')
       + (isSingleBlockMode ? ' is-single-block' : '')
+      + (isLargeDoc ? ' is-large-doc' : '')
       + (isTextPainting ? ' is-format-painting' : ''),
     onContextMenu: (e: { preventDefault(): void; stopPropagation(): void; clientX: number; clientY: number }) => {
       if (safeActiveIdx == null) return

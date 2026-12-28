@@ -8,7 +8,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectKey } from '../artifact.js'
 import { applyCardModes, displayStage, isDeliverableNode, isScriptedUnit, scriptedUnits, type Board, type Unit } from '../schema.js'
-import { load, readSessions, sessionsFile, tailEvents } from '../store.js'
+import { eventsFile, load, readSessions, sessionsFile, tailEvents } from '../store.js'
 import {
   concurrencyOf, dispatchableCount, driverWithRunOptions, getProjectAnomalyCount, getUnitAlert,
   getUnitLiveProgress, isRunning, isStaleRunningReview, liveStampOf, recoverStaleReviews,
@@ -133,11 +133,12 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
     const st = statSync(join(project, '_源', '知识绑定.json'))
     kbFp = String(st.mtimeMs) + ':' + String(st.size)
   } catch { kbFp = 'none' }
+  const eventsFp = fileFp(eventsFile(project))
   const runOf = ctx.runs.get(cacheKey)
   const asmOf = ctx.assembles.get(cacheKey)
   const live = concurrencyOf(project, ctx.driver)
   const snapKey = [
-    cacheKey, fp, instrFp, slotsFp, sessFp, kbFp,
+    cacheKey, fp, instrFp, slotsFp, sessFp, kbFp, eventsFp,
     isRunning(project) ? '1' : '0',
     isPauseRequested(project) ? '1' : '0',
     String(live.writing) + ':' + String(live.reviewing),

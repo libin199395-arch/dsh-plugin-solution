@@ -9,7 +9,7 @@ import { buildDocSpec, docSpecToOoxmlSpec, planDocGen, resolveEffectiveFormat, t
 import { detectEmfFrameAsymmetricCrops, EMF_PREVIEW_DIR_NAME, isCropProbeImageExt, type DetectEmfCropItem } from '../emfraster.js'
 import { writeFileSyncRetry } from '../fsretry.js'
 import { archiveMergeVersion, listMergeVersions, readMergeNodeSnapshot } from '../mergeversions.js'
-import { buildDocx, computePngAsymmetricCrop, type ImageCropRect, type ImageInfo, type OoxmlDocSpec } from '../ooxml.js'
+import { buildDocx, computePngAsymmetricCrop, type ImageCropRect, type ImageInfo, type OoxmlDocSpec, type OoxmlTocPageHints } from '../ooxml.js'
 import { buildOutline, filterBoardForAssemble, renderMergedMd, renderOutlineMd } from '../outline.js'
 import { outputAbs } from '../packet.js'
 import { checkTargetPdfWritable, exportDocxToPdf, pdfPathForDocx, refreshDocxToc, type ExportPdfOpts, type ExportPdfResult } from '../pdfexport.js'
@@ -60,6 +60,8 @@ export interface RunProjectAssembleOpts {
   trackChanges?: boolean
   baseline?: string
   revisionAuthor?: string
+  /** 可选前端全书预览目录页码快照（仅用于全量净稿直写校验，不用于选章或修订留痕版） */
+  tocPageHints?: OoxmlTocPageHints
 }
 
 export interface AssembleDoneSummary {
@@ -633,6 +635,7 @@ export function runProjectAssemble(
         rasterizeSvg: (_b, _w, _h, key) => svgPngMap.get(key) ?? null,
         resolveImageCrop: cropResolver.resolveImageCrop,
         onImageSkipped,
+        ...(!isPartial && opts.tocPageHints != null ? { tocPageHints: opts.tocPageHints } : {}),
       })
       cropResolver.logSummary()
       mkdirSync(dirname(outAbs), { recursive: true })

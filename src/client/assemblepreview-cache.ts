@@ -29,20 +29,42 @@ export function resolvePreviewSnapshotCacheLimit(viewportWidth?: number): number
 
 /**
  * 判定当前文档首开合稿全文预览是否启用时间片分帧异步预热：
- *  - 移动端：`blockCount > 120 || tableCount >= 6` 启用分帧预热，防止主线程长时间阻塞卡死；
- *  - 桌面端：保持既有同步秒开策略，仅超巨型文档（`blockCount > 20_000 || tableCount >= 500`）启用保护性分帧。
+ *  - 移动端：`blockCount > 120 || tableCount >= 6 || totalTableRows >= 200` 启用分帧预热，防止主线程长时间阻塞卡死；
+ *  - 桌面端：`<= 8,000` 块、`< 180` 表且 `< 2,500` 表格行的常规中大型方案保持同步秒开，超大表/巨型方案启用分帧防冻屏。
  */
 export function shouldUseAsyncPreviewPrewarm(params: {
   isMobile: boolean
   blockCount: number
   tableCount: number
+  totalTableRows?: number
 }): boolean {
   const blockCount = Number.isFinite(params.blockCount) ? params.blockCount : 0
   const tableCount = Number.isFinite(params.tableCount) ? params.tableCount : 0
+  const totalTableRows = params.totalTableRows != null && Number.isFinite(params.totalTableRows) ? params.totalTableRows : 0
   if (params.isMobile) {
-    return blockCount > 120 || tableCount >= 6
+    return blockCount > 120 || tableCount >= 6 || totalTableRows >= 200
   }
-  return blockCount > 20_000 || tableCount >= 500
+  return blockCount > 8_000 || tableCount >= 180 || totalTableRows >= 2_500
+}
+
+/**
+ * 判定当前文档冷启动是否启用「首屏先行极速出纸（封面 + 目录 + 前 10 页正文）+ 后台流式补全全书」：
+ *  - 移动端：`blockCount > 450 || tableCount >= 16 || totalTableRows >= 600`；
+ *  - 桌面端：`blockCount > 8_000 || tableCount >= 180 || totalTableRows >= 2_500`。
+ */
+export function shouldUseProgressiveFirstScreen(params: {
+  isMobile: boolean
+  blockCount: number
+  tableCount: number
+  totalTableRows?: number
+}): boolean {
+  const blockCount = Number.isFinite(params.blockCount) ? params.blockCount : 0
+  const tableCount = Number.isFinite(params.tableCount) ? params.tableCount : 0
+  const totalTableRows = params.totalTableRows != null && Number.isFinite(params.totalTableRows) ? params.totalTableRows : 0
+  if (params.isMobile) {
+    return blockCount > 450 || tableCount >= 16 || totalTableRows >= 600
+  }
+  return blockCount > 8_000 || tableCount >= 180 || totalTableRows >= 2_500
 }
 
 export interface AssemblePreviewPayload extends DocPreviewResult {
@@ -97,6 +119,39 @@ export interface PaginatedPreviewCacheResult<TPage = unknown> {
   pageByNodeId: Map<string, number>
 }
 
+export interface PreviewTocHeadingHint {
+  level: number
+  text: string
+  page: number
+}
+
+export interface PreviewTocCaptionHint {
+  text: string
+  page: number
+}
+
+export interface PreviewTocPageHints {
+  formatId: string
+  formatSig: string
+  headings: PreviewTocHeadingHint[]
+  figures: PreviewTocCaptionHint[]
+  tables: PreviewTocCaptionHint[]
+}
+
+export interface PreviewPageItemLike {
+  kind: string
+  level?: number
+  text?: string
+  caption?: string
+  continued?: boolean
+}
+
+export interface PreviewPageLike {
+  kind: string
+  bodyPageNum?: number
+  items?: readonly PreviewPageItemLike[]
+}
+
 interface PaginatedPreviewCacheEntry {
   dirKey: string
   spec: unknown
@@ -108,11 +163,100 @@ interface PaginatedPreviewCacheEntry {
   result: PaginatedPreviewCacheResult<unknown>
 }
 
+interface PreviewTocPageHintsEntry {
+  dirKey: string
+  hints: PreviewTocPageHints
+}
+
 const snapshotCache = new Map<string, AssemblePreviewSnapshot>()
 const inflightByKey = new Map<string, Promise<FetchAssemblePreviewResult>>()
 const dirInvalidationGen = new Map<string, number>()
 let globalInvalidationGen = 0
 let paginatedPreviewCache: PaginatedPreviewCacheEntry | null = null
+let previewTocPageHintsCache: PreviewTocPageHintsEntry | null = null
+
+/**
+ * 按文档顺序从已渲染的全书正文页提取标题、图题与非续页表题的真实页码快照（纯函数，零运行时本地依赖）。
+ */
+export function extractPreviewTocPageHints(
+  pages: readonly PreviewPageLike[],
+  formatId: string,
+  formatSig: string,
+): PreviewTocPageHints {
+  const headings: PreviewTocHeadingHint[] = []
+  const figures: PreviewTocCaptionHint[] = []
+  const tables: PreviewTocCaptionHint[] = []
+  for (let pi = 0; pi < pages.length; pi += 1) {
+    const page = pages[pi]
+    if (page == null || page.kind !== 'body') continue
+    const pageNum = typeof page.bodyPageNum === 'number' && Number.isInteger(page.bodyPageNum) && page.bodyPageNum >= 1
+      ? page.bodyPageNum
+      : 0
+    if (pageNum < 1) continue
+    const items = page.items
+    if (!Array.isArray(items)) continue
+    for (let ii = 0; ii < items.length; ii += 1) {
+      const it = items[ii]
+      if (it == null) continue
+      if (it.kind === 'heading') {
+        const lv = typeof it.level === 'number' && Number.isFinite(it.level) ? Math.round(it.level) : 0
+        if (lv >= 1 && lv <= 9) {
+          headings.push({
+            level: lv,
+            text: typeof it.text === 'string' ? it.text : '',
+            page: pageNum,
+          })
+        }
+      } else if (it.kind === 'image') {
+        const cap = typeof it.caption === 'string' ? it.caption.trim() : ''
+        if (cap !== '') {
+          figures.push({ text: cap, page: pageNum })
+        }
+      } else if (it.kind === 'table' && it.continued !== true) {
+        const cap = typeof it.caption === 'string' ? it.caption.trim() : ''
+        if (cap !== '') {
+          tables.push({ text: cap, page: pageNum })
+        }
+      }
+    }
+  }
+  return {
+    formatId: String(formatId ?? ''),
+    formatSig: String(formatSig ?? ''),
+    headings,
+    figures,
+    tables,
+  }
+}
+
+/** 写入当前项目已完整渲染的目录/图表目录真实页码提示（单项目槽位） */
+export function setPreviewTocPageHints(dir: string, hints: PreviewTocPageHints): void {
+  const dirKey = normalizeDirKey(dir)
+  if (dirKey === '') return
+  previewTocPageHintsCache = { dirKey, hints }
+}
+
+/** 读取指定项目的预览目录页码提示（传入 expectedFormatId 时严格比对格式 ID，格式切换即视为失效） */
+export function getPreviewTocPageHints(dir: string, expectedFormatId?: string): PreviewTocPageHints | null {
+  const entry = previewTocPageHintsCache
+  if (entry == null) return null
+  const dirKey = normalizeDirKey(dir)
+  if (dirKey === '' || entry.dirKey !== dirKey) return null
+  if (expectedFormatId !== undefined && entry.hints.formatId !== expectedFormatId) return null
+  return entry.hints
+}
+
+/** 清除指定项目或全局预览目录页码提示 */
+export function invalidatePreviewTocPageHints(dir?: string): void {
+  if (previewTocPageHintsCache == null) return
+  if (dir == null || normalizeDirKey(dir) === '') {
+    previewTocPageHintsCache = null
+    return
+  }
+  if (previewTocPageHintsCache.dirKey === normalizeDirKey(dir)) {
+    previewTocPageHintsCache = null
+  }
+}
 
 /** 将已实测图片尺寸映射规范化为稳定签名（空映射返回空串，供分页缓存键精确失效判定） */
 export function serializeMeasuredImgDims(
@@ -175,8 +319,9 @@ export function setPaginatedPreviewCache<TPage = unknown>(
   }
 }
 
-/** 清除指定项目或全局单项目分页结果缓存 */
+/** 清除指定项目或全局单项目分页结果缓存（同步清理关联的预览目录页码提示，防止旧页码残留） */
 export function invalidatePaginatedPreviewCache(dir?: string): void {
+  invalidatePreviewTocPageHints(dir)
   if (paginatedPreviewCache == null) return
   if (dir == null || normalizeDirKey(dir) === '') {
     paginatedPreviewCache = null
@@ -375,6 +520,7 @@ export function fetchAssemblePreviewConditional(
       if (paginatedPreviewCache != null && paginatedPreviewCache.dirKey === dirKey && paginatedPreviewCache.spec !== payload.spec) {
         paginatedPreviewCache = null
       }
+      invalidatePreviewTocPageHints(dirKey)
       setSnapshotLru(dirKey, snapshot)
     }
     return { status: 'updated', snapshot }

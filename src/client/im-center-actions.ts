@@ -996,7 +996,7 @@ export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_DOCK_MI
     curW: number
     curH: number
     moved: boolean
-  } | null }; offset: { x: number; y: number }; onDockLayoutChangeRef: any; openLibraryQuickPicker: () => Promise<void>; openOriginalsQuickPicker: () => Promise<void>; pinnedWindow: boolean; plusMenuRef: { current: HTMLDivElement | null }; plusOpen: boolean; plusPos: { bottom: number; left: number } | null; preDockModalSnapRef: { current: {
+  } | null }; offset: { x: number; y: number }; onDockLayoutChangeRef: any; openLibraryQuickPicker?: () => Promise<void>; openOriginalsQuickPicker: () => Promise<void>; pinnedWindow: boolean; plusMenuRef: { current: HTMLDivElement | null }; plusOpen: boolean; plusPos: { bottom: number; left: number } | null; preDockModalSnapRef: { current: {
     customSize: { w: number; h: number } | null
     offset: { x: number; y: number }
     pinnedWindow: boolean
@@ -1020,7 +1020,7 @@ export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_DOCK_MI
     rafId: number | null
     changed: boolean
   } | null }; saveDockSide: (side: ImDockSide) => void; saveModalPinned: any; saveModalSize: any; sending: boolean; setCustomSize: (value: ({ w: number; h: number } | null) | ((prev: { w: number; h: number } | null) => { w: number; h: number } | null)) => void; setDockSide: (value: (ImDockSide | null) | ((prev: ImDockSide | null) => ImDockSide | null)) => void; setDockedUnitId: (value: (string) | ((prev: string) => string)) => void; setInteracting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMaximized: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOffset: (value: ({ x: number; y: number }) | ((prev: { x: number; y: number }) => { x: number; y: number })) => void; setPinnedWindow: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPreferredDockSide: (value: ImDockSide | ((prev: ImDockSide) => ImDockSide)) => void; shouldShowHighContextHint: any; stagedFiles: string[]; toggleDockSide: (cur: ImDockSide) => ImDockSide; uploading: boolean; vp: { w: number; h: number } }) {
-  const { HOME_IM_SCOPE, IM_DOCK_MIN_VP_W, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockSide, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isHomeDir, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openLibraryQuickPicker, openOriginalsQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preferredDockSide, preserveDockOnNextScopeRef, props, resizeStateRef, saveDockSide, saveModalPinned, saveModalSize, sending, setCustomSize, setDockSide, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, setPreferredDockSide, shouldShowHighContextHint, stagedFiles, toggleDockSide, uploading, vp } = ctx
+  const { HOME_IM_SCOPE, IM_DOCK_MIN_VP_W, IM_MOBILE_BP, IM_MODAL_MARGIN, IM_MODAL_MIN_H, IM_MODAL_MIN_W, IM_MODAL_NARROW_W, IM_MODAL_TOP_SAFE, activeId, activeThread, clampImModalOffset, clampImModalSize, computeImDockBox, customSize, detail, dockSide, dockedRight, dockedUnitId, draft, fileInputRef, getImViewport, handleModalCloseRef, imSvg, isGlobalImThreadId, isHomeDir, isSameProjectDir, maskDownRef, maximized, modalRef, moveStateRef, offset, onDockLayoutChangeRef, openOriginalsQuickPicker, pinnedWindow, plusMenuRef, plusOpen, plusPos, preDockModalSnapRef, preferredDockSide, preserveDockOnNextScopeRef, props, resizeStateRef, saveDockSide, saveModalPinned, saveModalSize, sending, setCustomSize, setDockSide, setDockedUnitId, setInteracting, setMaximized, setMobileView, setOffset, setPinnedWindow, setPlusOpen, setPreferredDockSide, shouldShowHighContextHint, stagedFiles, toggleDockSide, uploading, vp } = ctx
   const docked = dockSide != null || dockedRight
   const isDesktop = vp.w > IM_MOBILE_BP
   const canDockRight = isDesktop && vp.w >= IM_DOCK_MIN_VP_W && vp.h >= 500
@@ -1467,17 +1467,6 @@ export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_DOCK_MI
         role: 'menu',
         style: { bottom: String(plusPos.bottom) + 'px', left: String(plusPos.left) + 'px' },
       },
-        !isHomeDir && !isGlobalActive
-          ? h('button', {
-            type: 'button',
-            role: 'menuitem',
-            className: 'sw-im-portal-item',
-            onClick: () => { void openLibraryQuickPicker() },
-          },
-            imSvg(['M13 7.5L7.3 13.2a3.2 3.2 0 0 1-4.5-4.5l6.2-6.2a2.1 2.1 0 0 1 3 3L6.2 11.3a1.1 1.1 0 0 1-1.5-1.5l5.4-5.4'], 14),
-            '关联项目附件',
-          )
-          : null,
         h('button', {
           type: 'button',
           role: 'menuitem',

@@ -9,13 +9,17 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { API, apiGet, apiPost } from './http.js'
 import {
+  extractPreviewTocPageHints,
   fetchAssemblePreviewConditional,
   getAssemblePreviewSnapshot,
   getPaginatedPreviewCache,
   invalidateAssemblePreviewCache,
+  invalidatePreviewTocPageHints,
   serializeMeasuredImgDims,
   setPaginatedPreviewCache,
+  setPreviewTocPageHints,
   shouldUseAsyncPreviewPrewarm,
+  shouldUseProgressiveFirstScreen,
   type AssemblePreviewPayload,
   type AssemblePreviewSnapshot,
   type PaginatedPreviewCacheKey,
@@ -177,20 +181,21 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   const isMobile = useCompactMobile(768)
   const isMobileRef = useRef(isMobile)
   isMobileRef.current = isMobile
-  const [prewarmState, setPrewarmState] = useState<{ readyDir: string; progress: number }>({ readyDir: '', progress: 0 })
+  const [asyncPaginateState, setAsyncPaginateState] = useState<{
+    key: PaginatedPreviewCacheKey | null
+    result: { pages: SimPage[]; pageByNodeId: Map<string, number> } | null
+    partial: boolean
+    progress: number
+  }>({ key: null, result: null, partial: false, progress: 0 })
   const prewarmRunSeqRef = useRef(0)
   const prewarmStatusTextRef = useRef<HTMLSpanElement | null>(null)
-  const asyncPaginatedRef = useRef<{
+  const bgPaginateStatusTextRef = useRef<HTMLSpanElement | null>(null)
+  const isBackgroundPaginatingRef = useRef(false)
+  const lastRenderedPagesRef = useRef<{
     dir: string
-    spec: DocPreviewSpec
-    tocItems: PreviewViewData['tocItems']
-    nodeStates: PreviewViewData['nodeStates']
-    coverPreviewLines: CoverPreviewLineLite[]
-    docFormat: DocFormatRecord | null
-    measuredImgDimsVer: number
     result: { pages: SimPage[]; pageByNodeId: Map<string, number> }
   } | null>(null)
-  useEffect(() => () => { asyncPaginatedRef.current = null }, [])
+  useEffect(() => () => { lastRenderedPagesRef.current = null }, [])
   const [fullscreen, setFullscreen] = useState(false)
   const isFullscreen = isMobile || fullscreen
   // 手机竖屏（<=768px）隐藏「多页」并排切换并自动锁定单页模式
@@ -820,6 +825,8 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
   for (const nid of dirtyTitleIds) dirtyUnitKeySet.add(nid)
   for (const nid of dirtyFigureIds) dirtyUnitKeySet.add(nid)
   const dirtyCount = dirtyUnitKeySet.size + pendingDeleteCount
+  const dirtyCountRef = useRef(dirtyCount)
+  dirtyCountRef.current = dirtyCount
   const canUndo = undoStackRef.current.length > 0 && histVer >= 0
   const canRedo = redoStackRef.current.length > 0 && histVer >= 0
 
@@ -959,8 +966,8 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     prevPreviewDirRef.current = props.dir
     if (dirChanged) {
       prewarmRunSeqRef.current += 1
-      asyncPaginatedRef.current = null
-      setPrewarmState({ readyDir: '', progress: 0 })
+      lastRenderedPagesRef.current = null
+      setAsyncPaginateState({ key: null, result: null, partial: false, progress: 0 })
       const snap = getAssemblePreviewSnapshot(props.dir)
       if (snap != null) {
         dataDirRef.current = props.dir
@@ -1045,11 +1052,8 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     loadFormats()
     const onChanged = (): void => {
       clearLayoutMeasureCaches()
-      if (isMobileRef.current) {
-        prewarmRunSeqRef.current += 1
-        asyncPaginatedRef.current = null
-        setPrewarmState({ readyDir: '', progress: 0 })
-      }
+      prewarmRunSeqRef.current += 1
+      setAsyncPaginateState({ key: null, result: null, partial: false, progress: 0 })
       invalidateAssemblePreviewCache(props.dir)
       loadFormats()
       loadFormatMeta(true)
@@ -1085,11 +1089,8 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       }
       if (j.effectiveFormat != null) {
         clearLayoutMeasureCaches()
-        if (isMobileRef.current) {
-          prewarmRunSeqRef.current += 1
-          asyncPaginatedRef.current = null
-          setPrewarmState({ readyDir: '', progress: 0 })
-        }
+        prewarmRunSeqRef.current += 1
+        setAsyncPaginateState({ key: null, result: null, partial: false, progress: 0 })
         applyDocFormatIfChanged(j.effectiveFormat)
       }
       if (typeof j.resolvedHeaderText === 'string') setResolvedHeaderText(j.resolvedHeaderText)
@@ -2030,15 +2031,21 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     ))
   }, [rawEffectiveTocItems, pendingTitles])
 
-  const effectiveTableCount = useMemo(() => {
-    if (effectiveSpec == null) return 0
-    let count = 0
+  const effectiveTableStats = useMemo(() => {
+    if (effectiveSpec == null) return { tableCount: 0, totalTableRows: 0 }
+    let tableCount = 0
+    let totalTableRows = 0
     for (let i = 0; i < effectiveSpec.blocks.length; i += 1) {
       const b = effectiveSpec.blocks[i]
-      if (b.kind === 'table' && b.rows.length > 0) count += 1
+      if (b.kind === 'table' && b.rows.length > 0) {
+        tableCount += 1
+        totalTableRows += b.rows.length
+      }
     }
-    return count
+    return { tableCount, totalTableRows }
   }, [effectiveSpec])
+  const effectiveTableCount = effectiveTableStats.tableCount
+  const effectiveTableRowCount = effectiveTableStats.totalTableRows
 
   const docFormatSig = useMemo(
     () => (docFormat != null ? JSON.stringify(docFormat) : ''),
@@ -2065,51 +2072,94 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     ? getPaginatedPreviewCache<SimPage>(paginatedCacheKey)
     : null
 
-  const needsInitialPrewarm = data != null
+  const samePaginatedKey = (
+    a: PaginatedPreviewCacheKey | null,
+    b: PaginatedPreviewCacheKey | null,
+  ): boolean => {
+    if (a == null || b == null) return false
+    return a.dir === b.dir
+      && a.spec === b.spec
+      && a.tocItems === b.tocItems
+      && a.nodeStates === b.nodeStates
+      && a.coverPreviewLines === b.coverPreviewLines
+      && a.docFormatSig === b.docFormatSig
+      && a.measuredImgDimsSig === b.measuredImgDimsSig
+  }
+
+  const isAsyncScaleDoc = data != null
     && effectiveSpec != null
-    && err === ''
-    && cachedPaginated == null
-    && prewarmState.readyDir !== props.dir
     && shouldUseAsyncPreviewPrewarm({
       isMobile,
       blockCount: effectiveSpec.blocks.length,
       tableCount: effectiveTableCount,
+      totalTableRows: effectiveTableRowCount,
     })
-  const isPrewarming = needsInitialPrewarm
-  const prewarmProgress = isPrewarming ? prewarmState.progress : 0
 
-  // 同步首开路径或分页缓存命中完成后立即锁定 readyDir，避免后续行内编辑增删块导致退回骨架屏
-  useEffect(() => {
-    if (data == null || effectiveSpec == null || err !== '') return
-    if (prewarmState.readyDir === props.dir || needsInitialPrewarm) return
-    setPrewarmState({ readyDir: props.dir, progress: 100 })
-  }, [data, effectiveSpec, err, props.dir, prewarmState.readyDir, needsInitialPrewarm])
+  const hasExactAsyncFullResult = paginatedCacheKey != null
+    && asyncPaginateState.result != null
+    && !asyncPaginateState.partial
+    && samePaginatedKey(asyncPaginateState.key, paginatedCacheKey)
 
-  // 移动端大文档 / 桌面超巨文档两段式全异步流水线：
-  //   阶段 1（1%→55%）：分帧离屏测高预热（preMeasureDocLayoutAsync）
-  //   阶段 2（55%→99%）：时间片分帧分页装箱（paginateDocPreviewAsync）
-  //   进度更新直写 prewarmStatusTextRef（零中间 React 重渲染），提交（100%）一次性写入分页缓存并唤醒首屏 O(1) 渲染
+  const sameDirAsyncResult = asyncPaginateState.result != null
+    && asyncPaginateState.key != null
+    && asyncPaginateState.key.dir === props.dir
+    && asyncPaginateState.result.pages.length > 0
+    ? asyncPaginateState.result
+    : null
+
+  const fallbackSameDirResult = sameDirAsyncResult
+    ?? (lastRenderedPagesRef.current != null
+      && lastRenderedPagesRef.current.dir === props.dir
+      && lastRenderedPagesRef.current.result.pages.length > 0
+      ? lastRenderedPagesRef.current.result
+      : null)
+
+  const needsAsyncPaginate = data != null
+    && effectiveSpec != null
+    && paginatedCacheKey != null
+    && err === ''
+    && cachedPaginated == null
+    && !hasExactAsyncFullResult
+    && dirtyCount === 0
+    && isAsyncScaleDoc
+
+  const isPrewarming = needsAsyncPaginate && fallbackSameDirResult == null
+  const isBackgroundPaginating = needsAsyncPaginate && fallbackSameDirResult != null
+  isBackgroundPaginatingRef.current = isBackgroundPaginating
+  const prewarmProgress = isPrewarming ? asyncPaginateState.progress : 0
+  const bgPaginateProgress = isBackgroundPaginating ? asyncPaginateState.progress : 0
+
+  // 大文档两段式全异步流水线：
+  //   首屏快出阶段（命中 shouldUseProgressiveFirstScreen 且尚无同项目可展示页）：
+  //     先预热前 10*45 项并装箱前 10 页正文 + 锁死封面/目录/图/表目录页数，亚秒退出全屏骨架；
+  //   阶段 1（1%→55%）：后台分帧离屏测高预热（preMeasureDocLayoutAsync，自动跳过首屏已缓存项）；
+  //   阶段 2（55%→99%）：后台时间片分帧分页装箱（paginateDocPreviewAsync，含巨表逐页可中断与加权进度）；
+  //   进度直写 bgPaginateStatusTextRef / prewarmStatusTextRef（零中间 React 重渲染），全书完成后平滑替换并写入缓存。
   useEffect(() => {
-    if (!needsInitialPrewarm || data == null || effectiveSpec == null) return
+    if (!needsAsyncPaginate || data == null || effectiveSpec == null || paginatedCacheKey == null) return
+    const targetKey = paginatedCacheKey
     const targetDir = props.dir
     const seq = ++prewarmRunSeqRef.current
     let cancelled = false
     const isCancelled = (): boolean => cancelled || !mountedRef.current || prewarmRunSeqRef.current !== seq
-    asyncPaginatedRef.current = null
-    setPrewarmState((prev) => (prev.readyDir === '' && prev.progress === 0 ? prev : { readyDir: '', progress: 0 }))
     const specSnapshot = effectiveSpec
     const tocSnapshot = effectiveTocItems
     const statesSnapshot = data.nodeStates
     const coverLinesSnapshot = data.coverPreviewLines
     const fmtSnapshot = docFormat
-    const fmtSigSnapshot = docFormatSig
-    const imgDimsVerSnapshot = measuredImgDimsVer
-    const imgDimsSigSnapshot = measuredImgDimsSig
     const imgDimsSnapshot = { ...measuredImgDimsRef.current }
     const mobileNow = isMobile
     const frameBudgetMs = mobileNow ? 48 : 80
     const fastYield = createFastYieldTurn(mobileNow ? 150 : 64)
+    const paintYield = createFastYieldTurn(0)
     const sharedTableInputCache = new WeakMap<object, Map<string, unknown>>()
+    const useProgressive = shouldUseProgressiveFirstScreen({
+      isMobile: mobileNow,
+      blockCount: specSnapshot.blocks.length,
+      tableCount: effectiveTableCount,
+      totalTableRows: effectiveTableRowCount,
+    })
+    const alreadyHasSameDirPages = fallbackSameDirResult != null
     const nowMs = (): number => (
       typeof performance !== 'undefined' && typeof performance.now === 'function'
         ? performance.now()
@@ -2117,7 +2167,9 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     )
     let lastShownPct = 0
     let lastDomUpdateAt = 0
-    if (prewarmStatusTextRef.current != null) {
+    if (bgPaginateStatusTextRef.current != null) {
+      bgPaginateStatusTextRef.current.textContent = '全书排版中…'
+    } else if (prewarmStatusTextRef.current != null) {
       prewarmStatusTextRef.current.textContent = '正在排版生成全文预览…'
     }
     const pushProgress = (nextPct: number): void => {
@@ -2125,6 +2177,13 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       if (clamped <= lastShownPct) return
       const now = nowMs()
       if (clamped < 99 && lastDomUpdateAt > 0 && now - lastDomUpdateAt < 60) return
+      const bgEl = bgPaginateStatusTextRef.current
+      if (bgEl != null) {
+        bgEl.textContent = '全书排版中（' + String(clamped) + '%）…'
+        lastShownPct = clamped
+        lastDomUpdateAt = now
+        return
+      }
       const labelEl = prewarmStatusTextRef.current
       if (labelEl != null) {
         labelEl.textContent = '正在排版生成全文预览（' + String(clamped) + '%）…'
@@ -2136,6 +2195,59 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       try {
         await new Promise<void>((resolve) => { setTimeout(resolve, 0) })
         if (isCancelled()) return
+
+        if (useProgressive && !alreadyHasSameDirPages) {
+          const FIRST_SCREEN_BODY_PAGES = 10
+          const firstBundle = collectPreviewPreMeasureTasks(
+            specSnapshot,
+            tocSnapshot,
+            statesSnapshot,
+            targetDir,
+            fmtSnapshot,
+            { sharedTableInputCache, stopAfterBodyPageCount: FIRST_SCREEN_BODY_PAGES },
+          )
+          if (isCancelled()) return
+          const firstPreRes = await preMeasureDocLayoutAsync(firstBundle, {
+            paraBatchSize: mobileNow ? 180 : 400,
+            tableBatchSize: mobileNow ? 12 : 32,
+            maxTableCellsPerBatch: mobileNow ? 600 : 1500,
+            frameBudgetMs,
+            yieldTurn: fastYield,
+            isCancelled,
+          })
+          if (firstPreRes.cancelled || isCancelled()) return
+          const firstPagedRes = await paginateDocPreviewAsync(
+            specSnapshot,
+            tocSnapshot,
+            statesSnapshot,
+            coverLinesSnapshot,
+            targetDir,
+            fmtSnapshot,
+            imgDimsSnapshot,
+            {
+              stopAfterBodyPageCount: FIRST_SCREEN_BODY_PAGES,
+              preserveFrontMatterPageCount: true,
+              frameBudgetMs,
+              yieldTurn: fastYield,
+              sharedTableInputCache,
+              isCancelled,
+            },
+          )
+          if (firstPagedRes.cancelled || isCancelled()) return
+          if (firstPagedRes.pages.length > 0) {
+            const firstResult = { pages: firstPagedRes.pages, pageByNodeId: firstPagedRes.pageByNodeId }
+            lastRenderedPagesRef.current = { dir: targetDir, result: firstResult }
+            setAsyncPaginateState({
+              key: targetKey,
+              result: firstResult,
+              partial: true,
+              progress: 1,
+            })
+            await paintYield()
+            if (isCancelled()) return
+          }
+        }
+
         pushProgress(1)
         const bundle = collectPreviewPreMeasureTasks(
           specSnapshot,
@@ -2180,35 +2292,30 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
           },
         )
         if (pagedRes.cancelled || isCancelled()) return
+        await fastYield()
+        if (isCancelled()) return
         const pagedResult = { pages: pagedRes.pages, pageByNodeId: pagedRes.pageByNodeId }
-        asyncPaginatedRef.current = {
-          dir: targetDir,
-          spec: specSnapshot,
-          tocItems: tocSnapshot,
-          nodeStates: statesSnapshot,
-          coverPreviewLines: coverLinesSnapshot,
-          docFormat: fmtSnapshot,
-          measuredImgDimsVer: imgDimsVerSnapshot,
-          result: pagedResult,
+        lastRenderedPagesRef.current = { dir: targetDir, result: pagedResult }
+        setPaginatedPreviewCache(targetKey, pagedResult)
+        if (dirtyCountRef.current === 0) {
+          setPreviewTocPageHints(
+            targetDir,
+            extractPreviewTocPageHints(pagedResult.pages, fmtSnapshot?.id ?? '', targetKey.docFormatSig),
+          )
         }
-        setPaginatedPreviewCache({
-          dir: targetDir,
-          spec: specSnapshot,
-          tocItems: tocSnapshot,
-          nodeStates: statesSnapshot,
-          coverPreviewLines: coverLinesSnapshot,
-          docFormatSig: fmtSigSnapshot,
-          measuredImgDimsSig: imgDimsSigSnapshot,
-        }, pagedResult)
-        setPrewarmState({ readyDir: targetDir, progress: 100 })
+        setAsyncPaginateState({
+          key: targetKey,
+          result: pagedResult,
+          partial: false,
+          progress: 100,
+        })
       } catch (e) {
         if (isCancelled()) return
         const msg = e instanceof Error ? e.message : String(e)
         if (typeof console !== 'undefined' && typeof console.error === 'function') {
           console.error('[AssemblePreview] 异步排版预览失败：', e)
         }
-        asyncPaginatedRef.current = null
-        setPrewarmState({ readyDir: targetDir, progress: 100 })
+        setAsyncPaginateState({ key: null, result: null, partial: false, progress: 0 })
         setErr(msg !== '' ? msg : '排版生成全文预览失败，请重试')
       }
     })()
@@ -2216,29 +2323,22 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
       cancelled = true
       prewarmRunSeqRef.current += 1
     }
-  }, [needsInitialPrewarm, props.dir, data, effectiveSpec, effectiveTocItems, docFormat, docFormatSig, measuredImgDimsVer, measuredImgDimsSig, isMobile])
+  }, [needsAsyncPaginate, props.dir, data, effectiveSpec, effectiveTocItems, effectiveTableCount, effectiveTableRowCount, docFormat, docFormatSig, measuredImgDimsSig, isMobile, paginatedCacheKey])
 
   const { pages, pageByNodeId } = useMemo(() => {
-    if (data == null || effectiveSpec == null || needsInitialPrewarm || err !== '') {
+    if (data == null || effectiveSpec == null || err !== '') {
       return { pages: [] as SimPage[], pageByNodeId: new Map<string, number>() }
     }
     if (cachedPaginated != null) {
       return cachedPaginated
     }
-    const snap = asyncPaginatedRef.current
-    if (
-      snap != null
-      && snap.dir === props.dir
-      && snap.spec === effectiveSpec
-      && snap.tocItems === effectiveTocItems
-      && snap.nodeStates === data.nodeStates
-      && snap.coverPreviewLines === data.coverPreviewLines
-      && snap.docFormat === docFormat
-      && snap.measuredImgDimsVer === measuredImgDimsVer
-    ) {
-      return snap.result
+    if (hasExactAsyncFullResult && asyncPaginateState.result != null) {
+      return asyncPaginateState.result
     }
-    if (snap != null) asyncPaginatedRef.current = null
+    if (needsAsyncPaginate) {
+      if (fallbackSameDirResult != null) return fallbackSameDirResult
+      return { pages: [] as SimPage[], pageByNodeId: new Map<string, number>() }
+    }
     const res = paginateDocPreview(
       effectiveSpec,
       effectiveTocItems,
@@ -2253,9 +2353,32 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     )
     if (paginatedCacheKey != null) {
       setPaginatedPreviewCache(paginatedCacheKey, res)
+      if (dirtyCount === 0) {
+        setPreviewTocPageHints(
+          props.dir,
+          extractPreviewTocPageHints(res.pages, docFormat?.id ?? '', docFormatSig),
+        )
+      }
     }
     return res
-  }, [data, effectiveSpec, effectiveTocItems, props.dir, docFormat, measuredImgDimsVer, needsInitialPrewarm, err, isMobile, cachedPaginated, paginatedCacheKey])
+  }, [data, effectiveSpec, effectiveTocItems, props.dir, docFormat, docFormatSig, measuredImgDimsSig, needsAsyncPaginate, hasExactAsyncFullResult, asyncPaginateState.result, fallbackSameDirResult, err, isMobile, cachedPaginated, paginatedCacheKey, dirtyCount])
+
+  useEffect(() => {
+    if (dirtyCount > 0) {
+      invalidatePreviewTocPageHints(props.dir)
+    } else if (cachedPaginated != null && paginatedCacheKey != null) {
+      setPreviewTocPageHints(
+        props.dir,
+        extractPreviewTocPageHints(cachedPaginated.pages, docFormat?.id ?? '', docFormatSig),
+      )
+    }
+  }, [props.dir, dirtyCount, cachedPaginated, paginatedCacheKey, docFormat?.id, docFormatSig])
+
+  if (pages.length > 0 && data != null) {
+    lastRenderedPagesRef.current = { dir: props.dir, result: { pages, pageByNodeId } }
+  } else if (lastRenderedPagesRef.current != null && lastRenderedPagesRef.current.dir !== props.dir) {
+    lastRenderedPagesRef.current = null
+  }
 
   const tocMeta = useMemo(() => buildTocTreeMeta(effectiveTocItems), [effectiveTocItems])
 
@@ -2607,6 +2730,10 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         if (k === 'f' && !e.shiftKey) {
           e.preventDefault()
           e.stopPropagation()
+          if (isBackgroundPaginatingRef.current) {
+            props.toast('正在完成全书页码排版，请稍候…')
+            return
+          }
           prepareForPreviewFind()
           setFindOpen(true)
           setFindReplaceOpen(false)
@@ -2618,6 +2745,10 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
         if (k === 'h' && !e.shiftKey) {
           e.preventDefault()
           e.stopPropagation()
+          if (isBackgroundPaginatingRef.current) {
+            props.toast('正在完成全书页码排版，请稍候…')
+            return
+          }
           prepareForPreviewFind()
           setFindOpen(true)
           setFindReplaceOpen(true)
@@ -3040,7 +3171,12 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
 
   const jumpToNode = (nodeId: string): void => {
     const pNum = pageByNodeId.get(nodeId)
-    if (pNum == null) return
+    if (pNum == null) {
+      if (isBackgroundPaginatingRef.current) {
+        props.toast('正在完成全书页码排版，请稍候…')
+      }
+      return
+    }
     const wasMounted = pageRefs.current.has(pNum)
     expandTocAncestors(nodeId)
     jumpToPage(pNum)
@@ -3073,12 +3209,14 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     const jt = props.jumpTarget
     if (jt == null || jt.seq <= 0 || jt.seq === lastHandledJumpSeqRef.current) return
     if (data == null || pageByNodeId.size === 0) return
-    lastHandledJumpSeqRef.current = jt.seq
     const targetId = jt.nodeId
     if (!pageByNodeId.has(targetId)) {
+      if (isBackgroundPaginating) return
+      lastHandledJumpSeqRef.current = jt.seq
       props.toast('合稿预览中未找到对应章节')
       return
     }
+    lastHandledJumpSeqRef.current = jt.seq
     jumpToNode(targetId)
     const focusTargetNode = (attempt: number): void => {
       const host = canvasRef.current
@@ -3103,7 +3241,7 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     } else if (typeof window !== 'undefined') {
       window.setTimeout(() => focusTargetNode(0), 90)
     }
-  }, [props.jumpTarget?.seq, data, pageByNodeId])
+  }, [props.jumpTarget?.seq, data, pageByNodeId, isBackgroundPaginating])
 
   const onSingleBlockIndexSwitched = (nodeId: string, nextBlockIdx: number): void => {
     pendingFollowHostPageRef.current = {
@@ -3562,5 +3700,5 @@ export function AssemblePreviewModal(props: AssemblePreviewModalProps): unknown 
     return null
   })()
 
-  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, canRedo, canUndo, canvasRef, captureExitAnchor, captureViewportAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveSpec, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, getOrigFigureLayout, handleContextMenu, handleTocScroll, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isFormatPainting: formatPainter.mode !== 'off', isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isPrewarming, isSingleBlockActive, jumpFromWarning, jumpToNode, jumpToPage, lastEffectiveSpecRef, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, multiVirtualWindow, nodeTblModalDraft, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingFigureLayouts, pendingTitles, performRedo, performUndo, polishPanel, prepareForPreviewFind, prewarmProgress, prewarmStatusTextRef, projectComments, projectionCacheRef, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, resolveBodyItemBlockIdx, revalidating, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, scrollCurrentMarkIntoView, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen: setFullscreenAnchored, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSelectedFigureId, setSvgEditTarget, setTocOpen: setTocOpenAnchored, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom: setZoomAnchored, signNodeInPlace, signingId, singleVirtualWindow, stageFigureLayoutEdit, strippedPageIndices, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocBodyRef, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, tocVirtualWindow, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, visibleTocItems, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
+  return renderAssemblePreviewModalView({ activateEmptySection, activateSingleBlock, activeBlockHostPageIdx, activeDraft, activeDraftKey, activeEditBlock, activeEditorFlushRef, applyPolishResult, applyStaticCtxDirective, bgPaginateProgress, bgPaginateStatusTextRef, canRedo, canUndo, canvasRef, captureExitAnchor, captureViewportAnchor, clearSelectionTracking, closeGuardOpen, cmtBusyKey, cmtCardRefs, cmtDelConfirmKey, cmtQuery, cmtSourceFilter, cmtStatusFilter, collapseTocStep, collapsedToc, commentChapterLabel, commentPanel, commentsDrawerMode, commentsLoading, commentsOpen, conflictDraftKeys, convertEmptyDraftsToDelete, copySelection, coverDraft, ctxCanConfirm, ctxMenu, ctxMenuRef, ctxNode, curPage, data, deletePreviewSelection, deleteProjectCommentItem, dialogRef, dirtyCount, dirtyDrafts, dirtyTitleIds, discardAllDrafts, dismissErrorBar, docFormat, draftsRef, editCoverOpen, editingInnerElsRef, editingInnerHeights, editingTitle, effectiveLayout, effectiveSpec, effectiveTocItems, emptyDraftNodeIds, err, executeSaveAllDrafts, exitActiveBlockEdit, expandTocStep, filteredProjectComments, findCase, findHits, findIdx, findInRef, findOpen, findQuery, findQueryRef, findReplaceBusy, findReplaceConfirm, findReplaceOpen, findReplaceText, firstCoverIdx, firstCoverPage, firstLofPage, firstLotPage, firstPageIdxByNodeId, firstTocPage, fitWidth, fitWidthModeRef, flushEditingTitleSync, flushPendingDraftSync, focusCommentsForNode, focusedCommentKey, forceSaveConflictDrafts, formatBusy, formatList, formatModalOpen, frozenDraftRef, fullscreen, getOrigFigureLayout, handleContextMenu, handleTocScroll, hasCustomFormat, hfEdit, hfSaving, hlNodeId, insertDirectiveForEditingTitle, insertPageGapDirective, isBackgroundPaginating, isFormatPainting: formatPainter.mode !== 'off', isFullscreen, isMobile, isOnCover, isOnLof, isOnLot, isOnToc, isPrewarming, isSingleBlockActive, jumpFromWarning, jumpToNode, jumpToPage, lastEffectiveSpecRef, lastSelectionRef, layout, loadPreview, loadProjectComments, loading, loadingInlineNodeId, locateCommentInCanvas, maskDownRef, mediaRev, modifyPageBreakDirective, mountCoverEditor, mountedNodeIds, multiCols, multiTrackW, multiVirtualWindow, nodeTblModalDraft, openCommentCount, openCommentsByNode, openInlineCover, openInlineNode, openPolishPanel, pageByNodeId, pageInput, pageRefs, pages, pendingDeleteCount, pendingDeleteSummary, pendingFigureLayouts, pendingTitles, performRedo, performUndo, polishPanel, prepareForPreviewFind, prewarmProgress, prewarmStatusTextRef, projectComments, projectionCacheRef, props, redoStackRef, refreshInlineCoverPreview, reloadConflictDrafts, renderPageContent, replaceInRef, requestClosePreview, requestSaveAllDrafts, resolveBodyItemBlockIdx, revalidating, reviewDisplay, reviewMode, saveAllErr, saveDeleteGuard, saveNoteModal, savingAll, scrollCurrentMarkIntoView, selBar, selectedFigureId, setActiveDraftKey, setActiveEditBlock, setActiveStaticNodeId, setCloseGuardOpen, setCmtDelConfirmKey, setCmtQuery, setCmtSourceFilter, setCmtStatusFilter, setCommentPanel, setCommentsOpen, setCtxMenu, setDocFormat, setDrafts, setEditCoverOpen, setFindCase, setFindIdx, setFindOpen, setFindQuery, setFindReplaceBusy, setFindReplaceConfirm, setFindReplaceOpen, setFindReplaceText, setFocusedCommentKey, setFormatModalOpen, setFullscreen: setFullscreenAnchored, setHfEdit, setHfSaving, setHistVer, setHlNodeId, setMediaRev, setPageInput, setPolishBusy, setPolishPanel, setReviewDisplay, setReviewMode, setSaveDeleteGuard, setSaveNoteModal, setSelectedFigureId, setSvgEditTarget, setTocOpen: setTocOpenAnchored, setTouchedGapPage, setViewMode, setWarnFilter, setWarnOpen, setZoom: setZoomAnchored, signNodeInPlace, signingId, singleVirtualWindow, stageFigureLayoutEdit, strippedPageIndices, svgEditTarget, switchLayout, switchProjectFormat, syncScrollState, tocBodyRef, tocCollapseState, tocDrawerMode, tocMeta, tocOpen, tocVirtualWindow, toggleProjectCommentStatus, toggleSinglePageSetup, toggleTocBranch, toggleWarnOpen, totalPages, touchedGapPage, unconfCount, undoPendingDeletes, undoStackRef, updateDraftMd, viewMode, visRange, visibleTocItems, warnBtnRef, warnCount, warnFilter, warnOpen, warnPos, zoom })
 }

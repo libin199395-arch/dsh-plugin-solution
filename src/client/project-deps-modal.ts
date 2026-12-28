@@ -476,24 +476,6 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     }
   }
 
-  const defaultRemoveInput = async (libKey: string): Promise<boolean> => {
-    try {
-      const res = await apiPost<{ ok?: boolean; error?: string }>(
-        API + '/unit/material/delete',
-        { dialog: props.dir, name: libKey },
-      )
-      if (res?.ok !== true) {
-        props.toast('移除失败：' + String(res?.error ?? '请求失败'))
-        return false
-      }
-      await props.onSaved()
-      return true
-    } catch (e: unknown) {
-      props.toast('移除失败：' + (e instanceof Error ? e.message : String(e)))
-      return false
-    }
-  }
-
   const normQ = treeQuery.trim().toLowerCase()
   const isConfigTab = activeTab === 'config'
   const matchesActiveFilter = (n: Node): boolean => {
@@ -1396,8 +1378,6 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
                       busy: props.busy,
                       toast: props.toast,
                       onEdit: props.onEditUnit ?? defaultEditUnit,
-                      onRemoveInput: props.onRemoveInput ?? defaultRemoveInput,
-                      onPickFiles: props.onPickFiles ?? (() => {}),
                       onManageChapterKnowledge: props.onManageChapterKnowledge,
                       onOpenDepsTab: (uid: string) => requestSwitchTab('deps', uid),
                       onDone: props.onSaved,
