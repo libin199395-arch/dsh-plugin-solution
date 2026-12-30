@@ -1,8 +1,8 @@
 /**
- * 工作台助手「原件库」专用工具（`solution_originals`，隶属 `adapter` 层）：
+ * 工作台助手「文件管理（全局原件库）」专用工具（`solution_originals`，隶属 `adapter` 层）：
  *  - 只读免确认：list / read / list_exports
  *  - 受控写操作（强制跨轮 confirmToken 审批，严禁任何删除）：
- *    update_meta / manage_tags / to_knowledge / set_unit_refs / archive_export
+ *    import_upload / update_meta / manage_tags / to_knowledge / set_unit_refs / archive_export
  *
  * 100% 同源复用 `src/originals.ts` 与 `src/routes/originals.ts` 底层核心函数。
  */
@@ -10,6 +10,7 @@ import { extname } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { OriginalItemMeta, ProjectExportedFileItem } from '../api.js'
 import { emitImEvent } from '../driver.js'
+import { normalizeInputs } from '../materials.js'
 import {
   getOriginalMeta,
   isSafeOriginalId,
@@ -29,8 +30,14 @@ import {
   setProjectUnitOriginalRefs,
 } from '../routes/originals.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
-import { load } from '../store.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { appendEvent, load, save, withLock } from '../store.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import {
+  importMaterialsToGlobalOriginals,
+  resolveAttachTargetUnits,
+  resolveMaterialCandidates,
+  type ImportedOriginalMaterial,
+} from './project-form-materials.js'
 import {
   agentCwdOf,
   assertNotScopedSubagent,
@@ -48,6 +55,7 @@ import {
 
 const READ_ACTIONS = ['list', 'read', 'list_exports'] as const
 const WRITE_ACTIONS = [
+  'import_upload',
   'update_meta',
   'manage_tags',
   'to_knowledge',
@@ -277,25 +285,39 @@ function resolveOriginalIdList(
   return { ok: true, ids, labels }
 }
 
-/** 构造全局原件库与项目成稿归档专用工具（`solution_originals`） */
+/** 构造全局「文件管理（全局原件库）」与项目成稿归档专用工具（`solution_originals`） */
 export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_originals',
     description: [
-      '管理全局原件资料库与项目历史导出成品归档（严禁删除任何原件或已归档成品）：',
-      '1. 只读查询（免确认）：list（按关键词/标签/文件类型检索全局原件库列表）、read（按 ID 或精确文件名读取原件完整元信息，includeText=true 时自动用纯 TS 解析器提取 .md/.txt/.csv/.docx/.xlsx/.pdf 正文摘录）、list_exports（查询当前/指定项目或全部已登记项目的历史导出成品清单）。',
-      '2. 受控写操作（须经跨轮 confirmToken 二次确认）：update_meta（更新原件标题、备注与标签）、manage_tags（重命名或合并原件库标签）、to_knowledge（将指定原件一键提取转入全局知识库）、set_unit_refs（为当前项目指定节点挂载或更新 orig:<id> 原件引用）、archive_export（将项目成品目录内的导出成稿安全归档入全局原件库）。',
+      '管理全局「文件管理（全局原件库）」与项目历史导出成品归档（严禁删除任何原件或已归档成品）：',
+      '1. 只读查询（免确认）：list（按关键词/标签/文件类型检索文件管理列表）、read（按 ID 或精确文件名读取原件完整元信息，includeText=true 时自动用纯 TS 解析器提取 .md/.txt/.csv/.docx/.xlsx/.pdf 正文摘录）、list_exports（查询当前/指定项目或全部已登记项目的历史导出成品清单）。',
+      '2. 受控写操作（须经跨轮 confirmToken 二次确认）：import_upload（将白名单聊天上传附件按 SHA-1 去重入库至全局文件管理，支持可选 tags/note 及 project+units/chapter 一步绑定 orig:<id> 至对应节点）、update_meta（更新原件标题、备注与标签）、manage_tags（重命名或合并文件管理标签）、to_knowledge（将指定原件一键提取转入全局知识库）、set_unit_refs（为当前项目指定节点挂载或更新 orig:<id> 参考文件引用）、archive_export（将项目成品目录内的导出成稿安全归档入文件管理）。',
     ].join('\n'),
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: [...ALL_ACTIONS],
-        description: '操作类型：list / read / list_exports（只读），或 update_meta / manage_tags / to_knowledge / set_unit_refs / archive_export（受控写操作）',
+        description: '操作类型：list / read / list_exports（只读），或 import_upload / update_meta / manage_tags / to_knowledge / set_unit_refs / archive_export（受控写操作）',
       },
       project: {
         type: 'string',
-        description: '可选：目标方案项目名称或路径标识（在项目对话内可省略自动识别；用于 set_unit_refs / archive_export 及 list_exports 筛选）',
+        description: '可选：目标方案项目名称或路径标识（在项目对话内可省略自动识别；用于 import_upload 绑定 / set_unit_refs / archive_export 及 list_exports 筛选）',
+      },
+      files: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '白名单聊天上传文件名数组（用于 import_upload，按 SHA-1 去重入库全局文件管理）',
+      },
+      units: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '可选：import_upload 时一步将 orig:<id> 绑定至指定项目节点（节点 ID、章节编号或标题数组）',
+      },
+      chapter: {
+        type: 'string',
+        description: '可选：import_upload 时一步将 orig:<id> 绑定至指定章（模块 ID、章节编号或标题）下全部非取消任务节点',
       },
       allProjects: {
         type: 'boolean',
@@ -338,12 +360,12 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
       },
       note: {
         type: 'string',
-        description: '可选：原件备注说明（用于 update_meta / archive_export）',
+        description: '可选：原件备注说明（用于 import_upload / update_meta / archive_export）',
       },
       tags: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选：标签数组（用于 update_meta / to_knowledge / archive_export）',
+        description: '可选：标签数组（用于 import_upload / update_meta / to_knowledge / archive_export）',
       },
       summary: {
         type: 'string',
@@ -430,6 +452,9 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
           unitId: { type: 'string' },
           unitTitle: { type: 'string' },
           originalIds: { type: 'array', items: { type: 'string' } },
+          materialRels: { type: 'array', items: { type: 'string' } },
+          boundUnitIds: { type: 'array', items: { type: 'string' } },
+          deduplicatedCount: { type: 'integer' },
           inputs: { type: 'array', items: { type: 'string' } },
           version: { type: 'integer' },
           exports: { type: 'array', items: exportedFileSchema },
@@ -443,7 +468,7 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
       presentationMeta: (_args, value) => (value.uiAction != null ? { uiAction: value.uiAction } : null),
       render: (_args, value) => {
         if (!value.ok) {
-          const lines = [`原件库操作失败（${value.action}）：${value.error ?? '未知错误'}`]
+          const lines = [`文件管理（全局原件库）操作失败（${value.action}）：${value.error ?? '未知错误'}`]
           if (value.candidates != null && value.candidates.length > 0) {
             lines.push('', '可选项目：')
             for (const c of value.candidates.slice(0, 10)) lines.push(`- ${c.name}（${c.project}）`)
@@ -466,7 +491,7 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
         if (value.action === 'list') {
           const items = value.items ?? []
           const lines = [
-            `# 全局原件库列表（命中 ${value.total ?? items.length} 条，当前展示 ${items.length} 条）`,
+            `# 文件管理（全局原件库）列表（命中 ${value.total ?? items.length} 条，当前展示 ${items.length} 条）`,
           ]
           if (value.allTags != null && value.allTags.length > 0) {
             lines.push(`- 标签统计：${value.allTags.slice(0, 15).map((t) => `${t.name}(${t.count})`).join('、')}`)
@@ -525,7 +550,7 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
           }
           return textBlock(lines.join('\n'))
         }
-        return textBlock(value.preview ?? '✓ 原件库操作完成')
+        return textBlock(value.preview ?? '✓ 文件管理（全局原件库）操作完成')
       },
     },
     isConcurrencySafe: (args) => READ_ACTION_SET.has(String((args as { action?: unknown })?.action ?? '')),
@@ -644,6 +669,201 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
+      // 3.5) import_upload（受控写：将白名单聊天附件按 SHA-1 去重入库全局「文件管理（全局原件库）」，可选一步绑定节点或整章）
+      if (action === 'import_upload') {
+        const rawFiles = Array.isArray(args.files)
+          ? args.files.map((x) => (typeof x === 'string' ? x.trim() : '')).filter((x) => x !== '')
+          : []
+        if (rawFiles.length === 0) {
+          return { ok: false, action, error: 'import_upload 需要提供非空的白名单聊天附件文件名数组（files）' }
+        }
+        const rawUnits = Array.isArray(args.units)
+          ? args.units.map((x) => (typeof x === 'string' ? x.trim() : '')).filter((x) => x !== '')
+          : []
+        const rawChapter = typeof args.chapter === 'string' ? args.chapter.trim() : ''
+        const wantsBind = rawUnits.length > 0 || rawChapter !== ''
+        const explicitProj = typeof args.project === 'string' ? args.project.trim() : ''
+
+        let projectDir = ''
+        let projectName = ''
+        if (wantsBind || explicitProj !== '') {
+          const projRes = resolveRegisteredProject(deps, explicitProj || undefined, agentCwdOf(exec))
+          if (!projRes.ok) {
+            return { ok: false, action, error: projRes.error, candidates: projRes.candidates }
+          }
+          projectDir = projRes.entry.dir
+          projectName = projRes.entry.name
+        } else {
+          const cwd = agentCwdOf(exec)
+          if (cwd !== '') {
+            const byCwd = resolveRegisteredProject(deps, undefined, cwd)
+            if (byCwd.ok) {
+              projectDir = byCwd.entry.dir
+              projectName = byCwd.entry.name
+            }
+          }
+        }
+
+        const candRes = resolveMaterialCandidates(deps, rawFiles, projectDir || undefined, agentCwdOf(exec))
+        if (!candRes.ok) {
+          return {
+            ok: false,
+            action,
+            ...(projectDir !== '' ? { project: projectDir, projectName } : {}),
+            error: candRes.error,
+          }
+        }
+
+        let targetUnits: ReturnType<typeof load>['board']['nodes'] = []
+        if (wantsBind) {
+          let loaded
+          try { loaded = load(projectDir) } catch (e) {
+            return { ok: false, action, project: projectDir, projectName, error: e instanceof Error ? e.message : String(e) }
+          }
+          const tRes = resolveAttachTargetUnits(loaded.board, rawUnits, rawChapter)
+          if (!tRes.ok) {
+            return {
+              ok: false,
+              action,
+              project: projectDir,
+              projectName,
+              error: tRes.error,
+              ...(tRes.unitCandidates != null ? { unitCandidates: tRes.unitCandidates } : {}),
+            }
+          }
+          targetUnits = tRes.targetUnits
+        }
+
+        const names = candRes.items.map((x) => x.name)
+        const targetUnitIds = targetUnits.map((u) => u.id)
+        const tags = Array.isArray(args.tags) ? args.tags.map(String) : undefined
+        const note = typeof args.note === 'string' && args.note.trim() !== '' ? args.note.trim() : undefined
+
+        const guard = checkLibraryConfirmGuard(
+          exec,
+          'originals:import_upload',
+          {
+            dataRoot,
+            projectDir: projectDir || null,
+            files: names,
+            tags: tags ?? null,
+            note: note ?? null,
+            targetUnitIds,
+          },
+          args.confirmed === true,
+          args.confirmToken,
+          buildConfirmTargetKey(
+            'originals:import_upload',
+            projectDir || null,
+            [...names].sort().join(','),
+            targetUnitIds.length > 0 ? [...targetUnitIds].sort().join(',') : '*',
+          ),
+        )
+        if (!guard.ok) {
+          const targetListText = targetUnits.length > 0
+            ? targetUnits.slice(0, 10).map((u) => `${u.title}(${u.id})`).join('、') + (targetUnits.length > 10 ? ` 等 ${targetUnits.length} 节` : '')
+            : ''
+          const bindPart = targetUnits.length > 0
+            ? `，并以 orig:<id> 绑定到项目《${projectName}》的 ${targetUnits.length} 个节点（${targetListText}）`
+            : '（仅入库至全局文件管理，暂不绑定具体节点）'
+          const confirmSummary = (targetUnits.length > 0
+            ? `入库 ${names.length} 份文件至文件管理并绑定 ${targetUnits.length} 节`
+            : `入库 ${names.length} 份聊天附件至全局文件管理`
+          ).slice(0, 80)
+          const preview = `将把 ${names.length} 份聊天附件按 SHA-1 去重入库至全局「文件管理（全局原件库）」（${names.join('、')}）${bindPart}。${confirmBlockSuffix(guard)}`
+          return {
+            ok: true,
+            action,
+            ...(projectDir !== '' ? { project: projectDir, projectName } : {}),
+            ...(targetUnitIds.length > 0 ? { boundUnitIds: targetUnitIds } : {}),
+            needsConfirmation: true,
+            confirmToken: guard.confirmToken,
+            preview,
+            uiAction: {
+              kind: 'confirm_action',
+              label: targetUnitIds.length > 0 ? '确认入库并绑定文件' : '确认入库至文件管理',
+              confirmToken: guard.confirmToken,
+              confirmSummary,
+              confirmDetails: [
+                '目标位置：全局「文件管理（全局原件库）」（按内容 SHA-1 自动去重复用）',
+                ...(projectDir !== '' && targetUnits.length > 0 ? [`绑定项目：${projectName}`, `绑定节点（${targetUnits.length} 节）：${targetListText}`] : []),
+                ...(tags != null && tags.length > 0 ? [`标签：${tags.join('、')}`] : []),
+                ...(note != null ? [`备注：${note}`] : []),
+                ...names.map((n, idx) => `${idx + 1}. ${n}`),
+              ],
+              confirmPreview: preview.slice(0, 160),
+              confirmStatus: 'pending',
+            },
+          }
+        }
+
+        let imported: ImportedOriginalMaterial[]
+        const boundUnitIds: string[] = []
+        try {
+          imported = importMaterialsToGlobalOriginals(deps, candRes.items, { tags, note })
+          if (targetUnitIds.length > 0 && projectDir !== '' && imported.length > 0) {
+            const origRefs = imported.map((x) => x.origRef)
+            const originalIds = imported.map((x) => x.item.id)
+            await withLock(projectDir, () => {
+              const loaded = load(projectDir)
+              const liveById = new Map(loaded.board.nodes.map((n) => [n.id, n]))
+              const at = new Date().toISOString()
+              for (const uid of targetUnitIds) {
+                const liveNode = liveById.get(uid)
+                if (liveNode == null || liveNode.type !== 'task' || liveNode.status === 'canceled') continue
+                liveNode.inputs = normalizeInputs([...(liveNode.inputs ?? []), ...origRefs])
+                liveNode.updatedAt = at
+                boundUnitIds.push(uid)
+              }
+              if (boundUnitIds.length > 0) {
+                const saved = save(projectDir, loaded.board, { actor: 'solution:originals_import_upload' })
+                appendEvent(projectDir, {
+                  kind: 'originals_import_upload',
+                  files: imported.map((x) => x.item.fileName),
+                  rels: origRefs,
+                  originalIds,
+                  units: boundUnitIds,
+                  version: saved.version,
+                })
+              }
+            })
+          }
+        } catch (e) {
+          return {
+            ok: false,
+            action,
+            ...(projectDir !== '' ? { project: projectDir, projectName } : {}),
+            error: '入库全局「文件管理（全局原件库）」失败：' + (e instanceof Error ? e.message : String(e)),
+          }
+        }
+
+        if (boundUnitIds.length > 0 && projectDir !== '') {
+          notifyProjectMutated(deps, projectDir)
+          for (const uid of boundUnitIds) {
+            emitImEvent(projectDir, { type: 'thread_updated', threadId: 'unit:' + uid, unitId: uid, boardChanged: true })
+          }
+        }
+
+        const originalIds = imported.map((x) => x.item.id)
+        const materialRels = imported.map((x) => x.origRef)
+        const deduplicatedCount = imported.filter((x) => x.duplicate).length
+        const dupNote = deduplicatedCount > 0 ? `（其中 ${deduplicatedCount} 份内容相同已自动去重复用）` : ''
+        const bindDone = boundUnitIds.length > 0
+          ? `，并已绑定至项目《${projectName}》的 ${boundUnitIds.length} 个节点（${boundUnitIds.join('、')}）`
+          : ''
+        return {
+          ok: true,
+          action,
+          ...(projectDir !== '' ? { project: projectDir, projectName } : {}),
+          items: imported.map((x) => toOriginalView(x.item)),
+          originalIds,
+          materialRels,
+          ...(boundUnitIds.length > 0 ? { boundUnitIds } : {}),
+          deduplicatedCount,
+          preview: `✓ 已入库 ${imported.length} 份文件至全局「文件管理（全局原件库）」（${materialRels.join('、')}）${dupNote}${bindDone}`,
+        }
+      }
+
       // 4) update_meta（受控写：更新原件元信息）
       if (action === 'update_meta') {
         const hit = resolveOriginalByIdOrName(dataRoot, args.originalId)
@@ -663,6 +883,7 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
           { dataRoot, id: hit.item.id, title: title ?? null, note: note ?? null, tags: tags ?? null },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('originals:update_meta', null, hit.item.id),
         )
         if (!guard.ok) {
           const confirmSummary = `更新原件「${hit.item.title}」元信息`.slice(0, 80)
@@ -723,11 +944,12 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
           { dataRoot, tagOp: rawTagOp, fromTag, toTag },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('originals:manage_tags', null, rawTagOp, fromTag),
         )
         if (!guard.ok) {
           const opLabel = rawTagOp === 'merge' ? '合并' : '重命名'
-          const confirmSummary = `${opLabel}原件库标签「${fromTag}」→「${toTag}」`.slice(0, 80)
-          const preview = `将在全局原件库中把标签「${fromTag}」${opLabel}为「${toTag}」（不删除任何原件文件）。${confirmBlockSuffix(guard)}`
+          const confirmSummary = `${opLabel}文件管理标签「${fromTag}」→「${toTag}」`.slice(0, 80)
+          const preview = `将在全局「文件管理（全局原件库）」中把标签「${fromTag}」${opLabel}为「${toTag}」（不删除任何原件文件）。${confirmBlockSuffix(guard)}`
           return {
             ok: true,
             action,
@@ -790,6 +1012,7 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
           { dataRoot, id: hit.item.id, title: title ?? null, tags: tags ?? null, summary: summary ?? null },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('originals:to_knowledge', null, hit.item.id),
         )
         if (!guard.ok) {
           const targetTitle = title ?? hit.item.title
@@ -869,6 +1092,7 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
           { projectDir, unitId: unit.id, ids: resolved.ids },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('originals:set_unit_refs', projectDir, unit.id),
         )
         if (!guard.ok) {
           const confirmSummary = `更新节点 [${unit.id}] 原件引用（${resolved.ids.length} 条）`.slice(0, 80)
@@ -940,10 +1164,11 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
         { dataRoot, projectDir, rel: safeExport.file.rel, title: title ?? null, tags: tags ?? null, note: note ?? null },
         args.confirmed === true,
         args.confirmToken,
+        buildConfirmTargetKey('originals:archive_export', projectDir, safeExport.file.rel),
       )
       if (!guard.ok) {
-        const confirmSummary = `归档项目成品「${safeExport.file.fileName}」入原件库`.slice(0, 80)
-        const preview = `将把项目「${projectName}」导出成品「${safeExport.file.rel}」（${formatBytesHuman(safeExport.file.bytes)}）归档入全局原件库。${confirmBlockSuffix(guard)}`
+        const confirmSummary = `归档项目成品「${safeExport.file.fileName}」入文件管理`.slice(0, 80)
+        const preview = `将把项目「${projectName}」导出成品「${safeExport.file.rel}」（${formatBytesHuman(safeExport.file.bytes)}）归档入全局「文件管理（全局原件库）」。${confirmBlockSuffix(guard)}`
         return {
           ok: true,
           action,

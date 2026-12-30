@@ -4,6 +4,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, normalize, resolve } from 'node:path'
+import { deriveRenamedOutputRel } from '../edit.js'
 import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import { NODE_EXTENDED_REASONING_EFFORTS, NODE_INDEX_SCHEMA, checkNodeIndex, keyToRelPath, loadNodeLibrary, loadNodeMd, normalizeNodeTags, parseNodeDef, renderNodeDefJson, type NodeDef, type NodeLibraryIssue, type NodeReasoningEffort } from '../nodes.js'
 import { SNIPPET_DIR_NAME, SNIPPET_INDEX_FILE, SNIPPET_MIN_BYTES, extractTemplateVars, loadSnippetIndex } from '../snippet.js'
@@ -131,6 +132,8 @@ export interface ScenarioNodeEditInput {
   acceptance?: unknown
   /** 未提供 = 不改；主产物相对路径（系统主信息表禁止修改） */
   output?: unknown
+  /** 未提供 = 不改；设为 true 时由服务端安全剥离自身 `<id>_` 前缀并避重（仅非表单/非系统信息表，不接受自定义路径） */
+  cleanOutputIdPrefix?: boolean
   /** 未提供 = 不改；字符串按行拆，数组直接收；空数组 = 清空 */
   figures?: unknown
   /** 未提供 = 不改；字符串数组，空数组 = 清空（删除 def.skills） */
@@ -157,8 +160,9 @@ export interface ScenarioNodeEditInput {
 
 export interface ScenarioNodeEditResult {
   key: string
-  /** 真正改了的字段（title / prompt / acceptance / figures / skills / mode / templateText / scriptText / form） */
+  /** 真正改了的字段（title / prompt / acceptance / output / figures / skills / mode / templateText / scriptText / form） */
   changed: string[]
+  output?: string
   mode?: string | null
   nodeKind?: 'form' | 'generated' | 'fixed' | 'script'
   cmd?: string
@@ -814,6 +818,7 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   const promptReq = parsePrompt(input.prompt)
   const acceptanceReq = parseAcceptance(input.acceptance)
   const outputReq = parseOutput(input.output)
+  const cleanOutputIdPrefixReq = input.cleanOutputIdPrefix === true
   const figuresReq = parseFigures(input.figures)
   const skillsReq = parseSkills(input.skills)
   const modeReq = parseMode(input.mode)
@@ -879,6 +884,7 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
     && promptReq === undefined
     && acceptanceReq === undefined
     && outputReq === undefined
+    && !cleanOutputIdPrefixReq
     && figuresReq === undefined
     && skillsReq === undefined
     && modeReq === undefined
@@ -996,8 +1002,57 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   const currentMd = currentMdBuf !== null ? currentMdBuf.toString('utf8') : ''
   const nextTitle = titleReq !== undefined ? titleReq : def.title
   const nextAcceptance = acceptanceReq !== undefined ? acceptanceReq : [...def.acceptance]
-  const nextOutput = outputReq !== undefined ? outputReq : def.output
   const nextFigures = figuresReq !== undefined ? figuresReq : (def.figures ?? [])
+  const defOutNorm = def.output.trim().replace(/\\/g, '/')
+  const isSysInfoNode = isProjectInfoForm(def.id, def.form as Pick<UnitForm, 'role'> | undefined) || defOutNorm === '_源/项目信息清单.md'
+  let nextOutput = outputReq !== undefined ? outputReq : def.output
+  if (outputReq === undefined && def.form == null && !isSysInfoNode) {
+    const usedOutputsLower = collectLibraryUsedOutputsLower(lib.defs, def.key)
+    for (const f of nextFigures) {
+      const nf = f.trim().replace(/\\/g, '/').toLowerCase()
+      if (nf !== '') usedOutputsLower.add(nf)
+    }
+    if (titleReq !== undefined && nextTitle !== def.title) {
+      const derived = deriveRenamedOutputRel({
+        id: def.id,
+        oldTitle: def.title,
+        newTitle: nextTitle,
+        output: def.output,
+        isProjectInfo: false,
+        usedOutputs: usedOutputsLower,
+      })
+      if (derived != null) {
+        nextOutput = derived
+        usedOutputsLower.add(derived.toLowerCase())
+      } else {
+        // 兼容 safePathSeg（将空白/标点转为 `-`）派生的旧库产物文件名
+        const slash = defOutNorm.lastIndexOf('/')
+        const dir = slash >= 0 ? defOutNorm.slice(0, slash + 1) : ''
+        const file = slash >= 0 ? defOutNorm.slice(slash + 1) : defOutNorm
+        const dot = file.lastIndexOf('.')
+        const stem = dot > 0 ? file.slice(0, dot) : file
+        const ext = dot > 0 ? file.slice(dot) : ''
+        const oldSafe = safePathSeg(def.title, '')
+        const idTrim = def.id.trim()
+        const prefixRe = idTrim !== '' ? new RegExp('^' + idTrim.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:_\\d+)?_', 'i') : null
+        const matchedSafe = oldSafe !== '' && (
+          stem.toLowerCase() === oldSafe.toLowerCase()
+          || (prefixRe != null && prefixRe.test(stem) && stem.replace(prefixRe, '').toLowerCase() === oldSafe.toLowerCase())
+        )
+        if (matchedSafe) {
+          const newSafe = safePathSeg(nextTitle, '')
+          if (newSafe !== '') {
+            const cand = allocUniqueNodeOutput(usedOutputsLower, newSafe, dir, ext)
+            if (cand !== defOutNorm) nextOutput = cand
+          }
+        }
+      }
+    }
+    if (cleanOutputIdPrefixReq) {
+      const stripped = stripNodeOutputIdPrefix(def.id, nextOutput, usedOutputsLower)
+      if (stripped != null) nextOutput = stripped
+    }
+  }
   if (outputReq !== undefined && nextFigures.some((f) => f.trim().replace(/\\/g, '/').toLowerCase() === nextOutput.toLowerCase())) {
     throw new LibraryEditError(400, '主产物路径不能与附加产物相同：' + nextOutput)
   }
@@ -1034,7 +1089,7 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
   if (acceptanceReq !== undefined && (nextAcceptance.length !== def.acceptance.length || nextAcceptance.some((x, i) => x !== def.acceptance[i]))) {
     changed.push('acceptance')
   }
-  if (outputReq !== undefined && nextOutput !== def.output) {
+  if (nextOutput !== def.output) {
     changed.push('output')
   }
   const prevTags = Array.isArray(def.tags) ? def.tags : []
@@ -1243,6 +1298,7 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
     return {
       key,
       changed,
+      output: def.output,
       mode: nextMode,
       nodeKind: outKind,
       cmd: nextCmd,
@@ -1404,6 +1460,7 @@ export async function editScenarioNode(input: ScenarioNodeEditInput): Promise<Sc
     return {
       key,
       changed,
+      output: nextDef.output,
       mode: nextDef.mode ?? null,
       nodeKind: outKind,
       cmd: nextDef.cmd ?? '',
@@ -1691,6 +1748,135 @@ export function allocUniqueKey(usedKeys: Set<string>, groupSeg: string, titleSeg
     suffix += 1
   }
   return safeKey(key)
+}
+
+/** 收集节点库已有全部产物路径小写集合（主产物 output + 附加产物 figures/products）；可排除指定节点自身主产物用于改名/清洗避重 */
+export function collectLibraryUsedOutputsLower(
+  defs: readonly Pick<NodeDef, 'key' | 'output' | 'figures'>[],
+  excludeOutputKey?: string,
+): Set<string> {
+  const used = new Set<string>()
+  for (const d of defs) {
+    if (d.key !== excludeOutputKey) {
+      const main = String(d.output ?? '').trim().replace(/\\/g, '/').toLowerCase()
+      if (main !== '') used.add(main)
+    }
+    for (const f of d.figures ?? []) {
+      const nf = String(f ?? '').trim().replace(/\\/g, '/').toLowerCase()
+      if (nf !== '') used.add(nf)
+    }
+    const products = (d as { products?: readonly string[] }).products
+    if (Array.isArray(products)) {
+      for (const p of products) {
+        const np = String(p ?? '').trim().replace(/\\/g, '/').toLowerCase()
+        if (np !== '') used.add(np)
+      }
+    }
+  }
+  return used
+}
+
+/**
+ * 为非表单节点分配干净、全库唯一的主产物路径（默认 `_源/内容源/节/<标题>.md`）：
+ * 遇重名依次按 `_2`、`_3`… 避让，并将最终小写路径写入 `usedOutputsLower`。
+ */
+export function allocUniqueNodeOutput(
+  usedOutputsLower: Set<string>,
+  titleSeg: string,
+  dir = '_源/内容源/节/',
+  ext = '.md',
+): string {
+  const normDir = String(dir ?? '').replace(/\\/g, '/')
+  const dirPrefix = normDir === '' || normDir.endsWith('/') ? normDir : normDir + '/'
+  const cleanSeg = String(titleSeg ?? '')
+    .trim()
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
+    .replace(/\.{2,}/g, '_')
+    .replace(/^[._\s]+|[._\s]+$/g, '') || 'node'
+  let cand = `${dirPrefix}${cleanSeg}${ext}`
+  let seq = 2
+  while (usedOutputsLower.has(cand.toLowerCase())) {
+    cand = `${dirPrefix}${cleanSeg}_${seq}${ext}`
+    seq += 1
+  }
+  usedOutputsLower.add(cand.toLowerCase())
+  return cand
+}
+
+/**
+ * 安全剥离节点库主产物文件名自带的自身 `<id>_` 前缀（仅处理非系统信息表、非表单、位于 `_源/内容源/` 下的文件）：
+ * 剥离后经 `safePathSeg` 清洗并通过 `allocUniqueNodeOutput` 自动避重；若无该前缀或清洗后无变化返回 `null`。
+ */
+export function stripNodeOutputIdPrefix(
+  id: string,
+  output: string,
+  usedOutputsLower: Set<string>,
+): string | null {
+  const cleanId = String(id ?? '').trim()
+  const normOut = String(output ?? '').trim().replace(/\\/g, '/')
+  if (cleanId === '' || normOut === '') return null
+  if (normOut === '_源/项目信息清单.md' || /^_源\/表单_/i.test(normOut)) return null
+
+  const slash = normOut.lastIndexOf('/')
+  const dir = slash >= 0 ? normOut.slice(0, slash + 1) : ''
+  if (!dir.startsWith('_源/内容源/')) return null
+  const file = slash >= 0 ? normOut.slice(slash + 1) : normOut
+  const dot = file.lastIndexOf('.')
+  const hasExt = dot > 0
+  const stem = hasExt ? file.slice(0, dot) : file
+  const ext = hasExt ? file.slice(dot) : ''
+  if (stem.trim() === '') return null
+
+  const escapedId = cleanId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const prefixRe = new RegExp('^' + escapedId + '(?:_\\d+)?_', 'i')
+  if (!prefixRe.test(stem)) return null
+
+  const stripped = safePathSeg(stem.replace(prefixRe, ''), '')
+  if (stripped === '') return null
+
+  const cand = allocUniqueNodeOutput(usedOutputsLower, stripped, dir, ext)
+  if (cand === normOut) return null
+  return cand
+}
+
+const ORPHAN_SHORT_ID_PREFIX_RE = /^n-[a-z0-9]{8}(?:_\d+)?_/i
+
+/**
+ * 存量全库清洗专用的前缀剥离工具（兼容 Prompt 709 既有 `stripNodeOutputIdPrefix`）：
+ *  1. 优先调用 `stripNodeOutputIdPrefix(id, output, usedOutputsLower)` 剥离自身 `<id>_` 前缀（含 `n-xxxxxxxx_`、`s078_`、`g001_` 等）；
+ *  2. 若未命中，再检查位于 `_源/内容源/` 下、非表单/非系统信息表的文件名 stem 是否以历史复制遗留的孤立短 ID 形态
+ *     `/^n-[a-z0-9]{8}(?:_\d+)?_/i` 开头且剥离后非空；若是则经 `safePathSeg` 与 `allocUniqueNodeOutput` 生成唯一干净路径；
+ *  3. 严禁误伤 `01_引言`、`5G_方案` 等正常数字/英文开头的业务章节名。
+ */
+export function stripLegacyNodeOutputIdPrefix(
+  id: string,
+  output: string,
+  usedOutputsLower: Set<string>,
+): string | null {
+  const own = stripNodeOutputIdPrefix(id, output, usedOutputsLower)
+  if (own !== null) return own
+
+  const normOut = String(output ?? '').trim().replace(/\\/g, '/')
+  if (normOut === '' || normOut === '_源/项目信息清单.md' || /^_源\/表单_/i.test(normOut)) return null
+
+  const slash = normOut.lastIndexOf('/')
+  const dir = slash >= 0 ? normOut.slice(0, slash + 1) : ''
+  if (!dir.startsWith('_源/内容源/')) return null
+  const file = slash >= 0 ? normOut.slice(slash + 1) : normOut
+  const dot = file.lastIndexOf('.')
+  const hasExt = dot > 0
+  const stem = hasExt ? file.slice(0, dot) : file
+  const ext = hasExt ? file.slice(dot) : ''
+  if (stem.trim() === '') return null
+
+  if (!ORPHAN_SHORT_ID_PREFIX_RE.test(stem)) return null
+
+  const stripped = safePathSeg(stem.replace(ORPHAN_SHORT_ID_PREFIX_RE, ''), '')
+  if (stripped === '') return null
+
+  const cand = allocUniqueNodeOutput(usedOutputsLower, stripped, dir, ext)
+  if (cand === normOut) return null
+  return cand
 }
 
 export function prepareNewSnippet(

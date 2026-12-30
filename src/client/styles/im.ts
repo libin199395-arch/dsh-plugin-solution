@@ -407,6 +407,8 @@ export const IM_CSS = `
 .sw-im-fab.is-approval-pulse:not(.is-dragging):not(.is-hidden){background:#d97706;border-color:#d97706;animation:sw-im-appr-bounce 1.35s ease-in-out infinite}
 .sw-im-fab.is-approval-pulse:hover:not(.is-dragging){background:#b45309;border-color:#b45309}
 .sw-im-fab-badge.is-approval{background:#dc2626;color:#fff}
+.sw-im-fab.is-running-pulse:not(.is-dragging):not(.is-hidden){animation:sw-im-run-glow 2s ease-in-out infinite}
+@keyframes sw-im-run-glow{0%,100%{box-shadow:0 8px 24px rgba(37,99,235,.34),0 0 0 0 rgba(34,197,94,.48)}50%{box-shadow:0 8px 26px rgba(37,99,235,.40),0 0 0 7px rgba(34,197,94,0)}}
 @media (max-width:960px),(pointer:coarse){
   .sw-im-fab{height:38px;min-width:0;padding:0 13px;gap:6px;left:12px;bottom:calc(14px + env(safe-area-inset-bottom, 0px));font-size:13px;box-shadow:0 6px 18px rgba(37,99,235,.28),0 2px 5px rgba(15,23,42,.10)}
   .sw-im-fab-lbl{font-size:13px}

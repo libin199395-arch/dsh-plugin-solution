@@ -1382,8 +1382,8 @@ export function AbortModal(props: {
 }
 
 /**
- * 暂停本轮（v0.45.18）：和「中止」一样走弹层（抽屉式），先把后果说清楚再让人点。
- * 语义：这一波跑完就停，不打断在飞；恢复 = 再点「开工」。
+ * 暂停本轮（v0.45.18 / Prompt 710）：和「中止」一样走弹层（抽屉式），先把后果说清楚再让人点。
+ * 语义：停止派发新节点，等待当前正在生成的完成后自动停下；恢复 = 再点「开工」。
  */
 export function PauseModal(props: {
   dir: string
@@ -1401,14 +1401,13 @@ export function PauseModal(props: {
       const j = await apiPost<{ ok?: boolean; error?: string }>(API + '/pause', { dialog: props.dir, project: props.dir })
       if (j.ok !== true) {
         const msg = String(j.error ?? '请求失败')
-        // 宿主还没重启时服务端没有这个路由：别把「未知路径 /pause」原样丢给老板
         setErr(msg.includes('未知路径')
           ? '当前服务端还是旧版本（没有 /pause）：重启应用之后这个按钮才生效。'
           : msg)
         return
       }
       setDone(true)
-      props.toast('已暂停派工：这一波跑完就停，点「开工」继续')
+      props.toast('已暂停派工：停止派发新节点，等待当前正在生成的完成后自动停下；点「开工」继续')
       await props.onDone()
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e))
@@ -1416,16 +1415,16 @@ export function PauseModal(props: {
       setBusy(false)
     }
   }
-  return h(Sheet, { title: '暂停本轮', sub: '跑完当前这一波就停', onClose: props.onClose },
+  return h(Sheet, { title: '暂停本轮', sub: '停止派发新节点，等当前在跑的完成后停下', onClose: props.onClose },
     h('div', { className: 'sw-form' },
       h('div', { className: 'sw-form-warn' },
-        '不再派下一波；不会打断正在跑的子代理 —— 它们会跑完、正常结算（产物与版本都保留）。',
+        '停止派发新的待生成节点；不会打断当前正在生成的节点 —— 它们会正常跑完并保存产物与版本。',
         h('br'),
-        '这波跑完后本轮就停在这里；点「开工」继续。想立刻停并打断在飞的，用「中止」。'),
+        '当前正在生成的节点全部完成后本轮自动停下；之后点「开工」继续。想立刻停并打断在飞的，用「中止」。'),
       props.inFlight.length > 0
         ? h('div', { className: 'sw-form-hint' }, '当前在飞：' + props.inFlight.join('、'))
         : h('div', { className: 'sw-form-hint' }, '当前没有在飞的节点（可能刚好已经结算完）。'),
-      done ? h('div', { className: 'sw-form-hint' }, '已请求暂停：这一波跑完就停，不再派新节。') : null,
+      done ? h('div', { className: 'sw-form-hint' }, '已请求暂停：停止派发新节点，等待当前正在生成的完成后自动停下。') : null,
       err === '' ? null : h('div', { className: 'sw-create-err', role: 'alert' }, err),
       h('div', { className: 'sw-form-f' },
         h('button', { className: 'sw-btn', onClick: props.onClose }, done ? '关闭' : '取消'),

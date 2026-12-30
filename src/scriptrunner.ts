@@ -15,6 +15,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 
 import { outputAbs as safeOutputAbs } from './artifact.js'
 import { extractDocxBufferToMarkdown } from './docparse.js'
+import { resolveExternalDeps, type ExternalDepFormAnswer, type ExternalDepUnitKind } from './externaldeps.js'
 import { formOutputRel } from './form.js'
 import { recalculateMarkdownTables } from './formula.js'
 import { writeFileSyncRetry } from './fsretry.js'
@@ -27,6 +28,7 @@ import {
   type RenderXlsxMarkdownOptions,
   type XlsxWorkbook,
 } from './xlsxparse.js'
+import type { ExternalDepStatus } from './api.js'
 import type { Scenario } from './scenario.js'
 import type { Board, Unit } from './schema.js'
 import type { XlsxExportSheet } from './xlsxgen.js'
@@ -385,6 +387,29 @@ export interface ScriptFileRef {
   readText(encoding?: BufferEncoding): string
   readBytes(): Buffer
   readJson(): unknown
+  readXlsx(opts?: { maxBytes?: number }): XlsxWorkbook
+}
+
+export interface ScriptExternalDepFormAnswer {
+  readonly values: Readonly<Record<string, string>>
+  readonly tables: Readonly<Record<string, ReadonlyArray<Readonly<Record<string, string>>>>>
+  readonly tableMarkdown: Readonly<Record<string, string>>
+  readonly summary: string
+}
+
+export interface ScriptExternalDepEntry {
+  readonly projectId: string
+  readonly projectName: string
+  readonly unitId: string
+  readonly unitTitle: string
+  readonly unitKind: ExternalDepUnitKind
+  readonly status: ExternalDepStatus
+  readonly warning: string
+  readonly available: boolean
+  readonly main: ScriptFileRef | null
+  readonly products: readonly ScriptFileRef[]
+  readonly files: readonly ScriptFileRef[]
+  readonly formAnswer: ScriptExternalDepFormAnswer | null
 }
 
 export interface ScriptDepEntry {
@@ -407,6 +432,10 @@ export interface ScriptDepFileSummary {
 export interface ScriptDepSummary {
   id: string
   title: string
+  external?: boolean
+  projectName?: string
+  status?: ExternalDepStatus
+  warning?: string
   files: ScriptDepFileSummary[]
 }
 
@@ -424,6 +453,8 @@ export interface UnitScriptRuntimeInput {
   board: Board
   unit: Unit
   scenario: Scenario | null
+  /** 私有数据根（用于跨项目只读依赖跨设备路径自愈） */
+  dataRoot?: string
   /** 可选覆盖变量表（缺省自动走 buildScriptVars） */
   varsOverride?: Record<string, string>
   /** 本节挂载的只读材料路径列表（由调用方通过 materials.ts 解析后传入） */
@@ -536,6 +567,56 @@ function createScriptFileRef(rel: string, abs: string, customName?: string): Scr
       const text = stripBom(readRaw().toString('utf8'))
       return JSON.parse(text)
     },
+    readXlsx(opts?: { maxBytes?: number }): XlsxWorkbook {
+      return parseXlsxBuffer(readRaw(), opts)
+    },
+  })
+}
+
+function freezeExternalFormAnswer(fa: ExternalDepFormAnswer | null): ScriptExternalDepFormAnswer | null {
+  if (fa == null) return null
+  const frozenTables: Record<string, ReadonlyArray<Readonly<Record<string, string>>>> = {}
+  for (const [k, rows] of Object.entries(fa.tables)) {
+    frozenTables[k] = Object.freeze(rows.map((r) => Object.freeze({ ...r })))
+  }
+  return Object.freeze({
+    values: Object.freeze({ ...fa.values }),
+    tables: Object.freeze(frozenTables),
+    tableMarkdown: Object.freeze({ ...fa.tableMarkdown }),
+    summary: fa.summary,
+  })
+}
+
+function collectExternalDepEntriesInternal(
+  project: string,
+  unit: Unit,
+  dataRoot?: string,
+): ScriptExternalDepEntry[] {
+  if (project.trim() === '' || !Array.isArray(unit.externalDeps) || unit.externalDeps.length === 0) {
+    return []
+  }
+  const resolved = resolveExternalDeps(project, unit.externalDeps, {
+    currentProject: project,
+    dataRoot,
+  })
+  return resolved.map((ext) => {
+    const mainRef = ext.main != null ? createScriptFileRef(ext.main.rel, ext.main.abs) : null
+    const productRefs = ext.products.map((p) => createScriptFileRef(p.rel, p.abs))
+    const fileRefs: ScriptFileRef[] = [...(mainRef != null ? [mainRef] : []), ...productRefs]
+    return Object.freeze({
+      projectId: ext.ref.projectId ?? '',
+      projectName: ext.resolvedProjectName,
+      unitId: ext.ref.unitId,
+      unitTitle: ext.unitTitle,
+      unitKind: ext.unitKind,
+      status: ext.status,
+      warning: ext.warning,
+      available: ext.status === 'ready',
+      main: mainRef,
+      products: Object.freeze(productRefs),
+      files: Object.freeze(fileRefs),
+      formAnswer: freezeExternalFormAnswer(ext.formAnswer),
+    })
   })
 }
 
@@ -601,9 +682,14 @@ function collectDepEntriesInternal(project: string, board: Board, unit: Unit): S
   return entries
 }
 
-/** 汇总节点所有前置依赖的真实文件清单（主产物 + 全部附加产物/图件），供前端提示、工具与调试共用 */
-export function collectUnitScriptDepsSummary(project: string, board: Board, unit: Unit): ScriptDepSummary[] {
-  return collectDepEntriesInternal(project, board, unit).map((dep) => ({
+/** 汇总节点所有前置依赖的真实文件清单（主产物 + 全部附加产物/图件，含跨项目只读依赖），供前端提示、工具与调试共用 */
+export function collectUnitScriptDepsSummary(
+  project: string,
+  board: Board,
+  unit: Unit,
+  opts?: { dataRoot?: string },
+): ScriptDepSummary[] {
+  const local: ScriptDepSummary[] = collectDepEntriesInternal(project, board, unit).map((dep) => ({
     id: dep.id,
     title: dep.title,
     files: dep.files.map((f) => ({
@@ -615,6 +701,23 @@ export function collectUnitScriptDepsSummary(project: string, board: Board, unit
       isMain: dep.main != null && dep.main.rel === f.rel,
     })),
   }))
+  const external: ScriptDepSummary[] = collectExternalDepEntriesInternal(project, unit, opts?.dataRoot).map((ext) => ({
+    id: ext.unitId,
+    title: ext.unitTitle,
+    external: true,
+    projectName: ext.projectName,
+    status: ext.status,
+    ...(ext.warning !== '' ? { warning: ext.warning } : {}),
+    files: ext.files.map((f) => ({
+      rel: f.rel,
+      name: f.name,
+      ext: f.ext,
+      exists: f.exists,
+      bytes: f.bytes,
+      isMain: ext.main != null && ext.main.rel === f.rel,
+    })),
+  }))
+  return [...local, ...external]
 }
 
 function flattenVarsToStrings(vars: VarTable): Record<string, string> {
@@ -766,9 +869,11 @@ export async function executeUnitScript(
       board: input.board,
       unit: input.unit,
       scenario: input.scenario,
+      dataRoot: input.dataRoot,
     }))
   const declaredProducts = declaredProductsOfUnit(input.unit)
   const depEntries = collectDepEntriesInternal(input.project, input.board, input.unit)
+  const externalDepEntries = collectExternalDepEntriesInternal(input.project, input.unit, input.dataRoot)
   const materialRefs: ScriptFileRef[] = (input.materials ?? []).map((m) => createScriptFileRef(m.rel, m.abs, m.name))
 
   let mainOutput: Buffer | null = null
@@ -819,6 +924,7 @@ export async function executeUnitScript(
       products: Object.freeze([...declaredProducts]),
     }),
     deps: Object.freeze(depEntries),
+    externalDeps: Object.freeze(externalDepEntries),
     findDep(idOrTitleKeyword: string): ScriptDepEntry | null {
       const kw = String(idOrTitleKeyword ?? '').trim()
       if (kw === '') return null

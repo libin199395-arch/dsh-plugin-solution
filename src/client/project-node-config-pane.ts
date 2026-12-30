@@ -31,6 +31,7 @@ import { SW_LIBRARY_MUTATED_EVENT } from './im-dock-state.js'
 import { UnitScriptEditor } from './script-editor.js'
 import { UnitLibraryPresetActions, UnitLibraryPresetComparePanel, unitKindLabel } from './unit-library-preset.js'
 import type {
+  ExternalDepRef, ExternalDepResolvedView,
   InstructionView, UnitForm, UnitLibraryPresetResponse, UnitLibraryResetResponse,
   UnitPatch, UnitScriptResponse, UnitTemplateResponse,
 } from '../api.js'
@@ -113,7 +114,7 @@ export interface ProjectNodeConfigPaneProps {
   onRemoveInput?: (libKey: string) => Promise<boolean>
   onPickFiles?: (unitId: string, opts?: { pasteHint?: boolean }) => void
   onManageChapterKnowledge?: (chapterId: string, chapterTitle: string) => void
-  onOpenDepsTab?: (unitId: string) => void
+  onOpenDepsTab?: (unitId: string, focus?: 'local' | 'external') => void
   onDone?: () => void | Promise<void>
   onDirtyChange?: (dirty: boolean, message: string | null) => void
   onSavingChange?: (saving: boolean) => void
@@ -335,6 +336,120 @@ const FORM_FIELD_TYPE_LABEL: Record<string, string> = {
   checkbox: '勾选',
   date: '日期',
   table: '动态表格',
+}
+
+function sanitizeConfigExtText(raw: string | undefined): string {
+  return String(raw ?? '')
+    .replace(/(?<![A-Za-z0-9_])[A-Za-z]:(?!\/\/)(?:\\\\|\\|\/)[^\s"'`<>|)\],;，；）]+/g, (m) => {
+      const segs = m.split(/[\\/]+/).filter(Boolean)
+      const last = segs.length > 1 ? segs[segs.length - 1] : ''
+      return last !== '' && !/^[A-Za-z]:$/.test(last) ? last : '本地文件'
+    })
+    .replace(/(^|[\s"'`(=:（])(\/(?:Users|home|var|tmp|opt|etc|mnt|private|Volumes|root|usr)\/[^\s"'`<>|)\],;，；）]+)/g, (_m, pfx: string, full: string) => {
+      const segs = full.split('/').filter(Boolean)
+      const last = segs.length > 1 ? segs[segs.length - 1] : ''
+      return pfx + (last !== '' ? last : '本地文件')
+    })
+    .trim()
+}
+
+function normConfigExtDir(raw: string | undefined): string {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  if (s === '') return ''
+  const slash = s.replace(/\\/g, '/')
+  return (slash.length > 1 ? slash.replace(/\/+$/, '') : slash).toLowerCase()
+}
+
+function configExtMatchKey(ref: Partial<Pick<ExternalDepRef, 'projectId' | 'projectDir' | 'projectName' | 'unitId'>>): string {
+  const uid = typeof ref.unitId === 'string' ? ref.unitId.trim().toLowerCase() : ''
+  if (uid === '') return ''
+  const pid = typeof ref.projectId === 'string' ? ref.projectId.trim().toLowerCase() : ''
+  const pdir = normConfigExtDir(ref.projectDir)
+  const pname = typeof ref.projectName === 'string' ? ref.projectName.trim().toLowerCase() : ''
+  const part = pid !== '' ? 'id:' + pid : (pdir !== '' ? 'dir:' + pdir : (pname !== '' ? 'name:' + pname : ''))
+  return part !== '' ? part + '\0' + uid : ''
+}
+
+function resolveConfigExtDepItems(
+  refs: readonly ExternalDepRef[] | undefined,
+  resolvedList: readonly ExternalDepResolvedView[] | undefined,
+): Array<{
+  key: string
+  projectName: string
+  unitTitle: string
+  statusLabel: string
+  toneClass: string
+  tooltip: string
+}> {
+  if (!Array.isArray(refs) || refs.length === 0) return []
+  const resolved = Array.isArray(resolvedList) ? resolvedList : []
+  const byKey = new Map<string, ExternalDepResolvedView>()
+  for (const r of resolved) {
+    const k = configExtMatchKey(r)
+    if (k !== '' && !byKey.has(k)) byKey.set(k, r)
+  }
+  const seen = new Set<string>()
+  const out: Array<{
+    key: string
+    projectName: string
+    unitTitle: string
+    statusLabel: string
+    toneClass: string
+    tooltip: string
+  }> = []
+  for (const ref of refs) {
+    if (ref == null || typeof ref !== 'object') continue
+    const uid = typeof ref.unitId === 'string' ? ref.unitId.trim() : ''
+    if (uid === '') continue
+    const key = configExtMatchKey(ref)
+    if (key === '' || seen.has(key)) continue
+    seen.add(key)
+    const hit = byKey.get(key)
+      ?? resolved.find((r) => {
+        if ((r.unitId ?? '').trim().toLowerCase() !== uid.toLowerCase()) return false
+        const rdir = normConfigExtDir(r.projectDir)
+        const cdir = normConfigExtDir(ref.projectDir)
+        if (rdir !== '' && cdir !== '' && rdir === cdir) return true
+        const rname = (r.projectName ?? '').trim().toLowerCase()
+        const cname = (ref.projectName ?? '').trim().toLowerCase()
+        return rname !== '' && cname !== '' && rname === cname
+      })
+      ?? null
+    const st = hit?.status
+    const statusLabel = st === 'ready'
+      ? '就绪'
+      : st === 'unfinished'
+        ? '未完成'
+        : st === 'missing_file'
+          ? '产物缺失'
+          : st === 'missing_unit'
+            ? '节点缺失'
+            : st === 'missing_project'
+              ? '项目缺失'
+              : '待同步'
+    const toneClass = st === 'ready'
+      ? 'is-ready'
+      : st === 'unfinished'
+        ? 'is-warn'
+        : (st === 'missing_file' || st === 'missing_unit' || st === 'missing_project')
+          ? 'is-missing'
+          : 'is-draft'
+    const projectName = sanitizeConfigExtText(
+      (hit?.projectName ?? '').trim() !== '' ? hit!.projectName : (ref.projectName ?? ''),
+    ) || '外部项目'
+    const unitTitle = sanitizeConfigExtText(
+      (hit?.unitTitle ?? '').trim() !== '' ? hit!.unitTitle : ((ref.unitTitle ?? '').trim() !== '' ? ref.unitTitle : uid),
+    ) || uid
+    const cleanWarn = sanitizeConfigExtText(hit?.warning)
+    const tooltip = [
+      '跨项目只读参考（软依赖）',
+      projectName + ' · ' + unitTitle,
+      '状态：' + statusLabel,
+      ...(cleanWarn !== '' ? [cleanWarn] : []),
+    ].join(' · ')
+    out.push({ key, projectName, unitTitle, statusLabel, toneClass, tooltip })
+  }
+  return out
 }
 
 /**
@@ -915,6 +1030,36 @@ export function ProjectNodeConfigPane(props: ProjectNodeConfigPaneProps): unknow
     ),
   )
 
+  const curExtDepItems = resolveConfigExtDepItems(n.externalDeps, n.externalDepsResolved)
+  const extDepsRow = h('div', { className: 'sw-nlm-infrow sw-pdeps-infrow sw-pncfg-extrow is-span2' },
+    h('span', {
+      className: 'sw-nlm-infk',
+      title: '本节挂载的其他项目只读参考节点（软依赖，不阻塞本地开工）',
+    }, '跨项目参考'),
+    h('div', { className: 'sw-nlm-infv sw-pdeps-infv' },
+      h('div', { className: 'sw-pdeps-infpills' },
+        curExtDepItems.length === 0
+          ? h('span', { className: 'sw-pdeps-infnone' }, '无跨项目参考')
+          : curExtDepItems.map((item) => h('span', {
+            key: 'extdep-' + item.key,
+            className: 'sw-pdeps-infpill sw-pncfg-extpill ' + item.toneClass,
+            title: item.tooltip,
+          },
+            h('span', { className: 'sw-pncfg-extpill-t' }, item.projectName + ' · ' + item.unitTitle),
+            h('span', { className: 'sw-pncfg-extpill-st' }, item.statusLabel),
+          )),
+      ),
+      props.onOpenDepsTab == null
+        ? null
+        : h('button', {
+          type: 'button',
+          className: 'sw-mini sw-pdeps-infbtn',
+          title: '切换到「配置依赖」页签配置跨项目只读参考',
+          onClick: () => props.onOpenDepsTab?.(n.id, 'external'),
+        }, '配置跨项目'),
+    ),
+  )
+
   const titleRow = h('div', { className: 'sw-nlm-infrow sw-pncfg-titlerow is-span2' },
     h('span', { className: 'sw-nlm-infk' }, '节点标题'),
     h('div', { className: 'sw-nlm-infv' },
@@ -1029,6 +1174,7 @@ export function ProjectNodeConfigPane(props: ProjectNodeConfigPaneProps): unknow
           ),
         ),
       depsRow,
+      extDepsRow,
     ),
   )
 

@@ -75,12 +75,33 @@ export interface EntryOpenManagerReq {
   coverId?: string
 }
 
+function dialogsSignatureOf(list: readonly DialogView[]): string {
+  return list.map((d) => [
+    d.dir,
+    d.name,
+    d.scenario,
+    d.scenarioId ?? '',
+    d.scenarioMissing === true ? '1' : '0',
+    d.category ?? '',
+    d.starred === true ? '1' : '0',
+    String(d.nodes),
+    String(d.tasks),
+    String(d.done ?? ''),
+    String(d.blocked ?? ''),
+    d.running === true ? '1' : '0',
+    String(d.doing ?? 0),
+    d.updatedAt,
+  ].join('\u001f')).join('\u001e')
+}
+
 export function Entry(props: {
   onOpen: (dir: string, name: string, opts?: OpenProjectOpts) => void
   toast: (s: string) => void
   openManagerReq?: EntryOpenManagerReq | null
   onConsumeOpenManagerReq?: (seq: number) => void
   refreshSeq?: number
+  liveSummaryByDir?: Record<string, { running?: boolean; doing?: number; done?: number; total?: number; blocked?: number }>
+  pendingApprovalByDir?: Record<string, number>
   themeMode?: 'light' | 'dark'
   themePref?: ThemePref
   hostDark?: boolean
@@ -231,6 +252,21 @@ export function Entry(props: {
   useMobileBackHandler(billingOpen, () => setBillingOpen(false), '关闭账单', MOBILE_BACK_PRIORITY.MODAL)
   useMobileBackHandler(pluginConfigOpen, () => setPluginConfigOpen(false), '关闭插件配置', MOBILE_BACK_PRIORITY.MODAL)
   const lastHandledMgrSeqRef = useRef(0)
+  const dialogsPollAliveRef = useRef(true)
+  const dialogsPollInflightRef = useRef(false)
+  const freshnessSeqRef = useRef(0)
+  const dialogsFreshSeqRef = useRef(0)
+  const liveSummaryFreshSeqRef = useRef(
+    props.liveSummaryByDir != null && Object.keys(props.liveSummaryByDir).length > 0 ? 1 : 0,
+  )
+  const prevLiveSummaryRef = useRef(props.liveSummaryByDir)
+  if (props.liveSummaryByDir !== prevLiveSummaryRef.current) {
+    prevLiveSummaryRef.current = props.liveSummaryByDir
+    if (props.liveSummaryByDir != null && Object.keys(props.liveSummaryByDir).length > 0) {
+      freshnessSeqRef.current += 1
+      liveSummaryFreshSeqRef.current = freshnessSeqRef.current
+    }
+  }
 
   /**
    * 拉工作区列表（关联已有项目用）。单独成函数：老板在 DSH 里改了工作区名之后，
@@ -266,6 +302,8 @@ export function Entry(props: {
       setScenarios(scns)
       setScanErrors(Array.isArray(js.errors) ? js.errors : [])
       setSel((k) => (scns.length === 0 ? 0 : Math.min(k, scns.length - 1)))
+      freshnessSeqRef.current += 1
+      dialogsFreshSeqRef.current = freshnessSeqRef.current
       setDialogs(jd.ok === true && Array.isArray(jd.dialogs) ? jd.dialogs : [])
       setLoadErr('')
       return scns
@@ -273,6 +311,23 @@ export function Entry(props: {
       setLoadErr(e instanceof Error ? e.message : String(e))
       return []
     } finally { setLoading(false) }
+  }
+
+  /** 首页轻量轮询：仅请求 GET /dialogs 刷新运行态与节数进度，通过签名止抖避免无变化重渲染 */
+  const pollDialogsOnly = async (): Promise<void> => {
+    if (dialogsPollInflightRef.current || !dialogsPollAliveRef.current) return
+    dialogsPollInflightRef.current = true
+    try {
+      const jd = await apiGet<DialogListResponse & { error?: string }>(API + '/dialogs')
+      if (!dialogsPollAliveRef.current || jd.ok !== true || !Array.isArray(jd.dialogs)) return
+      const nextList = jd.dialogs
+      const nextSig = dialogsSignatureOf(nextList)
+      freshnessSeqRef.current += 1
+      dialogsFreshSeqRef.current = freshnessSeqRef.current
+      setDialogs((prev) => (dialogsSignatureOf(prev) === nextSig ? prev : nextList))
+    } catch { /* 轻量轮询异常静默忽略，不打断首页交互 */ } finally {
+      dialogsPollInflightRef.current = false
+    }
   }
 
   const pollHomeCloudAutoState = async (): Promise<void> => {
@@ -871,10 +926,76 @@ export function Entry(props: {
       document.removeEventListener('keydown', onKey, true)
     }
   }, [scnMenuOpen, catMenuOpen, sortMenuOpen])
+  const mergedDialogs = useMemo(() => {
+    const liveMap = props.liveSummaryByDir
+    if (liveMap == null) return dialogs
+    const preferLive = liveSummaryFreshSeqRef.current > dialogsFreshSeqRef.current
+    return dialogs.map((d) => {
+      const live = liveMap[d.dir]
+      if (live == null) return d
+      if (!preferLive && d.running !== undefined) return d
+      const nextRunning = live.running ?? d.running
+      const nextDoing = live.doing ?? d.doing
+      const nextDone = live.done ?? d.done
+      const nextTasks = typeof live.total === 'number' ? live.total : d.tasks
+      const nextBlocked = live.blocked ?? d.blocked
+      if (
+        nextRunning === d.running
+        && nextDoing === d.doing
+        && nextDone === d.done
+        && nextTasks === d.tasks
+        && nextBlocked === d.blocked
+      ) {
+        return d
+      }
+      return {
+        ...d,
+        running: nextRunning,
+        doing: nextDoing,
+        done: nextDone,
+        tasks: nextTasks,
+        blocked: nextBlocked,
+      }
+    })
+  }, [dialogs, props.liveSummaryByDir])
+
+  const hasRunningProject = useMemo(() => {
+    if (mergedDialogs.some((d) => d.running === true)) return true
+    if (props.liveSummaryByDir != null) {
+      for (const s of Object.values(props.liveSummaryByDir)) {
+        if (s?.running === true) return true
+      }
+    }
+    return false
+  }, [mergedDialogs, props.liveSummaryByDir])
+
+  useEffect(() => {
+    dialogsPollAliveRef.current = true
+    const intervalMs = hasRunningProject ? 3000 : 6000
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void pollDialogsOnly()
+    }, intervalMs)
+    if (timer != null && typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+      ;(timer as unknown as { unref: () => void }).unref()
+    }
+    const onVis = (): void => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        void pollDialogsOnly()
+      }
+    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis)
+    return () => {
+      dialogsPollAliveRef.current = false
+      clearInterval(timer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis)
+    }
+  }, [hasRunningProject])
+
   const qNorm = searchQ.trim().toLowerCase()
   const filteredDialogs = useMemo(
-    () => filterAndSortHomeDialogs(dialogs, { scnFilter, catFilter, searchQ, sortBy, todoDirs: todoCtrl.todoDirsSet }),
-    [dialogs, scnFilter, catFilter, searchQ, sortBy, todoCtrl.todoDirsSet],
+    () => filterAndSortHomeDialogs(mergedDialogs, { scnFilter, catFilter, searchQ, sortBy, todoDirs: todoCtrl.todoDirsSet }),
+    [mergedDialogs, scnFilter, catFilter, searchQ, sortBy, todoCtrl.todoDirsSet],
   )
   const hasSearchOrScnFilter = qNorm !== '' || scnFilter !== '__all__'
   const hasFilter = hasSearchOrScnFilter || catFilter !== '__all__'
@@ -1417,6 +1538,7 @@ export function Entry(props: {
               onToggleCatMenu: (catKey) => setOpenCatMenuKey((cur) => (cur === catKey ? '' : catKey)),
               onCloseCatMenu: () => setOpenCatMenuKey(''),
               todoCountByDir: todoCtrl.todoCountByDir,
+              pendingApprovalByDir: props.pendingApprovalByDir,
               onQuickAddTodo: todoCtrl.triggerQuickAddForDialog,
               busy,
               hasFilter,

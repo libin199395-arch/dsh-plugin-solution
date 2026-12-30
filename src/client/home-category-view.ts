@@ -397,6 +397,7 @@ export interface RenderHomeCategorySectionsContext {
   onToggleCatMenu?: (catKey: string) => void
   onCloseCatMenu?: () => void
   todoCountByDir?: ReadonlyMap<string, number>
+  pendingApprovalByDir?: Record<string, number>
   onQuickAddTodo?: (dlg: DialogView) => void
   busy: boolean
   hasFilter: boolean
@@ -438,8 +439,15 @@ function renderHomeDialogCard(
   const pct = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0
   const cardCat = normalizeHomeCategory(d.category)
   const isStarred = d.starred === true
+  const isRunning = d.running === true
+  const doingCount = Math.max(0, Math.floor(d.doing ?? 0))
+  const blockedCount = Math.max(0, Math.floor(d.blocked ?? 0))
+  const apprCount = Math.max(0, Math.floor(ctx.pendingApprovalByDir?.[d.dir] ?? 0))
   return h('div', {
-    className: 'sw-dlg' + (isStarred ? ' is-starred' : ''),
+    className: 'sw-dlg'
+      + (isStarred ? ' is-starred' : '')
+      + (isRunning ? ' is-running' : '')
+      + (apprCount > 0 ? ' is-approval-pulse' : ''),
     key: d.dir,
     /**
      * 2026-11-24（老板：除了点击打开，点击整个项目框也能跳转）：
@@ -561,6 +569,29 @@ function renderHomeDialogCard(
           : d.scenario === ''
             ? h('span', { className: 'sw-badge sw-badge-muted' }, '独立项目')
             : h('span', { className: 'sw-badge' }, d.scenario),
+        isRunning
+          ? h('span', {
+            className: 'sw-dlg-run-badge',
+            title: doingCount > 0
+              ? `该项目正在后台生成中，当前有 ${doingCount} 节运行中`
+              : '该项目正在后台生成中',
+          },
+            h('span', { className: 'sw-dlg-run-dot', 'aria-hidden': 'true' }),
+            doingCount > 0 ? '生成中 · ' + String(doingCount) + ' 节' : '生成中',
+          )
+          : null,
+        apprCount > 0
+          ? h('span', {
+            className: 'sw-dlg-appr-badge',
+            title: `该项目有 ${apprCount} 项助手操作待审批`,
+          }, '待审批 ' + String(apprCount))
+          : null,
+        !isRunning && blockedCount > 0
+          ? h('span', {
+            className: 'sw-dlg-blk-badge',
+            title: `该项目有 ${blockedCount} 节处于阻塞状态`,
+          }, '阻塞 ' + String(blockedCount))
+          : null,
         (ctx.todoCountByDir?.get(d.dir) ?? 0) > 0
           ? h('span', {
             className: 'sw-dlg-todo-badge',
@@ -589,7 +620,7 @@ function renderHomeDialogCard(
       totalTasks > 0
         ? h('div', { className: 'sw-dlg-prog', title: '已完成 ' + String(doneTasks) + ' / ' + String(totalTasks) + ' 节（' + String(pct) + '%）' },
           h('div', {
-            className: 'sw-dlg-prog-bar' + (pct >= 100 ? ' full' : ''),
+            className: 'sw-dlg-prog-bar' + (pct >= 100 ? ' full' : '') + (isRunning ? ' is-running' : ''),
             style: { width: String(pct) + '%' },
           }),
         )
@@ -934,6 +965,16 @@ export function renderHomeCategorySections(ctx: RenderHomeCategorySectionsContex
             ),
             h('span', { className: 'sw-home-catsec-title' }, grp.label),
             h('span', { className: 'sw-home-catsec-cnt' }, String(grp.dialogs.length)),
+            (() => {
+              const runningInGrp = grp.dialogs.filter((item) => item.running === true).length
+              return runningInGrp > 0
+                ? h('span', {
+                  className: 'sw-home-catsec-run',
+                  title: `该分栏内有 ${runningInGrp} 个项目正在生成`,
+                  'aria-label': `${runningInGrp} 个项目正在生成`,
+                })
+                : null
+            })(),
           ),
           grp.isUncategorized
             ? (grp.dialogs.length > 0

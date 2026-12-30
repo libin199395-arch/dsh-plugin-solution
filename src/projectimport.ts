@@ -14,6 +14,7 @@ import { outputAbs } from './artifact.js'
 import { buildBoard } from './create.js'
 import type { ImportedComment, ImportedSection, ParsedImport } from './docimport.js'
 import { INFO_LIST_REL } from './form.js'
+import { parseUnitForm, type FormField, type FormTableColumn, type UnitForm } from './formschema.js'
 import { writeFileSyncRetry } from './fsretry.js'
 import { CANONICAL_PRELUDE_MODULE_TITLE, normalizePreludeModuleTitle } from './headingnum.js'
 import {
@@ -1068,6 +1069,251 @@ export function matchBoardUnitsToLibrary(opts: MatchBoardUnitsToLibraryOpts): Ma
     skippedCustom,
     unmatched,
     items,
+  }
+}
+
+export interface SyncBoardFormsFromLibraryOpts {
+  board: Board
+  nodesDir: string
+  dryRun?: boolean
+}
+
+export interface SyncBoardFormsFromLibraryResult {
+  dryRun: boolean
+  nodesDir: string
+  formsScanned: number
+  formsUpdated: number
+  fieldsAdded: number
+  updatedFormTitles: string[]
+  updatedUnitIds: string[]
+}
+
+function readLibNodeFormDef(nodesDir: string, idx: LoadedLibIndex, key: string): UnitForm | null {
+  const entry = idx.nodes[key]
+  if (entry == null) return null
+  const jsonFile = resolveLibFilePath(nodesDir, key, '.json', entry.md)
+  if (jsonFile == null) return null
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(jsonFile, 'utf8'))
+    if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const rawForm = (parsed as Record<string, unknown>).form
+    if (rawForm == null) return null
+    return parseUnitForm(rawForm, `节点库 ${key} 的 form`)
+  } catch {
+    return null
+  }
+}
+
+function buildLibFormTitleLookup(idx: LoadedLibIndex): Map<string, string[]> {
+  const map = new Map<string, string[]>()
+  const push = (norm: string, key: string): void => {
+    if (norm === '') return
+    const list = map.get(norm)
+    if (list == null) map.set(norm, [key])
+    else if (!list.includes(key)) list.push(key)
+  }
+  for (const [key, entry] of Object.entries(idx.nodes)) {
+    const title = typeof entry.title === 'string' ? entry.title.trim() : ''
+    if (title === '') continue
+    push(normTitle(title), key)
+    push(normLibTitle(title), key)
+  }
+  return map
+}
+
+function cloneFormField(field: FormField): FormField {
+  return JSON.parse(JSON.stringify(field)) as FormField
+}
+
+function cloneFormTableColumn(col: FormTableColumn): FormTableColumn {
+  return {
+    ...col,
+    ...(col.options != null ? { options: [...col.options] } : {}),
+  }
+}
+
+/**
+ * 存量项目表单字段无损增量同步（纯 TS）：
+ *  - 扫描板内 `type === 'task' && status !== 'canceled' && n.form != null` 的表单节点；
+ *  - 按节点 ID（`_index.json` bindings）优先、归一化标题（节点标题 / 表单标题）次选匹配节点库中的表单定义；
+ *  - 仅执行无损增量合并：追加库中新增标量字段与动态表格字段，并补齐已有字段缺失的 `unit` / `options` / 动态表 `columns` 新增列；
+ *  - 严禁删除已有字段、严禁清空 `unit.answer` / 已提交表单产物 / `status` / `confirmed`；`dryRun === true` 绝不改板。
+ */
+export function syncBoardFormsFromLibrary(opts: SyncBoardFormsFromLibraryOpts): SyncBoardFormsFromLibraryResult {
+  const dryRun = opts.dryRun === true
+  const formUnits = opts.board.nodes.filter(
+    (n) => n.type === 'task' && n.status !== 'canceled' && n.form != null,
+  )
+  const idx = readLibIndex(opts.nodesDir)
+  if (idx == null || formUnits.length === 0) {
+    return {
+      dryRun,
+      nodesDir: opts.nodesDir,
+      formsScanned: formUnits.length,
+      formsUpdated: 0,
+      fieldsAdded: 0,
+      updatedFormTitles: [],
+      updatedUnitIds: [],
+    }
+  }
+
+  const byTitle = buildLibFormTitleLookup(idx)
+  const formCache = new Map<string, UnitForm | null>()
+  const loadLibForm = (key: string): UnitForm | null => {
+    if (formCache.has(key)) return formCache.get(key) ?? null
+    const loaded = readLibNodeFormDef(opts.nodesDir, idx, key)
+    formCache.set(key, loaded)
+    return loaded
+  }
+
+  const resolveLibFormForUnit = (unit: Unit): UnitForm | null => {
+    const boundKey = idx.bindings[unit.id]
+    if (boundKey != null && boundKey !== '') {
+      const boundForm = loadLibForm(boundKey)
+      if (boundForm != null) return boundForm
+    }
+    const candidates: string[] = []
+    const addByTitle = (rawTitle: string | undefined): void => {
+      const t = String(rawTitle ?? '').trim()
+      if (t === '') return
+      for (const norm of [normTitle(t), normLibTitle(t)]) {
+        if (norm === '') continue
+        for (const k of byTitle.get(norm) ?? []) {
+          if (!candidates.includes(k)) candidates.push(k)
+        }
+      }
+    }
+    addByTitle(unit.title)
+    if (unit.form?.title && unit.form.title !== unit.title) {
+      addByTitle(unit.form.title)
+    }
+    for (const key of candidates) {
+      const found = loadLibForm(key)
+      if (found != null) return found
+    }
+    return null
+  }
+
+  let formsUpdated = 0
+  let fieldsAdded = 0
+  const updatedFormTitles: string[] = []
+  const updatedUnitIds: string[] = []
+
+  for (const unit of formUnits) {
+    if (unit.form == null) continue
+    let currentForm: UnitForm
+    try {
+      currentForm = parseUnitForm(unit.form, `节点 ${unit.id} 的 form`)
+    } catch {
+      continue
+    }
+    const libForm = resolveLibFormForUnit(unit)
+    if (libForm == null) continue
+
+    const mergedFields: FormField[] = currentForm.fields.map(cloneFormField)
+    const existingByKey = new Map<string, FormField>(mergedFields.map((f) => [f.key, f]))
+    let addedHere = 0
+    let changedHere = false
+
+    for (const libField of libForm.fields) {
+      const existing = existingByKey.get(libField.key)
+      if (existing == null) {
+        const cloned = cloneFormField(libField)
+        mergedFields.push(cloned)
+        existingByKey.set(cloned.key, cloned)
+        addedHere += 1
+        changedHere = true
+        continue
+      }
+
+      if ((existing.unit == null || existing.unit.trim() === '') && libField.unit != null && libField.unit.trim() !== '') {
+        existing.unit = libField.unit.trim()
+        changedHere = true
+      }
+
+      if (
+        (existing.type === 'select' || existing.type === 'multiselect')
+        && existing.type === libField.type
+        && Array.isArray(libField.options)
+      ) {
+        const curOpts = Array.isArray(existing.options) ? [...existing.options] : []
+        let optChanged = false
+        for (const opt of libField.options) {
+          if (!curOpts.includes(opt)) {
+            curOpts.push(opt)
+            optChanged = true
+          }
+        }
+        if (optChanged) {
+          existing.options = curOpts
+          changedHere = true
+        }
+      }
+
+      if (existing.type === 'table' && libField.type === 'table' && Array.isArray(libField.columns)) {
+        const curCols = Array.isArray(existing.columns) ? existing.columns.map(cloneFormTableColumn) : []
+        const colByKey = new Map<string, FormTableColumn>(curCols.map((c) => [c.key, c]))
+        let colChanged = false
+        for (const libCol of libField.columns) {
+          const curCol = colByKey.get(libCol.key)
+          if (curCol == null) {
+            const clonedCol = cloneFormTableColumn(libCol)
+            curCols.push(clonedCol)
+            colByKey.set(clonedCol.key, clonedCol)
+            colChanged = true
+            continue
+          }
+          if ((curCol.unit == null || curCol.unit.trim() === '') && libCol.unit != null && libCol.unit.trim() !== '') {
+            curCol.unit = libCol.unit.trim()
+            colChanged = true
+          }
+          if (curCol.type === 'select' && libCol.type === 'select' && Array.isArray(libCol.options)) {
+            const cOpts = Array.isArray(curCol.options) ? [...curCol.options] : []
+            let cOptChanged = false
+            for (const o of libCol.options) {
+              if (!cOpts.includes(o)) {
+                cOpts.push(o)
+                cOptChanged = true
+              }
+            }
+            if (cOptChanged) {
+              curCol.options = cOpts
+              colChanged = true
+            }
+          }
+        }
+        if (colChanged) {
+          existing.columns = curCols
+          changedHere = true
+        }
+      }
+    }
+
+    if (!changedHere) continue
+    let validatedMerged: UnitForm
+    try {
+      validatedMerged = parseUnitForm({ ...currentForm, fields: mergedFields }, `节点 ${unit.id} 同步后 form`)
+    } catch {
+      continue
+    }
+
+    formsUpdated += 1
+    fieldsAdded += addedHere
+    updatedFormTitles.push((unit.title || currentForm.title || unit.id).trim())
+    updatedUnitIds.push(unit.id)
+    if (!dryRun) {
+      unit.form = validatedMerged
+    }
+  }
+
+  return {
+    dryRun,
+    nodesDir: opts.nodesDir,
+    formsScanned: formUnits.length,
+    formsUpdated,
+    fieldsAdded,
+    updatedFormTitles,
+    updatedUnitIds,
   }
 }
 

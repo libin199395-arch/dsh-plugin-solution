@@ -55,9 +55,9 @@ export interface BuiltinNodeAuthoringExamples {
 /** 节点「脚本直出」通用受控沙箱编程规范（单一真源，供 node_guide 与助手共用） */
 export const UNIT_SCRIPT_AUTHORING_SPEC = [
   '### 脚本直出（`nodeKind="script"` / `mode="script"`）受控沙箱编程规范',
-  '- **执行模型**：服务端 `node:vm` 隔离沙箱直接运行（0 Token、AI 零介入、无外部子进程，兼容 Windows 与鸿蒙 DSHM）。',
+  '- **执行模型**：服务端 `node:vm` 隔离沙箱直接运行（本地零消耗直出、AI 零介入、无外部子进程，兼容 Windows 与鸿蒙 DSHM）。',
   '- **写法格式**：直接编写异步函数体语句并通过 `return` 返回主产物（`string | Buffer | Uint8Array`），或调用 `ctx.writeOutput(content)`；也兼容定义 `async function run(ctx) { ... }`（系统自动调用）。',
-  '- **硬禁令**：严禁 `import` / `export` / `require` / `process` / `fs` / `child_process` / `fetch` / `eval` / `new Function` / 宿主定时器（沙箱内均为 `undefined` 或禁用）；`ctx.writeProduct` 仅允许写入本节点已声明的 `products`/`figures` 路径，严禁写未声明路径或 `../` 越界路径。',
+  '- **硬禁令**：严禁 `import` / `export` / `require` / `process` / `fs` / `child_process` / `fetch` / `eval` / `new Function` / 外部定时器（沙箱内均为 `undefined` 或禁用）；`ctx.writeProduct` 仅允许写入本节点已声明的 `products`/`figures` 路径，严禁写未声明路径或 `../` 越界路径。',
   '- **上下文 `ctx` 精确签名**：',
   '  - `ctx.vars: Readonly<Record<string, string>>` — 项目表单与上下文变量（如 `ctx.vars["project.name"]`）。',
   '  - `ctx.unit: Readonly<{ id, title, output, products: readonly string[] }>` — 当前节点元信息与已声明附加产物列表。',
@@ -196,7 +196,7 @@ export const BUILTIN_NODE_AUTHORING_EXAMPLES: BuiltinNodeAuthoringExamples = {
         'const mdTable = ctx.kit.renderMarkdownTable(["序号", "条目名称", "分类", "数量"], outRows)',
         'return `本项目《${ctx.vars["project.name"] || "示例项目"}》重点条目汇总如下：\\n\\n${mdTable}\\n`',
       ].join('\n'),
-      note: '纯确定性文本/表格摘录与统计汇总：0 Token 直出，杜绝写手改数或漏行。',
+      note: '纯确定性文本/表格摘录与统计汇总：本地零消耗直出，杜绝写手改数或漏行。',
     },
     {
       nodeKind: 'script',
@@ -575,7 +575,7 @@ export function formatNodeAuthoringGuideText(opts: {
     '| --- | --- | --- |',
     '| `form`（表单类） | 项目基础信息、单位概况、经济指标、设备/人员台账 | 放前置环节（框架槽位 `doc=false`），设 `exposeVars: true` 共享 `{{key}}` 全局变量，支持 `table` 动态列 |',
     '| `fixed`（固定模板） | 申报表、承诺函、固定汇总表、半固定半 AI 分析表 | 标准章节 Markdown（禁用封面`【段落|...】`），组合 `{{变量}}` + 表内/独立行 `{{ai:槽位|指引|deps=...}}` |',
-    '| `script`（脚本直出） | 跨表汇总、数据筛选、台账转正文、确定性 .md/.xlsx 生成 | 运行时 0 Token、AI 零介入；受控 `node:vm` 沙箱执行 JS，读 `ctx.deps`/`ctx.materials`/`ctx.vars` 用 `ctx.kit` 直出主产物与已声明附加产物 |',
+    '| `script`（脚本直出） | 跨表汇总、数据筛选、台账转正文、确定性 .md/.xlsx 生成 | 运行时本地零消耗直出、AI 零介入；受控 `node:vm` 沙箱执行 JS，读 `ctx.deps`/`ctx.materials`/`ctx.vars` 用 `ctx.kit` 直出主产物与已声明附加产物 |',
     '| `generated`（生成类） | 深度论证、架构设计、实施方案、风险与保障 | 按章精读参考文档后写具体 5 栏提示词（`## 【格式要求】`只需写本节专属表名/列名，6 条排版协议自动保底）+ 2–5 条具体 `acceptance` |',
     '',
     '## 二、内置三形态黄金示范（可直接参照结构编写）',

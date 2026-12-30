@@ -27,10 +27,10 @@ export { clampCtxMenuPos } from './ctxmenu-pos.js'
 export type FilterKey = '' | 'pending' | 'writing' | 'review' | 'toSign' | 'signed' | 'blocked' | 'upstream'
 
 /**
- * 顶部统计条（v0.17.5：警告并进「运行日志」格）。
+ * 顶部统计条（精简末格：始终保持单一「图标 + 数字 + 运行日志」入口）。
  *  - 点数字：只看这类节点；再点同一个恢复全部（`.on` 高亮当前档）
- *  - 末格「运行日志」：平时是一格（数字 = 日志条数，点开日志首页）；
- *    有校验告警时分成两半：左 = 日志条数 / 运行日志（开首页），右 = 告警条数 / 警告（开日志并锁定告警条高亮）
+ *  - 末格「运行日志」：显示节日志总数，无告警时点击打开运行日志首页；
+ *    有校验警告时直接将日志数字标红并点击定位告警（title 写明具体警告条数）
  */
 export function Stats(props: {
   nodes: Node[]
@@ -40,19 +40,22 @@ export function Stats(props: {
   onWarn: () => void
   onLog: () => void
 }): unknown {
+  const isHumanPending = (n: Node): boolean =>
+    n.human === true && n.stage !== 'done' && n.stage !== 'blocked' && n.stage !== 'writing'
   const c = (s: Stage): number => props.nodes.filter((n) => n.stage === s && n.human !== true).length
-  const human = props.nodes.filter((n) => n.human === true).length
   // 上游版本更新改为可选提醒、不挡合稿，不再将已确认节点强行归入「待确认」或从「已确认」剔除
   const done = props.nodes.filter((n) => n.stage === 'done' && n.human !== true)
   const toSign = done.filter((n) => n.confirmed === false).length
   const signed = done.filter((n) => n.confirmed === true).length
-  const pendingN = props.nodes.filter((n) => n.human !== true && (n.stage === 'pending' || n.stage === 'rework')).length
-  /** R24：阻塞（失败暂停）的节 —— 唯一没有筛选入口的一档，只在有阻塞时占一格 */
+  const pendingN = props.nodes.filter((n) =>
+    (n.human !== true && (n.stage === 'pending' || n.stage === 'rework')) || isHumanPending(n),
+  ).length
+  /** R24：阻塞（失败暂停）的节 —— 仅在有阻塞时占一格 */
   const blockedN = props.nodes.filter((n) => n.stage === 'blocked').length
   const items: Array<{ key: FilterKey; label: string; n: number; cls: string; hint: string }> = [
-    { key: 'pending', label: '待生成', n: pendingN, cls: '', hint: '待生成 + 待重新生成' },
+    { key: 'pending', label: '待生成', n: pendingN, cls: '', hint: '待生成 + 待重新生成（含待填写表单/人工节点）' },
     { key: 'writing', label: '生成中', n: c('writing'), cls: 'w', hint: '正在派工/生成' },
-    { key: 'review', label: '待审核', n: c('review') + human, cls: 'r', hint: '待 AI 审核（人工处理的节点也算在这一档）' },
+    { key: 'review', label: '待审核', n: c('review'), cls: 'r', hint: '待 AI 审核' },
     { key: 'toSign', label: '待确认', n: toSign, cls: 'ts', hint: '已完成但还没确认' },
     { key: 'signed', label: '已确认', n: signed, cls: 'd', hint: '已确认（合稿前置已满足）' },
   ]
@@ -78,19 +81,21 @@ export function Stats(props: {
       : h('div', {
         key: 'blocked',
         className: 'sw-stat sw-stat-blocked clickable' + (props.filter === 'blocked' ? ' on' : ''),
-        title: '失败暂停（阻塞）的节点：开工不会捡到它们，要用工具条的「节点阻塞重试」或详情栏「重新生成」；点一下只看它们',
+        title: '失败暂停（阻塞）的节点：点击顶栏「继续开工」可勾选重试并自动续跑下游，或在详情栏单独重试；点一下只看它们',
         onClick: () => props.onFilter(props.filter === 'blocked' ? '' : 'blocked'),
       },
         h('span', { className: 'n' }, String(blockedN)),
         h('span', { className: 'l' }, '阻塞'),
       ),
-    // 日志格（含轻量图标与分隔区分，以及条件告警）
+    // 日志格（单一紧凑入口：图标 + 数字 + 运行日志；有校验警告时数字标红并点击定位告警）
     h('div', { key: 'log', className: 'sw-stat sw-stat-log' },
       h('div', { className: 'sw-logcell' },
         h('div', {
-          className: 'sw-logcell-h' + (logTotal === 0 ? ' zero' : ''),
-          title: '打开运行日志（首页，按节）',
-          onClick: props.onLog,
+          className: 'sw-logcell-h' + (logTotal === 0 ? ' zero' : '') + (hasWarn ? ' has-warn' : ''),
+          title: hasWarn
+            ? '打开运行日志（含 ' + String(props.warnings) + ' 条校验警告，点击将高亮定位到告警）'
+            : '打开运行日志（首页，按节）',
+          onClick: hasWarn ? props.onWarn : props.onLog,
         },
           h('svg', {
             className: 'sw-logcell-ico',
@@ -110,16 +115,6 @@ export function Stats(props: {
           h('span', { className: 'n' }, String(logTotal)),
           h('span', { className: 'l' }, '运行日志'),
         ),
-        hasWarn
-          ? h('div', {
-            className: 'sw-logcell-h warn',
-            title: '校验警告 ' + String(props.warnings) + ' 条：点一下打开运行日志并锁定到告警条',
-            onClick: props.onWarn,
-          },
-            h('span', { className: 'n' }, String(props.warnings)),
-            h('span', { className: 'l' }, '警告'),
-          )
-          : null,
       ),
     ),
   )
@@ -428,6 +423,96 @@ export function NodeRow(props: {
   )
 }
 
+function sanitizeDepViewExtText(raw: string | undefined): string {
+  return String(raw ?? '')
+    .replace(/(?<![A-Za-z0-9_])[A-Za-z]:(?!\/\/)(?:\\\\|\\|\/)[^\s"'`<>|)\],;，；）]+/g, (m) => {
+      const segs = m.split(/[\\/]+/).filter(Boolean)
+      const last = segs.length > 1 ? segs[segs.length - 1] : ''
+      return last !== '' && !/^[A-Za-z]:$/.test(last) ? last : '本地文件'
+    })
+    .replace(/(^|[\s"'`(=:（])(\/(?:Users|home|var|tmp|opt|etc|mnt|private|Volumes|root|usr)\/[^\s"'`<>|)\],;，；）]+)/g, (_m, pfx: string, full: string) => {
+      const segs = full.split('/').filter(Boolean)
+      const last = segs.length > 1 ? segs[segs.length - 1] : ''
+      return pfx + (last !== '' ? last : '本地文件')
+    })
+    .trim()
+}
+
+function normDepViewExtDir(raw: string | undefined): string {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  if (s === '') return ''
+  const slash = s.replace(/\\/g, '/')
+  return (slash.length > 1 ? slash.replace(/\/+$/, '') : slash).toLowerCase()
+}
+
+function depViewExtMatchKey(ref: { projectId?: string; projectDir?: string; projectName?: string; unitId?: string }): string {
+  const uid = typeof ref.unitId === 'string' ? ref.unitId.trim().toLowerCase() : ''
+  if (uid === '') return ''
+  const pid = typeof ref.projectId === 'string' ? ref.projectId.trim().toLowerCase() : ''
+  const pdir = normDepViewExtDir(ref.projectDir)
+  const pname = typeof ref.projectName === 'string' ? ref.projectName.trim().toLowerCase() : ''
+  const part = pid !== '' ? 'id:' + pid : (pdir !== '' ? 'dir:' + pdir : (pname !== '' ? 'name:' + pname : ''))
+  return part !== '' ? part + '\0' + uid : ''
+}
+
+function summarizeDepViewExternalRefs(n: Node): {
+  badgeText: string
+  badgeCls: 'is-ready' | 'is-warn' | 'is-missing'
+  tipSuffix: string
+} | null {
+  const refs = n.externalDeps
+  if (!Array.isArray(refs) || refs.length === 0) return null
+  const resolved = Array.isArray(n.externalDepsResolved) ? n.externalDepsResolved : []
+  const byKey = new Map<string, NonNullable<Node['externalDepsResolved']>[number]>()
+  for (const r of resolved) {
+    const k = depViewExtMatchKey(r)
+    if (k !== '' && !byKey.has(k)) byKey.set(k, r)
+  }
+  const seen = new Set<string>()
+  const parts: string[] = []
+  let hasMissing = false
+  let hasUnfinished = false
+  for (const ref of refs) {
+    if (ref == null || typeof ref !== 'object') continue
+    const uid = typeof ref.unitId === 'string' ? ref.unitId.trim() : ''
+    if (uid === '') continue
+    const key = depViewExtMatchKey(ref)
+    if (key === '' || seen.has(key)) continue
+    seen.add(key)
+    const hit = byKey.get(key)
+      ?? resolved.find((r) => {
+        if ((r.unitId ?? '').trim().toLowerCase() !== uid.toLowerCase()) return false
+        const rdir = normDepViewExtDir(r.projectDir)
+        const cdir = normDepViewExtDir(ref.projectDir)
+        if (rdir !== '' && cdir !== '' && rdir === cdir) return true
+        const rname = (r.projectName ?? '').trim().toLowerCase()
+        const cname = (ref.projectName ?? '').trim().toLowerCase()
+        return rname !== '' && cname !== '' && rname === cname
+      })
+      ?? null
+    const st = hit?.status
+    let statusLabel = '就绪'
+    if (st === 'missing_file') { statusLabel = '产物缺失'; hasMissing = true }
+    else if (st === 'missing_unit') { statusLabel = '节点缺失'; hasMissing = true }
+    else if (st === 'missing_project') { statusLabel = '项目缺失'; hasMissing = true }
+    else if (st === 'unfinished') { statusLabel = '未完成'; hasUnfinished = true }
+    else if (st !== 'ready') { statusLabel = '待同步' }
+    const pName = sanitizeDepViewExtText(
+      (hit?.projectName ?? '').trim() !== '' ? hit!.projectName : (ref.projectName ?? ''),
+    ) || '外部项目'
+    const uTitle = sanitizeDepViewExtText(
+      (hit?.unitTitle ?? '').trim() !== '' ? hit!.unitTitle : ((ref.unitTitle ?? '').trim() !== '' ? ref.unitTitle : uid),
+    ) || uid
+    parts.push(pName + ' · ' + uTitle + '（' + statusLabel + '）')
+  }
+  if (parts.length === 0) return null
+  const cnt = parts.length
+  const badgeCls: 'is-ready' | 'is-warn' | 'is-missing' = hasMissing ? 'is-missing' : (hasUnfinished ? 'is-warn' : 'is-ready')
+  const badgeText = hasMissing ? ('跨' + String(cnt) + '·缺失') : (hasUnfinished ? ('跨' + String(cnt) + '·未完') : ('跨' + String(cnt)))
+  const tipSuffix = ' · 跨项目参考（软依赖）' + String(cnt) + ' 项：' + parts.join('、')
+  return { badgeText, badgeCls, tipSuffix }
+}
+
 /**
  * 按依赖：把节点按「依赖深度」分层（拓扑层）。
  *  - 第 1 层：板内没有上游，可以直接开工；
@@ -437,7 +522,9 @@ export function NodeRow(props: {
  */
 export function DepView(props: { nodes: Node[]; all: Node[]; onPick: (id: string) => void; headingNums?: Record<string, string>; totalCostText?: string; totalCostTitle?: string }): unknown {
   if (props.all.length === 0) return h('div', { className: 'sw-wave-empty' }, '还没有节点')
-  const ids = new Set(props.all.map((n) => n.id))
+  const byId = new Map<string, Node>()
+  for (const n of props.all) byId.set(n.id, n)
+  const ids = new Set(byId.keys())
   const indeg = new Map<string, number>()
   const outs = new Map<string, string[]>()
   for (const n of props.all) indeg.set(n.id, 0)
@@ -484,7 +571,7 @@ export function DepView(props: { nodes: Node[]; all: Node[]; onPick: (id: string
           h('span', { className: 'sw-wave-n' }, String(done) + '/' + String(w.length) + ' 完成'),
           L === 1 ? h('span', { className: 'sw-wave-hint' }, '没有上游：可直接开工') : null,
           L > 1 && !(orphans.length > 0 && L === maxLevel + 1)
-            ? h('span', { className: 'sw-wave-hint' }, '上一层结算后才就绪')
+            ? h('span', { className: 'sw-wave-hint' }, '所依赖前置完成后自动补位开工')
             : null,
           orphans.length > 0 && L === maxLevel + 1
             ? h('span', { className: 'sw-wave-hint' }, '成环或依赖不全：这一层可能永远不就绪')
@@ -502,9 +589,60 @@ export function DepView(props: { nodes: Node[]; all: Node[]; onPick: (id: string
             ...w.map((n) => {
               const ups = (n.deps ?? []).filter((d) => ids.has(d) && d !== n.id)
               const missing = (n.deps ?? []).filter((d) => !ids.has(d))
+              const blockingUps: Array<{ id: string; label: string; kind: 'blocked' | 'form' | 'writing' | 'pending' | 'missing'; stateText: string }> = []
+              const isNodeDoneOrRunning = n.stage === 'done'
+                || n.status === 'done'
+                || n.status === 'canceled'
+                || n.stage === 'writing'
+                || n.stage === 'review'
+                || n.status === 'doing'
+              if (!isNodeDoneOrRunning) {
+                for (const d of n.deps ?? []) {
+                  if (d === n.id) continue
+                  const up = byId.get(d)
+                  if (up == null) {
+                    blockingUps.push({ id: d, label: d, kind: 'missing', stateText: '不存在' })
+                    continue
+                  }
+                  if (up.stage === 'done' || up.status === 'done' || up.status === 'canceled') continue
+                  const upRawNum = props.headingNums?.[up.id]
+                  const upHnum = displayHeadingNum(upRawNum, up.title, upRawNum != null && !upRawNum.includes('.'))
+                  const upLabel = (upHnum !== '' ? upHnum + ' ' : '') + up.title
+                  if (up.stage === 'blocked' || up.status === 'blocked') {
+                    blockingUps.push({ id: up.id, label: upLabel, kind: 'blocked', stateText: '阻塞' })
+                  } else if (
+                    up.form != null
+                    || up.handler === 'form'
+                    || up.human === true
+                    || (typeof up.stageText === 'string' && (up.stageText.includes('填写') || up.stageText.startsWith('待人')))
+                  ) {
+                    blockingUps.push({ id: up.id, label: upLabel, kind: 'form', stateText: '待填写' })
+                  } else if (up.stage === 'writing' || up.stage === 'review' || up.status === 'doing') {
+                    blockingUps.push({ id: up.id, label: upLabel, kind: 'writing', stateText: '生成中' })
+                  } else {
+                    blockingUps.push({ id: up.id, label: upLabel, kind: 'pending', stateText: '待生成' })
+                  }
+                }
+              }
+              const isSelfFormOrHuman = n.form != null || n.handler === 'form' || n.human === true
+              const waitBadge = n.stage === 'pending' && !isSelfFormOrHuman
+                ? (blockingUps.some((b) => b.kind === 'blocked')
+                  ? { text: '等阻塞上游', cls: 'is-blocked' }
+                  : blockingUps.some((b) => b.kind === 'form')
+                    ? { text: '等表单填写', cls: 'is-form' }
+                    : blockingUps.some((b) => b.kind === 'missing')
+                      ? { text: '缺前置', cls: 'is-blocked' }
+                      : null)
+                : null
+              const blockingTip = blockingUps.length > 0
+                ? ' · 等待前置：' + blockingUps.map((b) => b.label + '（' + b.stateText + '）').join('、')
+                : ''
+              const extInfo = summarizeDepViewExternalRefs(n)
               const tip = n.title + ' · 上游 ' + String(ups.length) + ' 个'
                 + (ups.length > 0 ? '：' + ups.join('、') : '')
-                + (missing.length > 0 ? ' · 依赖不存在：' + missing.join('、') : '')
+                + blockingTip
+                + (missing.length > 0 && blockingUps.length === 0 ? ' · 依赖不存在：' + missing.join('、') : '')
+                + (extInfo != null ? extInfo.tipSuffix : '')
               const rawNum = props.headingNums?.[n.id]
               const hnum = displayHeadingNum(rawNum, n.title, rawNum != null && !rawNum.includes('.'))
               return h('div', {
@@ -523,6 +661,12 @@ export function DepView(props: { nodes: Node[]; all: Node[]; onPick: (id: string
                   ),
                 ),
                 h('span', { className: 'sw-chipn-s' }, n.stageText ?? STAGE_TEXT[n.stage]),
+                waitBadge != null
+                  ? h('span', { className: 'sw-chipn-wait ' + waitBadge.cls }, waitBadge.text)
+                  : null,
+                extInfo != null
+                  ? h('span', { className: 'sw-chipn-ext ' + extInfo.badgeCls }, extInfo.badgeText)
+                  : null,
                 h('span', { className: 'sw-dot ' + stageClass(n) }),
               )
             }),
@@ -1042,8 +1186,10 @@ export function OutlineDrawer(props: {
   const filtering = q !== '' || statusFlt !== ''
   const shownMods = useMemo(() => {
     if (!filtering) return props.mods
+    const isHumanPending = (n: Node): boolean =>
+      n.human === true && n.stage !== 'done' && n.stage !== 'blocked' && n.stage !== 'writing'
     const matchNode = (n: Node): boolean => {
-      if (statusFlt === 'todo' && !(n.human !== true && (n.stage === 'pending' || n.stage === 'rework' || n.stage === 'writing'))) return false
+      if (statusFlt === 'todo' && !((n.human !== true && (n.stage === 'pending' || n.stage === 'rework' || n.stage === 'writing')) || isHumanPending(n))) return false
       if (statusFlt === 'toSign' && !(n.stage === 'done' && n.confirmed === false && n.human !== true)) return false
       if (statusFlt === 'signed' && !(n.stage === 'done' && n.confirmed === true && n.human !== true)) return false
       if (statusFlt === 'blocked' && n.stage !== 'blocked') return false
@@ -1261,7 +1407,7 @@ export function writeOnlyRunning(v: boolean): void {
 }
 
 /** `/unit/summary` 的一项：页签上的「在跑 / 完成数」全靠它（只解析板子，不扫卡） */
-export type TabSummary = { dir: string; name: string; running: boolean; done: number; total: number; blocked: number; exists?: boolean }
+export type TabSummary = { dir: string; name: string; running: boolean; doing?: number; done: number; total: number; blocked: number; exists?: boolean }
 
 /**
  * 项目页签条（R15）：Chrome 式。

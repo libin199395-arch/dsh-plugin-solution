@@ -40,7 +40,7 @@ import {
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { isDeliverableNode } from '../schema.js'
 import { load } from '../store.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 import {
   agentCwdOf,
   assertNotScopedSubagent,
@@ -834,6 +834,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('kb:save', null, existing?.meta.id ?? title),
         )
         if (!guard.ok) {
           const verb = mode === 'update' ? '更新' : '新建'
@@ -907,6 +908,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           { dataRoot, tagOp: rawTagOp, fromTag, toTag },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('kb:manage_tags', null, rawTagOp, fromTag),
         )
         if (!guard.ok) {
           const opLabel = rawTagOp === 'merge' ? '合并' : '重命名'
@@ -981,6 +983,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('kb:import_file', null, wl.file.fileName),
         )
         if (!guard.ok) {
           const confirmSummary = (archiveToOriginals
@@ -1137,6 +1140,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           { dataRoot, projectDir, unitId: unit.id, targetKbId: targetKbId ?? null, title: title ?? null, tags: tags ?? null, summary: summary ?? null, stripPending },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('kb:deposit_unit', projectDir, unit.id),
         )
         if (!guard.ok) {
           const finalTitle = title ?? `${projectName} · ${unit.title}`
@@ -1208,6 +1212,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           { projectDir, ids: resolved.ids },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('kb:set_project_baseline', projectDir),
         )
         if (!guard.ok) {
           const desc = resolved.ids.length > 0
@@ -1279,6 +1284,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           { projectDir, unitId: unit.id, ids: resolved.ids },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('kb:set_unit_refs', projectDir, unit.id),
         )
         if (!guard.ok) {
           const confirmSummary = `更新节点 [${unit.id}] 知识引用（${resolved.ids.length} 条）`.slice(0, 80)
@@ -1359,6 +1365,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           { projectDir, chapterId: chap.id, ids: resolved.ids },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('kb:set_chapter_refs', projectDir, chap.id),
         )
         if (!guard.ok) {
           const confirmSummary = `更新章 [${chap.id}] 知识引用（${resolved.ids.length} 条）`.slice(0, 80)
@@ -1426,6 +1433,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           { projectDir, kbId: kb.id, scopeUnitId: scopeRes.scopeUnitId ?? 'all', sha1: kb.sha1 },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('kb:sync_ref', projectDir, kb.id, scopeRes.scopeUnitId ?? 'all'),
         )
         if (!guard.ok) {
           const confirmSummary = `同步知识条目「${kb.title}」最新快照到项目`.slice(0, 80)
@@ -1513,6 +1521,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
           { projectDir, unitId: unit.id, kbId: kb.meta.id, customText: customText ?? null, sectionTitle, adaptHeadingLevel, kbSha1: kb.meta.sha1 },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('kb:replace_unit', projectDir, unit.id),
         )
         if (!guard.ok) {
           const confirmSummary = `用知识「${kb.meta.title}」替换节点 [${unit.id}]`.slice(0, 80)
@@ -1629,6 +1638,7 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
         { projectDir, kbId: kb.meta.id, unitId: targetUnitId, snippet, instruction },
         args.confirmed === true,
         args.confirmToken,
+        buildConfirmTargetKey('kb:rewrite_with_knowledge', projectDir, kb.meta.id, targetUnitId || '*'),
       )
       if (!guard.ok) {
         const confirmSummary = `按项目背景改写知识「${kb.meta.title}」`.slice(0, 80)

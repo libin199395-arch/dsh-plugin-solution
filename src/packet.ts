@@ -14,6 +14,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node
 import { basename, dirname, join, sep } from 'node:path'
 import { outputAbs } from './artifact.js'
 import { isImagePath } from './editmedia.js'
+import { resolveExternalDeps } from './externaldeps.js'
 import { ensureXlsxSidecar, isParseableXlsxPath } from './xlsxparse.js'
 import type { UnitBriefView } from './api.js'
 import { renderRefs, stripCheckbox } from './brief.js'
@@ -181,6 +182,7 @@ export function upstreamsOf(
   board: Board,
   unit: Unit,
   sharedPrefixNodeIds?: ReadonlySet<string>,
+  dataRoot?: string,
 ): RenderUpstream[] {
   const byId = new Map(board.nodes.map((n) => [n.id, n]))
   const seen = new Set<string>()
@@ -210,6 +212,35 @@ export function upstreamsOf(
       exists,
       ...(preloaded ? { preloaded: true } : {}),
     })
+  }
+  if (Array.isArray(unit.externalDeps) && unit.externalDeps.length > 0) {
+    const extResolved = resolveExternalDeps(dialog, unit.externalDeps, {
+      currentProject: dialog,
+      dataRoot,
+    })
+    for (const ext of extResolved) {
+      const existingFiles = ext.files.filter((f) => f.exists && f.abs !== '')
+      for (const f of existingFiles) {
+        if (seen.has(f.abs)) continue
+        seen.add(f.abs)
+        const isMain = ext.main != null && ext.main.abs === f.abs
+        const kindLabel = isMain ? f.kind : (f.kind === '图' ? '图件' : '附件')
+        out.push({
+          title: `跨项目参考（只读｜项目《${ext.resolvedProjectName}》· ${ext.unitTitle}）`,
+          path: f.abs,
+          kind: kindLabel,
+          exists: true,
+        })
+      }
+      if (ext.warning !== '') {
+        out.push({
+          title: `跨项目参考（项目《${ext.resolvedProjectName}》· ${ext.unitTitle}）：【提示：${ext.warning}；允许继续生成，缺失数据请标注【待确认】，严禁编造】`,
+          path: '',
+          kind: '',
+          exists: false,
+        })
+      }
+    }
   }
   return out
 }
@@ -456,11 +487,34 @@ function materialsBlockOf(
     }
   }
   if (spec.must.prev != null) row('上一版', spec.must.prev, false)
-  for (const u of spec.must.upstreams) {
+  const localUpstreams = spec.must.upstreams.filter((u) => u.label !== '跨项目上游')
+  for (const u of localUpstreams) {
     const preloaded = u.exists && u.nodeId != null && sharedPrefixNodeIds?.has(u.nodeId) === true
     row('上游', u, !preloaded, preloaded)
   }
-  const noMaterials = spec.must.materials.length === 0 && spec.must.prev == null && spec.must.upstreams.length === 0
+  const extResolved = Array.isArray(unit.externalDeps) && unit.externalDeps.length > 0
+    ? resolveExternalDeps(project, unit.externalDeps, { currentProject: project, dataRoot })
+    : []
+  let hasExistingExternal = false
+  for (const ext of extResolved) {
+    const existingFiles = ext.files.filter((f) => f.exists && f.abs !== '')
+    for (const f of existingFiles) {
+      hasExistingExternal = true
+      const isMain = ext.main != null && ext.main.abs === f.abs
+      const kindLabel = isMain ? f.kind : (f.kind === '图' ? '图件' : '附件')
+      lines.push(`- 跨项目参考（只读｜项目《${ext.resolvedProjectName}》· ${ext.unitTitle} · ${kindLabel}）：${f.abs}`)
+      if (isParseableXlsxPath(f.abs)) {
+        const sidecar = ensureXlsxSidecar(project, f.abs)
+        if (sidecar != null) {
+          lines.push('   └─ 表格预解析文本：' + sidecar + '（仅当当前环境无法直接解析 .xlsx 或无本地脚本时，可直接读取此文本；若所挂技能自带脚本则仍以原 .xlsx 为准）')
+        }
+      }
+    }
+    if (ext.warning !== '') {
+      lines.push(`- 跨项目参考（项目《${ext.resolvedProjectName}》· ${ext.unitTitle}）：【提示：${ext.warning}；允许继续生成，缺失数据请标注【待确认】，严禁编造】`)
+    }
+  }
+  const noMaterials = spec.must.materials.length === 0 && spec.must.prev == null && localUpstreams.length === 0 && !hasExistingExternal
   if (lines.length === 0) lines.push('（无）')
   lines.push('可读范围 = 上面这些 + 本节产物 + 本节 `.work/` + 本节技能目录（选了技能才有）；其余会被工具拒绝。')
   lines.push('当前工作目录为项目根目录；禁止用命令列举或试探素材清单之外的项目目录与文件，引用路径请直接使用上面给出的绝对路径或相对于项目根目录的路径，不要使用「..」猜测相对路径。')
@@ -488,7 +542,7 @@ export function buildRenderContext(input: PacketInput): RenderContext {
   }
   const notes = historyOfNotes(unit, input.notes)
   const mats = existingMaterials(resolveMaterials(dialog, unit, { board, scenario }))
-  const ups = upstreamsOf(dialog, board, unit, input.sharedPrefixNodeIds)
+  const ups = upstreamsOf(dialog, board, unit, input.sharedPrefixNodeIds, input.dataRoot)
   const redo = isHumanReject(unit.lastReject)
   const acceptance = (Array.isArray(unit.acceptance) ? unit.acceptance.map(String) : [])
     .map(stripCheckbox)

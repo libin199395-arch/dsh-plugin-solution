@@ -46,7 +46,9 @@ import {
   getProjectAnomalyCount,
   getUnitAlert,
   getUnitLiveProgress,
+  globalLiveRunSummary,
   isImSessionBusy,
+  isStaleDoingUnit,
   isStaleRunningReview,
   pruneImPendingMessages,
   saveUnitNoteEntry,
@@ -226,8 +228,14 @@ function latestIso(...vals: Array<string | number | null | undefined>): string {
   return bestStr
 }
 
+const STALE_DOING_RECOVERY_HINT = '上次生成进程已中断，请点击重新生成或开工恢复'
+
 function unitImStatus(project: string, n: Unit, isInflight: boolean): 'pending' | 'doing' | 'review' | 'done' | 'blocked' {
-  if (isInflight || n.status === 'doing') return 'doing'
+  if (isInflight) return 'doing'
+  if (n.status === 'doing') {
+    if (isStaleDoingUnit(project, n)) return 'blocked'
+    return 'doing'
+  }
   if (n.review?.state === 'running' && !isStaleRunningReview(project, n)) return 'review'
   if (n.status === 'blocked') return 'blocked'
   if (n.status === 'done') return 'done'
@@ -1503,15 +1511,21 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const livePhase = (status === 'doing' || status === 'review') && (lp != null || phaseText !== '')
             ? formatLivePhase(displayStep, phaseText || (status === 'review' ? '正在启动审稿' : '正在准备执行'))
             : ''
+          const staleDoing = !isInf && n.status === 'doing' && isStaleDoingUnit(project, n)
+          const existingSessionErr = String(n.childId ?? '').trim() !== ''
+            ? getImSessionError(String(n.childId ?? '').trim())
+            : ''
           const lastNote = notes.length > 0 ? notes[notes.length - 1] : null
           const attachmentsCount = attachmentsCountByUnit.get(n.id) ?? 0
           const preview = alert?.summary
             ?? (livePhase !== '' ? livePhase
-              : (lastNote?.text.trim() !== '' && lastNote != null
-                ? lastNote.text.trim().replace(/\s+/g, ' ').slice(0, 120)
-                : (typeof n.note === 'string' && n.note.trim() !== ''
-                  ? n.note.trim().replace(/\s+/g, ' ').slice(0, 120)
-                  : (n.lastReject?.reasons?.[0] ?? ''))))
+              : (staleDoing && existingSessionErr === ''
+                ? STALE_DOING_RECOVERY_HINT
+                : (lastNote?.text.trim() !== '' && lastNote != null
+                  ? lastNote.text.trim().replace(/\s+/g, ' ').slice(0, 120)
+                  : (typeof n.note === 'string' && n.note.trim() !== ''
+                    ? n.note.trim().replace(/\s+/g, ' ').slice(0, 120)
+                    : (n.lastReject?.reasons?.[0] ?? '')))))
           list.push({
             id: 'unit:' + n.id,
             kind: 'unit',
@@ -1925,19 +1939,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           && extracted.detectedAlert?.shouldAbort === true
           ? { ...extracted.detectedAlert, shouldAbort: false, severity: 'warning' as const }
           : extracted.detectedAlert
-        const rawAlert = memAlert ?? downgradedDetectedAlert
-        const diagObj = rawAlert != null ? toDiagAlert(rawAlert) : null
-        const diagCard = rawAlert != null && diagObj != null
-          ? {
-            ...rawAlert,
-            severity: diagObj.severity,
-            ...formatDesensitizedDiagSummary(diagObj, {
-              projectDir: project,
-              unitId: node.id,
-              unitTitle: node.title,
-            }),
-          }
-          : null
+        const staleDoing = !isInf && node.status === 'doing' && isStaleDoingUnit(project, node)
         const isUnitActive = effectiveStatus === 'doing' || effectiveStatus === 'review'
         const activeUnitSid = effectiveStatus === 'review' && reviewSid !== '' ? reviewSid : sid
         const liveEvs = isUnitActive && activeUnitSid !== '' ? readEventsForSession(deps, activeUnitSid) : []
@@ -1957,6 +1959,40 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           ? withStreamingPreviewMessage(messages, liveStream, metrics.model ?? node.model)
           : messages
         const lastError = resolveImLastErrorForResponse(sid, effectiveStatus === 'doing', responseMessages)
+        const rawAlert = memAlert ?? downgradedDetectedAlert
+        const diagObj = rawAlert != null ? toDiagAlert(rawAlert) : null
+        const staleDoingFallbackDiag = staleDoing && rawAlert == null && lastError === ''
+          ? toDiagAlert({
+            category: 'model_network',
+            label: '[模型/网络]' as const,
+            severity: 'warning' as const,
+            shouldAbort: false,
+            code: 'STALE_DOING_INTERRUPTED',
+            summary: STALE_DOING_RECOVERY_HINT,
+            detail: '该节点上次生成记录已失效且当前无活跃生成进程，可点击「重跑」或工具栏「开工」恢复。',
+            at: typeof node.lease?.at === 'string' && node.lease.at !== '' ? node.lease.at : new Date().toISOString(),
+          })
+          : null
+        const effectiveDiag = diagObj ?? staleDoingFallbackDiag
+        const diagCard = effectiveDiag != null
+          ? {
+            ...(rawAlert ?? {
+              category: effectiveDiag.category,
+              label: effectiveDiag.label,
+              code: effectiveDiag.code,
+              summary: effectiveDiag.summary,
+              detail: effectiveDiag.detail,
+              at: effectiveDiag.at,
+              shouldAbort: false,
+            }),
+            severity: effectiveDiag.severity,
+            ...formatDesensitizedDiagSummary(effectiveDiag, {
+              projectDir: project,
+              unitId: node.id,
+              unitTitle: node.title,
+            }),
+          }
+          : null
 
         return sendJson(res, 200, {
           ok: true,
@@ -2432,7 +2468,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         try { buf = Buffer.from(b64, 'base64') } catch { return sendErr(res, 400, 'base64 解码失败') }
         if (buf.length === 0) return sendErr(res, 400, '文件是空的')
         if (buf.length > 200 * 1024 * 1024) {
-          return sendErr(res, 413, '单个文件超过 200MB 上限，请直接放到「素材库」目录里')
+          return sendErr(res, 413, '单个文件超过 200MB 上限，请压缩或拆分后再上传')
         }
         const { isHome } = resolveScopeWithMeta(project)
         if (isHome) {
@@ -2786,6 +2822,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         }
         let totalActions = 0
         for (const it of items) totalActions += it.count
+        const liveRun = globalLiveRunSummary()
         res.writeHead(200, {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',
@@ -2795,6 +2832,9 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           totalActions,
           totalThreads: items.length,
           items,
+          runningProjects: liveRun.runningProjects,
+          runningUnits: liveRun.runningUnits,
+          runningProjectKeys: liveRun.runningProjectKeys,
         }))
       },
     },

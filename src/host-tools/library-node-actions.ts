@@ -4,16 +4,20 @@
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { projectKey } from '../artifact.js'
-import { parseUnitForm, type UnitForm } from '../formschema.js'
+import { deriveRenamedOutputRel } from '../edit.js'
+import { parseUnitForm, type FormField, type UnitForm } from '../formschema.js'
 import { writeFileAtomic } from '../fsretry.js'
 import {
   batchCreateScenarioNodes,
+  collectLibraryUsedOutputsLower,
   type CreateNodeKind,
   createScenarioNode,
   editScenarioNode,
   ensureNodeLibraryBootstrap,
   readScenarioNodeDetail,
+  stripNodeOutputIdPrefix,
 } from '../libraryedit.js'
 import { loadNodeLibrary, type NodeDef } from '../nodes.js'
 import { scenarioTemplateVarsOf } from '../routes/shared.js'
@@ -27,7 +31,7 @@ import {
   normalizeNodePromptMarkdown,
   parseNodeTemplate,
 } from '../template.js'
-import { BATCH_CREATE_NODES_MAX, checkLibraryConfirmGuard } from './confirm-guard.js'
+import { BATCH_CREATE_NODES_MAX, buildConfirmTargetKey, checkLibraryConfirmGuard } from './confirm-guard.js'
 import {
   type HostToolsDeps,
   inspectFixedTemplateSummary,
@@ -46,6 +50,49 @@ const STANDARD_NODE_PROMPT_H2 = new Set([
   '其他要求',
 ])
 
+/** 单表单字段入参 Schema（供全量 form 与增量 formPatch 共用） */
+export const nodeFormFieldParamSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    key: { type: 'string', required: true },
+    label: { type: 'string', required: true },
+    type: { type: 'string', required: true, enum: ['text', 'number', 'date', 'month', 'select', 'multiselect', 'textarea', 'table'] },
+    required: { type: 'boolean' },
+    unit: { type: 'string' },
+    options: { type: 'array', items: { type: 'string' } },
+    columns: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          key: { type: 'string', required: true },
+          label: { type: 'string', required: true },
+          type: { type: 'string', required: true, enum: ['text', 'number', 'select'] },
+          options: { type: 'array', items: { type: 'string' } },
+          required: { type: 'boolean' },
+          unit: { type: 'string' },
+        },
+      },
+    },
+    hint: { type: 'string' },
+    group: { type: 'string' },
+    wide: { type: 'boolean' },
+    pattern: { type: 'string' },
+    default: { type: 'string' },
+    system: { type: 'boolean' },
+    showIf: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        key: { type: 'string', required: true },
+        in: { type: 'array', items: { type: 'string' }, required: true },
+      },
+    },
+  },
+} as const
+
 /** 表单字段/结构入参 Schema（供 create_node / update_node / batch_create_nodes / batch_update_nodes 共用） */
 export const nodeFormParamSchema = {
   type: 'object',
@@ -60,47 +107,60 @@ export const nodeFormParamSchema = {
     fields: {
       type: 'array',
       required: true,
+      items: nodeFormFieldParamSchema,
+    },
+  },
+} as const
+
+/** 表单节点增量补丁 Schema（供 update_node / batch_update_nodes 共用，避免修改少量字段时全量重写） */
+export const nodeFormPatchParamSchema = {
+  type: 'object',
+  additionalProperties: false,
+  description: '表单节点增量补丁（不可与全量 form 同传，仅限表单节点）：仅传需要变更的 title / intro / materials / exposeVars，以及 removeFieldKeys（删除指定字段键）、updateFields（按 key 原位更新已有字段）、addFields（追加新标量字段或动态表格），未提及的既有字段完整保留',
+  properties: {
+    title: { type: 'string' },
+    intro: { type: 'string' },
+    materials: { type: 'string' },
+    exposeVars: { type: 'boolean' },
+    addFields: { type: 'array', items: nodeFormFieldParamSchema },
+    updateFields: {
+      type: 'array',
       items: {
         type: 'object',
         additionalProperties: false,
         properties: {
           key: { type: 'string', required: true },
-          label: { type: 'string', required: true },
-          type: { type: 'string', required: true, enum: ['text', 'number', 'date', 'month', 'select', 'multiselect', 'textarea', 'table'] },
+          label: { type: 'string' },
+          type: { type: 'string', enum: ['text', 'number', 'date', 'month', 'select', 'multiselect', 'textarea', 'table'] },
           required: { type: 'boolean' },
           unit: { type: 'string' },
           options: { type: 'array', items: { type: 'string' } },
-          columns: {
-            type: 'array',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: {
-                key: { type: 'string', required: true },
-                label: { type: 'string', required: true },
-                type: { type: 'string', required: true, enum: ['text', 'number', 'select'] },
-                options: { type: 'array', items: { type: 'string' } },
-                required: { type: 'boolean' },
-                unit: { type: 'string' },
-              },
-            },
-          },
+          columns: nodeFormFieldParamSchema.properties.columns,
           hint: { type: 'string' },
           group: { type: 'string' },
           wide: { type: 'boolean' },
           pattern: { type: 'string' },
           default: { type: 'string' },
           system: { type: 'boolean' },
-          showIf: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              key: { type: 'string', required: true },
-              in: { type: 'array', items: { type: 'string' }, required: true },
-            },
-          },
+          showIf: nodeFormFieldParamSchema.properties.showIf,
         },
       },
+    },
+    removeFieldKeys: { type: 'array', items: { type: 'string' } },
+  },
+} as const
+
+/** 节点文本局部精确补丁 Schema（供 update_node / batch_update_nodes 共用，最多 30 条） */
+export const nodeTextPatchesParamSchema = {
+  type: 'array',
+  description: '节点正文局部精确替换补丁（1–30 条，不可与全量 prompt / content / scriptText 同传）：按目标节点形态作用于提示词（generated）、固定模板（fixed）或直出脚本（script），默认要求唯一命中防误改，重复片段可显式传 replaceAll: true',
+  items: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      find: { type: 'string', required: true },
+      replace: { type: 'string', required: true },
+      replaceAll: { type: 'boolean' },
     },
   },
 } as const
@@ -294,6 +354,229 @@ function validateNodeFormArg(raw: unknown, where: string): { ok: true; form: Uni
   }
 }
 
+const NODE_FORM_PATCH_KEYS = new Set(['title', 'intro', 'materials', 'exposeVars', 'addFields', 'updateFields', 'removeFieldKeys'])
+const NODE_TEXT_PATCH_MAX = 30
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v != null && typeof v === 'object' && !Array.isArray(v)
+}
+
+function applyNodeFormPatch(
+  rawCurrentForm: unknown,
+  rawPatch: unknown,
+  where: string,
+): { ok: true; form: UnitForm; prevForm: UnitForm; patchSummary: string } | { ok: false; error: string } {
+  if (!isPlainObject(rawPatch)) {
+    return { ok: false, error: `${where}：formPatch 必须是对象` }
+  }
+  const unknownKeys = Object.keys(rawPatch).filter((k) => !NODE_FORM_PATCH_KEYS.has(k))
+  if (unknownKeys.length > 0) {
+    return { ok: false, error: `${where}：formPatch 含未知字段 ${unknownKeys.join('、')}` }
+  }
+  let prevForm: UnitForm
+  try {
+    prevForm = parseUnitForm(rawCurrentForm, `${where} 的当前表单`)
+  } catch (e) {
+    return { ok: false, error: `${where} 的当前表单不合法：${e instanceof Error ? e.message : String(e)}` }
+  }
+
+  const removeKeysRaw = rawPatch.removeFieldKeys
+  const updateFieldsRaw = rawPatch.updateFields
+  const addFieldsRaw = rawPatch.addFields
+  if (rawPatch.title !== undefined && typeof rawPatch.title !== 'string') {
+    return { ok: false, error: `${where}：formPatch.title 必须是字符串` }
+  }
+  if (rawPatch.intro !== undefined && typeof rawPatch.intro !== 'string') {
+    return { ok: false, error: `${where}：formPatch.intro 必须是字符串` }
+  }
+  if (rawPatch.materials !== undefined && typeof rawPatch.materials !== 'string') {
+    return { ok: false, error: `${where}：formPatch.materials 必须是字符串` }
+  }
+  if (rawPatch.exposeVars !== undefined && typeof rawPatch.exposeVars !== 'boolean') {
+    return { ok: false, error: `${where}：formPatch.exposeVars 必须是布尔值` }
+  }
+  if (removeKeysRaw !== undefined && (!Array.isArray(removeKeysRaw) || !removeKeysRaw.every((x) => typeof x === 'string'))) {
+    return { ok: false, error: `${where}：formPatch.removeFieldKeys 必须是字符串数组` }
+  }
+  if (updateFieldsRaw !== undefined && (!Array.isArray(updateFieldsRaw) || !updateFieldsRaw.every((x) => isPlainObject(x)))) {
+    return { ok: false, error: `${where}：formPatch.updateFields 必须是字段对象数组` }
+  }
+  if (addFieldsRaw !== undefined && (!Array.isArray(addFieldsRaw) || !addFieldsRaw.every((x) => isPlainObject(x)))) {
+    return { ok: false, error: `${where}：formPatch.addFields 必须是字段对象数组` }
+  }
+
+  const removeList = Array.isArray(removeKeysRaw) ? (removeKeysRaw as string[]).map((k) => k.trim()) : []
+  const updateList = Array.isArray(updateFieldsRaw) ? (updateFieldsRaw as Array<Record<string, unknown>>) : []
+  const addList = Array.isArray(addFieldsRaw) ? (addFieldsRaw as Array<Record<string, unknown>>) : []
+
+  if (
+    rawPatch.title === undefined
+    && rawPatch.intro === undefined
+    && rawPatch.materials === undefined
+    && rawPatch.exposeVars === undefined
+    && removeList.length === 0
+    && updateList.length === 0
+    && addList.length === 0
+  ) {
+    return { ok: false, error: `${where}：formPatch 至少需要提供 title、intro、exposeVars、addFields、updateFields 或 removeFieldKeys 之一` }
+  }
+
+  const nextRaw = JSON.parse(JSON.stringify(prevForm)) as Record<string, unknown>
+  if (rawPatch.title !== undefined) nextRaw.title = rawPatch.title
+  if (rawPatch.intro !== undefined) {
+    if (rawPatch.intro.trim() === '') delete nextRaw.intro
+    else nextRaw.intro = rawPatch.intro
+  }
+  if (rawPatch.materials !== undefined) {
+    if (rawPatch.materials.trim() === '') delete nextRaw.materials
+    else nextRaw.materials = rawPatch.materials
+  }
+  if (rawPatch.exposeVars !== undefined) nextRaw.exposeVars = rawPatch.exposeVars
+
+  const fields = [...(nextRaw.fields as Array<Record<string, unknown>>)]
+
+  // 1) removeFieldKeys
+  const removedSeen = new Set<string>()
+  for (const rk of removeList) {
+    if (rk === '') {
+      return { ok: false, error: `${where}：formPatch.removeFieldKeys 不能包含空字符串` }
+    }
+    if (removedSeen.has(rk)) continue
+    removedSeen.add(rk)
+    const idx = fields.findIndex((f) => String(f.key ?? '') === rk)
+    if (idx < 0) {
+      return { ok: false, error: `${where}：formPatch.removeFieldKeys 中未找到字段「${rk}」` }
+    }
+    fields.splice(idx, 1)
+  }
+
+  // 2) updateFields（按 key 原位更新，不存在则提示改用 addFields）
+  for (let i = 0; i < updateList.length; i += 1) {
+    const uf = updateList[i]
+    const uk = typeof uf.key === 'string' ? uf.key.trim() : ''
+    if (uk === '') {
+      return { ok: false, error: `${where}：formPatch.updateFields[${i}] 缺少非空 key` }
+    }
+    const idx = fields.findIndex((f) => String(f.key ?? '') === uk)
+    if (idx < 0) {
+      return { ok: false, error: `${where}：formPatch.updateFields 中字段「${uk}」不存在，新增字段请改用 addFields` }
+    }
+    const prevField = fields[idx]
+    const isFullReplace = uf.type !== undefined && (uf.label !== undefined || uf.type !== prevField.type)
+    fields[idx] = isFullReplace ? { ...uf, key: uk } : { ...prevField, ...uf, key: uk }
+  }
+
+  // 3) addFields（追加新字段，key 已存在则报错防重）
+  for (let i = 0; i < addList.length; i += 1) {
+    const af = addList[i]
+    const ak = typeof af.key === 'string' ? af.key.trim() : ''
+    if (ak === '') {
+      return { ok: false, error: `${where}：formPatch.addFields[${i}] 缺少非空 key` }
+    }
+    if (fields.some((f) => String(f.key ?? '') === ak)) {
+      return { ok: false, error: `${where}：formPatch.addFields 中字段「${ak}」已存在，修改已有字段请改用 updateFields` }
+    }
+    fields.push({ ...af, key: ak })
+  }
+
+  nextRaw.fields = fields as unknown as FormField[]
+  const validatedForm = validateNodeFormArg(nextRaw, `${where} 的 formPatch 合并结果`)
+  if (!validatedForm.ok) return validatedForm
+
+  const parts: string[] = []
+  if (addList.length > 0) parts.push(`+${addList.length}字段`)
+  if (updateList.length > 0) parts.push(`改${updateList.length}字段`)
+  if (removedSeen.size > 0) parts.push(`-${removedSeen.size}字段`)
+  if (rawPatch.title !== undefined || rawPatch.intro !== undefined || rawPatch.materials !== undefined || rawPatch.exposeVars !== undefined) {
+    parts.push('改表单属性')
+  }
+  return {
+    ok: true,
+    form: validatedForm.form,
+    prevForm,
+    patchSummary: parts.join('/'),
+  }
+}
+
+function applyNodeTextPatches(
+  currentText: string,
+  rawPatches: unknown,
+  where: string,
+): { ok: true; text: string; appliedCount: number } | { ok: false; error: string } {
+  if (!Array.isArray(rawPatches) || rawPatches.length === 0) {
+    return { ok: false, error: `${where}：patches 必须是非空数组（1–${NODE_TEXT_PATCH_MAX} 条）` }
+  }
+  if (rawPatches.length > NODE_TEXT_PATCH_MAX) {
+    return { ok: false, error: `${where}：单节点 patches 最多 ${NODE_TEXT_PATCH_MAX} 条（当前 ${rawPatches.length} 条）` }
+  }
+  let text = currentText.replace(/\r\n?/g, '\n')
+  for (let i = 0; i < rawPatches.length; i += 1) {
+    const item = rawPatches[i]
+    if (!isPlainObject(item)) {
+      return { ok: false, error: `${where}：第 ${i + 1} 条补丁必须是对象（含 find 与 replace）` }
+    }
+    if (typeof item.find !== 'string' || typeof item.replace !== 'string') {
+      return { ok: false, error: `${where}：第 ${i + 1} 条补丁的 find 与 replace 必须均为字符串` }
+    }
+    if (item.replaceAll !== undefined && typeof item.replaceAll !== 'boolean') {
+      return { ok: false, error: `${where}：第 ${i + 1} 条补丁的 replaceAll 必须是布尔值` }
+    }
+    const find = item.find.replace(/\r\n?/g, '\n')
+    const replace = item.replace.replace(/\r\n?/g, '\n')
+    if (find === '') {
+      return { ok: false, error: `${where}：第 ${i + 1} 条补丁的 find 不能为空` }
+    }
+    let hits = 0
+    let pos = 0
+    while (true) {
+      const idx = text.indexOf(find, pos)
+      if (idx < 0) break
+      hits += 1
+      pos = idx + find.length
+    }
+    const snippet = (find.length > 40 ? find.slice(0, 40) + '…' : find).replace(/\n/g, '\\n')
+    if (hits === 0) {
+      return { ok: false, error: `${where}：第 ${i + 1} 条补丁未命中当前正文（find="${snippet}"）` }
+    }
+    if (hits > 1 && item.replaceAll !== true) {
+      return {
+        ok: false,
+        error: `${where}：第 ${i + 1} 条补丁命中 ${hits} 处（find="${snippet}"），请补充上下文使其唯一命中，或显式传 replaceAll: true`,
+      }
+    }
+    text = text.split(find).join(replace)
+  }
+  return { ok: true, text, appliedCount: rawPatches.length }
+}
+
+function applyAcceptanceDelta(
+  existing: readonly string[] | undefined,
+  addRaw: unknown,
+  removeRaw: unknown,
+): { ok: true; value?: string[] } | { ok: false; error: string } {
+  if (addRaw === undefined && removeRaw === undefined) return { ok: true, value: undefined }
+  const addRes = validateNodeStringArrayArg(addRaw, 'acceptanceAdd')
+  if (!addRes.ok) return addRes
+  const remRes = validateNodeStringArrayArg(removeRaw, 'acceptanceRemove')
+  if (!remRes.ok) return remRes
+
+  const removeSet = new Set(remRes.value ?? [])
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of existing ?? []) {
+    const s = String(raw ?? '').trim()
+    if (s === '' || removeSet.has(s) || seen.has(s)) continue
+    seen.add(s)
+    out.push(s)
+  }
+  for (const s of addRes.value ?? []) {
+    if (s === '' || seen.has(s)) continue
+    seen.add(s)
+    out.push(s)
+  }
+  return { ok: true, value: out }
+}
+
 function summarizeFormFieldNames(form: UnitForm, maxNames = 5): string {
   const labels = form.fields.map((f) => f.label)
   if (labels.length <= maxNames) return labels.join('、')
@@ -317,6 +600,10 @@ function syncSharedNodesManifests(deps: HostToolsDeps, nodesDir: string, sourceM
         if (!existsSync(paths.manifestFile)) continue
         writeFileAtomic(paths.manifestFile, content)
       } catch { /* 单个场景解析失败不影响主写入 */ }
+    }
+    const sharedLibManifest = join(dirname(nodesDir), 'nodes.manifest.json')
+    if (projectKey(sharedLibManifest) !== sourceManifestKey && existsSync(sharedLibManifest)) {
+      try { writeFileAtomic(sharedLibManifest, content) } catch { /* 忽略共享根清单同步异常 */ }
     }
   } catch { /* 忽略扫描异常 */ }
 }
@@ -406,10 +693,15 @@ export interface LibraryNodeActionArgs {
   content?: string
   scriptText?: string
   form?: unknown
+  formPatch?: unknown
+  patches?: unknown
   tags?: unknown
   skills?: unknown
   acceptance?: unknown
+  acceptanceAdd?: unknown
+  acceptanceRemove?: unknown
   allowLargeShrink?: boolean
+  cleanOutputIdPrefix?: boolean
   nodes?: unknown[]
   updates?: unknown[]
   confirmToken?: string
@@ -686,7 +978,15 @@ export async function handleLibraryNodeAction(
         acceptance: v.acceptance ?? null,
       })),
     }
-    const guard = checkLibraryConfirmGuard(exec, action, batchPayload, args.confirmed === true, args.confirmToken)
+    const guard = checkLibraryConfirmGuard(
+      exec,
+      action,
+      batchPayload,
+      args.confirmed === true,
+      args.confirmToken,
+      undefined,
+      validated.map((v) => buildConfirmTargetKey('library_node_create', nodesDir, v.title, v.group ?? '')),
+    )
     if (!guard.ok) {
       const sampleTitles = validated.slice(0, 8).map((v) => `${v.group ? `[${v.group}] ` : ''}${v.title}`).join('、')
       const moreText = validated.length > 8 ? ` 等共 ${validated.length} 个节点` : `（共 ${validated.length} 个节点）`
@@ -880,6 +1180,7 @@ export async function handleLibraryNodeAction(
       },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('library_node_create', nodesDir, title, nodeGroup ?? ''),
     )
     if (!createGuard.ok) {
       const extras: string[] = []
@@ -1012,20 +1313,28 @@ export async function handleLibraryNodeAction(
     const lib = await loadNodeLibrary(nodesDir)
     let cachedScVars: Record<string, string> | null = null
     const seenKeys = new Set<string>()
+    const simulatedUsedOutputs = collectLibraryUsedOutputsLower(lib.defs)
+    const skippedCleanItems: Array<{ title: string; id: string; reason: string }> = []
 
     interface ValidatedBatchUpdate {
       hit: NodeDef
       beforePromptChars: number
       beforeContentChars: number
+      beforeScriptChars: number
       beforeMode: string
       nextTitle?: string
-      nextMode?: 'generated' | 'fixed'
+      nextMode?: 'generated' | 'fixed' | 'script'
       nextPrompt?: string
       nextContent?: string
+      nextScriptText?: string
       nextForm?: UnitForm
+      formPatchSummary?: string
+      patchCount?: number
       nextTags?: string[]
       nextSkills?: string[]
       nextAcceptance?: string[]
+      cleanOutputIdPrefix?: boolean
+      plannedOutput?: string
       tplSummary?: string
       willChange: string[]
       auditWarnings: string[]
@@ -1059,20 +1368,43 @@ export async function handleLibraryNodeAction(
       let itemFailed = false
       const itemAllowShrink = item?.allowLargeShrink === true || allowLargeShrink
       const nextTitle = typeof item?.title === 'string' && item.title.trim() !== '' ? item.title.trim() : undefined
-      let nextMode: 'generated' | 'fixed' | undefined
+      let nextMode: 'generated' | 'fixed' | 'script' | undefined
       if (item?.mode !== undefined) {
-        if (item.mode !== 'generated' && item.mode !== 'fixed') {
-          errors.push(`${idxLabel}「${hit.title}」：mode 仅支持 generated 或 fixed`)
+        if (item.mode !== 'generated' && item.mode !== 'fixed' && item.mode !== 'script') {
+          errors.push(`${idxLabel}「${hit.title}」：mode 仅支持 generated、fixed 或 script`)
           itemFailed = true
         } else {
           nextMode = item.mode
         }
       }
-      const rawNextPrompt = typeof item?.prompt === 'string' ? item.prompt : undefined
-      const nextContent = typeof item?.content === 'string' ? item.content : undefined
+      let rawNextPrompt = typeof item?.prompt === 'string' ? item.prompt : undefined
+      let nextScriptText = typeof item?.scriptText === 'string'
+        ? item.scriptText
+        : (nextMode === 'script' && typeof item?.content === 'string' ? item.content : undefined)
+      let nextContent = nextScriptText !== undefined ? undefined : (typeof item?.content === 'string' ? item.content : undefined)
+      const hasForm = item?.form !== undefined
+      const hasFormPatch = item?.formPatch !== undefined
+      const hasPatches = item?.patches !== undefined
+      const hasAccFull = item?.acceptance !== undefined
+      const hasAccDelta = item?.acceptanceAdd !== undefined || item?.acceptanceRemove !== undefined
+      const cleanOutputIdPrefix = item?.cleanOutputIdPrefix === true
+
+      if (hasForm && hasFormPatch) {
+        errors.push(`${idxLabel}「${hit.title}」：不能同时传入全量 form 与增量 formPatch，请二选一`)
+        itemFailed = true
+      }
+      if (hasPatches && (rawNextPrompt !== undefined || nextContent !== undefined || nextScriptText !== undefined)) {
+        errors.push(`${idxLabel}「${hit.title}」：不能同时传入全量正文（prompt / content / scriptText）与局部补丁 patches，请二选一`)
+        itemFailed = true
+      }
+      if (hasAccFull && hasAccDelta) {
+        errors.push(`${idxLabel}「${hit.title}」：不能同时传入全量 acceptance 与增量 acceptanceAdd / acceptanceRemove，请二选一`)
+        itemFailed = true
+      }
 
       let nextForm: UnitForm | undefined
-      if (item?.form !== undefined) {
+      let formPatchSummary: string | undefined
+      if (hasForm && !hasFormPatch) {
         const formRes = validateNodeFormArg(item.form, `${idxLabel}「${hit.title}」的 form`)
         if (!formRes.ok) {
           errors.push(formRes.error)
@@ -1098,30 +1430,47 @@ export async function handleLibraryNodeAction(
         itemFailed = true
       }
 
-      if (
-        !itemFailed
-        && nextTitle === undefined
-        && nextMode === undefined
-        && rawNextPrompt === undefined
-        && nextContent === undefined
-        && nextForm === undefined
-        && (itemTags.ok ? itemTags.value === undefined : true)
-        && (itemSkills.ok ? itemSkills.value === undefined : true)
-        && (itemAcc.ok ? itemAcc.value === undefined : true)
-      ) {
-        errors.push(`${idxLabel}「${hit.title}」至少需要提供 title、mode、prompt、content、form、tags、skills 或 acceptance 之一`)
+      const hasOtherChanges = nextTitle !== undefined
+        || nextMode !== undefined
+        || rawNextPrompt !== undefined
+        || nextContent !== undefined
+        || nextScriptText !== undefined
+        || hasForm
+        || hasFormPatch
+        || hasPatches
+        || (itemTags.ok && itemTags.value !== undefined)
+        || (itemSkills.ok && itemSkills.value !== undefined)
+        || hasAccFull
+        || hasAccDelta
+
+      if (!itemFailed && !hasOtherChanges && !cleanOutputIdPrefix) {
+        errors.push(`${idxLabel}「${hit.title}」至少需要提供 title、mode、prompt、content、scriptText、patches、form、formPatch、tags、skills、acceptance、acceptanceAdd/acceptanceRemove 或 cleanOutputIdPrefix 之一`)
         continue
       }
 
       const currentDetail = await readScenarioNodeDetail(nodesDir, hit.key)
       const isFormNode = currentDetail.def.form != null
-      if (isFormNode && (nextMode !== undefined || nextContent !== undefined)) {
-        errors.push(`${idxLabel}「${hit.title}」是表单节点，不支持切换执行模式或编辑固定模板正文`)
+      if (isFormNode && (nextMode !== undefined || nextContent !== undefined || nextScriptText !== undefined)) {
+        errors.push(`${idxLabel}「${hit.title}」是表单节点，不支持切换执行模式或编辑固定模板/直出脚本`)
         itemFailed = true
       }
-      if (!isFormNode && nextForm !== undefined) {
-        errors.push(`${idxLabel}「${hit.title}」不是表单节点，不支持修改 form 定义`)
+      if (isFormNode && hasPatches) {
+        errors.push(`${idxLabel}「${hit.title}」是表单节点，不支持使用 patches，修改表单字段请改用 formPatch`)
         itemFailed = true
+      }
+      if (!isFormNode && (hasForm || hasFormPatch)) {
+        errors.push(`${idxLabel}「${hit.title}」不是表单节点，不支持修改 form 或 formPatch 定义`)
+        itemFailed = true
+      }
+      if (isFormNode && hasFormPatch && !hasForm) {
+        const fpRes = applyNodeFormPatch(currentDetail.def.form, item.formPatch, `${idxLabel}「${hit.title}」`)
+        if (!fpRes.ok) {
+          errors.push(fpRes.error)
+          itemFailed = true
+        } else {
+          nextForm = fpRes.form
+          formPatchSummary = fpRes.patchSummary
+        }
       }
       if (isFormNode && nextForm !== undefined) {
         let prevForm: UnitForm | null = null
@@ -1133,8 +1482,51 @@ export async function handleLibraryNodeAction(
         }
       }
 
-      const effectiveMode = nextMode ?? (currentDetail.def.mode ?? 'generated')
-      const isGeneratedAfter = !isFormNode && effectiveMode === 'generated'
+      let nextAcceptance = itemAcc.ok ? itemAcc.value : undefined
+      if (!hasAccFull && hasAccDelta) {
+        const deltaRes = applyAcceptanceDelta(currentDetail.def.acceptance, item?.acceptanceAdd, item?.acceptanceRemove)
+        if (!deltaRes.ok) {
+          errors.push(`${idxLabel}「${hit.title}」：${deltaRes.error}`)
+          itemFailed = true
+        } else {
+          nextAcceptance = deltaRes.value
+        }
+      }
+
+      const effectiveKind: 'form' | 'generated' | 'fixed' | 'script' = isFormNode
+        ? 'form'
+        : (nextMode ?? currentDetail.nodeKind)
+      const isGeneratedAfter = !isFormNode && effectiveKind === 'generated'
+
+      let patchCount: number | undefined
+      if (hasPatches && !isFormNode && rawNextPrompt === undefined && nextContent === undefined && nextScriptText === undefined) {
+        const baseText = effectiveKind === 'script'
+          ? currentDetail.scriptText
+          : (effectiveKind === 'fixed' ? currentDetail.templateText : currentDetail.prompt)
+        const patchRes = applyNodeTextPatches(baseText, item.patches, `${idxLabel}「${hit.title}」`)
+        if (!patchRes.ok) {
+          errors.push(patchRes.error)
+          itemFailed = true
+        } else {
+          patchCount = patchRes.appliedCount
+          if (effectiveKind === 'script') nextScriptText = patchRes.text
+          else if (effectiveKind === 'fixed') nextContent = patchRes.text
+          else rawNextPrompt = patchRes.text
+        }
+      }
+
+      if (nextScriptText !== undefined && nextScriptText.trim() !== '') {
+        if (Buffer.byteLength(nextScriptText, 'utf8') > SCRIPT_MAX_BYTES) {
+          errors.push(`${idxLabel}「${hit.title}」直出脚本超长（上限 ${SCRIPT_MAX_BYTES} 字节）`)
+          itemFailed = true
+        } else {
+          const syn = validateUnitScriptSyntax(nextScriptText)
+          if (!syn.ok) {
+            errors.push(`${idxLabel}「${hit.title}」直出脚本语法错误：${syn.error ?? ''}`)
+            itemFailed = true
+          }
+        }
+      }
 
       let nextPrompt: string | undefined
       if (rawNextPrompt !== undefined) {
@@ -1171,7 +1563,7 @@ export async function handleLibraryNodeAction(
             itemFailed = true
           }
         }
-        if (effectiveMode === 'fixed' && nextContent.trim() !== '') {
+        if (effectiveKind === 'fixed' && nextContent.trim() !== '') {
           if (cachedScVars == null) cachedScVars = buildScenarioVarsMap()
           const precheck = inspectFixedTemplateSummary(nextContent, cachedScVars)
           if (!precheck.ok) {
@@ -1185,13 +1577,53 @@ export async function handleLibraryNodeAction(
 
       if (itemFailed) continue
 
+      let plannedOutput: string | undefined
+      if (!isFormNode) {
+        const prevOutNorm = hit.output.trim().replace(/\\/g, '/')
+        const prevOutLower = prevOutNorm.toLowerCase()
+        if (cleanOutputIdPrefix || (nextTitle !== undefined && nextTitle !== hit.title)) {
+          simulatedUsedOutputs.delete(prevOutLower)
+          let candidate = prevOutNorm
+          if (nextTitle !== undefined && nextTitle !== hit.title) {
+            const derived = deriveRenamedOutputRel({
+              id: hit.id,
+              oldTitle: hit.title,
+              newTitle: nextTitle,
+              output: hit.output,
+              isProjectInfo: false,
+              usedOutputs: simulatedUsedOutputs,
+            })
+            if (derived != null) candidate = derived
+          }
+          if (cleanOutputIdPrefix) {
+            const stripped = stripNodeOutputIdPrefix(hit.id, candidate, simulatedUsedOutputs)
+            if (stripped != null) candidate = stripped
+          }
+          if (candidate !== prevOutNorm) {
+            plannedOutput = candidate
+            simulatedUsedOutputs.add(candidate.toLowerCase())
+          } else {
+            simulatedUsedOutputs.add(prevOutLower)
+          }
+        }
+      }
+
+      if (cleanOutputIdPrefix && plannedOutput === undefined && !hasOtherChanges) {
+        skippedCleanItems.push({
+          title: hit.title,
+          id: hit.id,
+          reason: isFormNode ? '表单节点保持系统产物路径，已跳过清洗' : '主产物已无节点 ID 前缀，无需清洗',
+        })
+        continue
+      }
+
       let auditWarnings: string[] = []
       let isGenericBoilerplate = false
       let missingAcceptance = false
-      if (isGeneratedAfter && (nextPrompt !== undefined || (itemAcc.ok && itemAcc.value !== undefined))) {
+      if (isGeneratedAfter && (nextPrompt !== undefined || nextAcceptance !== undefined)) {
         const audit = auditNodePromptQuality(
           nextPrompt ?? currentDetail.prompt,
-          (itemAcc.ok ? itemAcc.value : undefined) ?? currentDetail.def.acceptance,
+          nextAcceptance ?? currentDetail.def.acceptance,
         )
         auditWarnings = audit.warnings
         isGenericBoilerplate = audit.isGenericBoilerplate
@@ -1200,28 +1632,36 @@ export async function handleLibraryNodeAction(
 
       const willChange = [
         ...(nextTitle !== undefined ? ['标题'] : []),
+        ...(plannedOutput !== undefined ? ['产物名清洗'] : []),
         ...(nextMode !== undefined ? ['执行模式'] : []),
         ...(nextPrompt !== undefined ? ['提示词'] : []),
         ...(nextContent !== undefined ? ['固定正文'] : []),
+        ...(nextScriptText !== undefined ? ['直出脚本'] : []),
         ...(nextForm !== undefined ? ['表单结构'] : []),
         ...(itemTags.ok && itemTags.value !== undefined ? ['标签'] : []),
         ...(itemSkills.ok && itemSkills.value !== undefined ? ['技能白名单'] : []),
-        ...(itemAcc.ok && itemAcc.value !== undefined ? ['验收标准'] : []),
+        ...(nextAcceptance !== undefined ? ['验收标准'] : []),
       ]
 
       validated.push({
         hit,
         beforePromptChars: currentDetail.prompt.trim().length,
         beforeContentChars: currentDetail.templateText.trim().length,
-        beforeMode: currentDetail.def.mode ?? 'generated',
+        beforeScriptChars: currentDetail.scriptText.trim().length,
+        beforeMode: currentDetail.nodeKind,
         ...(nextTitle !== undefined ? { nextTitle } : {}),
         ...(nextMode !== undefined ? { nextMode } : {}),
         ...(nextPrompt !== undefined ? { nextPrompt } : {}),
         ...(nextContent !== undefined ? { nextContent } : {}),
+        ...(nextScriptText !== undefined ? { nextScriptText } : {}),
         ...(nextForm !== undefined ? { nextForm } : {}),
+        ...(formPatchSummary !== undefined ? { formPatchSummary } : {}),
+        ...(patchCount !== undefined ? { patchCount } : {}),
         ...(itemTags.ok && itemTags.value !== undefined ? { nextTags: itemTags.value } : {}),
         ...(itemSkills.ok && itemSkills.value !== undefined ? { nextSkills: itemSkills.value } : {}),
-        ...(itemAcc.ok && itemAcc.value !== undefined ? { nextAcceptance: itemAcc.value } : {}),
+        ...(nextAcceptance !== undefined ? { nextAcceptance } : {}),
+        ...(cleanOutputIdPrefix ? { cleanOutputIdPrefix: true } : {}),
+        ...(plannedOutput !== undefined ? { plannedOutput } : {}),
         ...(tplSummary !== undefined ? { tplSummary } : {}),
         willChange,
         auditWarnings,
@@ -1233,6 +1673,17 @@ export async function handleLibraryNodeAction(
 
     if (errors.length > 0) {
       return { ok: false, action, error: formatBatchValidationErrors(errors) }
+    }
+    if (validated.length === 0) {
+      const skipMsg = skippedCleanItems
+        .slice(0, 8)
+        .map((s) => `${s.title}（${s.id}）：${s.reason}`)
+        .join('；')
+      return {
+        ok: false,
+        action,
+        error: `所有目标节点均无需修改${skipMsg !== '' ? `（${skipMsg}）` : ''}`,
+      }
     }
 
     const genAudited = validated.filter((v) => v.isGeneratedAfter && (v.nextPrompt !== undefined || v.nextAcceptance !== undefined))
@@ -1256,13 +1707,23 @@ export async function handleLibraryNodeAction(
         nextMode: v.nextMode ?? null,
         nextPrompt: v.nextPrompt ?? null,
         nextContent: v.nextContent ?? null,
+        nextScriptText: v.nextScriptText ?? null,
         nextForm: v.nextForm ?? null,
         nextTags: v.nextTags ?? null,
         nextSkills: v.nextSkills ?? null,
         nextAcceptance: v.nextAcceptance ?? null,
+        cleanOutputIdPrefix: v.cleanOutputIdPrefix === true,
       })),
     }
-    const guard = checkLibraryConfirmGuard(exec, action, batchUpdPayload, args.confirmed === true, args.confirmToken)
+    const guard = checkLibraryConfirmGuard(
+      exec,
+      action,
+      batchUpdPayload,
+      args.confirmed === true,
+      args.confirmToken,
+      undefined,
+      validated.map((v) => buildConfirmTargetKey('library_node', nodesDir, v.hit.key)),
+    )
     if (!guard.ok) {
       const sampleNames = validated.slice(0, 8).map((v) => v.hit.title).join('、')
       const moreText = validated.length > 8 ? ` 等共 ${validated.length} 个节点` : `（共 ${validated.length} 个节点）`
@@ -1276,10 +1737,12 @@ export async function handleLibraryNodeAction(
       const confirmDetails = validated.map((v, idx) => {
         const parts: string[] = []
         if (v.nextMode !== undefined) parts.push(`模式 ${v.beforeMode}→${v.nextMode}`)
-        if (v.nextPrompt !== undefined) parts.push(`提示词 ${v.beforePromptChars}→${v.nextPrompt.trim().length}字`)
-        if (v.nextContent !== undefined) parts.push(`固定正文 ${v.beforeContentChars}→${v.nextContent.trim().length}字`)
-        if (v.nextForm !== undefined) parts.push(`表单 ${v.nextForm.fields.length}字段`)
+        if (v.nextPrompt !== undefined) parts.push(`提示词 ${v.beforePromptChars}→${v.nextPrompt.trim().length}字${v.patchCount ? `·${v.patchCount}处补丁` : ''}`)
+        if (v.nextContent !== undefined) parts.push(`固定正文 ${v.beforeContentChars}→${v.nextContent.trim().length}字${v.patchCount ? `·${v.patchCount}处补丁` : ''}`)
+        if (v.nextScriptText !== undefined) parts.push(`直出脚本 ${v.beforeScriptChars}→${v.nextScriptText.trim().length}字${v.patchCount ? `·${v.patchCount}处补丁` : ''}`)
+        if (v.nextForm !== undefined) parts.push(`表单 ${v.nextForm.fields.length}字段${v.formPatchSummary ? `·${v.formPatchSummary}` : ''}`)
         if (v.nextAcceptance !== undefined) parts.push(`审查 ${v.nextAcceptance.length}条`)
+        if (v.plannedOutput !== undefined) parts.push(`产物名：${basename(v.hit.output)} → ${basename(v.plannedOutput)}`)
         const flags: string[] = []
         if (v.missingAcceptance) flags.push('缺AI审查')
         if (v.isGenericBoilerplate) flags.push('逻辑偏空泛')
@@ -1287,6 +1750,9 @@ export async function handleLibraryNodeAction(
         const warnStr = flags.length > 0 ? `｜⚠ ${flags.join('/')}` : ''
         return `${idx + 1}. ${v.hit.title}（${v.hit.id}）：${v.willChange.join('、')}${deltaStr}${warnStr}`
       })
+      for (const sk of skippedCleanItems.slice(0, 20)) {
+        confirmDetails.push(`跳过：${sk.title}（${sk.id}）— ${sk.reason}`)
+      }
       return {
         ok: true,
         action,
@@ -1319,10 +1785,12 @@ export async function handleLibraryNodeAction(
           ...(v.nextMode !== undefined ? { mode: v.nextMode } : {}),
           ...(v.nextPrompt !== undefined ? { prompt: v.nextPrompt } : {}),
           ...(v.nextContent !== undefined ? { templateText: v.nextContent } : {}),
+          ...(v.nextScriptText !== undefined ? { scriptText: v.nextScriptText } : {}),
           ...(v.nextForm !== undefined ? { form: v.nextForm } : {}),
           ...(v.nextTags !== undefined ? { tags: v.nextTags } : {}),
           ...(v.nextSkills !== undefined ? { skills: v.nextSkills } : {}),
           ...(v.nextAcceptance !== undefined ? { acceptance: v.nextAcceptance } : {}),
+          ...(v.cleanOutputIdPrefix === true ? { cleanOutputIdPrefix: true } : {}),
         })
         updatedNodes.push({
           id: v.hit.id,
@@ -1374,31 +1842,52 @@ export async function handleLibraryNodeAction(
   const hit = hitRes.def
 
   const nextTitle = typeof args.title === 'string' && args.title.trim() !== '' ? args.title.trim() : undefined
-  const rawNextPrompt = typeof args.prompt === 'string' ? args.prompt : undefined
-  const nextScriptText = typeof args.scriptText === 'string'
+  let rawNextPrompt = typeof args.prompt === 'string' ? args.prompt : undefined
+  let nextScriptText = typeof args.scriptText === 'string'
     ? args.scriptText
     : (topExplicitMode === 'script' || topNodeKind === 'script' ? (typeof args.content === 'string' ? args.content : undefined) : undefined)
-  const nextContent = nextScriptText !== undefined ? undefined : (typeof args.content === 'string' ? args.content : undefined)
+  let nextContent = nextScriptText !== undefined ? undefined : (typeof args.content === 'string' ? args.content : undefined)
   const nextMode = topExplicitMode ?? (topNodeKind === 'script' || topNodeKind === 'fixed' || topNodeKind === 'generated' ? topNodeKind : undefined)
+  const hasForm = args.form !== undefined
+  const hasFormPatch = args.formPatch !== undefined
+  const hasPatches = args.patches !== undefined
+  const hasAccFull = args.acceptance !== undefined
+  const hasAccDelta = args.acceptanceAdd !== undefined || args.acceptanceRemove !== undefined
+  const cleanOutputIdPrefix = args.cleanOutputIdPrefix === true
+
+  if (hasForm && hasFormPatch) {
+    return { ok: false, action, error: '不能同时传入全量 form 与增量 formPatch，请二选一' }
+  }
+  if (hasPatches && (rawNextPrompt !== undefined || nextContent !== undefined || nextScriptText !== undefined)) {
+    return { ok: false, action, error: '不能同时传入全量正文（prompt / content / scriptText）与局部补丁 patches，请二选一' }
+  }
+  if (hasAccFull && hasAccDelta) {
+    return { ok: false, action, error: '不能同时传入全量 acceptance 与增量 acceptanceAdd / acceptanceRemove，请二选一' }
+  }
+
   let nextForm: UnitForm | undefined
-  if (args.form !== undefined) {
+  let formPatchSummary: string | undefined
+  if (hasForm) {
     const formRes = validateNodeFormArg(args.form, `节点「${hit.title}」的 form`)
     if (!formRes.ok) return { ok: false, action, error: formRes.error }
     nextForm = formRes.form
   }
 
-  if (
-    nextTitle === undefined
-    && rawNextPrompt === undefined
-    && nextContent === undefined
-    && nextScriptText === undefined
-    && nextMode === undefined
-    && nextForm === undefined
-    && tagsRes.value === undefined
-    && skillsRes.value === undefined
-    && acceptanceRes.value === undefined
-  ) {
-    return { ok: false, action, error: 'update_node 至少需要提供 title、mode、nodeKind、prompt、content、scriptText、form、tags、skills 或 acceptance 之一' }
+  const hasOtherUpdateField = nextTitle !== undefined
+    || rawNextPrompt !== undefined
+    || nextContent !== undefined
+    || nextScriptText !== undefined
+    || nextMode !== undefined
+    || hasForm
+    || hasFormPatch
+    || hasPatches
+    || tagsRes.value !== undefined
+    || skillsRes.value !== undefined
+    || hasAccFull
+    || hasAccDelta
+
+  if (!hasOtherUpdateField && !cleanOutputIdPrefix) {
+    return { ok: false, action, error: 'update_node 至少需要提供 title、mode、nodeKind、prompt、content、scriptText、patches、form、formPatch、tags、skills、acceptance、acceptanceAdd/acceptanceRemove 或 cleanOutputIdPrefix 之一' }
   }
 
   const currentDetail = await readScenarioNodeDetail(nodesDir, hit.key)
@@ -1406,15 +1895,17 @@ export async function handleLibraryNodeAction(
   if (isFormNode && (nextMode !== undefined || nextContent !== undefined || nextScriptText !== undefined)) {
     return { ok: false, action, error: '表单节点暂不支持切换执行模式或编辑固定模板/直出脚本' }
   }
-  if (nextScriptText !== undefined && nextScriptText.trim() !== '') {
-    if (Buffer.byteLength(nextScriptText, 'utf8') > SCRIPT_MAX_BYTES) {
-      return { ok: false, action, error: `直出脚本超长（上限 ${SCRIPT_MAX_BYTES} 字节）` }
-    }
-    const syn = validateUnitScriptSyntax(nextScriptText)
-    if (!syn.ok) return { ok: false, action, error: syn.error ?? '直出脚本语法错误' }
+  if (isFormNode && hasPatches) {
+    return { ok: false, action, error: '表单节点不支持使用 patches，修改表单字段请改用 formPatch' }
   }
-  if (!isFormNode && nextForm !== undefined) {
-    return { ok: false, action, error: '仅表单类节点支持修改 form 字段定义（如需表单请新建 nodeKind="form" 节点）' }
+  if (!isFormNode && (hasForm || hasFormPatch)) {
+    return { ok: false, action, error: '仅表单类节点支持修改 form 或 formPatch 字段定义（如需表单请新建 nodeKind="form" 节点）' }
+  }
+  if (isFormNode && hasFormPatch) {
+    const fpRes = applyNodeFormPatch(currentDetail.def.form, args.formPatch, `节点「${hit.title}」`)
+    if (!fpRes.ok) return { ok: false, action, error: fpRes.error }
+    nextForm = fpRes.form
+    formPatchSummary = fpRes.patchSummary
   }
   if (isFormNode && nextForm !== undefined) {
     let prevForm: UnitForm | null = null
@@ -1425,8 +1916,38 @@ export async function handleLibraryNodeAction(
     }
   }
 
-  const effectiveMode = nextMode ?? (currentDetail.def.mode ?? 'generated')
-  const isGeneratedAfter = !isFormNode && effectiveMode === 'generated'
+  let nextAcceptance = acceptanceRes.value
+  if (!hasAccFull && hasAccDelta) {
+    const deltaRes = applyAcceptanceDelta(currentDetail.def.acceptance, args.acceptanceAdd, args.acceptanceRemove)
+    if (!deltaRes.ok) return { ok: false, action, error: deltaRes.error }
+    nextAcceptance = deltaRes.value
+  }
+
+  const effectiveKind: 'form' | 'generated' | 'fixed' | 'script' = isFormNode
+    ? 'form'
+    : (nextMode ?? currentDetail.nodeKind)
+  const isGeneratedAfter = !isFormNode && effectiveKind === 'generated'
+
+  let patchCount: number | undefined
+  if (hasPatches) {
+    const baseText = effectiveKind === 'script'
+      ? currentDetail.scriptText
+      : (effectiveKind === 'fixed' ? currentDetail.templateText : currentDetail.prompt)
+    const patchRes = applyNodeTextPatches(baseText, args.patches, `节点「${hit.title}」`)
+    if (!patchRes.ok) return { ok: false, action, error: patchRes.error }
+    patchCount = patchRes.appliedCount
+    if (effectiveKind === 'script') nextScriptText = patchRes.text
+    else if (effectiveKind === 'fixed') nextContent = patchRes.text
+    else rawNextPrompt = patchRes.text
+  }
+
+  if (nextScriptText !== undefined && nextScriptText.trim() !== '') {
+    if (Buffer.byteLength(nextScriptText, 'utf8') > SCRIPT_MAX_BYTES) {
+      return { ok: false, action, error: `直出脚本超长（上限 ${SCRIPT_MAX_BYTES} 字节）` }
+    }
+    const syn = validateUnitScriptSyntax(nextScriptText)
+    if (!syn.ok) return { ok: false, action, error: syn.error ?? '直出脚本语法错误' }
+  }
 
   let nextPrompt: string | undefined
   if (rawNextPrompt !== undefined) {
@@ -1448,7 +1969,7 @@ export async function handleLibraryNodeAction(
       const shrinkErr = checkLargeShrink(currentDetail.templateText, nextContent, allowLargeShrink, '固定模板正文')
       if (shrinkErr != null) return { ok: false, action, error: shrinkErr }
     }
-    if (effectiveMode === 'fixed' && nextContent.trim() !== '') {
+    if (effectiveKind === 'fixed' && nextContent.trim() !== '') {
       const precheck = inspectFixedTemplateSummary(nextContent, buildScenarioVarsMap())
       if (!precheck.ok) {
         return { ok: false, action, error: `固定模板语法错误：${precheck.error}` }
@@ -1457,17 +1978,50 @@ export async function handleLibraryNodeAction(
     }
   }
 
+  let plannedOutput: string | undefined
+  if (cleanOutputIdPrefix || (!isFormNode && nextTitle !== undefined && nextTitle !== hit.title)) {
+    if (isFormNode) {
+      if (cleanOutputIdPrefix && !hasOtherUpdateField) {
+        return { ok: false, action, error: '表单节点主产物路径固定为 _源/表单_<id>.md，不支持去 ID 前缀清洗' }
+      }
+    } else {
+      const usedLower = collectLibraryUsedOutputsLower(lib.defs, hit.key)
+      let candidate = hit.output.trim().replace(/\\/g, '/')
+      if (nextTitle !== undefined && nextTitle !== hit.title) {
+        const derived = deriveRenamedOutputRel({
+          id: hit.id,
+          oldTitle: hit.title,
+          newTitle: nextTitle,
+          output: hit.output,
+          isProjectInfo: false,
+          usedOutputs: usedLower,
+        })
+        if (derived != null) candidate = derived
+      }
+      if (cleanOutputIdPrefix) {
+        const stripped = stripNodeOutputIdPrefix(hit.id, candidate, usedLower)
+        if (stripped != null) candidate = stripped
+      }
+      if (candidate !== hit.output.trim().replace(/\\/g, '/')) {
+        plannedOutput = candidate
+      } else if (cleanOutputIdPrefix && !hasOtherUpdateField) {
+        return { ok: false, action, error: `节点「${hit.title}（${hit.id}）」主产物（${hit.output}）已无节点 ID 前缀，无需清洗` }
+      }
+    }
+  }
+
   let qualityWarnings: string[] = []
-  if (isGeneratedAfter && (nextPrompt !== undefined || acceptanceRes.value !== undefined)) {
+  if (isGeneratedAfter && (nextPrompt !== undefined || nextAcceptance !== undefined)) {
     const audit = auditNodePromptQuality(
       nextPrompt ?? currentDetail.prompt,
-      acceptanceRes.value ?? currentDetail.def.acceptance,
+      nextAcceptance ?? currentDetail.def.acceptance,
     )
     qualityWarnings = audit.warnings
   }
 
   const willChange = [
     ...(nextTitle !== undefined ? ['标题'] : []),
+    ...(plannedOutput !== undefined ? ['产物名清洗'] : []),
     ...(nextMode !== undefined ? ['执行模式'] : []),
     ...(nextPrompt !== undefined ? ['提示词'] : []),
     ...(nextContent !== undefined ? ['固定正文'] : []),
@@ -1475,7 +2029,7 @@ export async function handleLibraryNodeAction(
     ...(nextForm !== undefined ? ['表单结构'] : []),
     ...(tagsRes.value !== undefined ? ['标签'] : []),
     ...(skillsRes.value !== undefined ? ['技能白名单'] : []),
-    ...(acceptanceRes.value !== undefined ? ['验收标准'] : []),
+    ...(nextAcceptance !== undefined ? ['验收标准'] : []),
   ]
 
   const updGuard = checkLibraryConfirmGuard(
@@ -1492,10 +2046,12 @@ export async function handleLibraryNodeAction(
       nextForm: nextForm ?? null,
       tags: tagsRes.value ?? null,
       skills: skillsRes.value ?? null,
-      acceptance: acceptanceRes.value ?? null,
+      acceptance: nextAcceptance ?? null,
+      cleanOutputIdPrefix,
     },
     args.confirmed === true,
     args.confirmToken,
+    buildConfirmTargetKey('library_node', nodesDir, hit.key),
   )
   if (!updGuard.ok) {
     const deltas: string[] = []
@@ -1505,31 +2061,37 @@ export async function handleLibraryNodeAction(
     if (nextTitle !== undefined) {
       confirmDetails.push(`标题：${hit.title} → ${nextTitle}`)
     }
+    if (plannedOutput !== undefined) {
+      const outDelta = `产物名：${basename(hit.output)} → ${basename(plannedOutput)}`
+      deltas.push(outDelta)
+      confirmDetails.push(outDelta)
+    }
     if (nextMode !== undefined) {
-      const d = `模式 ${currentDetail.def.mode ?? 'generated'} → ${nextMode}`
+      const d = `模式 ${currentDetail.nodeKind} → ${nextMode}`
       deltas.push(d)
-      confirmDetails.push(`执行模式：${currentDetail.def.mode ?? 'generated'} → ${nextMode}`)
+      confirmDetails.push(`执行模式：${currentDetail.nodeKind} → ${nextMode}`)
     }
     if (nextPrompt !== undefined) {
-      const d = `提示词 ${currentDetail.prompt.trim().length} → ${nextPrompt.trim().length} 字`
+      const d = `提示词 ${currentDetail.prompt.trim().length} → ${nextPrompt.trim().length} 字${patchCount ? `（${patchCount} 处局部补丁）` : ''}`
       deltas.push(d)
-      confirmDetails.push(`写作提示词：${currentDetail.prompt.trim().length} → ${nextPrompt.trim().length} 字`)
+      confirmDetails.push(`写作提示词：${currentDetail.prompt.trim().length} → ${nextPrompt.trim().length} 字${patchCount ? `（${patchCount} 处局部补丁）` : ''}`)
     }
     if (nextContent !== undefined) {
-      const d = `固定正文 ${currentDetail.templateText.trim().length} → ${nextContent.trim().length} 字`
+      const d = `固定正文 ${currentDetail.templateText.trim().length} → ${nextContent.trim().length} 字${patchCount ? `（${patchCount} 处局部补丁）` : ''}`
       deltas.push(d)
-      confirmDetails.push(`固定模板正文：${currentDetail.templateText.trim().length} → ${nextContent.trim().length} 字`)
+      confirmDetails.push(`固定模板正文：${currentDetail.templateText.trim().length} → ${nextContent.trim().length} 字${patchCount ? `（${patchCount} 处局部补丁）` : ''}`)
     }
     if (nextScriptText !== undefined) {
-      const d = `直出脚本 ${currentDetail.scriptText.trim().length} → ${nextScriptText.trim().length} 字（已过语法校验）`
+      const d = `直出脚本 ${currentDetail.scriptText.trim().length} → ${nextScriptText.trim().length} 字（已过语法校验${patchCount ? `·${patchCount} 处局部补丁` : ''}）`
       deltas.push(d)
-      confirmDetails.push(`直出脚本：${currentDetail.scriptText.trim().length} → ${nextScriptText.trim().length} 字`)
+      confirmDetails.push(`直出脚本：${currentDetail.scriptText.trim().length} → ${nextScriptText.trim().length} 字${patchCount ? `（${patchCount} 处局部补丁）` : ''}`)
     }
     if (nextForm !== undefined) {
       const exposeText = nextForm.exposeVars !== false ? '共享全局变量' : '不共享全局变量'
-      const d = `表单 ${nextForm.fields.length} 个字段（${exposeText}）`
+      const patchNote = formPatchSummary ? `·${formPatchSummary}` : ''
+      const d = `表单 ${nextForm.fields.length} 个字段（${exposeText}${patchNote}）`
       deltas.push(d)
-      confirmDetails.push(`表单结构：${nextForm.fields.length} 个字段（${exposeText}：${summarizeFormFieldNames(nextForm, 6)}）`)
+      confirmDetails.push(`表单结构：${nextForm.fields.length} 个字段（${exposeText}${patchNote}：${summarizeFormFieldNames(nextForm, 6)}）`)
     }
     if (tplSummaryText !== undefined) {
       deltas.push(`模板预检：${tplSummaryText}`)
@@ -1541,8 +2103,8 @@ export async function handleLibraryNodeAction(
     if (skillsRes.value !== undefined) {
       confirmDetails.push(`技能白名单：${skillsRes.value.length > 0 ? skillsRes.value.join('、') : '清空'}`)
     }
-    if (acceptanceRes.value !== undefined) {
-      confirmDetails.push(`验收标准：${acceptanceRes.value.length} 条`)
+    if (nextAcceptance !== undefined) {
+      confirmDetails.push(`验收标准：${nextAcceptance.length} 条`)
     }
     if (qualityWarnings.length > 0) {
       confirmDetails.push(`⚠ 质量体检：${qualityWarnings.join('；')}`)
@@ -1589,7 +2151,8 @@ export async function handleLibraryNodeAction(
       ...(nextForm !== undefined ? { form: nextForm } : {}),
       ...(tagsRes.value !== undefined ? { tags: tagsRes.value } : {}),
       ...(skillsRes.value !== undefined ? { skills: skillsRes.value } : {}),
-      ...(acceptanceRes.value !== undefined ? { acceptance: acceptanceRes.value } : {}),
+      ...(nextAcceptance !== undefined ? { acceptance: nextAcceptance } : {}),
+      ...(cleanOutputIdPrefix ? { cleanOutputIdPrefix: true } : {}),
     })
     syncSharedNodesManifests(deps, nodesDir, manifestFile)
     try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }

@@ -41,7 +41,7 @@ import {
   readVersionBytes,
   versionsOverview,
 } from '../versions.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 import {
   agentCwdOf,
   assertNotScopedSubagent,
@@ -764,6 +764,7 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
             { projectDir, unitId: unit.id, version: targetN, note: nextNote },
             args.confirmed === true,
             args.confirmToken,
+            buildConfirmTargetKey('version:update_version_note', projectDir, unit.id, targetN),
           )
           if (!guard.ok) {
             const actionLabel = nextNote !== '' ? `更新备注为「${nextNote}」` : '清空备注'
@@ -851,6 +852,7 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
           { projectDir, unitId: unit.id, version: targetN, note: noteText },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('version:restore_unit_version', projectDir, unit.id, targetN),
         )
         if (!guard.ok) {
           const confirmSummary = (isCoverTarget
@@ -1021,6 +1023,7 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
           { projectDir, version: targetN, onlyUnitIds: onlyUnitIds ?? null },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('version:restore_merge_version', projectDir, targetN, onlyUnitIds != null ? [...onlyUnitIds].sort().join(',') : '*'),
         )
         if (!guard.ok) {
           const scopeLabel = onlyUnitIds != null ? `指定 ${onlyUnitIds.length} 节范围` : '整册范围'
@@ -1097,6 +1100,7 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
         { projectDir, version: targetN },
         args.confirmed === true,
         args.confirmToken,
+        buildConfirmTargetKey('version:rebuild_merge_version', projectDir, targetN),
       )
       if (!guard.ok) {
         const confirmSummary = `按合稿快照 v${targetN} 重建导出 .docx`.slice(0, 80)

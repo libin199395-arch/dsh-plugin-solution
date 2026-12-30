@@ -286,6 +286,19 @@ export interface OutputVersion {
   upstream?: UpstreamRef[]
 }
 
+export interface ExternalDepRef {
+  /** 来源项目 plan.id（存在时优先用于跨设备/改名自愈匹配） */
+  projectId?: string
+  /** 来源项目显示名称（展示与跨设备兜底匹配） */
+  projectName: string
+  /** 来源项目目录路径（本机优先直连；跨设备失效时按 projectId / projectName / 目录名自愈） */
+  projectDir: string
+  /** 来源项目内的目标任务节点 ID */
+  unitId: string
+  /** 缓存的来源节点标题（来源离线或缺失时用于清晰提示） */
+  unitTitle?: string
+}
+
 export interface Unit {
   id: string
   type: 'task' | 'module'
@@ -321,6 +334,8 @@ export interface Unit {
    */
   products?: string[]
   deps?: string[]
+  /** 跨项目只读上游依赖（软依赖，绝不阻塞本项目调度） */
+  externalDeps?: ExternalDepRef[]
   gates?: string[]
   /** true = 门/人审节点，driver 不派工 */
   waitsHuman?: boolean
@@ -437,7 +452,7 @@ export interface Board {
   formatVersion: number
   version: number
   digest?: string
-  plan: { name: string; goal: string; category?: string; starred?: boolean; starredAt?: string }
+  plan: { id?: string; name: string; goal: string; category?: string; starred?: boolean; starredAt?: string }
   nodes: Unit[]
   /** 建板时绑定的场景包；历史板没有这个字段 = 未绑定场景（只读看板，等绑定） */
   scenario?: ScenarioRef
@@ -612,6 +627,32 @@ function hasHumanConfirm(n: Unit): boolean {
   })
 }
 
+/** 节点在板子 JSON 层面是否已有内联写作/形态配置（表单、节卡、固定模板或直出脚本命令） */
+export function hasInlinePromptConfig(n: Pick<Unit, 'form' | 'card' | 'config' | 'cmd'>): boolean {
+  return n.form != null
+    || (n.card ?? '').trim() !== ''
+    || (n.config ?? '').trim() !== ''
+    || (n.cmd ?? '').trim() !== ''
+}
+
+/** 板子是否已绑定现代框架节点库（`lock.framework.kind === 'framework'` 且含非空 `lock.nodes`） */
+export function hasFrameworkNodeLock(boardLike: { lock?: unknown } | null | undefined): boolean {
+  const lock = boardLike?.lock
+  if (lock == null || typeof lock !== 'object' || Array.isArray(lock)) return false
+  const rec = lock as { framework?: { kind?: unknown } | null; nodes?: unknown }
+  if (rec.framework?.kind !== 'framework') return false
+  if (rec.nodes == null || typeof rec.nodes !== 'object' || Array.isArray(rec.nodes)) return false
+  return Object.keys(rec.nodes as Record<string, unknown>).length > 0
+}
+
+/** 格式化「未完成章节未配置写作要求」警告（统一用中文章节名，最多列前 6 项） */
+export function formatMissingPromptConfigWarning(nodes: readonly Pick<Unit, 'id' | 'title'>[]): string {
+  const labelOf = (n: Pick<Unit, 'id' | 'title'>): string => ((n.title ?? '').trim() || n.id)
+  return nodes.length + ' 个未完成章节未配置写作要求：'
+    + nodes.slice(0, 6).map(labelOf).join('、')
+    + (nodes.length > 6 ? ' 等' : '')
+}
+
 /**
  * v1 → v2 迁移。幂等：已经带 formatVersion>=2 的板原样返回（只补缺省字段）。
  * 不做任何"猜产物路径"的动作 —— 猜错比不猜更贵，缺 output 的单元会在派工前被拦下来并报出来。
@@ -765,9 +806,18 @@ export function migrate(input: unknown): MigrateResult {
   if (missingOutput.length > 0) {
     warnings.push(missingOutput.length + ' 个未完成章节缺少输出文件路径：' + missingOutput.slice(0, 6).map(labelOf).join('、') + (missingOutput.length > 6 ? ' 等' : ''))
   }
-  const missingCard = nodes.filter((n) => n.type === 'task' && n.status !== 'done' && n.status !== 'canceled' && (n.card ?? '') === '' && !isDeliverableNode(n))
-  if (missingCard.length > 0) {
-    warnings.push(missingCard.length + ' 个未完成章节未配置写作要求：' + missingCard.slice(0, 6).map(labelOf).join('、') + (missingCard.length > 6 ? ' 等' : ''))
+  const hasFrameworkLock = hasFrameworkNodeLock(raw)
+  if (!hasFrameworkLock) {
+    const missingCard = nodes.filter(
+      (n) => n.type === 'task'
+        && n.status !== 'done'
+        && n.status !== 'canceled'
+        && !hasInlinePromptConfig(n)
+        && !isDeliverableNode(n),
+    )
+    if (missingCard.length > 0) {
+      warnings.push(formatMissingPromptConfigWarning(missingCard))
+    }
   }
 
   const board: Board = {
@@ -804,6 +854,25 @@ export function lint(board: Board): { errors: string[]; warnings: string[] } {
       // 阻塞归阻塞：readyUnits / blockedDepsOf 都按"找不到 = 没 settled"处理，面板靠 /state depsMissing 定位。
       if (!byId.has(d)) warnings.push(n.id + '：依赖不存在 ' + d)
       if (d === n.id) errors.push(n.id + ' 依赖自身')
+    }
+    // 跨项目只读上游依赖（软依赖）：仅校验数组与引用基本格式，来源项目/节点在磁盘缺失绝不作为 error 阻断加载
+    if (n.externalDeps !== undefined) {
+      if (!Array.isArray(n.externalDeps)) {
+        errors.push(n.id + ' 的 externalDeps 必须是数组')
+      } else {
+        for (let i = 0; i < n.externalDeps.length; i += 1) {
+          const item = n.externalDeps[i]
+          if (!isRecord(item)) {
+            errors.push(n.id + ' 的 externalDeps[' + String(i) + '] 必须是对象')
+            continue
+          }
+          const uid = typeof item.unitId === 'string' ? item.unitId.trim() : ''
+          const pDir = typeof item.projectDir === 'string' ? item.projectDir.trim() : ''
+          const pName = typeof item.projectName === 'string' ? item.projectName.trim() : ''
+          if (uid === '') errors.push(n.id + ' 的 externalDeps[' + String(i) + '] 缺少非空 unitId')
+          if (pDir === '' && pName === '') errors.push(n.id + ' 的 externalDeps[' + String(i) + '] 需至少提供 projectDir 或 projectName')
+        }
+      }
     }
     if (n.status === 'done' && !(Array.isArray(n.evidence) && n.evidence.length > 0)) {
       errors.push(n.id + ' 是 done 但没有证据')

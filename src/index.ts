@@ -44,6 +44,8 @@ import { buildXlsxBuffer } from './xlsxgen.js'
 import type { ExportPdfOpts } from './pdfexport.js'
 import { resolveBoardScenario, type Scenario } from './scenario.js'
 import type { Board } from './schema.js'
+import { migrateDataRootLibraryOutputPrefixes } from './libraryedit.js'
+import { withLock } from './store.js'
 import { foldEvents } from './usage.js'
 import { findSessionLog, readCatalog, readSessionLog } from './sessionlog.js'
 import { denialOf, extractWriteToolPaths, imChatGuardDenialOf, imChatGuardOf, isScopeTargetMdPath, readScopeOf, tryConsumeDraftLintHint } from './readscope.js'
@@ -767,19 +769,27 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
    * 默认 `~/DSH/方案工作台`；配置了就以配置为准。启动时自动维护 `<dataRoot>/data.manifest.json`。
    */
   const dataRoot = cfg.dataRoot !== '' ? expandPath(cfg.dataRoot) : join(homedir(), 'DSH', '方案工作台')
-  /** 启动时自动维护 `<dataRoot>/data.manifest.json`（仅记录 schemaVersion 与 updatedAt） */
+  /** 启动时自动维护 `<dataRoot>/data.manifest.json`（记录 schemaVersion、updatedAt 与一次性迁移标记 migrations） */
   try {
     mkdirSync(dataRoot, { recursive: true })
     const manifestFile = join(dataRoot, 'data.manifest.json')
     let existingVersion = 0
+    let existingObj: Record<string, unknown> = {}
     if (existsSync(manifestFile)) {
       try {
-        const parsed = JSON.parse(readFileSync(manifestFile, 'utf8')) as { schemaVersion?: unknown }
-        existingVersion = typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 0
+        const parsed = JSON.parse(readFileSync(manifestFile, 'utf8')) as unknown
+        if (parsed != null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existingObj = parsed as Record<string, unknown>
+          existingVersion = typeof existingObj.schemaVersion === 'number' ? existingObj.schemaVersion : 0
+        }
       } catch { existingVersion = 0 }
     }
     if (existingVersion !== 1 || !existsSync(manifestFile)) {
-      writeFileSync(manifestFile, JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString() }, null, 2) + '\n', 'utf8')
+      writeFileSync(
+        manifestFile,
+        JSON.stringify({ ...existingObj, schemaVersion: 1, updatedAt: new Date().toISOString() }, null, 2) + '\n',
+        'utf8',
+      )
     }
   } catch { /* 数据根不可写时不阻断装配 */ }
   /** 数据根下的 shared/：存在就用，不存在返回空串（调用方退回插件自带兜底） */
@@ -801,6 +811,28 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
 
   const log = (msg: string, data?: Record<string, unknown>): void => {
     try { ctx.logger?.info?.('[dsh-plugin-solution] ' + msg + (data == null ? '' : ' ' + JSON.stringify(data))) } catch { /* ignore */ }
+  }
+
+  // 启动一次性幂等迁移：自动剥离存量节点库主产物 ID 前缀；单测未显式指定 dataRoot 时跳过默认真实数据目录
+  const runningUnderNodeTest = process.env.NODE_TEST_CONTEXT != null || process.execArgv.includes('--test')
+  if (!runningUnderNodeTest || cfg.dataRoot !== '') {
+    void migrateDataRootLibraryOutputPrefixes({
+      dataRoot,
+      scenarioRoots: effectiveScenarioRoots,
+      lockFn: (dir, fn) => withLock(dir, fn),
+      log,
+    }).then((res) => {
+      if (!res.alreadyDone && res.migratedTotal > 0) {
+        log('migrated legacy library output prefixes', {
+          libraries: res.librariesProcessed,
+          migrated: res.migratedTotal,
+        })
+      }
+    }).catch((e: unknown) => {
+      log('legacy library output prefix migration skipped', {
+        error: e instanceof Error ? e.message : String(e),
+      })
+    })
   }
 
   try { mkdirSync(stateDir, { recursive: true }) } catch { /* 建目录失败不阻断装配 */ }

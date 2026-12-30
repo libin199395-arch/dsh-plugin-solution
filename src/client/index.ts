@@ -17,6 +17,7 @@ import { getPreviewTocPageHints, invalidateAssemblePreviewCache, invalidatePrevi
 import { ChapterKnowledgeModal, KnowledgeReplaceUnitModal, ProjectKnowledgeModal, type KnowledgeReplaceUnitCandidate } from './knowledge-project-modals.js'
 import { OriginalsManagerModal } from './originals-manager.js'
 import { RunScopeModal } from './run-scope-modal.js'
+import { analyzeProjectRunHealth } from './run-scope-logic.js'
 import { ProjectDepsModal } from './project-deps-modal.js'
 import type { ProjectNodeManagerTab } from './project-node-sync-pane.js'
 import { CLOUD_AUTO_STATE_POLL_MS, cloudDotClass, cloudToneOfAutoState, conflictSignatureOf, createEmptyCloudAutoState, formatCloudButtonTitle, formatConflictSummary, type CloudAutoStateSnapshot } from './cloudsync-auto.js'
@@ -470,6 +471,8 @@ function Work(props: {
   const [moving, setMoving] = useState<string | null>(null)
   /** 上游依赖变更轻提醒条：用户点 × 临时收起 */
   const [depsBarClosed, setDepsBarClosed] = useState(false)
+  /** 运行异常/前置表单阻断提醒条：按当前异常节点与原因签名记住临时关闭态，新异常自动重显 */
+  const [runBarDismissSig, setRunBarDismissSig] = useState('')
   /** R8：/audit 只读数据（缓存一次，详情切换不重复拉） */
   const [audit, setAudit] = useState<AuditData | null>(null)
   const [auditErr, setAuditErr] = useState('')
@@ -990,15 +993,19 @@ function Work(props: {
         }
         if (sub === '/run') {
           const n = String(j.count ?? '')
+          const recBits: string[] = []
+          if (typeof j.reclaimedCount === 'number' && j.reclaimedCount > 0) recBits.push('已恢复卡死 ' + String(j.reclaimedCount) + ' 节')
+          if (typeof j.unblockCount === 'number' && j.unblockCount > 0) recBits.push('含重试阻塞 ' + String(j.unblockCount) + ' 节')
+          const recTag = recBits.length > 0 ? '（' + recBits.join('，') + '）' : ''
           if (j.scoped === true && typeof j.scopeCount === 'number') {
-            props.toast('已开工：仅生成所选 ' + String(j.scopeCount) + ' 节（每波并发 ' + n + '，跑完自动接下一波）')
+            props.toast('已开工：生成所选 ' + String(j.scopeCount) + ' 节' + recTag + '，并发上限 ' + n + ' 自动推进')
           } else {
             props.toast(j.auto === false
-              ? '开工：这一轮每波最多 ' + n + ' 个（指定上限），跑完自动接下一波'
-              : '开工：每波按当前并发 ' + n + ' 个自动派，跑完自动接下一波')
+              ? '已开工' + recTag + '：并发上限 ' + n + '（指定），自动推进直至完成'
+              : '已开工' + recTag + '：按当前并发 ' + n + ' 自动推进直至完成')
           }
         }
-        if (sub === '/pause') props.toast('已暂停派工：这一波跑完就停；点「开工」继续')
+        if (sub === '/pause') props.toast('已暂停派工：停止派发新节点，等待当前正在生成的完成后自动停下；点「开工」继续')
         if (sub === '/slots') {
           const s = j.slots as { write?: number; review?: number; host?: number } | undefined
           props.toast('并发已更新：写手 ' + String(s?.write ?? '?') + ' / 审稿 ' + String(s?.review ?? '?') + ' / 总上限 ' + String(s?.host ?? '?') + '（下一波生效）')
@@ -1103,6 +1110,11 @@ function Work(props: {
       output: u.output, card: u.card, deps: u.deps,
       // v0.22.3：悬空依赖直接吃服务端字段（老服务端没有 → 空数组，关系段不显示提示）
       depsMissing: u.depsMissing ?? [],
+      // 跨项目只读上游依赖引用与实时脱敏解析态（老服务端没有 → 空数组，不改变本地 hasDeps 列宽口径）
+      externalDeps: Array.isArray(u.externalDeps) ? u.externalDeps : [],
+      ...(Array.isArray(u.externalDepsResolved) && u.externalDepsResolved.length > 0
+        ? { externalDepsResolved: u.externalDepsResolved }
+        : {}),
       // 补充内容（文件）必须映射进来：以前漏了这一行 → 详情栏的「补充内容（文件）」区永远是空的（老板说的"页面没显示"）
       materials: u.materials ?? [],
       inputs: u.inputs ?? [],
@@ -1473,26 +1485,43 @@ function Work(props: {
     'aria-hidden': 'true',
   }, ...paths.map((d, i) => h('path', { key: i, d })))
 
-  // Prompt 605：抽离项目运行主动作按钮（开工 / 暂停 / 中止及异常恢复），桌面端上提至右侧详情顶栏，窄屏目录页保留兜底入口
+  // Prompt 605 / Prompt 710：统一顶栏运行主按钮 —— 非运行态收敛为唯一「开工 / 继续开工」按钮，运行态保持「暂停 / 中止」
   const ready0 = state?.ready ?? []
   const dispatchable0 = Math.max(ready0.length, state?.dispatchable ?? 0)
   const running0 = state?.running === true
-  const pausedUnits0 = all.filter((n) => n.status === 'blocked')
+  const runHealth = analyzeProjectRunHealth({
+    allNodes: all,
+    running: running0,
+    dispatchable: dispatchable0,
+    pendingRun: pending['run'] === true,
+    headingNums: state?.headingNums?.tree,
+  })
+  const runBtnCls = 'sw-mini pri'
+    + (runHealth.buttonVariant === 'blocked'
+      ? ' sw-tb-run-blocked'
+      : (runHealth.buttonVariant === 'stale'
+        ? ' sw-tb-run-stale'
+        : (runHealth.buttonVariant === 'idle' ? ' sw-tb-run-idle' : '')))
+  const runAlertAttr = runHealth.buttonVariant === 'blocked' || runHealth.buttonVariant === 'stale'
+    ? runHealth.buttonVariant
+    : undefined
   const projectRunActionsNode = [
     !running0
       ? h('button', {
         key: 'run-go',
         type: 'button',
-        className: 'sw-mini pri' + (dispatchable0 === 0 ? ' sw-tb-run-idle' : ''),
-        disabled: pending['run'] || dispatchable0 === 0,
-        // Prompt 320：点击「开工」先弹出生成范围选择弹窗（默认全选，一键即可全量开跑，也支持局部选章）
+        className: runBtnCls,
+        ...(runAlertAttr != null ? { 'data-run-alert': runAlertAttr } : {}),
+        disabled: pending['run'] === true || !runHealth.canOpenRunModal,
         onClick: () => setRunScopeOpen(true),
-        title: ready0.length === 0
-          ? (pausedUnits0.length > 0
-            ? '没有可派工的节点：' + String(pausedUnits0.length) + ' 个阻塞（失败暂停）不会被开工捡到，点旁边的「节点阻塞重试」'
-            : '没有可派工的节点（都在跑/已完成/问答型）')
-          : '一路派到底：一波最多 ' + String(ready0.length) + ' 个（写池并发），跑完自动接下一波，直到没有可派节点',
-      }, tbIcon(['M4.5 3.2l8 4.8-8 4.8z']), pending['run'] ? '…' : '开工')
+        title: runHealth.buttonTitle,
+      },
+        tbIcon(['M4.5 3.2l8 4.8-8 4.8z']),
+        h('span', { className: 'sw-run-lbl' }, pending['run'] ? '…' : runHealth.buttonLabel),
+        !pending['run'] && runAlertAttr != null && runHealth.alertBadgeCount > 0
+          ? h('span', { className: 'sw-run-cnt', 'aria-label': String(runHealth.alertBadgeCount) + ' 个异常节点' }, String(runHealth.alertBadgeCount))
+          : null,
+      )
       : null,
     running0
       ? h('button', {
@@ -1500,7 +1529,7 @@ function Work(props: {
         type: 'button',
         className: 'sw-mini danger solid',
         disabled: state?.pausing === true,
-        title: '暂停：这一波跑完就停，不再派新节（不打断正在跑的）；之后点「开工」继续。'
+        title: '暂停：停止派发新节点，等待当前正在生成的完成后自动停下；之后点「开工」继续。'
           + '要立刻停并打断在飞的，用「中止」。',
         onClick: () => setPauseAsk(true),
       }, tbIcon(['M5.5 3.5v9', 'M10.5 3.5v9']), state?.pausing === true ? '暂停中…' : '暂停')
@@ -1510,37 +1539,111 @@ function Work(props: {
         key: 'run-abort',
         type: 'button',
         className: 'sw-mini danger solid',
-        title: '中止本轮：停派新节点，并请求打断正在跑的（与「节点出错重试」不同）',
+        title: '中止本轮：停派新节点，并请求打断正在生成的节点',
         onClick: () => setAborting(true),
       }, tbIcon(['M4.2 4.2h7.6v7.6H4.2z']), '中止')
-      : null,
-    pausedUnits0.length === 0
-      ? null
-      : h('button', {
-        key: 'run-retry-blocked',
-        type: 'button',
-        className: 'sw-mini danger solid',
-        disabled: busy || running0,
-        title: running0
-          ? '本轮还在跑，等结算后再重试'
-          : '把这 ' + String(pausedUnits0.length) + ' 个失败暂停（阻塞）的节点放回「待生成」，抛开失败历史、新开干净对话重新生成',
-        onClick: () => setRetrying(true),
-      }, '节点阻塞重试'),
-    !running0 && all.some((n) => n.status === 'doing')
-      ? h('button', {
-        key: 'run-reclaim',
-        type: 'button',
-        className: 'sw-mini',
-        disabled: busyAny,
-        title: '有节点卡在「生成中」但没人跑了：把它们放回「待生成」再开工（失败暂停的节点不归这里，用「节点阻塞重试」）',
-        onClick: () => setReclaiming(true),
-      }, '节点出错重试')
       : null,
   ].filter((x) => x != null)
 
   const workOverlayCovering = asmPreviewOpen || versionsOpen || revisionOpen || delivOpen || depsModalOpen
 
   const { affectedIds, allModules, assembling, blockingIds, bodyDockStyle, compactCtrl, costSummaryText, costTitle, detailEl, editUnit, navIcon, onBackToTree, openOne, openOutlineDrawer, pausedUnits, running, selNode, showOutlineDrawerBtn, shownMods, shownNodes } = buildWorkDerivedViewState({ activeSearch, all, audit, auditErr, busyAny, complete, coverRevSeq, detailExpanded, detailRef, detailW, docFormat, filter, gen, imDockSide, imDockWidth, inlineDirtyRef, isMobileViewport, lastSelId, layoutMode, mediaRevSeq, mods, narrow, nodes, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openSessionApi, openVersionsModal, outlineOpen, path, pending, pickSel, post, previewSuspended: workOverlayCovering, projectRunActions: projectRunActionsNode, props, refresh, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, run, sel, setActiveSearch, setCollapsed, setDelivInitId, setDelivOpen, setDetailExpanded, setMobilePane, setOutlineOpen, setSearchOpen, setSel, sign, state, units, usage })
+
+  // Prompt 710：目录树浮岛顶部直白运行异常 / 前置表单卡点提醒条（正常态零占位，出现新异常自动重显）
+  const runBanner = runHealth.banner
+  const runBarSig = runBanner == null
+    ? ''
+    : [
+      path,
+      runBanner.kind,
+      runHealth.blockedNodes.map((b) => b.id + ':' + b.reason).join(','),
+      runHealth.staleDoingNodes.map((s) => s.id).join(','),
+      runBanner.formNodes.map((f) => f.id).join(','),
+    ].join('|')
+  const runAlertBarNode = runBanner == null || runBarSig === '' || runBarDismissSig === runBarSig
+    ? null
+    : h('div', {
+      className: 'sw-runbar ' + (runBanner.kind === 'form' ? 'is-form' : (runBanner.kind === 'stale' ? 'is-stale' : 'is-blocked')),
+      role: 'status',
+      'aria-live': runBanner.kind === 'form' ? 'polite' : 'assertive',
+    },
+      h('div', { className: 'sw-runbar-top' },
+        h('svg', {
+          className: 'sw-runbar-ico',
+          width: 15,
+          height: 15,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.6,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': true,
+        },
+          runBanner.kind === 'form'
+            ? [
+              h('circle', { key: 'c', cx: 8, cy: 8, r: 6.5 }),
+              h('line', { key: 'l', x1: 8, y1: 7.2, x2: 8, y2: 11 }),
+              h('circle', { key: 'd', cx: 8, cy: 4.8, r: 0.7, fill: 'currentColor', stroke: 'none' }),
+            ]
+            : [
+              h('path', { key: 't', d: 'M8 2.2 14.2 13H1.8L8 2.2z' }),
+              h('line', { key: 'l', x1: 8, y1: 6.2, x2: 8, y2: 9.6 }),
+              h('circle', { key: 'd', cx: 8, cy: 11.6, r: 0.65, fill: 'currentColor', stroke: 'none' }),
+            ],
+        ),
+        h('span', {
+          className: 'sw-runbar-main',
+          title: runBanner.summary + (runBanner.detailReason != null && runBanner.detailReason !== '' && !runBanner.summary.includes(runBanner.detailReason) ? '\n' + runBanner.detailReason : ''),
+        }, runBanner.summary),
+        h('button', {
+          type: 'button',
+          className: 'sw-runbar-x',
+          title: '暂时收起这条提醒',
+          'aria-label': '暂时收起这条提醒',
+          onClick: () => setRunBarDismissSig(runBarSig),
+        }, '×'),
+      ),
+      h('div', { className: 'sw-runbar-acts' },
+        runBanner.kind === 'form'
+          ? h('button', {
+            type: 'button',
+            className: 'sw-runbar-pri',
+            onClick: () => {
+              if (runBanner.targetNodeId != null && runBanner.targetNodeId !== '') {
+                focusUnitInTree(runBanner.targetNodeId)
+              }
+            },
+          }, '去填写')
+          : [
+            h('button', {
+              key: 'view',
+              type: 'button',
+              className: 'sw-runbar-btn',
+              onClick: () => {
+                if (runBanner.blockedCount > 0) {
+                  setFilter('blocked')
+                  setCollapsed({})
+                  if (runBanner.targetNodeId != null && runBanner.targetNodeId !== '') {
+                    pickSel(runBanner.targetNodeId)
+                  }
+                } else if (runBanner.targetNodeId != null && runBanner.targetNodeId !== '') {
+                  focusUnitInTree(runBanner.targetNodeId)
+                }
+              },
+            }, '查看'),
+            !running0 && runHealth.canOpenRunModal
+              ? h('button', {
+                key: 'continue',
+                type: 'button',
+                className: 'sw-runbar-pri',
+                disabled: pending['run'] === true,
+                onClick: () => setRunScopeOpen(true),
+              }, '继续开工')
+              : null,
+          ],
+      ),
+    )
 
   // Prompt 595：上游更新轻提醒横幅迁入下方目录树浮岛顶部，保持上方控制台浮岛纯净双层齐平
   const depsBarNode = depsBarClosed || blockingIds.size === 0
@@ -1808,7 +1911,7 @@ function Work(props: {
                 ),
               ),
             ),
-            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, coverRevSeq, depsBar: depsBarNode, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openOne, openOutlineDrawer, openVersionsModal, outlineOpen, path, pickSel, post, previewSuspended: workOverlayCovering, projectCoverSummary, projectRunActions: projectRunActionsNode, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, renameReq, sel, selNode, setActiveSearch, setAdding, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
+            ...renderWorkCanvasAndMobileDrawer({ activeSearch, all, audit, auditErr, busyAny, changedUpstreamMap, closeSel, collapsed, complete, costSummaryText, costTitle, coverRevSeq, depsBar: depsBarNode, docFormat, editUnit, filter, gen, hasDeps, inlineDirtyRef, layoutMode, mediaRevSeq, mobilePane, mode, mods, narrow, nodes, onBackToTree, onCoverChanged: handleProjectCoverChanged, onManageChapterKnowledge: openChapterKb, onOpenAssemblePreview: openAssemblePreviewFromCover, onOpenDepsConfig: openDepsConfig, openIm, openOne, openOutlineDrawer, openVersionsModal, outlineOpen, path, pickSel, post, previewSuspended: workOverlayCovering, projectCoverSummary, projectRunActions: projectRunActionsNode, props, refreshAfterLocalMutation, refreshRevisionCount, regenBy, reject, reloadAudit, renameReq, runAlertBar: runAlertBarNode, sel, selNode, setActiveSearch, setAdding, setCollapsed, setCtxMenu, setDelivInitId, setDelivOpen, setSearchOpen, showOutlineDrawerBtn, shownMods, shownNodes, sign, state, titleById, units }),
         ),
       ),
       ...renderWorkOutlineDrawerNode({ collapsed, coverSummary: projectCoverSummary, mods, onBackToTree, outlineOpen, pickSel, sel, setCollapsed, setOutlineOpen, showOutlineDrawerBtn, state }),
@@ -1999,13 +2102,20 @@ function Work(props: {
       ? h(RunScopeModal, {
         key: 'run-scope-modal',
         mods,
-        allNodes: units,
+        allNodes: all,
         canceledModIds: new Set((state?.nodes ?? []).filter((n) => n.type === 'module' && n.status === 'canceled').map((n) => n.id)),
         headingNums: state?.headingNums?.detail,
+        running: running0,
         busy: pending['run'] === true,
-        onConfirm: (selectedIds, isAll) => {
+        onConfirm: (selectedIds, isAll, extra) => {
           setRunScopeOpen(false)
-          void post('/run', isAll ? {} : { ids: selectedIds })
+          const unblockIds = extra?.unblockIds ?? []
+          const reclaimIds = extra?.reclaimIds ?? []
+          const payload: Record<string, unknown> = {}
+          if (!isAll) payload.ids = selectedIds
+          if (unblockIds.length > 0) payload.unblockIds = unblockIds
+          if (reclaimIds.length > 0) payload.reclaimIds = reclaimIds
+          void post('/run', payload)
         },
         onClose: () => setRunScopeOpen(false),
       })
@@ -2150,6 +2260,8 @@ function Dock(props?: { sessionId?: string }): unknown {
     threadTitle?: string
   } | null>(null)
   const [pendingApprovals, setPendingApprovals] = useState<Array<{ project: string; threadId: string; count: number; earliestAt: number }>>([])
+  const [liveRunningProjects, setLiveRunningProjects] = useState(0)
+  const [liveRunningUnits, setLiveRunningUnits] = useState(0)
   const [approvalRefreshSeq, setApprovalRefreshSeq] = useState(0)
   const [workIm, setWorkIm] = useState<WorkImBridge | null>(null)
   const [homeRefreshSeq, setHomeRefreshSeq] = useState(0)
@@ -2205,6 +2317,7 @@ function Dock(props?: { sessionId?: string }): unknown {
           updatedAt: d.updatedAt,
           done: d.done,
           total: d.tasks,
+          running: d.running === true,
         }))
       let cur = dialogRef.current
       const pendingHeal = pendingHealDirRef.current
@@ -2254,13 +2367,29 @@ function Dock(props?: { sessionId?: string }): unknown {
     void syncDialogsToTabs()
   }, [inProj])
 
-  /** 多项目摘要：页签条要显示"哪个在跑、跑到哪了"，只问板子计数，不拉 /state */
+  /** 汇总页签与全量最近活跃项目目录（去重上限 64），确保收起页签与首页卡片均能获得实时状态 */
+  const summaryTargetDirs = useMemo(() => {
+    const out: string[] = []
+    const seen: string[] = []
+    const pushDir = (raw: string): void => {
+      if (raw === '' || out.length >= 64) return
+      if (seen.some((existing) => sameProjDir(existing, raw))) return
+      seen.push(raw)
+      out.push(raw)
+    }
+    for (const t of tabs) pushDir(t.dir)
+    for (const p of allProjects) pushDir(p.dir)
+    return out
+  }, [tabs, allProjects])
+  const summaryTargetKey = summaryTargetDirs.join('|')
+
+  /** 多项目摘要：页签条、全部项目下拉与首页卡片的「在跑 / 完成数」，只问板子计数，不拉 /state */
   useEffect(() => {
-    if (tabs.length === 0) return
+    if (summaryTargetDirs.length === 0) return
     let stop = false
     const load = async (): Promise<void> => {
       if (typeof document !== 'undefined' && document.hidden) return
-      const q = tabs.map((t) => 'dialog=' + encodeURIComponent(t.dir)).join('&')
+      const q = summaryTargetDirs.map((dir) => 'dialog=' + encodeURIComponent(dir)).join('&')
       try {
         const r = await fetch(API + '/unit/summary?' + q)
         const j = await bodyOf<{ ok?: boolean; items?: TabSummary[] }>(r)
@@ -2281,6 +2410,7 @@ function Dock(props?: { sessionId?: string }): unknown {
                 || a.dir !== b.dir
                 || a.name !== b.name
                 || a.running !== b.running
+                || (a.doing ?? 0) !== (b.doing ?? 0)
                 || a.total !== b.total
                 || a.done !== b.done
                 || a.blocked !== b.blocked
@@ -2322,7 +2452,7 @@ function Dock(props?: { sessionId?: string }): unknown {
       clearInterval(t)
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis)
     }
-  }, [tabs.map((t) => t.dir).join('|')])
+  }, [summaryTargetKey])
 
   /** 打开一个对话（从首页或「全部项目 ▾」）：自动从隐藏列表移出并恢复显示在页签条里 */
   const open = (dir: string, name: string): void => {
@@ -2395,17 +2525,31 @@ function Dock(props?: { sessionId?: string }): unknown {
     return () => window.removeEventListener(SW_OPEN_IM_SCRIPT_ASSIST_EVENT, onScriptAssist as EventListener)
   }, [])
 
-  /** 轮询全工作台待审批会话（按最早待审批时间升序），驱动悬浮窗与项目栏闪动提醒 */
+  /** 轮询全工作台待审批会话与实时运行聚合，驱动侧栏入口图标、助手悬浮球与项目栏闪动提醒 */
   useEffect(() => {
     if (props?.sessionId != null) return
     let alive = true
     const loadApprovals = async (): Promise<void> => {
       try {
-        const j = await apiGet<{ ok?: boolean; items?: Array<{ project: string; threadId: string; count: number; earliestAt: number }> }>(
+        const j = await apiGet<{
+          ok?: boolean
+          items?: Array<{ project: string; threadId: string; count: number; earliestAt: number }>
+          runningProjects?: number
+          runningUnits?: number
+          runningProjectKeys?: string[]
+        }>(
           API + '/im/pending-approvals?_t=' + String(Date.now()),
         )
         if (!alive || j.ok !== true || !Array.isArray(j.items)) return
         const nextItems = j.items
+        const nextRunningProjects = typeof j.runningProjects === 'number' && Number.isFinite(j.runningProjects) && j.runningProjects > 0
+          ? Math.floor(j.runningProjects)
+          : 0
+        const nextRunningUnits = typeof j.runningUnits === 'number' && Number.isFinite(j.runningUnits) && j.runningUnits > 0
+          ? Math.floor(j.runningUnits)
+          : 0
+        setLiveRunningProjects((prev) => (prev === nextRunningProjects ? prev : nextRunningProjects))
+        setLiveRunningUnits((prev) => (prev === nextRunningUnits ? prev : nextRunningUnits))
         setPendingApprovals((prev) => {
           if (prev.length === 0 && nextItems.length === 0) return prev
           if (prev.length !== nextItems.length) return nextItems
@@ -2421,6 +2565,18 @@ function Dock(props?: { sessionId?: string }): unknown {
           }
           return prev
         })
+        const nextPendingTotal = nextItems.reduce((acc, it) => acc + it.count, 0)
+        try {
+          if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('sw-workbench-live-status', {
+              detail: {
+                runningProjects: nextRunningProjects,
+                runningUnits: nextRunningUnits,
+                pendingApprovals: nextPendingTotal,
+              },
+            }))
+          }
+        } catch { /* 忽略非浏览器环境异常 */ }
       } catch { /* ignore */ }
     }
     void loadApprovals()
@@ -2642,6 +2798,65 @@ function Dock(props?: { sessionId?: string }): unknown {
 
   const isMainWorkbench = props?.sessionId == null
   const activeWorkIm = dialog != null && workIm != null && workIm.dir === dialog ? workIm : null
+  const pendingApprovalByDir = useMemo(() => {
+    const m: Record<string, number> = {}
+    if (pendingApprovals.length === 0) return m
+    const knownDirs: string[] = []
+    for (const p of allProjects) {
+      if (p.dir !== '' && !knownDirs.includes(p.dir)) knownDirs.push(p.dir)
+    }
+    for (const t of tabs) {
+      if (t.dir !== '' && !knownDirs.includes(t.dir)) knownDirs.push(t.dir)
+    }
+    for (const dir of knownDirs) {
+      let cnt = 0
+      for (const ap of pendingApprovals) {
+        if (ap.project !== HOME_IM_SCOPE && sameProjDir(ap.project, dir)) cnt += ap.count
+      }
+      if (cnt > 0) m[dir] = cnt
+    }
+    for (const ap of pendingApprovals) {
+      if (ap.project === HOME_IM_SCOPE || ap.project === '') continue
+      if (!knownDirs.some((dir) => sameProjDir(dir, ap.project))) {
+        m[ap.project] = (m[ap.project] ?? 0) + ap.count
+      }
+    }
+    return m
+  }, [allProjects, tabs, pendingApprovals])
+  const totalPendingCount = pendingApprovals.reduce((acc, it) => acc + it.count, 0)
+  const sumRunningProjects = Object.values(sum).filter((s) => s.running).length
+  const sumRunningUnits = Object.values(sum).reduce(
+    (acc, s) => acc + (typeof s.doing === 'number' && Number.isFinite(s.doing) && s.doing > 0 ? Math.floor(s.doing) : 0),
+    0,
+  )
+  const effectiveRunningProjects = Math.max(
+    liveRunningProjects,
+    sumRunningProjects,
+    (activeWorkIm?.runningCount ?? 0) > 0 ? 1 : 0,
+  )
+  const effectiveRunningUnits = Math.max(
+    activeWorkIm?.runningCount ?? 0,
+    liveRunningUnits,
+    sumRunningUnits,
+  )
+  const globalRunningCount = Math.max(
+    activeWorkIm?.runningCount ?? 0,
+    liveRunningUnits,
+    liveRunningProjects,
+    sumRunningProjects,
+  )
+  useEffect(() => {
+    if (!isMainWorkbench || typeof window === 'undefined' || typeof CustomEvent !== 'function') return
+    try {
+      window.dispatchEvent(new CustomEvent('sw-workbench-live-status', {
+        detail: {
+          runningProjects: effectiveRunningProjects,
+          runningUnits: effectiveRunningUnits,
+          pendingApprovals: totalPendingCount,
+        },
+      }))
+    } catch { /* 忽略非浏览器环境异常 */ }
+  }, [isMainWorkbench, effectiveRunningProjects, effectiveRunningUnits, totalPendingCount])
   const closeImModal = (): void => {
     applyRootDockLayout({ active: false, width: 0 })
     activeWorkIm?.onDockLayoutChange({ active: false, width: 0 })
@@ -2667,6 +2882,8 @@ function Dock(props?: { sessionId?: string }): unknown {
           openManagerReq,
           onConsumeOpenManagerReq: (seq) => setOpenManagerReq((cur) => (cur != null && cur.seq === seq ? null : cur)),
           refreshSeq: homeRefreshSeq,
+          liveSummaryByDir: sum,
+          pendingApprovalByDir,
           themeMode,
           themePref,
           hostDark,
@@ -2691,17 +2908,7 @@ function Dock(props?: { sessionId?: string }): unknown {
               onClose: closeTab,
               onToggleOnly: toggleOnly,
               onReorderTabs: reorderTabs,
-              pendingApprovalByDir: (() => {
-                const m: Record<string, number> = {}
-                for (const t of tabs) {
-                  let cnt = 0
-                  for (const ap of pendingApprovals) {
-                    if (ap.project !== HOME_IM_SCOPE && sameProjDir(ap.project, t.dir)) cnt += ap.count
-                  }
-                  if (cnt > 0) m[t.dir] = cnt
-                }
-                return m
-              })(),
+              pendingApprovalByDir,
               onOpenApproval: (dir: string) => {
                 const hit = pendingApprovals.find((ap) => ap.project !== HOME_IM_SCOPE && sameProjDir(ap.project, dir))
                 const proj = allProjects.find((p) => sameProjDir(p.dir, dir))
@@ -2726,8 +2933,9 @@ function Dock(props?: { sessionId?: string }): unknown {
       isMainWorkbench
         ? h(ImFloatingBall, {
           anomalyCount: activeWorkIm?.anomalyCount ?? 0,
-          runningCount: activeWorkIm?.runningCount ?? 0,
-          pendingApprovalCount: pendingApprovals.reduce((acc, it) => acc + it.count, 0),
+          runningCount: globalRunningCount,
+          runningProjectCount: effectiveRunningProjects,
+          pendingApprovalCount: totalPendingCount,
           pendingApprovalThreads: pendingApprovals.length,
           hidden: imOpen,
           voiceRecording: voiceCtrl.recording,

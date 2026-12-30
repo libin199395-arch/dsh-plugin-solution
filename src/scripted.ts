@@ -17,7 +17,7 @@
 
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { renameSyncRetry, writeFileSyncRetry } from './fsretry.js'
-import { dirname, join } from 'node:path'
+import { dirname, basename, join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import {
   AI_SLOT_OUTPUT_SCHEMA,
@@ -27,7 +27,8 @@ import {
   type AiSlotSpec,
 } from './aislot.js'
 import { outputAbs as safeOutputAbs } from './artifact.js'
-import { ensureXlsxSidecar, isParseableXlsxPath } from './xlsxparse.js'
+import { resolveExternalDeps } from './externaldeps.js'
+import { ensureXlsxSidecar, isParseableXlsxPath, parseXlsxBuffer, renderXlsxToMarkdown } from './xlsxparse.js'
 import {
   SCRIPT_CMD_PREFIX,
   executeUnitScript,
@@ -79,7 +80,7 @@ export interface ScriptedInput {
   snippetDir?: string
   /** @deprecated 保留签名兼容，纯固定模板执行器不再起子进程 */
   spawn?: SpawnFn
-  /** @deprecated 保留签名兼容，已不再使用 */
+  /** 私有数据根（用于跨项目只读依赖跨设备路径自愈） */
   dataRoot?: string
   /** @deprecated 保留签名兼容，已不再使用 */
   skillsRoot?: string
@@ -94,9 +95,17 @@ export interface ScriptedInput {
     allowReadPaths: string[]
     readOnly: true
     outputSchema: Record<string, unknown>
+    slotIndex?: number
+    slotTotal?: number
+    slotKey?: string
+    signal?: AbortSignal
   }) => Promise<{ ok: boolean; text?: string; structured?: unknown; error?: string; childId?: string }>
   /** 协作中止检查（含 AI 槽位或脚本直出时检测） */
   isAborted?: () => boolean
+  /** 可选外部中止信号（在 AI 槽位逐槽执行前后实时感知并透传至子代理） */
+  signal?: AbortSignal
+  /** 进入每个 AI 槽位前的实时进度回调（1-based 序号、总数与槽位名） */
+  onSlotProgress?: (info: { slotIndex: number; slotTotal: number; slotKey: string }) => void
   /** 本节挂载的只读材料路径列表（由调用方解析后注入，供脚本直出 ctx.materials 读取） */
   materials?: ReadonlyArray<ScriptMaterialInput>
   /** 可选 .xlsx 生成器（由调用方注入，保持 node 层不反向依赖 docout 层） */
@@ -159,7 +168,7 @@ function collectPromptVarSummary(vars: VarTable): string[] {
 }
 
 /** 为固定模板中的单个 AI 槽位组装只读写作提示词与允许读取的上游节点路径。 */
-function buildFixedAiSlotPrompt(
+export function buildFixedAiSlotPrompt(
   input: ScriptedInput,
   vars: VarTable,
   varSummaryLines: string[],
@@ -188,6 +197,46 @@ function buildFixedAiSlotPrompt(
     } catch { /* 跳过不可读依赖 */ }
   }
 
+  // 跨项目只读上游依赖内联摘录（受同一字数总预算约束；缺失/未完成附带软依赖提醒）
+  if (input.project !== '' && Array.isArray(input.unit.externalDeps) && input.unit.externalDeps.length > 0) {
+    const extResolved = resolveExternalDeps(input.project, input.unit.externalDeps, {
+      currentProject: input.project,
+      dataRoot: input.dataRoot,
+    })
+    for (const ext of extResolved) {
+      let addedContent = false
+      for (const f of ext.files) {
+        if (!f.exists || f.abs === '') continue
+        allowReadPaths.push(f.abs)
+        if (totalDepChars >= MAX_TOTAL_DEP_CHARS) continue
+        let content = ''
+        try {
+          if (isParseableXlsxPath(f.abs)) {
+            const wb = parseXlsxBuffer(readFileSync(f.abs))
+            content = renderXlsxToMarkdown(wb, { maxRowsPerSheet: 60, maxChars: MAX_ONE_DEP_CHARS }).trim()
+          } else if (/\.(?:md|markdown|txt|csv|json|ya?ml)$/i.test(f.abs)) {
+            content = readFileSync(f.abs, 'utf8').replace(/^\uFEFF/, '').trim()
+          }
+        } catch { /* 跳过不可读跨项目文件 */ }
+        if (content === '') continue
+        const remain = Math.min(MAX_ONE_DEP_CHARS, MAX_TOTAL_DEP_CHARS - totalDepChars)
+        const snippet = content.length > remain ? content.slice(0, remain) + '\n…（后略）' : content
+        totalDepChars += snippet.length
+        const isMain = ext.main != null && ext.main.abs === f.abs
+        const warnLine = ext.warning !== '' ? `（提示：${ext.warning}）\n` : ''
+        depSections.push(
+          `### 跨项目参考：项目《${ext.resolvedProjectName}》· ${ext.unitTitle}${!isMain ? `（${basename(f.rel)}）` : ''}\n${warnLine}${snippet}`,
+        )
+        addedContent = true
+      }
+      if (!addedContent && ext.warning !== '') {
+        depSections.push(
+          `### 跨项目参考：项目《${ext.resolvedProjectName}》· ${ext.unitTitle}\n提示：${ext.warning}；允许继续填写，缺失数据请按实标注【待确认】，严禁编造。`,
+        )
+      }
+    }
+  }
+
   const projectName = typeof vars['project.name'] === 'string' && vars['project.name'].trim() !== ''
     ? vars['project.name'].trim()
     : (input.board.plan?.name ?? '').trim()
@@ -204,6 +253,13 @@ function buildFixedAiSlotPrompt(
     lines.push('', '## 所在表格上下文')
     if (slot.tableHeader != null && slot.tableHeader !== '') lines.push(`- 表头行：${slot.tableHeader}`)
     if (slot.rowTemplate != null && slot.rowTemplate !== '') lines.push(`- 当前行骨架：${slot.rowTemplate}`)
+  } else if (slot.surroundingTemplate != null && slot.surroundingTemplate !== '') {
+    lines.push(
+      '',
+      '## 所在模板上下文',
+      `下方 \`【此处填入：${slot.key}】\` 即为当前槽位在模板中的精确嵌入位置（相邻普通变量已在阶段 1 完成替换）：`,
+      slot.surroundingTemplate,
+    )
   }
 
   if (varSummaryLines.length > 0) {
@@ -219,12 +275,20 @@ function buildFixedAiSlotPrompt(
     lines.push(
       '- 当前槽位位于 Markdown 表格单元格内，仅输出该单元格紧凑文本，不要输出表格边框 `|`、外层代码围栏或开场白；如需分点换行可直接换行，系统会自动转为 `<br>`。',
     )
+  } else if (slot.inlineInText === true) {
+    lines.push(
+      `- 当前槽位嵌入在正文或列表行内，仅输出直接填入 \`【此处填入：${slot.key}】\` 位置的紧凑数值、短语或短句，不要重复槽位前后的模板已有文字，不要输出多余换行、表格、解释语或外层代码围栏。`,
+    )
   } else {
     lines.push(
       '- 直接输出该槽位所需的标准 Markdown 正文或完整 Markdown 表格，不要包含多余开场白、解释语或外层代码围栏。',
     )
   }
-  lines.push('- 引用数据须与上方项目变量或参考章节保持严格一致，不得编造数据。')
+  lines.push(
+    '- 引用数据须与上方项目变量或参考章节保持严格一致，不得编造数据。',
+    '- 所需项目变量、参考章节与模板上下文均已完整内联在上方，严禁尝试读取工作区文件或调用外部工具；若计算或填写所需的某项源数据在上方资料中明确未提供或为 0，须结合模板上下文按实填写（如按 0 / 0.00% 计或标注【待确认】），不得编造数据。',
+    '- 若环境提供 `structured_output` 工具，请调用 `structured_output` 并将最终文本放入 `text` 字段；否则直接输出最终文本。',
+  )
 
   return { prompt: lines.join('\n'), allowReadPaths }
 }
@@ -240,7 +304,13 @@ async function renderTemplateAndWrite(
   meta: { id: string; file: string; source: string },
   outputAbs: string,
 ): Promise<ScriptedOutcome> {
-  const vars = buildScriptVars({ project: input.project, board: input.board, unit: input.unit, scenario: input.scenario })
+  const vars = buildScriptVars({
+    project: input.project,
+    board: input.board,
+    unit: input.unit,
+    scenario: input.scenario,
+    dataRoot: input.dataRoot,
+  })
   const initialSlots = extractAiSlotsWithContext(tpl)
 
   // 阶段 1a：无 AI 槽位 → 纯本地快路径（0 token，零回归）
@@ -293,11 +363,18 @@ async function renderTemplateAndWrite(
   const slotValues: Record<string, string> = {}
   const aiSlotsUsed: string[] = []
   const errors: string[] = []
+  const isAbortedNow = (): boolean => input.isAborted?.() === true || input.signal?.aborted === true
+  const slotTotal = effectiveSlots.length
 
-  for (const slot of effectiveSlots) {
-    if (input.isAborted?.() === true) {
+  for (let i = 0; i < slotTotal; i += 1) {
+    const slot = effectiveSlots[i]
+    const slotIndex = i + 1
+    if (isAbortedNow()) {
       return failed('snippet', ['已中止'], outputAbs)
     }
+    try {
+      input.onSlotProgress?.({ slotIndex, slotTotal, slotKey: slot.key })
+    } catch { /* 进度回调异常不阻断槽位执行 */ }
     const built = buildFixedAiSlotPrompt(input, vars, varSummaryLines, slot)
     try {
       const res = await input.aiSlotRunner({
@@ -306,8 +383,12 @@ async function renderTemplateAndWrite(
         allowReadPaths: built.allowReadPaths,
         readOnly: true,
         outputSchema: AI_SLOT_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
+        slotIndex,
+        slotTotal,
+        slotKey: slot.key,
+        ...(input.signal != null ? { signal: input.signal } : {}),
       })
-      if (input.isAborted?.() === true || res.error === '已中止') {
+      if (isAbortedNow() || res.error === '已中止') {
         return failed('snippet', ['已中止'], outputAbs)
       }
       const cleaned = extractAiParagraphText(res)
@@ -318,6 +399,9 @@ async function renderTemplateAndWrite(
         errors.push(`AI 槽位「${slot.key}」填充失败：${res.error || 'AI 未返回有效内容'}`)
       }
     } catch (e) {
+      if (isAbortedNow()) {
+        return failed('snippet', ['已中止'], outputAbs)
+      }
       errors.push(`AI 槽位「${slot.key}」执行异常：${errText(e)}`)
     }
   }
@@ -366,6 +450,84 @@ async function renderTemplateAndWrite(
     aiSlots: aiSlotsUsed.length,
   })
   return out
+}
+
+/**
+ * 只读预判：给定固定模板/脚本节点在当前配置下是否包含 `{{ai:...}}` 槽位。
+ * 严格复用 `runScriptedUnit` 的优先级解析模板文本：
+ *  0. 若为 `script:` 或存在非空项目脚本覆盖 → `false`（纯本地脚本直出）；
+ *  1. 项目级固定模板覆盖文件；
+ *  2. `cmd: 'snippet:<id>'` 对应片段文件（未找到或索引异常且有非空内联模板时回退内联）；
+ *  3. `mode === 'fixed'` 且无 `cmd` 时的非空 `unit.config` 内联模板。
+ * 任意读取异常均安全返回 `false`（交由 `runScriptedUnit` 正常 fail-closed 报错）。
+ */
+export function scriptedUnitUsesAiSlots(
+  input: Pick<ScriptedInput, 'project' | 'unit' | 'scenario' | 'cardDir' | 'snippetDir'>,
+): boolean {
+  try {
+    const cmd = (input.unit.cmd ?? '').trim()
+    const isFixed = input.unit.mode === 'fixed'
+    const isSnippetCmd = cmd.startsWith(SNIPPET_CMD_PREFIX)
+    const isScript = isScriptCmd(cmd)
+
+    if (isFixed) {
+      try {
+        const projectScriptText = readProjectScriptText(input.project, input.unit.id)
+        if (projectScriptText != null && projectScriptText.trim() !== '') return false
+      } catch {
+        return false
+      }
+    }
+    if (isScript) return false
+
+    if (isFixed) {
+      let overrideText: string | null = null
+      try {
+        overrideText = readProjectTemplateText(input.project, input.unit.id)
+      } catch {
+        return false
+      }
+      if (overrideText != null && overrideText.trim() !== '') {
+        return extractAiSlotsWithContext(overrideText).length > 0
+      }
+    }
+
+    const inlineText = isFixed ? (input.unit.config ?? '') : ''
+    const hasInline = inlineText.trim() !== ''
+
+    if (isSnippetCmd) {
+      const id = cmd.slice(SNIPPET_CMD_PREFIX.length).trim()
+      if (id === '') return false
+      const loc = resolveSnippetDir({ scenario: input.scenario, cardDir: input.cardDir ?? '', configured: input.snippetDir })
+      if (loc.dir === '') {
+        return hasInline ? extractAiSlotsWithContext(inlineText).length > 0 : false
+      }
+      let index: SnippetIndex
+      try {
+        index = loadSnippetIndex(loc.dir)
+      } catch {
+        return hasInline ? extractAiSlotsWithContext(inlineText).length > 0 : false
+      }
+      const entry = index.byId.get(id)
+      if (entry == null) {
+        return hasInline ? extractAiSlotsWithContext(inlineText).length > 0 : false
+      }
+      let tpl: string
+      try {
+        tpl = readFileSync(entry.file, 'utf8')
+      } catch {
+        return false
+      }
+      return extractAiSlotsWithContext(tpl).length > 0
+    }
+
+    if (isFixed && cmd === '' && hasInline) {
+      return extractAiSlotsWithContext(inlineText).length > 0
+    }
+    return false
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -547,9 +709,10 @@ async function runJsScriptUnit(
     board: input.board,
     unit: input.unit,
     scenario: input.scenario,
+    dataRoot: input.dataRoot,
     materials: input.materials,
     buildXlsxBuffer: input.buildXlsxBuffer,
-    isAborted: input.isAborted,
+    isAborted: () => input.isAborted?.() === true || input.signal?.aborted === true,
   })
   if (!execRes.ok) {
     const reason = execRes.error || '脚本直出执行失败'

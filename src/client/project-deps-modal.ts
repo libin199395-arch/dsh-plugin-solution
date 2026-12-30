@@ -14,12 +14,22 @@ import { InfoHelpButton, Sheet, UiIcon, type Mod, type Node } from './ui-shared.
 import { SplitModalWinControls } from './split-modal-shell.js'
 import { displayHeadingNum } from './work-tree.js'
 import {
+  MAX_EXTERNAL_DEPS_PER_UNIT_UI,
   applyChapterBatchDep,
+  applyChapterBatchExternalDep,
   buildMergedDepsMap,
+  buildMergedExternalDepsMap,
   computeDepWavesPreview,
   computeReverseDependents,
   diffProjectDepsDraft,
+  diffProjectExternalDepsDraft,
+  isSameExternalDepRef,
+  mergeBatchDepsUpdates,
+  normalizeExternalDepList,
+  resolveExternalDepDisplayItems,
+  summarizeExternalDepHealth,
   wouldCreateDepCycle,
+  type ExternalDepRefLike,
 } from './project-deps-logic.js'
 import {
   renderProjectNodeSyncBody,
@@ -82,12 +92,98 @@ export interface ProjectDepsModalProps {
 
 type TreeFilter = 'all' | 'hasDeps' | 'noDeps' | 'dirty'
 type ConfigKindFilter = 'all' | 'text' | 'form' | 'fixed' | 'script'
+type ExtUnitKindFilter = 'all' | 'text' | 'form' | 'script' | 'figure'
 type ViewMode = 'edit' | 'waves'
 type Selection = { kind: 'unit'; id: string } | { kind: 'module'; id: string } | null
 type PendingConfigGuard =
   | { kind: 'close' }
-  | { kind: 'tab'; tab: ProjectNodeManagerTab; focusUnitId?: string }
+  | { kind: 'tab'; tab: ProjectNodeManagerTab; focusUnitId?: string; focusExternal?: boolean }
   | { kind: 'select'; sel: Selection }
+
+interface ExternalCandidateProject {
+  dir: string
+  id: string
+  name: string
+  scenario: string
+  tasks: number
+  done: number
+  updatedAt?: string
+}
+
+interface ExternalCandidateModule {
+  id: string
+  title: string
+  parent: string | null
+  headingNum: string
+}
+
+interface ExternalCandidateUnit {
+  id: string
+  title: string
+  parent: string | null
+  headingNum: string
+  kind: 'form' | 'figure' | 'script' | 'text' | 'unknown'
+  status: string
+  confirmed: boolean
+  hasOutput: boolean
+  productCount: number
+  outputVersion?: { n?: number } | null
+}
+
+interface ExternalSourceDetail {
+  project: { dir: string; id: string; name: string }
+  modules: ExternalCandidateModule[]
+  units: ExternalCandidateUnit[]
+}
+
+const EXT_CAND_KIND_LABEL: Record<ExternalCandidateUnit['kind'], string> = {
+  form: '表单',
+  script: '脚本',
+  figure: '图件',
+  text: '正文',
+  unknown: '',
+}
+
+const EXT_CAND_KIND_FILTERS: Array<{ key: ExtUnitKindFilter; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'text', label: '正文' },
+  { key: 'form', label: '表单' },
+  { key: 'script', label: '脚本' },
+  { key: 'figure', label: '图件' },
+]
+
+/** 轻量 GET JSON 封装（直接使用全局 fetch，不新增 ./http.js 运行时命名导入） */
+async function fetchCandidateJson<T>(url: string): Promise<T> {
+  if (typeof fetch !== 'function') {
+    throw new Error('当前环境不支持读取候选项目')
+  }
+  const resp = await fetch(url, { credentials: 'same-origin' })
+  const raw = await resp.text()
+  let parsed: unknown = null
+  if (raw.trim() !== '') {
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      parsed = null
+    }
+  }
+  if (!resp.ok) {
+    const errMsg = parsed != null && typeof parsed === 'object' && typeof (parsed as { error?: unknown }).error === 'string'
+      ? (parsed as { error: string }).error
+      : ('请求失败（HTTP ' + String(resp.status) + '）')
+    throw new Error(errMsg)
+  }
+  if (parsed == null || typeof parsed !== 'object') {
+    throw new Error('接口返回格式异常')
+  }
+  return parsed as T
+}
+
+function extCandidateStatusInfo(u: ExternalCandidateUnit): { label: string; cls: string } {
+  if (u.status === 'done' && u.hasOutput) return { label: '就绪', cls: 'is-green' }
+  if (u.status === 'done' && !u.hasOutput) return { label: '产物缺失', cls: 'is-red' }
+  return { label: '未完成', cls: 'is-amber' }
+}
 
 interface ModIndexData {
   modById: Map<string, Mod>
@@ -186,9 +282,26 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     return null
   })
   const [draftDepsById, setDraftDepsById] = useState<Record<string, string[]>>({})
+  const [draftExternalDepsById, setDraftExternalDepsById] = useState<Record<string, ExternalDepRefLike[]>>({})
   const [candQuery, setCandQuery] = useState('')
   const [onlySelectedCands, setOnlySelectedCands] = useState(false)
   const [batchQuery, setBatchQuery] = useState('')
+  // 跨项目只读参考懒加载选择器状态（默认折叠，点开才请求候选接口）
+  const [extPickerOpen, setExtPickerOpen] = useState(false)
+  const [extBatchPickerOpen, setExtBatchPickerOpen] = useState(false)
+  const [extProjectsLoaded, setExtProjectsLoaded] = useState(false)
+  const [extProjectsLoading, setExtProjectsLoading] = useState(false)
+  const [extProjectsErr, setExtProjectsErr] = useState('')
+  const [extProjects, setExtProjects] = useState<ExternalCandidateProject[]>([])
+  const [extProjQuery, setExtProjQuery] = useState('')
+  const [extSelectedSourceDir, setExtSelectedSourceDir] = useState('')
+  const [extSourceCache, setExtSourceCache] = useState<Record<string, ExternalSourceDetail>>({})
+  const [extSourceLoading, setExtSourceLoading] = useState(false)
+  const [extSourceErr, setExtSourceErr] = useState('')
+  const [extUnitQuery, setExtUnitQuery] = useState('')
+  const [extUnitKindFilter, setExtUnitKindFilter] = useState<ExtUnitKindFilter>('all')
+  const extProjectsReqSeqRef = useRef(0)
+  const extSourceReqSeqRef = useRef(0)
   const [saving, setSaving] = useState(false)
   const [saveErr, setSaveErr] = useState('')
   const [askClose, setAskClose] = useState(false)
@@ -219,9 +332,21 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     () => buildMergedDepsMap(activeNodes, draftDepsById),
     [activeNodes, draftDepsById],
   )
-  const dirtyUpdates = useMemo(
+  const mergedExternalDepsMap = useMemo(
+    () => buildMergedExternalDepsMap(activeNodes, draftExternalDepsById),
+    [activeNodes, draftExternalDepsById],
+  )
+  const localDirtyUpdates = useMemo(
     () => diffProjectDepsDraft(activeNodes, draftDepsById),
     [activeNodes, draftDepsById],
+  )
+  const extDirtyUpdates = useMemo(
+    () => diffProjectExternalDepsDraft(activeNodes, draftExternalDepsById),
+    [activeNodes, draftExternalDepsById],
+  )
+  const dirtyUpdates = useMemo(
+    () => mergeBatchDepsUpdates(localDirtyUpdates, extDirtyUpdates),
+    [localDirtyUpdates, extDirtyUpdates],
   )
   const dirtyIdSet = useMemo(
     () => new Set(dirtyUpdates.map((u) => u.id)),
@@ -231,6 +356,72 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     () => (activeTab === 'deps' && viewMode === 'waves' ? computeDepWavesPreview(modIndex.orderedUnits, mergedDepsMap) : []),
     [activeTab, viewMode, modIndex.orderedUnits, mergedDepsMap],
   )
+
+  const loadExtProjects = async (force = false): Promise<void> => {
+    if (!force && extProjectsLoaded) return
+    const seq = ++extProjectsReqSeqRef.current
+    setExtProjectsLoading(true)
+    setExtProjectsErr('')
+    try {
+      const data = await fetchCandidateJson<{
+        ok?: boolean
+        projects?: ExternalCandidateProject[]
+        error?: string
+      }>(API + '/external-dep/candidates?project=' + encodeURIComponent(props.dir))
+      if (extProjectsReqSeqRef.current !== seq) return
+      if (data?.ok !== true) {
+        setExtProjectsErr(String(data?.error ?? '读取候选项目列表失败'))
+        return
+      }
+      setExtProjects(Array.isArray(data.projects) ? data.projects : [])
+      setExtProjectsLoaded(true)
+    } catch (e: unknown) {
+      if (extProjectsReqSeqRef.current !== seq) return
+      setExtProjectsErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      if (extProjectsReqSeqRef.current === seq) setExtProjectsLoading(false)
+    }
+  }
+
+  const loadExtSource = async (sourceDir: string, force = false): Promise<void> => {
+    const cleanDir = sourceDir.trim()
+    if (cleanDir === '') return
+    setExtSelectedSourceDir(cleanDir)
+    setExtSourceErr('')
+    if (!force && Object.prototype.hasOwnProperty.call(extSourceCache, cleanDir)) {
+      setExtSourceLoading(false)
+      return
+    }
+    const seq = ++extSourceReqSeqRef.current
+    setExtSourceLoading(true)
+    try {
+      const url = API + '/external-dep/candidates?project=' + encodeURIComponent(props.dir)
+        + '&source=' + encodeURIComponent(cleanDir)
+      const data = await fetchCandidateJson<{
+        ok?: boolean
+        project?: { dir: string; id: string; name: string }
+        modules?: ExternalCandidateModule[]
+        units?: ExternalCandidateUnit[]
+        error?: string
+      }>(url)
+      if (extSourceReqSeqRef.current !== seq) return
+      if (data?.ok !== true || data.project == null) {
+        setExtSourceErr(String(data?.error ?? '读取来源项目节点清单失败'))
+        return
+      }
+      const detail: ExternalSourceDetail = {
+        project: data.project,
+        modules: Array.isArray(data.modules) ? data.modules : [],
+        units: Array.isArray(data.units) ? data.units : [],
+      }
+      setExtSourceCache((prev) => ({ ...prev, [cleanDir]: detail }))
+    } catch (e: unknown) {
+      if (extSourceReqSeqRef.current !== seq) return
+      setExtSourceErr(e instanceof Error ? e.message : String(e))
+    } finally {
+      if (extSourceReqSeqRef.current === seq) setExtSourceLoading(false)
+    }
+  }
 
   const treeNums = props.headingNums?.tree ?? {}
   const detailNums = props.headingNums?.detail ?? {}
@@ -254,12 +445,12 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     let hasDeps = 0
     let noDeps = 0
     for (const n of activeNodes) {
-      const len = (mergedDepsMap.get(n.id) ?? []).length
+      const len = (mergedDepsMap.get(n.id) ?? []).length + (mergedExternalDepsMap.get(n.id) ?? []).length
       if (len > 0) hasDeps += 1
       else noDeps += 1
     }
     return { all: activeNodes.length, hasDeps, noDeps, dirty: dirtyUpdates.length }
-  }, [activeNodes, mergedDepsMap, dirtyUpdates.length])
+  }, [activeNodes, mergedDepsMap, mergedExternalDepsMap, dirtyUpdates.length])
 
   const kindCounts = useMemo(() => {
     let text = 0
@@ -315,6 +506,11 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     if (act.kind === 'tab') {
       if (act.focusUnitId != null && act.focusUnitId !== '') {
         setSelection({ kind: 'unit', id: act.focusUnitId })
+        if (act.tab === 'deps') setViewMode('edit')
+      }
+      if (act.tab === 'deps' && act.focusExternal === true) {
+        setExtPickerOpen(true)
+        void loadExtProjects(false)
       }
       setAskClose(false)
       setActiveTab(act.tab)
@@ -343,11 +539,15 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     executePendingConfigAction(target)
   }
 
-  const requestSwitchTab = (nextTab: ProjectNodeManagerTab, focusUnitId?: string): void => {
+  const requestSwitchTab = (
+    nextTab: ProjectNodeManagerTab,
+    focusUnitId?: string,
+    focusExternal = false,
+  ): void => {
     if (busyLock) return
-    if (nextTab === activeTab && (focusUnitId == null || focusUnitId === '')) return
+    if (nextTab === activeTab && (focusUnitId == null || focusUnitId === '') && !focusExternal) return
     if (activeTab === 'config' && nextTab !== 'config' && isConfigDirtyNow()) {
-      setPendingConfigGuard({ kind: 'tab', tab: nextTab, focusUnitId })
+      setPendingConfigGuard({ kind: 'tab', tab: nextTab, focusUnitId, focusExternal })
       return
     }
     setPendingConfigGuard(null)
@@ -355,6 +555,10 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     if (focusUnitId != null && focusUnitId !== '') {
       setSelection({ kind: 'unit', id: focusUnitId })
       if (nextTab === 'deps') setViewMode('edit')
+    }
+    if (nextTab === 'deps' && focusExternal) {
+      setExtPickerOpen(true)
+      void loadExtProjects(false)
     }
     setActiveTab(nextTab)
   }
@@ -374,9 +578,20 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     setDraftDepsById((prev) => ({ ...prev, [unitId]: nextDeps }))
   }
 
+  const setUnitExternalDraft = (unitId: string, nextExtDeps: readonly ExternalDepRefLike[]): void => {
+    setSaveErr('')
+    setDraftExternalDepsById((prev) => ({ ...prev, [unitId]: normalizeExternalDepList(nextExtDeps) }))
+  }
+
   const restoreUnitDraft = (unitId: string): void => {
     setSaveErr('')
     setDraftDepsById((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, unitId)) return prev
+      const next = { ...prev }
+      delete next[unitId]
+      return next
+    })
+    setDraftExternalDepsById((prev) => {
       if (!Object.prototype.hasOwnProperty.call(prev, unitId)) return prev
       const next = { ...prev }
       delete next[unitId]
@@ -386,6 +601,7 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
 
   const abandonAllDrafts = (): void => {
     setDraftDepsById({})
+    setDraftExternalDepsById({})
     setSaveErr('')
     setAskClose(false)
   }
@@ -483,7 +699,7 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
       if (configKindFilter !== 'all' && configKindOf(n) !== configKindFilter) return false
       return true
     }
-    const depsLen = (mergedDepsMap.get(n.id) ?? []).length
+    const depsLen = (mergedDepsMap.get(n.id) ?? []).length + (mergedExternalDepsMap.get(n.id) ?? []).length
     if (treeFilter === 'hasDeps' && depsLen === 0) return false
     if (treeFilter === 'noDeps' && depsLen > 0) return false
     if (treeFilter === 'dirty' && !dirtyIdSet.has(n.id)) return false
@@ -536,7 +752,7 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
       if (item != null) out.push(item)
     }
     return out
-  }, [props.mods, nodeById, mergedDepsMap, dirtyIdSet, normQ, treeFilter, configKindFilter, isConfigTab, treeNums, detailNums])
+  }, [props.mods, nodeById, mergedDepsMap, mergedExternalDepsMap, dirtyIdSet, normQ, treeFilter, configKindFilter, isConfigTab, treeNums, detailNums])
 
   const renderModBranch = (
     item: NonNullable<ReturnType<typeof filterModTree>>,
@@ -589,10 +805,19 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
               ? effectiveConfigUnit?.id === n.id
               : (effectiveSel?.kind === 'unit' && effectiveSel.id === n.id)
             const curDeps = mergedDepsMap.get(n.id) ?? []
+            const curExtDeps = mergedExternalDepsMap.get(n.id) ?? []
             const hasDangling = curDeps.some((d) => !nodeById.has(d))
             const isDirty = isConfigTab ? (uSel && configDirty) : dirtyIdSet.has(n.id)
             const uNum = unitNumOf(n)
             const kindBadge = isConfigTab ? configKindBadgeOf(n) : null
+            const extItems = !isConfigTab && curExtDeps.length > 0
+              ? resolveExternalDepDisplayItems(curExtDeps, n.externalDepsResolved)
+              : []
+            const extSum = extItems.length > 0 ? summarizeExternalDepHealth(extItems) : null
+            const extTip = extItems.length > 0
+              ? '跨项目只读参考 ' + String(extItems.length) + ' 项：'
+                + extItems.map((it) => it.projectName + ' · ' + it.unitTitle + '（' + it.statusLabel + '）').join('；')
+              : ''
             return h('div', {
               key: 'unit-' + n.id,
               className: 'sw-pdeps-row is-task' + (uSel ? ' on' : ''),
@@ -606,13 +831,24 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
                 ? (kindBadge != null
                   ? h('span', { className: 'sw-pdeps-kindbadge ' + kindBadge.cls }, kindBadge.label)
                   : null)
-                : h('span', {
-                  className: 'sw-pdeps-depbadge'
-                    + (hasDangling ? ' is-miss' : (curDeps.length > 0 ? ' has' : ' none')),
-                  title: hasDangling
-                    ? '包含悬空前置依赖，建议清理'
-                    : (curDeps.length > 0 ? '当前有 ' + String(curDeps.length) + ' 个前置依赖' : '无前置依赖'),
-                }, curDeps.length > 0 ? String(curDeps.length) : '无'),
+                : [
+                  extSum != null
+                    ? h('span', {
+                      key: 'extb-' + n.id,
+                      className: 'sw-pdeps-extbadge'
+                        + (extSum.hasMissing ? ' is-missing' : (extSum.hasUnfinished ? ' is-warn' : (extSum.allReady ? ' is-ready' : ' is-draft'))),
+                      title: extTip,
+                    }, '跨' + String(curExtDeps.length))
+                    : null,
+                  h('span', {
+                    key: 'depb-' + n.id,
+                    className: 'sw-pdeps-depbadge'
+                      + (hasDangling ? ' is-miss' : (curDeps.length > 0 ? ' has' : ' none')),
+                    title: hasDangling
+                      ? '包含悬空前置依赖，建议清理'
+                      : (curDeps.length > 0 ? '当前有 ' + String(curDeps.length) + ' 个前置依赖' : '无前置依赖'),
+                  }, curDeps.length > 0 ? String(curDeps.length) : '无'),
+                ],
             )
           }),
           ...item.visibleChildren.map((sub) =>
@@ -622,9 +858,311 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
     )
   }
 
+  // 跨项目只读参考两步内联选择器（无原生 <select>，供单节点与整章批量编排共用）
+  const renderExternalPickerPanel = (
+    mode:
+      | { kind: 'unit'; unit: Node; curExtDeps: ExternalDepRefLike[] }
+      | { kind: 'chapter'; chapterTaskIds: string[] },
+  ): unknown => {
+    const pq = extProjQuery.trim().toLowerCase()
+    const filteredProjects = extProjects.filter((p) => {
+      if (pq === '') return true
+      return p.name.toLowerCase().includes(pq) || (p.scenario ?? '').toLowerCase().includes(pq)
+    })
+
+    if (extSelectedSourceDir === '') {
+      return h('div', { className: 'sw-pdeps-ext-picker' },
+        h('div', { className: 'sw-pdeps-ext-bar' },
+          h('div', { className: 'sw-pdeps-searchbox' },
+            h('input', {
+              type: 'text',
+              className: 'sw-input sw-pdeps-searchin',
+              value: extProjQuery,
+              placeholder: '搜索其他已登记项目名称或场景…',
+              onInput: (e: { target: { value: string } }) => setExtProjQuery(e.target.value),
+            }),
+            extProjQuery !== ''
+              ? h('button', {
+                type: 'button',
+                className: 'sw-pdeps-searchclr',
+                'aria-label': '清空项目搜索',
+                onClick: () => setExtProjQuery(''),
+              }, '×')
+              : null,
+          ),
+          h('button', {
+            type: 'button',
+            className: 'sw-mini sw-pdeps-ext-actbtn',
+            disabled: extProjectsLoading,
+            onClick: () => { void loadExtProjects(true) },
+          }, extProjectsLoading ? '刷新中…' : '刷新'),
+        ),
+        extProjectsLoading && !extProjectsLoaded
+          ? h('div', { className: 'sw-pdeps-listempty' }, '正在加载可参考项目列表…')
+          : extProjectsErr !== ''
+            ? h('div', { className: 'sw-pdeps-ext-errbox', role: 'alert' },
+              h('span', null, '读取候选项目失败：' + extProjectsErr),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini',
+                onClick: () => { void loadExtProjects(true) },
+              }, '重试'),
+            )
+            : filteredProjects.length === 0
+              ? h('div', { className: 'sw-pdeps-listempty' },
+                extProjects.length === 0 ? '当前暂无其他可参考的已登记项目' : '没有匹配的候选项目')
+              : h('div', { className: 'sw-pdeps-ext-projlist' },
+                ...filteredProjects.map((p, idx) => h('button', {
+                  key: 'ext-proj-' + String(idx) + '-' + (p.id !== '' ? p.id : p.name),
+                  type: 'button',
+                  className: 'sw-pdeps-ext-projrow',
+                  title: '选择来源项目「' + p.name + '」查看可参考节点',
+                  onClick: () => {
+                    setExtUnitQuery('')
+                    setExtUnitKindFilter('all')
+                    void loadExtSource(p.dir, false)
+                  },
+                },
+                  h('span', { className: 'sw-pdeps-ext-projname' }, p.name),
+                  p.scenario !== ''
+                    ? h('span', { className: 'sw-pdeps-ext-projscn' }, p.scenario)
+                    : null,
+                  h('span', { className: 'sw-pdeps-ext-projmeta' }, String(p.done) + '/' + String(p.tasks) + ' 完成'),
+                )),
+              ),
+      )
+    }
+
+    const activeSource = extSourceCache[extSelectedSourceDir] ?? null
+    const selectedProjSummary = extProjects.find((p) => p.dir === extSelectedSourceDir) ?? null
+    const displaySourceName = activeSource?.project.name ?? selectedProjSummary?.name ?? '来源项目'
+    const modTitleById = new Map<string, string>()
+    if (activeSource != null) {
+      for (const m of activeSource.modules) modTitleById.set(m.id, m.title)
+    }
+
+    const uq = extUnitQuery.trim().toLowerCase()
+    const sourceUnits = activeSource?.units ?? []
+    const filteredUnits = sourceUnits.filter((u) => {
+      if (extUnitKindFilter !== 'all' && u.kind !== extUnitKindFilter) return false
+      if (uq === '') return true
+      const chap = u.parent != null ? (modTitleById.get(u.parent) ?? '') : ''
+      return (
+        u.title.toLowerCase().includes(uq)
+        || u.headingNum.toLowerCase().includes(uq)
+        || chap.toLowerCase().includes(uq)
+      )
+    })
+
+    const buildRefForUnit = (u: ExternalCandidateUnit): ExternalDepRefLike => ({
+      ...(activeSource!.project.id !== '' ? { projectId: activeSource!.project.id } : {}),
+      projectName: displaySourceName,
+      projectDir: activeSource!.project.dir,
+      unitId: u.id,
+      unitTitle: u.title,
+    })
+
+    const handleChapterBatchExt = (u: ExternalCandidateUnit, action: 'add' | 'remove'): void => {
+      if (mode.kind !== 'chapter' || mode.chapterTaskIds.length === 0 || activeSource == null) return
+      const ref = buildRefForUnit(u)
+      const res = applyChapterBatchExternalDep(
+        mode.chapterTaskIds,
+        ref,
+        action,
+        mergedExternalDepsMap,
+        draftExternalDepsById,
+      )
+      setSaveErr('')
+      setDraftExternalDepsById(res.nextDraft)
+      const label = displaySourceName + ' · ' + u.title
+      if (action === 'add') {
+        const parts: string[] = []
+        if (res.added.length > 0) parts.push('已为 ' + String(res.added.length) + ' 节添加跨项目参考「' + label + '」')
+        else parts.push('本章没有新增跨项目参考「' + label + '」的节点')
+        if (res.skippedExisting.length > 0) parts.push('已关联 ' + String(res.skippedExisting.length) + ' 节')
+        if (res.skippedLimit.length > 0) parts.push('达到上限跳过 ' + String(res.skippedLimit.length) + ' 节')
+        props.toast(parts.join('，'))
+      } else {
+        if (res.removed.length > 0) {
+          props.toast('已从本章 ' + String(res.removed.length) + ' 个节点移除跨项目参考「' + label + '」')
+        } else {
+          props.toast('本章节点均未关联跨项目参考「' + label + '」')
+        }
+      }
+    }
+
+    const atLimit = mode.kind === 'unit' && mode.curExtDeps.length >= MAX_EXTERNAL_DEPS_PER_UNIT_UI
+
+    return h('div', { className: 'sw-pdeps-ext-picker' },
+      h('div', { className: 'sw-pdeps-ext-srcbar' },
+        h('span', { className: 'sw-pdeps-ext-srcname', title: '当前来源项目：' + displaySourceName },
+          '来源项目：' + displaySourceName),
+        h('div', { className: 'sw-pdeps-ext-srcacts' },
+          h('button', {
+            type: 'button',
+            className: 'sw-mini sw-pdeps-ext-actbtn',
+            onClick: () => {
+              setExtSelectedSourceDir('')
+              setExtSourceErr('')
+            },
+          }, '切换项目'),
+          h('button', {
+            type: 'button',
+            className: 'sw-mini sw-pdeps-ext-actbtn',
+            disabled: extSourceLoading,
+            onClick: () => { void loadExtSource(extSelectedSourceDir, true) },
+          }, extSourceLoading ? '刷新中…' : '刷新'),
+        ),
+      ),
+      h('div', { className: 'sw-pdeps-ext-bar' },
+        h('div', { className: 'sw-pdeps-searchbox' },
+          h('input', {
+            type: 'text',
+            className: 'sw-input sw-pdeps-searchin',
+            value: extUnitQuery,
+            placeholder: '搜索来源节点（章节号 / 标题 / 章名）…',
+            onInput: (e: { target: { value: string } }) => setExtUnitQuery(e.target.value),
+          }),
+          extUnitQuery !== ''
+            ? h('button', {
+              type: 'button',
+              className: 'sw-pdeps-searchclr',
+              'aria-label': '清空节点搜索',
+              onClick: () => setExtUnitQuery(''),
+            }, '×')
+            : null,
+        ),
+        h('div', { className: 'sw-pdeps-ext-kinds', role: 'group', 'aria-label': '来源节点类型筛选' },
+          ...EXT_CAND_KIND_FILTERS.map((opt) => h('button', {
+            key: 'extk-' + opt.key,
+            type: 'button',
+            className: 'sw-pdeps-fbtn' + (extUnitKindFilter === opt.key ? ' on' : ''),
+            onClick: () => setExtUnitKindFilter(opt.key),
+          }, opt.label)),
+        ),
+      ),
+      atLimit
+        ? h('div', { className: 'sw-pdeps-ext-limithint' },
+          '已达到单节点跨项目参考上限（' + String(MAX_EXTERNAL_DEPS_PER_UNIT_UI) + ' 项），如需新增请先移除部分条目。')
+        : null,
+      extSourceLoading && activeSource == null
+        ? h('div', { className: 'sw-pdeps-listempty' }, '正在读取来源项目节点清单…')
+        : extSourceErr !== ''
+          ? h('div', { className: 'sw-pdeps-ext-errbox', role: 'alert' },
+            h('span', null, '读取来源节点失败：' + extSourceErr),
+            h('button', {
+              type: 'button',
+              className: 'sw-mini',
+              onClick: () => { void loadExtSource(extSelectedSourceDir, true) },
+            }, '重试'),
+          )
+          : activeSource == null || filteredUnits.length === 0
+            ? h('div', { className: 'sw-pdeps-listempty' },
+              sourceUnits.length === 0 ? '该来源项目暂无可参考的任务节点' : '没有匹配的来源节点')
+            : mode.kind === 'unit'
+              ? h('div', { className: 'sw-pdeps-candlist sw-pdeps-ext-unitlist' },
+                ...filteredUnits.map((u) => {
+                  const ref = buildRefForUnit(u)
+                  const checked = mode.curExtDeps.some((x) => isSameExternalDepRef(x, ref))
+                  const disabled = !checked && atLimit
+                  const chap = u.parent != null ? (modTitleById.get(u.parent) ?? '') : ''
+                  const kindLbl = EXT_CAND_KIND_LABEL[u.kind] ?? ''
+                  const st = extCandidateStatusInfo(u)
+                  const rowTip = disabled
+                    ? '已达到单节点最多 ' + String(MAX_EXTERNAL_DEPS_PER_UNIT_UI) + ' 项跨项目参考上限'
+                    : (displaySourceName + ' · ' + u.title + (chap !== '' ? '（所属章：' + chap + '）' : '') + ' · ' + st.label)
+                  return h('label', {
+                    key: 'ext-u-' + u.id,
+                    className: 'sw-pdeps-candrow sw-pdeps-ext-unitrow'
+                      + (checked ? ' is-checked' : '')
+                      + (disabled ? ' is-cycle' : ''),
+                    title: rowTip,
+                  },
+                    h('input', {
+                      type: 'checkbox',
+                      checked,
+                      disabled,
+                      onChange: () => {
+                        if (checked) {
+                          setUnitExternalDraft(
+                            mode.unit.id,
+                            mode.curExtDeps.filter((x) => !isSameExternalDepRef(x, ref)),
+                          )
+                        } else if (!disabled) {
+                          setUnitExternalDraft(mode.unit.id, [...mode.curExtDeps, ref])
+                        }
+                      },
+                    }),
+                    u.headingNum !== '' ? h('span', { className: 'sw-pdeps-candnum' }, u.headingNum) : null,
+                    h('span', { className: 'sw-pdeps-candt' }, u.title),
+                    chap !== '' ? h('span', { className: 'sw-pdeps-candmod' }, chap) : null,
+                    kindLbl !== '' ? h('span', { className: 'sw-pdeps-ext-kind' }, kindLbl) : null,
+                    h('span', { className: 'sw-pdeps-ext-st ' + st.cls }, st.label),
+                    u.productCount > 0
+                      ? h('span', { className: 'sw-pdeps-ext-prod' }, '附产物 ' + String(u.productCount))
+                      : null,
+                  )
+                }),
+              )
+              : h('div', { className: 'sw-pdeps-batchlist sw-pdeps-ext-unitlist' },
+                ...filteredUnits.map((u) => {
+                  const ref = buildRefForUnit(u)
+                  let alreadyCount = 0
+                  let eligibleAddCount = 0
+                  for (const tid of mode.chapterTaskIds) {
+                    const list = mergedExternalDepsMap.get(tid) ?? []
+                    if (list.some((x) => isSameExternalDepRef(x, ref))) {
+                      alreadyCount += 1
+                    } else if (list.length < MAX_EXTERNAL_DEPS_PER_UNIT_UI) {
+                      eligibleAddCount += 1
+                    }
+                  }
+                  const chap = u.parent != null ? (modTitleById.get(u.parent) ?? '') : ''
+                  const kindLbl = EXT_CAND_KIND_LABEL[u.kind] ?? ''
+                  const st = extCandidateStatusInfo(u)
+                  return h('div', { key: 'ext-bu-' + u.id, className: 'sw-pdeps-batchrow sw-pdeps-ext-batchrow' },
+                    h('div', { className: 'sw-pdeps-batchinfo' },
+                      u.headingNum !== '' ? h('span', { className: 'sw-pdeps-candnum' }, u.headingNum) : null,
+                      h('span', { className: 'sw-pdeps-candt' }, u.title),
+                      chap !== '' ? h('span', { className: 'sw-pdeps-candmod' }, chap) : null,
+                      kindLbl !== '' ? h('span', { className: 'sw-pdeps-ext-kind' }, kindLbl) : null,
+                      h('span', { className: 'sw-pdeps-ext-st ' + st.cls }, st.label),
+                      alreadyCount > 0
+                        ? h('span', { className: 'sw-pdeps-batchstat' },
+                          '已有 ' + String(alreadyCount) + '/' + String(mode.chapterTaskIds.length))
+                        : null,
+                    ),
+                    h('div', { className: 'sw-pdeps-batchacts' },
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini',
+                        disabled: eligibleAddCount === 0,
+                        title: eligibleAddCount === 0
+                          ? '本章所有子节均已关联此参考或达到数量上限'
+                          : '为本章可添加的 ' + String(eligibleAddCount) + ' 个子节批量添加跨项目参考',
+                        onClick: () => handleChapterBatchExt(u, 'add'),
+                      }, '批量添加'),
+                      h('button', {
+                        type: 'button',
+                        className: 'sw-mini danger',
+                        disabled: alreadyCount === 0,
+                        title: alreadyCount === 0
+                          ? '本章没有子节关联该跨项目参考'
+                          : '从本章 ' + String(alreadyCount) + ' 个子节批量移除该跨项目参考',
+                        onClick: () => handleChapterBatchExt(u, 'remove'),
+                      }, '批量移除'),
+                    ),
+                  )
+                }),
+              ),
+    )
+  }
+
   // 右栏视图 1：单节点依赖编排
   const renderUnitEditor = (unit: Node): unknown => {
     const curDeps = mergedDepsMap.get(unit.id) ?? []
+    const curExtDeps = mergedExternalDepsMap.get(unit.id) ?? []
+    const curExtDisplayItems = resolveExternalDepDisplayItems(curExtDeps, unit.externalDepsResolved)
     const curDepSet = new Set(curDeps)
     const isDirty = dirtyIdSet.has(unit.id)
     const parentTitle = modIndex.parentModTitleByUnitId.get(unit.id) ?? ''
@@ -652,6 +1190,10 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
 
     const removeDep = (depId: string): void => {
       setUnitDraft(unit.id, curDeps.filter((d) => d !== depId))
+    }
+
+    const removeExtDep = (ref: ExternalDepRefLike): void => {
+      setUnitExternalDraft(unit.id, curExtDeps.filter((x) => !isSameExternalDepRef(x, ref)))
     }
 
     const uNum = unitNumOf(unit)
@@ -781,6 +1323,52 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
               ),
           ),
         ),
+        h('div', { className: 'sw-pdeps-card sw-pdeps-ext-card' },
+          h('div', { className: 'sw-pdeps-card-h' },
+            h('div', { className: 'sw-pdeps-ext-card-hl' },
+              h('span', null, '跨项目只读参考（软依赖）'),
+              h('span', { className: 'sw-pdeps-card-sub' }, '只读引用其他项目成果，不阻塞本地开工'),
+            ),
+            h('div', { className: 'sw-pdeps-ext-card-hr' },
+              h('span', { className: 'sw-pdeps-card-cnt' }, String(curExtDeps.length) + ' 项'),
+              h('button', {
+                type: 'button',
+                className: 'sw-mini sw-pdeps-ext-toggle',
+                'aria-expanded': extPickerOpen,
+                onClick: () => {
+                  const next = !extPickerOpen
+                  setExtPickerOpen(next)
+                  if (next) void loadExtProjects(false)
+                },
+              }, extPickerOpen ? '收起选择' : '+ 添加跨项目参考'),
+            ),
+          ),
+          h('div', { className: 'sw-pdeps-card-b' },
+            curExtDisplayItems.length === 0
+              ? h('div', { className: 'sw-pdeps-emptyhint' }, '暂无跨项目只读参考；点击右上角「+ 添加跨项目参考」可从其他已登记项目中选择节点。')
+              : h('div', { className: 'sw-pdeps-pills sw-pdeps-ext-pills' },
+                ...curExtDisplayItems.map((item) => h('span', {
+                  key: 'ext-pill-' + item.key,
+                  className: 'sw-pdeps-pill sw-pdeps-ext-pill is-' + item.tone,
+                  title: item.tooltip,
+                },
+                  h('span', { className: 'sw-pdeps-pill-t sw-pdeps-ext-pill-t' }, item.projectName + ' · ' + item.unitTitle),
+                  h('span', { className: 'sw-pdeps-ext-st is-' + item.tone }, item.statusLabel),
+                  item.kindLabel !== ''
+                    ? h('span', { className: 'sw-pdeps-ext-kind' }, item.kindLabel)
+                    : null,
+                  h('button', {
+                    type: 'button',
+                    className: 'sw-pdeps-pill-x',
+                    'aria-label': '移除跨项目参考 ' + item.projectName + ' ' + item.unitTitle,
+                    title: '移除此跨项目参考',
+                    onClick: () => removeExtDep(item.ref),
+                  }, '×'),
+                )),
+              ),
+            extPickerOpen ? renderExternalPickerPanel({ kind: 'unit', unit, curExtDeps }) : null,
+          ),
+        ),
         h('div', { className: 'sw-pdeps-card' },
           h('div', { className: 'sw-pdeps-card-h' },
             h('span', null, '被以下节点依赖（' + String(reverseDeps.length) + ' 节）'),
@@ -875,6 +1463,10 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
               : h('div', { className: 'sw-pdeps-pills' },
                 ...chapterTasks.map((t) => {
                   const cnt = (mergedDepsMap.get(t.id) ?? []).length
+                  const extCnt = (mergedExternalDepsMap.get(t.id) ?? []).length
+                  const metaText = cnt > 0 && extCnt > 0
+                    ? String(cnt) + ' 依赖 · 跨' + String(extCnt)
+                    : (cnt > 0 ? String(cnt) + ' 依赖' : (extCnt > 0 ? '跨' + String(extCnt) : '无'))
                   return h('button', {
                     key: 'ch-task-' + t.id,
                     type: 'button',
@@ -883,7 +1475,7 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
                     title: '点击进入单节点依赖编排',
                   },
                     h('span', { className: 'sw-pdeps-pill-t' }, unitLabelOf(t)),
-                    h('span', { className: 'sw-pdeps-pill-meta' }, cnt > 0 ? String(cnt) + ' 依赖' : '无'),
+                    h('span', { className: 'sw-pdeps-pill-meta' }, metaText),
                   )
                 }),
               ),
@@ -967,6 +1559,32 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
                 ),
           ),
         ),
+        h('div', { className: 'sw-pdeps-card sw-pdeps-ext-card' },
+          h('div', { className: 'sw-pdeps-card-h' },
+            h('div', { className: 'sw-pdeps-ext-card-hl' },
+              h('span', null, '跨项目只读参考批量操作（软依赖）'),
+              h('span', { className: 'sw-pdeps-card-sub' }, '一键为本章子节挂载或移除其他项目的只读节点'),
+            ),
+            h('button', {
+              type: 'button',
+              className: 'sw-mini sw-pdeps-ext-toggle',
+              'aria-expanded': extBatchPickerOpen,
+              disabled: chapterTasks.length === 0,
+              onClick: () => {
+                const next = !extBatchPickerOpen
+                setExtBatchPickerOpen(next)
+                if (next) void loadExtProjects(false)
+              },
+            }, extBatchPickerOpen ? '收起选择' : '+ 选择来源项目'),
+          ),
+          h('div', { className: 'sw-pdeps-card-b' },
+            chapterTasks.length === 0
+              ? h('div', { className: 'sw-pdeps-listempty' }, '本章无可配置子节，无法执行批量操作')
+              : extBatchPickerOpen
+                ? renderExternalPickerPanel({ kind: 'chapter', chapterTaskIds })
+                : h('div', { className: 'sw-pdeps-emptyhint' }, '点击右上角「+ 选择来源项目」展开候选清单，批量添加或移除跨项目只读参考。'),
+          ),
+        ),
       ),
     )
   }
@@ -1010,14 +1628,23 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
                   const n = nodeById.get(id)
                   if (n == null) return null
                   const depCnt = (mergedDepsMap.get(id) ?? []).length
+                  const extRefs = mergedExternalDepsMap.get(id) ?? []
+                  const extItems = extRefs.length > 0
+                    ? resolveExternalDepDisplayItems(extRefs, n.externalDepsResolved)
+                    : []
+                  const extSum = extItems.length > 0 ? summarizeExternalDepHealth(extItems) : null
                   const isDirty = dirtyIdSet.has(id)
                   const num = unitNumOf(n)
                   const chap = modIndex.parentModTitleByUnitId.get(id) ?? ''
+                  const extTipSuffix = extItems.length > 0
+                    ? ' · 跨项目参考（软依赖，不改变波次）：'
+                      + extItems.map((it) => it.projectName + ' · ' + it.unitTitle + '（' + it.statusLabel + '）').join('、')
+                    : ''
                   return h('button', {
                     key: 'wn-' + id,
                     type: 'button',
                     className: 'sw-pdeps-wavenode' + (isDirty ? ' is-dirty' : ''),
-                    title: (chap !== '' ? '所属章：' + chap + ' · ' : '') + '点击切换回编辑依赖并聚焦该节点',
+                    title: (chap !== '' ? '所属章：' + chap + ' · ' : '') + '点击切换回编辑依赖并聚焦该节点' + extTipSuffix,
                     onClick: () => {
                       setSelection({ kind: 'unit', id })
                       setViewMode('edit')
@@ -1026,6 +1653,12 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
                     num !== '' ? h('span', { className: 'sw-pdeps-candnum' }, num) : null,
                     h('span', { className: 'sw-pdeps-wavenode-t' }, n.title),
                     isDirty ? h('span', { className: 'sw-pdeps-dot', title: '未保存改动' }) : null,
+                    extSum != null
+                      ? h('span', {
+                        className: 'sw-pdeps-wavenode-ext'
+                          + (extSum.hasMissing ? ' is-missing' : (extSum.hasUnfinished ? ' is-warn' : (extSum.allReady ? ' is-ready' : ' is-draft'))),
+                      }, '跨' + String(extRefs.length))
+                      : null,
                     h('span', { className: 'sw-pdeps-wavenode-dep' }, depCnt > 0 ? '上游 ' + String(depCnt) : '无上游'),
                   )
                 }),
@@ -1072,6 +1705,7 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
           '所有依赖修改仅作用于当前项目，不会改动全局场景模板。',
           '点击左侧具体节点进入单节点依赖编排；点击章节标题可对本章子节批量增删上游依赖。',
           '系统会在勾选时实时检测依赖环并自动禁选会成环的节点，点击「保存」后一次原子生效。',
+          '「跨项目只读参考」为软依赖，可只读引用其他已登记项目的成果节点，不阻塞本地开工，也不改写来源项目文件。',
         ],
       })
       : h(InfoHelpButton, {
@@ -1379,7 +2013,7 @@ export function ProjectDepsModal(props: ProjectDepsModalProps): unknown {
                       toast: props.toast,
                       onEdit: props.onEditUnit ?? defaultEditUnit,
                       onManageChapterKnowledge: props.onManageChapterKnowledge,
-                      onOpenDepsTab: (uid: string) => requestSwitchTab('deps', uid),
+                      onOpenDepsTab: (uid: string, focus?: 'local' | 'external') => requestSwitchTab('deps', uid, focus === 'external'),
                       onDone: props.onSaved,
                       onDirtyChange: (dirty: boolean, msg: string | null) => {
                         setConfigDirty(dirty)

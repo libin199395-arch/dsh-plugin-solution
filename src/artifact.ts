@@ -31,6 +31,8 @@ export interface ArtifactFailure {
   binary?: boolean
   /** 文件总字节数（能给就给，前端用来显示大小）；读不到文件时没有 */
   bytes?: number
+  /** 产物文件尚未落盘（空章节待生成或文件缺失），供前端区分「尚未生成」与读取异常 */
+  missing?: boolean
 }
 export type ArtifactRead = ArtifactText | ArtifactFailure
 
@@ -147,7 +149,7 @@ export function readArtifact(dialog: string, output: string, opts: ReadOptions =
   } catch (e) {
     return { ok: false, error: '读产物失败：' + messageOf(e) }
   }
-  if (st == null) return { ok: false, error: '产物不存在：' + abs }
+  if (st == null) return { ok: false, error: '产物不存在：' + abs, missing: true }
   if (st.isDirectory()) return { ok: false, error: '产物路径是目录：' + abs }
 
   const total = st.size

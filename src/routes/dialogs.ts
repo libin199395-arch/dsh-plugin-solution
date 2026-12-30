@@ -14,7 +14,7 @@ import { applyScenarioKnowledgeToProject } from '../knowledge.js'
 import { ensureProjectDefaultCover } from '../coverlib.js'
 import { isDeliverableNode, lint, type Board, type Unit } from '../schema.js'
 import { appendEvent, boardFile, load, save, withLock } from '../store.js'
-import { disposeAllRuntimeHandlesForProject, hasActiveImSessionForProject, isRunning, isSameOrAncestorDir } from '../driver.js'
+import { disposeAllRuntimeHandlesForProject, hasActiveImSessionForProject, isRunning, isSameOrAncestorDir, projectLiveRunStatus } from '../driver.js'
 import { clearPendingConfirmsForProject } from '../host-tools/confirm-guard.js'
 import { parseScenario, resolveBoardScenario, scanScenarioRoots, scenarioIdOf, type Scenario } from '../scenario.js'
 import type { UpgradeContext } from '../upgrade.js'
@@ -30,6 +30,7 @@ import {
   matchSectionsToLibrary,
   suggestImportTree,
   suggestProjectName,
+  syncBoardFormsFromLibrary,
   type ImportCreateItem,
 } from '../projectimport.js'
 import { executeImportCreateProject, resolveDefaultPrereqScenario, summarizeDefaultPrereqs } from './project-import.js'
@@ -71,6 +72,7 @@ interface CachedDialogEntry {
   nodes: number
   tasks: number
   done: number
+  blocked: number
   updatedAt: string
   storedWs: WorkspaceSummary | null
 }
@@ -302,6 +304,9 @@ export interface DialogEntry {
   nodes: number
   tasks: number
   done: number
+  blocked: number
+  running: boolean
+  doing: number
   updatedAt: string
   workspace: WorkspaceSummary | null
 }
@@ -312,6 +317,7 @@ function toDialogEntry(
   cached: CachedDialogEntry,
   workspaces?: WorkspaceBridge,
 ): DialogEntry {
+  const live = projectLiveRunStatus(dir)
   return {
     name: cached.rawName ?? fallbackName,
     dir,
@@ -323,6 +329,9 @@ function toDialogEntry(
     nodes: cached.nodes,
     tasks: cached.tasks,
     done: cached.done,
+    blocked: cached.blocked,
+    running: live.running,
+    doing: live.doing,
     updatedAt: cached.updatedAt,
     workspace: resolveStoredWorkspaceLink(dir, cached.storedWs, workspaces),
   }
@@ -388,6 +397,7 @@ export function dialogEntryOf(dir: string, fallbackName: string, workspaces?: Wo
       nodes: mainNodes.length,
       tasks: taskNodes.length,
       done: taskNodes.filter((x) => x.status === 'done').length,
+      blocked: taskNodes.filter((x) => x.status === 'blocked').length,
       updatedAt: boardStat.mtime.toISOString(),
       storedWs: wsMtimeMs > 0 ? readStoredWorkspaceLink(dir) : null,
     }
@@ -1319,6 +1329,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
         const dryRun = body.dryRun === true
         const overwriteCustom = body.overwriteCustom === true
         const addPrereqs = body.addPrereqs === true
+        const syncForms = body.syncForms !== false
         const rawPrereqSc = typeof body.prereqScenario === 'string' ? body.prereqScenario.trim() : ''
         const explicitPrereqSc = rawPrereqSc !== '' ? resolveScenarioLoose(deps, rawPrereqSc) : null
         if (rawPrereqSc !== '' && explicitPrereqSc == null) {
@@ -1350,6 +1361,9 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             dryRun,
             overwriteCustom,
           })
+          const formResult = syncForms
+            ? syncBoardFormsFromLibrary({ board: loaded.board, nodesDir, dryRun })
+            : { dryRun, nodesDir, formsScanned: 0, formsUpdated: 0, fieldsAdded: 0, updatedFormTitles: [], updatedUnitIds: [] }
           const missingPrereqs = !hasBoardPrereqNodes(loaded.board)
           const prereqSc = missingPrereqs
             ? (explicitPrereqSc
@@ -1387,7 +1401,7 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
             })
             prereqsAdded = appliedPrereq.added
           }
-          if (!dryRun && (result.applied > 0 || prereqsAdded > 0)) {
+          if (!dryRun && (result.applied > 0 || prereqsAdded > 0 || formResult.formsUpdated > 0)) {
             const saved = save(dialog, loaded.board, { actor: 'solution:match_library' })
             appendEvent(dialog, {
               kind: 'board_edit',
@@ -1395,18 +1409,20 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
               applied: result.applied,
               skippedCustom: result.skippedCustom,
               ...(prereqsAdded > 0 ? { prereqsAdded } : {}),
+              ...(formResult.formsUpdated > 0 ? { formsUpdated: formResult.formsUpdated, fieldsAdded: formResult.fieldsAdded } : {}),
               version: saved.version,
             })
             invalidateStateSnapshot(dialog)
           }
-          return { ok: true as const, result, missingPrereqs, prereqPreview, prereqsAdded }
+          return { ok: true as const, result, formResult, missingPrereqs, prereqPreview, prereqsAdded }
         })
         if (!out.ok) return sendErr(res, out.status, out.error)
-        if (!dryRun && (out.result.applied > 0 || out.prereqsAdded > 0)) {
+        if (!dryRun && (out.result.applied > 0 || out.prereqsAdded > 0 || out.formResult.formsUpdated > 0)) {
           try { deps.cloudDaemon?.notifyLocalProjectWrite(dialog) } catch { /* ignore */ }
           deps.log('project match-library ' + dialog + ' applied=' + String(out.result.applied)
             + ' skippedCustom=' + String(out.result.skippedCustom)
-            + (out.prereqsAdded > 0 ? ' prereqsAdded=' + String(out.prereqsAdded) : ''))
+            + (out.prereqsAdded > 0 ? ' prereqsAdded=' + String(out.prereqsAdded) : '')
+            + (out.formResult.formsUpdated > 0 ? ' formsUpdated=' + String(out.formResult.formsUpdated) + ' fieldsAdded=' + String(out.formResult.fieldsAdded) : ''))
         }
         return sendJson(res, 200, {
           ok: true,
@@ -1414,6 +1430,10 @@ export function createDialogsHandlers(ctx: DialogsCtx): RouteHandler[] {
           missingPrereqs: out.missingPrereqs,
           prereqPreview: out.prereqPreview,
           prereqsAdded: out.prereqsAdded,
+          formsScanned: out.formResult.formsScanned,
+          formsUpdated: out.formResult.formsUpdated,
+          fieldsAdded: out.formResult.fieldsAdded,
+          updatedFormTitles: out.formResult.updatedFormTitles,
         })
       },
     },

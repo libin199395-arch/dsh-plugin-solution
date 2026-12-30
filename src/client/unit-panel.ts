@@ -14,7 +14,7 @@ import { displayHeadingNum } from './work-tree.js'
 import type { ActiveSearch } from './search-modal.js'
 import { UnitContent, verTime, type UnitContentActionHandle } from './unit-content.js'
 import { RetryReviewButton, UnitAuxDock } from './unit-aux-dock.js'
-import type { UnitPatch } from '../api.js'
+import type { ExternalDepRef, ExternalDepResolvedView, UnitPatch } from '../api.js'
 import type { DocFormatRecord } from '../formatlib.js'
 import { confirmActionOf, depsActionOf } from '../gatelogic.js'
 import { splitPendingTips } from '../pendingtips.js'
@@ -57,6 +57,7 @@ export function rejectLabelOf(n: Node): string {
   if (n.rejectRegen === true) return '重新生成：'
   const by = String(n.rejectBy ?? '')
   if (by === '' || by === 'human' || by.startsWith('human')) return '打回：'
+  if (by === 'solution:sentinel') return '异常熔断：'
   if (by === 'solution:driver') {
     const why = String(n.reject ?? '')
     if (/TIMEOUT/i.test(why)) return '上次超时：'
@@ -64,6 +65,119 @@ export function rejectLabelOf(n: Node): string {
     return '上次未通过：'
   }
   return '上次失败：'
+}
+
+/** 展示失败/阻塞原因前剥离可能残留的本机绝对路径，防止历史记录或报错原文外泄磁盘目录 */
+function sanitizeRejectDisplayText(raw: string): string {
+  return String(raw ?? '')
+    .replace(/(?<![A-Za-z0-9_])[A-Za-z]:(?!\/\/)(?:\\\\|\\|\/)[^\s"'`<>|)\],;，；）]+/g, (m) => {
+      const segs = m.split(/[\\/]+/).filter(Boolean)
+      const last = segs.length > 1 ? segs[segs.length - 1] : ''
+      return last !== '' && !/^[A-Za-z]:$/.test(last) ? last : '本地文件'
+    })
+    .replace(/(^|[\s"'`(=:（])(\/(?:Users|home|var|tmp|opt|etc|mnt|private|Volumes|root|usr)\/[^\s"'`<>|)\],;，；）]+)/g, (_m, pfx: string, full: string) => {
+      const segs = full.split('/').filter(Boolean)
+      const last = segs.length > 1 ? segs[segs.length - 1] : ''
+      return pfx + (last !== '' ? last : '本地文件')
+    })
+}
+
+function normUnitExtDir(raw: string | undefined): string {
+  const s = typeof raw === 'string' ? raw.trim() : ''
+  if (s === '') return ''
+  const slash = s.replace(/\\/g, '/')
+  return (slash.length > 1 ? slash.replace(/\/+$/, '') : slash).toLowerCase()
+}
+
+function unitExtMatchKey(ref: Partial<Pick<ExternalDepRef, 'projectId' | 'projectDir' | 'projectName' | 'unitId'>>): string {
+  const uid = typeof ref.unitId === 'string' ? ref.unitId.trim().toLowerCase() : ''
+  if (uid === '') return ''
+  const pid = typeof ref.projectId === 'string' ? ref.projectId.trim().toLowerCase() : ''
+  const pdir = normUnitExtDir(ref.projectDir)
+  const pname = typeof ref.projectName === 'string' ? ref.projectName.trim().toLowerCase() : ''
+  const part = pid !== '' ? 'id:' + pid : (pdir !== '' ? 'dir:' + pdir : (pname !== '' ? 'name:' + pname : ''))
+  return part !== '' ? part + '\0' + uid : ''
+}
+
+function resolveUnitExtDepRows(
+  refs: readonly ExternalDepRef[] | undefined,
+  resolvedList: readonly ExternalDepResolvedView[] | undefined,
+): Array<{
+  key: string
+  projectName: string
+  unitTitle: string
+  kindLabel: string
+  statusLabel: string
+  cls: 'is-ready' | 'is-warn' | 'is-missing' | 'is-draft'
+  group: 'ready' | 'unfinished' | 'missing' | 'draft'
+  warning: string
+  tooltip: string
+}> {
+  if (!Array.isArray(refs) || refs.length === 0) return []
+  const resolved = Array.isArray(resolvedList) ? resolvedList : []
+  const byKey = new Map<string, ExternalDepResolvedView>()
+  for (const r of resolved) {
+    const k = unitExtMatchKey(r)
+    if (k !== '' && !byKey.has(k)) byKey.set(k, r)
+  }
+  const seen = new Set<string>()
+  const out: Array<{
+    key: string
+    projectName: string
+    unitTitle: string
+    kindLabel: string
+    statusLabel: string
+    cls: 'is-ready' | 'is-warn' | 'is-missing' | 'is-draft'
+    group: 'ready' | 'unfinished' | 'missing' | 'draft'
+    warning: string
+    tooltip: string
+  }> = []
+  for (const ref of refs) {
+    if (ref == null || typeof ref !== 'object') continue
+    const uid = typeof ref.unitId === 'string' ? ref.unitId.trim() : ''
+    if (uid === '') continue
+    const key = unitExtMatchKey(ref)
+    if (key === '' || seen.has(key)) continue
+    seen.add(key)
+    const hit = byKey.get(key)
+      ?? resolved.find((r) => {
+        if ((r.unitId ?? '').trim().toLowerCase() !== uid.toLowerCase()) return false
+        const rdir = normUnitExtDir(r.projectDir)
+        const cdir = normUnitExtDir(ref.projectDir)
+        if (rdir !== '' && cdir !== '' && rdir === cdir) return true
+        const rname = (r.projectName ?? '').trim().toLowerCase()
+        const cname = (ref.projectName ?? '').trim().toLowerCase()
+        return rname !== '' && cname !== '' && rname === cname
+      })
+      ?? null
+    const st = hit?.status
+    let statusLabel = '待同步'
+    let cls: 'is-ready' | 'is-warn' | 'is-missing' | 'is-draft' = 'is-draft'
+    let group: 'ready' | 'unfinished' | 'missing' | 'draft' = 'draft'
+    if (st === 'ready') { statusLabel = '就绪'; cls = 'is-ready'; group = 'ready' }
+    else if (st === 'unfinished') { statusLabel = '未完成'; cls = 'is-warn'; group = 'unfinished' }
+    else if (st === 'missing_file') { statusLabel = '产物缺失'; cls = 'is-missing'; group = 'missing' }
+    else if (st === 'missing_unit') { statusLabel = '节点缺失'; cls = 'is-missing'; group = 'missing' }
+    else if (st === 'missing_project') { statusLabel = '项目缺失'; cls = 'is-missing'; group = 'missing' }
+
+    const kind = hit?.unitKind
+    const kindLabel = kind === 'form' ? '表单' : kind === 'script' ? '脚本' : kind === 'figure' ? '图件' : kind === 'text' ? '正文' : ''
+    const projectName = sanitizeRejectDisplayText(
+      (hit?.projectName ?? '').trim() !== '' ? hit!.projectName : (ref.projectName ?? ''),
+    ).trim() || '外部项目'
+    const unitTitle = sanitizeRejectDisplayText(
+      (hit?.unitTitle ?? '').trim() !== '' ? hit!.unitTitle : ((ref.unitTitle ?? '').trim() !== '' ? ref.unitTitle! : uid),
+    ).trim() || uid
+    const warning = sanitizeRejectDisplayText(String(hit?.warning ?? '')).trim()
+    const tooltip = [
+      '跨项目只读参考（软依赖）',
+      projectName + ' · ' + unitTitle + (kindLabel !== '' ? '（' + kindLabel + '）' : ''),
+      '状态：' + statusLabel,
+      ...(warning !== '' ? [warning] : []),
+    ].join(' · ')
+    out.push({ key, projectName, unitTitle, kindLabel, statusLabel, cls, group, warning, tooltip })
+  }
+  return out
 }
 
 export type UnifiedRegenDecision = {
@@ -179,7 +293,9 @@ export function primaryActionOf(n: Node): PrimaryAction {
     }
   }
   if (kind === 'script') {
-    return { kind: 'none', label: '开工时自动生成', hint: '脚本段：开工时由脚本 / 片段直接产出，不需要手动点' }
+    return producedOf(n)
+      ? { kind: 'gen', label: '重新生成', hint: '按当前固定模板或脚本重新生成这一节（旧版留在版本管理）' }
+      : { kind: 'gen', label: '生成', hint: '立即按固定模板或脚本生成这一节' }
   }
   if (kind === 'text') {
     return producedOf(n)
@@ -597,6 +713,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const [artSha1, setArtSha1] = useState<string | undefined>(undefined)
   const lastArtKeyRef = useRef('')
   const [artErr, setArtErr] = useState('')
+  const [artMissing, setArtMissing] = useState(false)
   const [artBinary, setArtBinary] = useState(false)
   const [artBytes, setArtBytes] = useState(0)
   const [artHeadingNum, setArtHeadingNum] = useState('')
@@ -605,6 +722,7 @@ export function UnitPanel(props: UnitPanelProps): unknown {
   const [artCaptionNumbering, setArtCaptionNumbering] = useState<'seq' | 'chapter' | 'field' | undefined>(undefined)
   const contentActRef = useRef<UnitContentActionHandle | null>(null)
   const [contentEditing, setContentEditing] = useState(false)
+  const [extDepsExpanded, setExtDepsExpanded] = useState(false)
   const [artSeq, setArtSeq] = useState(0)
   const [imRefreshSeq, setImRefreshSeq] = useState(0)
   const [unitMediaSeq, setUnitMediaSeq] = useState(0)
@@ -640,14 +758,16 @@ export function UnitPanel(props: UnitPanelProps): unknown {
     const nodeChanged = lastArtKeyRef.current !== curArtKey
     lastArtKeyRef.current = curArtKey
     if (nodeChanged) {
-      setArt(null); setArtSha1(undefined); setArtErr(''); setArtBinary(false); setArtBytes(0)
+      setArt(null); setArtSha1(undefined); setArtErr(''); setArtMissing(false); setArtBinary(false); setArtBytes(0)
       setArtHeadingNum(''); setArtFigureOffset(0); setArtTableOffset(0); setArtCaptionNumbering(undefined)
+      setExtDepsExpanded(false)
     }
     void apiGet<{
       ok?: boolean
       text?: string
       sha1?: string
       error?: string
+      missing?: boolean
       truncated?: boolean
       binary?: boolean
       bytes?: number
@@ -663,15 +783,19 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         setArtTableOffset(typeof j.chapterTableOffset === 'number' && Number.isFinite(j.chapterTableOffset) ? Math.max(0, Math.floor(j.chapterTableOffset)) : 0)
         setArtCaptionNumbering(j.captionNumbering === 'seq' || j.captionNumbering === 'chapter' || j.captionNumbering === 'field' ? j.captionNumbering : undefined)
         if (j.ok === false) {
+          const errText = String(j.error ?? '读不到生成内容')
+          const isMissing = j.missing === true || /^产物不存在[：:]/.test(errText)
           setArt(null)
           setArtSha1(undefined)
-          setArtErr(String(j.error ?? '读不到生成内容'))
+          setArtErr(errText)
+          setArtMissing(isMissing)
           setArtBinary(j.binary === true)
           setArtBytes(Number(j.bytes ?? 0))
           if (!nodeChanged && j.binary === true) setUnitMediaSeq((x) => x + 1)
         } else {
           setArt(String(j.text ?? ''))
           setArtSha1(typeof j.sha1 === 'string' ? j.sha1 : undefined)
+          setArtMissing(false)
           setArtBinary(false)
           setArtBytes(Number(j.bytes ?? 0))
           setArtErr(j.truncated === true ? '内容超过 8MB，面板只显示前 8MB；请用「版本记录」或外部编辑器处理' : '')
@@ -679,7 +803,10 @@ export function UnitPanel(props: UnitPanelProps): unknown {
         }
       })
       .catch((e: unknown) => {
-        if (alive && artReqSeqRef.current === reqSeq) setArtErr(e instanceof Error ? e.message : String(e))
+        if (alive && artReqSeqRef.current === reqSeq) {
+          setArtMissing(false)
+          setArtErr(e instanceof Error ? e.message : String(e))
+        }
       })
     return () => { alive = false }
   }, [artSyncKey])
@@ -827,8 +954,8 @@ export function UnitPanel(props: UnitPanelProps): unknown {
 
   const artSplit = art == null ? null : splitPendingTips(art)
   const artBody = artSplit == null ? null : artSplit.body
-  const artBad = artErr !== ''
   const outIsPlainText = /\.(md|markdown|txt)$/i.test(n.output)
+  const artBad = artErr !== '' && !(outIsPlainText && artMissing && !artBinary)
   const canEditContent = !isForm && n.output !== ''
   const canDepositKb = !isForm && outIsPlainText && artBody != null && artBody.trim() !== ''
   const canReadAloud = canDepositKb && hasDshmReadAloudBridge()
@@ -1004,14 +1131,87 @@ export function UnitPanel(props: UnitPanelProps): unknown {
               ? null
               : h('button', { className: 'sw-mini', onClick: () => props.onAuditRetry?.() }, '重试'))
           : null,
-        n.reject != null ? h('div', { className: 'sw-warn sw-warn-inline', title: rejectLabelOf(n) + n.reject }, rejectLabelOf(n) + n.reject) : null,
+        n.reject != null
+          ? (() => {
+            const cleanReject = sanitizeRejectDisplayText(n.reject)
+            return h('div', { className: 'sw-warn sw-warn-inline', title: rejectLabelOf(n) + cleanReject }, rejectLabelOf(n) + cleanReject)
+          })()
+          : null,
+        (n.externalDeps ?? []).length > 0
+          ? (() => {
+            const extRows = resolveUnitExtDepRows(n.externalDeps, n.externalDepsResolved)
+            if (extRows.length === 0) return null
+            const readyCnt = extRows.filter((r) => r.group === 'ready').length
+            const unfinishedCnt = extRows.filter((r) => r.group === 'unfinished').length
+            const missingCnt = extRows.filter((r) => r.group === 'missing').length
+            const allReady = readyCnt === extRows.length
+            const collapsible = extRows.length > 3
+            const showList = !collapsible || extDepsExpanded
+            return h('div', { className: 'sw-unit-extdeps', role: 'region', 'aria-label': '跨项目只读参考' },
+              h('div', { className: 'sw-unit-extdeps-hd' },
+                h('div', { className: 'sw-unit-extdeps-hl' },
+                  h('span', { className: 'sw-unit-extdeps-title' }, '跨项目只读参考'),
+                  h('span', { className: 'sw-unit-extdeps-cnt' }, String(extRows.length) + ' 项'),
+                  allReady
+                    ? h('span', { className: 'sw-unit-extdeps-st is-ready' }, '全部就绪')
+                    : [
+                      unfinishedCnt > 0
+                        ? h('span', { key: 'unfin', className: 'sw-unit-extdeps-st is-warn' }, '未完成 ' + String(unfinishedCnt))
+                        : null,
+                      missingCnt > 0
+                        ? h('span', { key: 'miss', className: 'sw-unit-extdeps-st is-missing' }, '来源缺失 ' + String(missingCnt))
+                        : null,
+                      readyCnt > 0 && (unfinishedCnt > 0 || missingCnt > 0)
+                        ? h('span', { key: 'rdy', className: 'sw-unit-extdeps-st is-ready' }, '就绪 ' + String(readyCnt))
+                        : null,
+                    ],
+                  h('span', { className: 'sw-unit-extdeps-note' }, '软依赖 · 不阻塞生成'),
+                ),
+                h('div', { className: 'sw-unit-extdeps-acts' },
+                  collapsible
+                    ? h('button', {
+                      type: 'button',
+                      className: 'sw-mini sw-unit-extdeps-toggle',
+                      'aria-expanded': extDepsExpanded,
+                      onClick: () => setExtDepsExpanded((v) => !v),
+                    }, extDepsExpanded ? '收起' : '展开全部（' + String(extRows.length) + '）')
+                    : null,
+                  props.onOpenDepsConfig != null
+                    ? h('button', {
+                      type: 'button',
+                      className: 'sw-mini sw-unit-extdeps-btn',
+                      title: '打开节点管理调整跨项目只读参考与前置依赖',
+                      onClick: () => props.onOpenDepsConfig?.(n.id, 'deps'),
+                    }, '调整依赖')
+                    : null,
+                ),
+              ),
+              showList
+                ? h('div', { className: 'sw-unit-extdeps-list' },
+                  ...extRows.map((row) => h('div', { key: 'uext-' + row.key, className: 'sw-unit-extdeps-row' },
+                    h('div', { className: 'sw-unit-extdeps-row-main', title: row.tooltip },
+                      h('span', { className: 'sw-unit-extdeps-st ' + row.cls }, row.statusLabel),
+                      h('span', { className: 'sw-unit-extdeps-row-t' }, row.projectName + ' · ' + row.unitTitle),
+                      row.kindLabel !== ''
+                        ? h('span', { className: 'sw-unit-extdeps-kind' }, row.kindLabel)
+                        : null,
+                    ),
+                    row.warning !== ''
+                      ? h('div', { className: 'sw-unit-extdeps-warn' }, row.warning)
+                      : null,
+                  )),
+                )
+                : null,
+            )
+          })()
+          : null,
         h(UnitContent, {
           key: 'content-' + n.id,
           artifactBtn: null,
           hideHeader: true,
           actionRef: contentActRef,
           onEditingChange: setContentEditing,
-          n, primary, isForm, art, artSha1, artErr, artBinary, artBytes, formLabels,
+          n, primary, isForm, art, artSha1, artErr, artMissing, artBinary, artBytes, formLabels,
           headingNum: props.headingNum ?? (artHeadingNum !== '' ? artHeadingNum : undefined),
           figureOffset: artFigureOffset,
           tableOffset: artTableOffset,

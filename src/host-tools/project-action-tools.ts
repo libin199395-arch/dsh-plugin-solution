@@ -6,19 +6,21 @@ import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { outputAbs } from '../artifact.js'
-import { isAbortRequested } from '../control.js'
+import { inflight, isAbortRequested } from '../control.js'
 import { ensureProjectDefaultCover } from '../coverlib.js'
 import { buildBoard } from '../create.js'
 import { buildStarterTemplate, DELIVERABLE_SRC_REL, deliverableKindOf, listDeliverables, readPptDeck, writeDeliverableState, writePptDeck } from '../deliverable.js'
-import { allDispatchIds, canUnblockForDispatch, driverWithRunOptions, isAutoRunning, isUnitBusy, runWave } from '../driver.js'
+import { DEFAULT_DISPATCH_PARAMS } from '../dispatch.js'
+import { allDispatchIds, canUnblockForDispatch, clearUnitAlert, driverWithRunOptions, emitImEvent, isAutoRunning, isRunning, isUnitBusy, runWave } from '../driver.js'
 import { addUnit } from '../edit.js'
 import { resolveNodesDir } from '../libview.js'
 import { normalizeInputs } from '../materials.js'
 import { headingNumbersOf } from '../outline.js'
+import { planDispatch } from '../pools.js'
 import { PPT_THEMES, createDefaultPptDeck, isPptAspectRatio, isPptThemeId, normalizePptDeck, normalizePptSlide, validatePptDeck, type PptAspectRatio, type PptDeck, type PptThemeId } from '../pptschema.js'
 import { listCustomPptThemes } from '../pptthemelib.js'
-import { ensureBoardPrereqNodes, hasBoardPrereqNodes, matchBoardUnitsToLibrary } from '../projectimport.js'
-import { rejectUnits } from '../review.js'
+import { ensureBoardPrereqNodes, hasBoardPrereqNodes, matchBoardUnitsToLibrary, syncBoardFormsFromLibrary } from '../projectimport.js'
+import { reclaimUnits, rejectUnits } from '../review.js'
 import { rememberProject } from '../routes/dialogs.js'
 import { resolveDefaultPrereqScenario } from '../routes/project-import.js'
 import { resolvePluginRootFrom, safeDialogName, scenarioSlug } from '../routes/shared.js'
@@ -27,6 +29,7 @@ import { resolveBoardScenario, type Scenario } from '../scenario.js'
 import { isDeliverableNode, isFormUnit, type Board, type Unit } from '../schema.js'
 import type { ChatUiAction } from '../session-diag.js'
 import { buildScriptVars, isSafeTemplateId, removeProjectTemplateText, TEMPLATE_MAX_BYTES, writeProjectTemplateText } from '../snippet.js'
+import { blocksDownstream, fromUnit } from '../statemachine.js'
 import { SCRIPT_MAX_BYTES, isSafeUnitScriptFileId, validateUnitScriptSyntax } from '../scriptrunner.js'
 import {
   dryRunProjectUnitScript,
@@ -73,7 +76,7 @@ import {
   handleAttachMaterialAction,
   handleExtractPdfImagesAction,
   handleFillFormAction,
-  importMaterialsToProjectLibrary,
+  importMaterialsToGlobalOriginals,
   listUnsubmittedForms,
   resolveMaterialCandidates,
 } from './project-form-materials.js'
@@ -86,8 +89,8 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
     parameters: {
       name: { type: 'string', required: true, description: '新方案项目名称（1–80 字，不可与已有项目重名）' },
       scenario: { type: 'string', required: true, description: '目标场景名称（支持精确或唯一模糊匹配）' },
-      materialFiles: { type: 'array', items: { type: 'string' }, description: '可选：随新项目一并入库到项目 素材库/（带台账索引）的白名单聊天上传参考文档文件名列表' },
-      materialUnits: { type: 'array', items: { type: 'string' }, description: '可选：创建项目时同步把 materialFiles 绑定到指定节点（节点 id 或标题列表）的取材清单 inputs；省略则仅入库至项目 素材库/' },
+      materialFiles: { type: 'array', items: { type: 'string' }, description: '可选：随新项目一并入库到全局「文件管理」（按内容自动去重复用）的白名单聊天上传参考文档文件名列表' },
+      materialUnits: { type: 'array', items: { type: 'string' }, description: '可选：创建项目时同步把 materialFiles 以 orig:<id> 绑定到指定节点（节点 id 或标题列表）的取材清单 inputs；省略则仅入库至全局「文件管理」' },
       confirmed: { type: 'boolean', description: '确认标志：仅当用户明确同意创建后传 true；未传或 false 时只返回待确认预览' },
       confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认创建时原样回传（严禁同轮自批）' },
     },
@@ -172,6 +175,7 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
           },
           attachedMaterials: { type: 'array', items: { type: 'string' } },
           materialRels: { type: 'array', items: { type: 'string' } },
+          originalIds: { type: 'array', items: { type: 'string' } },
           pageCount: { type: 'integer' },
           extractedImages: {
             type: 'array',
@@ -213,7 +217,7 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
             `- 项目名称：${value.name ?? ''}`,
             `- 所选场景：${value.scenario ?? ''}`,
             ...(value.attachedMaterials != null && value.attachedMaterials.length > 0
-              ? [`- 将同步入库项目素材库（素材库/）：${value.attachedMaterials.join('、')}`]
+              ? [`- 将同步入库全局「文件管理」（按内容自动去重复用）：${value.attachedMaterials.join('、')}`]
               : []),
             '',
             formatConfirmPendingFooter(value.confirmToken),
@@ -227,10 +231,13 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
           `- 初始节点数：${value.nodesCount ?? 0}`,
         ]
         if (value.attachedMaterials != null && value.attachedMaterials.length > 0) {
+          const refsPart = value.materialRels != null && value.materialRels.length > 0
+            ? `（${value.materialRels.join('、')}）`
+            : ''
           const bindPart = value.boundUnitIds != null && value.boundUnitIds.length > 0
-            ? `（已同时绑定到节点：${value.boundUnitIds.join('、')}）`
-            : '（仅入库至项目素材库，如需供特定节点写手读取可再用 attach_material 指定 units/chapter 绑定）'
-          lines.push(`- 已入库项目素材库（素材库/）：${value.attachedMaterials.join('、')}${bindPart}`)
+            ? `，已同时绑定到节点：${value.boundUnitIds.join('、')}`
+            : '（仅入库至全局「文件管理」，如需供特定节点写手读取可再用 attach_material 或 solution_originals 指定 units/chapter 绑定）'
+          lines.push(`- 已入库全局「文件管理」：${value.attachedMaterials.join('、')}${refsPart}${bindPart}`)
         }
         if (value.forms != null && value.forms.length > 0) {
           lines.push('', `## 全部前置表单清单（共 ${value.forms.length} 张；fill_form 省略 unit 时将自动分派到各自表单）`)
@@ -311,10 +318,15 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
         },
         args.confirmed === true,
         args.confirmToken,
+        buildConfirmTargetKey('solution_create_project', dir),
       )
       if (!createGuard.ok) {
-        const bindNote = materialUnitQueries.length > 0 ? `并绑定到 ${materialUnitQueries.join('、')}` : '（暂不自动挂载到具体节点）'
-        const matPart = materialNames.length > 0 ? `，并同步入库 ${materialNames.length} 份文档至项目 素材库/（${materialNames.join('、')}）${bindNote}` : ''
+        const bindNote = materialUnitQueries.length > 0
+          ? `并以 orig:<id> 绑定到 ${materialUnitQueries.join('、')}`
+          : '（暂不自动挂载到具体节点）'
+        const matPart = materialNames.length > 0
+          ? `，并同步入库 ${materialNames.length} 份文档至全局「文件管理」（按内容自动去重复用：${materialNames.join('、')}）${bindNote}`
+          : ''
         const summaryBase = name.length > 74
           ? `创建项目「${name.slice(0, 73)}…」`
           : `创建项目「${name}」`
@@ -325,7 +337,7 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
           `所属场景：${sc.name}`,
           ...(defaultInfo.defaultNodes > 0 ? [`默认节点数：${defaultInfo.defaultNodes} 个`] : []),
           ...(materialNames.length > 0
-            ? [`随建入库材料：${materialNames.join('、')}${materialUnitQueries.length > 0 ? `（绑定到：${materialUnitQueries.join('、')}）` : '（仅入库至项目素材库）'}`]
+            ? [`随建入库文件：${materialNames.join('、')}${materialUnitQueries.length > 0 ? `（入全局「文件管理」按内容自动去重复用，并以 orig:<id> 绑定到：${materialUnitQueries.join('、')}）` : '（仅入库至全局「文件管理」，按内容自动去重复用）'}`]
             : []),
         ]
         const preview = `将创建方案项目《${name}》（按场景《${sc.name}》${defaultInfo.defaultNodes > 0 ? `，预计初始化 ${defaultInfo.defaultNodes} 个默认节点` : ''}）${matPart}`
@@ -337,7 +349,7 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
           scenario: sc.name,
           project: dir,
           nodesCount: defaultInfo.defaultNodes,
-          ...(materialNames.length > 0 ? { attachedMaterials: materialNames, materialRels: materialNames.map((m) => '素材库/' + m) } : {}),
+          ...(materialNames.length > 0 ? { attachedMaterials: materialNames } : {}),
           preview: preview + confirmBlockSuffix(createGuard),
           uiAction: {
             kind: 'confirm_action',
@@ -351,6 +363,7 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
+      const importedMaterials = importMaterialsToGlobalOriginals(deps, materialItems)
       mkdirSync(dir, { recursive: true })
       const created = await withLock(dir, () => {
         if (existsSync(boardFile(dir))) {
@@ -358,17 +371,16 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
         }
         const built = buildBoard({ dir, name, goal: '', scenario: sc })
         mkdirSync(join(dir, '.plan-board'), { recursive: true })
-        const importedMaterials = importMaterialsToProjectLibrary(dir, materialItems)
         const boundUnitIds: string[] = []
         if (importedMaterials.length > 0 && materialUnitQueries.length > 0) {
-          const rels = importedMaterials.map((m) => m.rel)
+          const origRefs = importedMaterials.map((m) => m.origRef)
           const seenIds = new Set<string>()
           const at = new Date().toISOString()
           for (const uq of materialUnitQueries) {
             const ru = resolveUnitInBoard(built.board, uq)
             if (!ru.ok || ru.unit.status === 'canceled' || seenIds.has(ru.unit.id)) continue
             seenIds.add(ru.unit.id)
-            ru.unit.inputs = normalizeInputs([...(ru.unit.inputs ?? []), ...rels])
+            ru.unit.inputs = normalizeInputs([...(ru.unit.inputs ?? []), ...origRefs])
             ru.unit.updatedAt = at
             boundUnitIds.push(ru.unit.id)
           }
@@ -409,8 +421,9 @@ export function buildCreateProjectTool(deps: HostToolsDeps): ToolDefinition {
         ...(forms.length > 0 ? { forms } : {}),
         ...(created.importedMaterials.length > 0
           ? {
-            attachedMaterials: created.importedMaterials.map((m) => m.name),
-            materialRels: created.importedMaterials.map((m) => m.rel),
+            attachedMaterials: created.importedMaterials.map((m) => m.item.fileName),
+            materialRels: created.importedMaterials.map((m) => m.origRef),
+            originalIds: created.importedMaterials.map((m) => m.item.id),
           }
           : {}),
         ...(created.boundUnitIds.length > 0 ? { boundUnitIds: created.boundUnitIds } : {}),
@@ -564,6 +577,15 @@ function resolveTargetPptDeliverable(
   return { ok: false, error: '该项目有多份 PPT 汇报材料，请明确传入 deliverableId 或 deliverableTitle：' + all.map((d) => d.id + '(' + d.title + ')').join('、') }
 }
 
+const externalDepInputItemSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    project: { type: 'string', required: true, description: '来源方案项目名称或路径标识（须为已登记项目且不能是当前项目自身）' },
+    unit: { type: 'string', required: true, description: '来源项目内的目标任务节点 ID、章节编号或标题' },
+  },
+} as const
+
 const addUnitChildItemSchema = {
   type: 'object',
   additionalProperties: false,
@@ -573,6 +595,7 @@ const addUnitChildItemSchema = {
     prompt: { type: 'string', description: '可选：生成类子节的写作指令' },
     content: { type: 'string', description: '可选：固定模板正文（mode="fixed"）或生成类子节直接落盘的初始正文（mode="generated"，写入后自动归档 v1 并标为已完成待确认态）' },
     deps: { type: 'array', items: { type: 'string' }, description: '可选：前置依赖节点 ID、章节编号或标题数组' },
+    externalDeps: { type: 'array', items: externalDepInputItemSchema, description: '可选：跨项目只读上游依赖数组 [{ project, unit }]（软依赖，不阻塞调度）' },
     tags: { type: 'array', items: { type: 'string' }, description: '可选：子节标签数组' },
   },
 } as const
@@ -580,7 +603,7 @@ const addUnitChildItemSchema = {
 export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_action',
-    description: '对指定或当前方案项目执行受控操作：fill_form（填写项目前置表单：省略 unit 时自动按字段/动态表格定义智能路由到多张表单并在 1 张审批卡内统一落盘，支持标量 fields、动态表格 tables 与可选 submit=true 正式提交产出 _源/*.md）、attach_material（将聊天上传的白名单文档正规入库到项目 素材库/ 并登记 索引.md 台账；可选传 units 或 chapter 显式绑定到对应节点的取材清单 inputs，写手仅按取材纪律读取已挂载素材，不传则仅入库不自动挂载）、extract_pdf_images（将白名单扫描件 PDF 附件按页提取为标准 PNG/JPG 确定性落盘至 _源/媒体/，支持指定 pages 页码与 pageBreak 分页；传 unit 时一步写入/追加至已有节点正文并归档版本，新建附件小节时可先调本动作取返回的 extractedMarkdown 与同轮 add_unit 合并审批一步完成——若目标父章下已有同级子章，请优先用 add_unit(nodeType="module", title="...", children=[{ title: "同名", content: ... }]) 遵循「标题与内容节点分离」规范，或由 add_unit 自动按同级结构补齐同名标题子章与内容节点；遇不支持编码时须直接停机告知用户改传截图，严禁改用 test_unit_script 手解二进制）、read_cover（只读查看当前项目生效封面的来源、Markdown 原文、变量渲染摘要与可用图片清单）、edit_cover（受控修改当前项目本地封面副本 _源/封面.md，支持 edits 局部精确替换或 content 全量替换，仅影响本项目绝不改动全局封面库）、read_format（只读查看当前项目生效合稿格式、绑定来源、已定制模块清单 customSections、页眉页脚覆盖、页面/正文/标题/表格/独立成页规则及全局可用格式清单）、edit_format（受控修改当前项目合稿格式绑定 formatId / resetFormat、通过 formatPatch 就地定制本项目任意版式模块（page/body/headings/headingNumbering/table/image.pageRules/figureCaption/tableCaption/toc/header/footer）、或传 resetOverrides=true 一键恢复继承基准格式，仅影响本项目 _源/格式.json 绝不改动全局格式库）、assemble_doc（触发整册或 scopeUnits 局部合稿生成 Word，支持 autoSign 一键确认待定稿章节并合稿（默认 true，传 false 严格拦截）、trackChanges 修订留痕版、withPdf 同步转 PDF、refreshToc 校准目录页码、指定 formatId/includeCover/includeToc，或传 file 将已有合稿 Word 转为 PDF，支持裸文件名）、list_assembled_files（只读查看项目 成果/ 下已生成的合稿 Word/PDF/Excel 成品清单）、rename_assembled_file（受控重命名项目 成果/ 下的 .docx/.pdf/.xlsx 历史成稿，传 file 指定原文件与 newName 指定新文件名，自动锁定原扩展名且严禁覆盖已有文件）、export_deliverable（exportFormat="list" 时只读查配套材料成品清单；为 docx/pdf/pptx 时导出对应配套材料成品）、update_project_meta（重命名项目与可选同步改目录、设置/清空分类与星标、切换/解绑场景）、rename_unit（修改章/节标题并安全跟随重命名任务节产物）、set_unit_image_layout（为独立图节点设置或清除宽度 imageWidth、对齐 imageAlign、旋转 imageRotate）、move_unit（按 parent/beforeUnit/afterUnit/index 调整章/节排序与归属）、set_unit_instruction（修改或 reset=true 重置单项目节点写作指令）、sign_units（批量确认定稿并写入产物留底，支持章名自动展开已完成节点）、reject_units（附原因批量退回节点并触发重跑）、review_unit（触发单节 AI 质量审查）、batch_replace（跨多节一次性原子查找替换、自动建版本快照并重算 Markdown 表格公式）、set_unit_template（为单个任务节点配置项目级固定模板覆盖、切换 fixed/generated 模式或 reset=true 恢复继承节点库模板；固定模板正文须为标准章节 Markdown，严禁写入封面专用【段落|...】指令，支持 {{var}}、{{var|【待确认】}}、{{var#br=10,18}} 与独立行/表格单元格内 {{ai:槽位名|写作指引|deps=节点ID}}，建议先用 solution_project_snapshot 查询真实 templateVars）、test_unit_script（只读内存干跑试运行项目节点直出脚本 code，基于真实 vars/deps/materials 返回主产物预览、附加产物字节摘要、日志与报错行号，绝不写盘不改板子；仅限验证节点自身直出脚本，严禁当作通用执行器或二进制解码器绕过工具边界，连续失败 ≥3 次须立即停机汇报）、set_unit_script（为单个任务节点配置项目级直出脚本覆盖、切换 mode="script"|"fixed"|"generated" 或 reset=true 恢复继承节点库脚本，写入前强制语法校验；编写或修改直出脚本时须先查看前置依赖真实文件结构，调 test_unit_script 干跑确认 ok=true 且输出符合预期后再调用本动作落盘）、start_run（启动全量自动派工，或传入 scopeUnits 按章/节局部开工；预览自动检查未提交前置表单）、run_unit（派工单节）、regen_unit（重生成单节）、add_unit（在已有项目新增章/子章或任务节：支持 nodeType="module"|"task"、beforeUnit/afterUnit/insertPosition 精确定位与 doc/prepend 前置章；若目标父章下已有同级子章（标题与内容节点分离结构），新增独立小节（含配合 extract_pdf_images 新增附件小节）应优先传 nodeType="module" + title + children=[{ title: "同名", content }] 一步创建，若传 nodeType="task" 系统亦会自动按同级结构原子补齐同名标题子章与内容节点（lead=true）；生成类节传入 content 可直接落盘初始正文并归档 v1、标为已完成待确认态，传 prompt 自动保底格式协议；固定模板节支持 content 静态预检）、update_unit_deps（防成环更新指定节的前置依赖 deps）、create_deliverable（新建 Word 或 PPT 配套材料；新建 PPT 时强烈建议直接传入完整 slides 数组（1–40 页）一步成稿）、read_deliverable（只读查看项目 Word 配套材料模板正文、AI 槽位与已生成内容）、edit_deliverable（受控修改项目 Word 配套材料模板正文、标题或依赖章节，含静态预检）、generate_deliverable（触发项目 Word 配套材料按块 AI 生成，可选 slotKey 仅重跑单槽位）、read_ppt（只读查看项目 PPT 汇报材料的页纲、版式、内容与可用主题）、edit_ppt（受控编辑 PPT：set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲）、match_library（按章节同名补匹配节点库写作指令、技能与验收标准，绝不改动已有正文与确认状态）、open_view（返回页面跳转动作）。project 省略时自动按当前会话目录匹配。除只读 open_view、read_cover、read_format、read_ppt、read_deliverable、list_assembled_files 与 export_deliverable(exportFormat="list") 外，所有写操作与调度操作均须先预览确认再落盘（IM 会话内须跨轮携带 confirmToken 与 confirmed=true）。',
+    description: '对指定或当前方案项目执行受控操作：fill_form（填写项目前置表单：省略 unit 时自动按字段/动态表格定义智能路由到多张表单并在 1 张审批卡内统一落盘，支持标量 fields、动态表格 tables 与可选 submit=true 正式提交产出 _源/*.md）、attach_material（将聊天上传的白名单文档按内容去重统一入库到全局「文件管理」，可选传 units 或 chapter 以 orig:<id> 显式绑定到对应节点的取材清单 inputs，写手仅按取材纪律读取已挂载参考文件，不传则仅入库不自动挂载）、extract_pdf_images（将白名单扫描件 PDF 附件按页提取为标准 PNG/JPG 确定性落盘至 _源/媒体/，支持指定 pages 页码与 pageBreak 分页；传 unit 时一步写入/追加至已有节点正文并归档版本，新建附件小节时可先调本动作取返回的 extractedMarkdown 与同轮 add_unit 合并审批一步完成——若目标父章下已有同级子章，请优先用 add_unit(nodeType="module", title="...", children=[{ title: "同名", content: ... }]) 遵循「标题与内容节点分离」规范，或由 add_unit 自动按同级结构补齐同名标题子章与内容节点；遇不支持编码时须直接停机告知用户改传截图，严禁改用 test_unit_script 手解二进制）、read_cover（只读查看当前项目生效封面的来源、Markdown 原文、变量渲染摘要与可用图片清单）、edit_cover（受控修改当前项目本地封面副本 _源/封面.md，支持 edits 局部精确替换或 content 全量替换，仅影响本项目绝不改动全局封面库）、read_format（只读查看当前项目生效合稿格式、绑定来源、已定制模块清单 customSections、页眉页脚覆盖、页面/正文/标题/表格/独立成页规则及全局可用格式清单）、edit_format（受控修改当前项目合稿格式绑定 formatId / resetFormat、通过 formatPatch 就地定制本项目任意版式模块（page/body/headings/headingNumbering/table/image.pageRules/figureCaption/tableCaption/toc/header/footer）、或传 resetOverrides=true 一键恢复继承基准格式，仅影响本项目 _源/格式.json 绝不改动全局格式库）、assemble_doc（触发整册或 scopeUnits 局部合稿生成 Word，支持 autoSign 一键确认待定稿章节并合稿（默认 true，传 false 严格拦截）、trackChanges 修订留痕版、withPdf 同步转 PDF、refreshToc 校准目录页码、指定 formatId/includeCover/includeToc，或传 file 将已有合稿 Word 转为 PDF，支持裸文件名）、list_assembled_files（只读查看项目 成果/ 下已生成的合稿 Word/PDF/Excel 成品清单）、rename_assembled_file（受控重命名项目 成果/ 下的 .docx/.pdf/.xlsx 历史成稿，传 file 指定原文件与 newName 指定新文件名，自动锁定原扩展名且严禁覆盖已有文件）、export_deliverable（exportFormat="list" 时只读查配套材料成品清单；为 docx/pdf/pptx 时导出对应配套材料成品）、update_project_meta（重命名项目与可选同步改目录、设置/清空分类与星标、切换/解绑场景）、rename_unit（修改章/节标题并安全跟随重命名任务节产物）、set_unit_image_layout（为独立图节点设置或清除宽度 imageWidth、对齐 imageAlign、旋转 imageRotate）、move_unit（按 parent/beforeUnit/afterUnit/index 调整章/节排序与归属）、set_unit_instruction（修改或 reset=true 重置单项目节点写作指令）、sign_units（批量确认定稿并写入产物留底，支持章名自动展开已完成节点）、reject_units（附原因批量退回节点并触发重跑）、review_unit（触发单节 AI 质量审查）、batch_replace（跨多节一次性原子查找替换、自动建版本快照并重算 Markdown 表格公式）、set_unit_template（为单个任务节点配置项目级固定模板覆盖、切换 fixed/generated 模式或 reset=true 恢复继承节点库模板；固定模板正文须为标准章节 Markdown，严禁写入封面专用【段落|...】指令，支持 {{var}}、{{var|【待确认】}}、{{var#br=10,18}} 与独立行/表格单元格内 {{ai:槽位名|写作指引|deps=节点ID}}，建议先用 solution_project_snapshot 查询真实 templateVars）、test_unit_script（只读内存干跑试运行项目节点直出脚本 code，基于真实 vars/deps/materials 返回主产物预览、附加产物字节摘要、日志与报错行号，绝不写盘不改板子；仅限验证节点自身直出脚本，严禁当作通用执行器或二进制解码器绕过工具边界，连续失败 ≥3 次须立即停机汇报）、set_unit_script（为单个任务节点配置项目级直出脚本覆盖、切换 mode="script"|"fixed"|"generated" 或 reset=true 恢复继承节点库脚本，写入前强制语法校验；编写或修改直出脚本时须先查看前置依赖真实文件结构，调 test_unit_script 干跑确认 ok=true 且输出符合预期后再调用本动作落盘）、start_run（启动全量自动派工，或传入 scopeUnits 按章/节局部开工；预览自动检查未提交前置表单）、run_unit（派工单节）、regen_unit（重生成单节）、add_unit（在已有项目新增章/子章或任务节：支持 nodeType="module"|"task"、beforeUnit/afterUnit/insertPosition 精确定位与 doc/prepend 前置章；若目标父章下已有同级子章（标题与内容节点分离结构），新增独立小节（含配合 extract_pdf_images 新增附件小节）应优先传 nodeType="module" + title + children=[{ title: "同名", content }] 一步创建，若传 nodeType="task" 系统亦会自动按同级结构原子补齐同名标题子章与内容节点（lead=true）；生成类节传入 content 可直接落盘初始正文并归档 v1、标为已完成待确认态，传 prompt 自动保底格式协议；固定模板节支持 content 静态预检）、update_unit_deps（防成环更新指定节的项目内前置依赖 deps 及/或跨项目只读上游依赖 externalDeps，支持仅改 deps、仅改 externalDeps 或两者同传）、create_deliverable（新建 Word 或 PPT 配套材料；新建 PPT 时强烈建议直接传入完整 slides 数组（1–40 页）一步成稿）、read_deliverable（只读查看项目 Word 配套材料模板正文、AI 槽位与已生成内容）、edit_deliverable（受控修改项目 Word 配套材料模板正文、标题或依赖章节，含静态预检）、generate_deliverable（触发项目 Word 配套材料按块 AI 生成，可选 slotKey 仅重跑单槽位）、read_ppt（只读查看项目 PPT 汇报材料的页纲、版式、内容与可用主题）、edit_ppt（受控编辑 PPT：set_theme 换肤 / add_slide 增页 / update_slide 改单页 / replace_slides 重构全套页纲）、match_library（按章节同名补匹配节点库写作指令、技能与验收标准，并默认无损增量同步前置表单新增字段与动态表格，绝不改动已有正文、已填表单数据与确认状态）、open_view（返回页面跳转动作）。project 省略时自动按当前会话目录匹配。除只读 open_view、read_cover、read_format、read_ppt、read_deliverable、list_assembled_files 与 export_deliverable(exportFormat="list") 外，所有写操作与调度操作均须先预览确认再落盘（IM 会话内须跨轮携带 confirmToken 与 confirmed=true）。',
     parameters: {
       action: {
         type: 'string',
@@ -628,9 +651,9 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       },
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
       unit: { type: 'string', description: '可选：目标节点 unitId、章节编号或标题（fill_form 省略时自动多表单分派；rename_unit / set_unit_image_layout / move_unit / set_unit_instruction / review_unit / set_unit_template / run_unit / regen_unit / update_unit_deps 使用）' },
-      files: { type: 'array', items: { type: 'string' }, description: '可选：attach_material 时要正规入库到项目 素材库/ 的白名单聊天上传参考文档文件名列表' },
+      files: { type: 'array', items: { type: 'string' }, description: '可选：attach_material 时要按内容去重入库到全局「文件管理」的白名单聊天上传参考文档文件名列表' },
       units: { type: 'array', items: { type: 'string' }, description: '可选：attach_material / sign_units / reject_units / batch_replace 的目标节点列表（支持节点 ID/编号/标题或章名展开；batch_replace 省略时自动扫描全项目命中节点）' },
-      chapter: { type: 'string', description: '可选：attach_material 时同时把入库文件绑定到指定章（模块 id 或标题）下全部任务节点的取材清单 inputs' },
+      chapter: { type: 'string', description: '可选：attach_material 时同时把入库后的 orig:<id> 引用绑定到指定章（模块 id 或标题）下全部任务节点的取材清单 inputs' },
       submit: { type: 'boolean', description: '可选：fill_form 时设为 true，经用户确认后直接正式提交表单产出 _源/*.md 并标为已完成确认态（必填项未齐时自动退回草稿并列出缺失项）；默认 false 仅写入草稿' },
       nodeType: { type: 'string', enum: ['task', 'module'], description: '可选：add_unit 时的新建节点类型（task 任务节，默认；module 章或子章）' },
       parent: { oneOf: [{ type: 'string' }, { type: 'null' }], description: '可选：add_unit / move_unit 时的目标父章（支持章 ID、章节编号或章标题；add_unit 且 nodeType="module" 时省略或传 null/空串表示顶层一级章，传 beforeUnit/afterUnit 时可省略以自动继承参考节点父章；move_unit 移动章到顶层时传 null 或空串）' },
@@ -664,6 +687,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       footer: projectFooterOverrideParamSchema,
       mode: { type: 'string', enum: ['fixed', 'generated', 'script'], description: '可选：set_unit_template / set_unit_script / add_unit 时的节点执行方式（fixed 固定模板 / script 脚本直出 / generated 生成类）' },
       deps: { type: 'array', items: { type: 'string' }, description: '可选：add_unit / update_unit_deps / edit_deliverable 时的前置依赖节点 ID 或标题数组（空数组表示清空）' },
+      externalDeps: { type: 'array', items: externalDepInputItemSchema, description: '可选：add_unit / update_unit_deps 时的跨项目只读上游依赖数组 [{ project, unit }]（传 [] 表示清空跨项目依赖，仅只读引用不阻塞本项目派工）' },
       tags: { type: 'array', items: { type: 'string' }, description: '可选：add_unit 时的新节标签数组' },
       reset: { type: 'boolean', description: '可选：set_unit_template 时设为 true 以清除项目级固定模板覆盖文件、恢复继承节点库模板' },
       fields: {
@@ -680,6 +704,14 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         type: 'array',
         items: { type: 'string' },
         description: '可选：start_run 时指定按章或按节局部开工的范围列表（支持章 ID/章标题/章编号或具体节 ID/节标题/节编号；命中章时自动递归展开该章下全部可执行任务节）',
+      },
+      includeBlocked: {
+        type: 'boolean',
+        description: '可选：start_run 全量开工时是否一并干净解封阻塞（失败暂停）节点重试并自动续跑下游（默认 false）',
+      },
+      reclaimStale: {
+        type: 'boolean',
+        description: '可选：start_run 时若项目非运行态存在中断卡死的生成中节点，是否立即免等租约回收并开跑（默认 false）',
       },
       deliverableKind: { type: 'string', enum: ['doc', 'ppt'], description: '可选：create_deliverable 时的材料类型（默认 doc）' },
       deliverableTitle: { type: 'string', description: '可选：create_deliverable 时的配套材料标题，或 read_deliverable / edit_deliverable / generate_deliverable / read_ppt / edit_ppt 按标题定位目标材料' },
@@ -699,6 +731,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       view: { type: 'string', enum: ['project', 'deliverables', 'versions', 'assemble', 'assemble_history'], description: '可选：open_view 时的目标视图（assemble 为合稿预览，assemble_history 为历史成稿清单）' },
       overwriteCustom: { type: 'boolean', description: '可选：match_library 时是否覆盖已有用户手工定制指令（默认 false，跳过已有自定义指令的节点）' },
       addPrereqs: { type: 'boolean', description: '可选：match_library 时若项目缺失前置环节，是否同步无损补齐前置环节（默认 false，不改动已有正文与确认状态）' },
+      syncForms: { type: 'boolean', description: '可选：match_library 时是否无损增量同步节点库表单新增字段与动态表格（默认 true，绝不删除已有字段或清空已填数据与确认状态）' },
       note: { type: 'string', description: '可选：sign_units 时的确认备注，batch_replace / edit_cover 时的版本历史备注' },
       reasons: { type: 'array', items: { type: 'string' }, description: '可选：reject_units 时的退回修改原因列表（至少 1 条）' },
       regen: { type: 'boolean', description: '可选：reject_units 时是否撤回已确认标记并清理对话历史（默认 false）' },
@@ -755,6 +788,10 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           skippedCustomCount: { type: 'integer' },
           missingPrereqs: { type: 'boolean' },
           prereqsAdded: { type: 'integer' },
+          formsScanned: { type: 'integer' },
+          formsUpdated: { type: 'integer' },
+          fieldsAdded: { type: 'integer' },
+          updatedFormTitles: { type: 'array', items: { type: 'string' } },
           filledFields: { type: 'array', items: { type: 'string' } },
           filledTables: {
             type: 'array',
@@ -771,6 +808,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           missingRequiredFields: { type: 'array', items: { type: 'string' } },
           attachedMaterials: { type: 'array', items: { type: 'string' } },
           materialRels: { type: 'array', items: { type: 'string' } },
+          originalIds: { type: 'array', items: { type: 'string' } },
           pageCount: { type: 'integer' },
           extractedImages: {
             type: 'array',
@@ -1007,10 +1045,13 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         const lines = [`✓ 已完成操作（${value.action}）— 项目《${value.name ?? ''}》`]
         if (value.preview) lines.push(`- ${value.preview}`)
         if (value.attachedMaterials != null && value.attachedMaterials.length > 0) {
+          const refsPart = value.materialRels != null && value.materialRels.length > 0
+            ? `（${value.materialRels.join('、')}）`
+            : ''
           const bindPart = value.boundUnitIds != null && value.boundUnitIds.length > 0
-            ? `（已绑定到节点：${value.boundUnitIds.join('、')}）`
-            : '（仅入库至项目素材库，未自动挂载到具体节点）'
-          lines.push(`- 已入库项目素材库（素材库/）：${value.attachedMaterials.join('、')}${bindPart}`)
+            ? `，已绑定到节点：${value.boundUnitIds.join('、')}`
+            : '（仅入库至全局「文件管理」，未自动挂载到具体节点）'
+          lines.push(`- 已入库全局「文件管理」：${value.attachedMaterials.join('、')}${refsPart}${bindPart}`)
         }
         if (value.filledForms != null && value.filledForms.length > 1) {
           for (const fm of value.filledForms) {
@@ -1284,6 +1325,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             content: args.content,
             mode: args.mode === 'fixed' || args.mode === 'generated' ? args.mode : undefined,
             deps: args.deps,
+            externalDeps: args.externalDeps,
             tags: args.tags,
             deliverableId: args.deliverableId,
             deliverableTitle: args.deliverableTitle,
@@ -1719,6 +1761,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         })
         const overwriteCustom = args.overwriteCustom === true
         const addPrereqs = args.addPrereqs === true
+        const syncForms = args.syncForms !== false
         const resolvePrereqSc = (targetBoard: Board): Scenario | null => (
           sc
           ?? resolveDefaultPrereqScenario({
@@ -1734,7 +1777,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         const matchGuard = checkLibraryConfirmGuard(
           exec,
           'project:match_library',
-          { projectDir, overwriteCustom, addPrereqs },
+          { projectDir, overwriteCustom, addPrereqs, syncForms },
           args.confirmed === true,
           args.confirmToken,
           buildConfirmTargetKey('match_library', projectDir),
@@ -1747,6 +1790,9 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             dryRun: true,
             overwriteCustom,
           })
+          const formPre = syncForms
+            ? syncBoardFormsFromLibrary({ board, nodesDir, dryRun: true })
+            : { dryRun: true, nodesDir, formsScanned: 0, formsUpdated: 0, fieldsAdded: 0, updatedFormTitles: [], updatedUnitIds: [] }
           const missingPrereqs = !hasBoardPrereqNodes(board)
           const prereqPre = missingPrereqs
             ? ensureBoardPrereqNodes({
@@ -1761,15 +1807,36 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           const prereqNote = willAddPrereqs > 0
             ? `，并将同步补齐前置环节 ${willAddPrereqs} 项（${(prereqPre?.titles ?? []).join('、')}，不进正文合稿）`
             : (missingPrereqs ? '（当前项目缺少前置环节，传 addPrereqs=true 可一并无损补齐）' : '')
+          const formSyncNote = formPre.formsUpdated > 0
+            ? (formPre.fieldsAdded > 0
+              ? `，并同步补齐 ${formPre.formsUpdated} 张表单共 ${formPre.fieldsAdded} 个新增字段/表格（${formPre.updatedFormTitles.join('、')}），已填数据零改动`
+              : `，并同步补齐 ${formPre.formsUpdated} 张表单的字段选项/表格列定义（${formPre.updatedFormTitles.join('、')}），已填数据零改动`)
+            : ''
           const unitById = new Map(board.nodes.map((n) => [n.id, n]))
-          const affectedUnits = pre.items
-            .filter((it) => it.willApply)
-            .map((it) => unitById.get(it.unitId))
-            .filter((u): u is Unit => u != null)
-            .map((u) => toUnitCandidate(u))
-          const preview = (pre.willApply > 0 || willAddPrereqs > 0
-            ? `将为项目《${projectName}》中 ${pre.willApply} 个节点补齐同名节点库写作指令、技能与验收标准（共命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，保护并跳过 ${pre.skippedCustom} 个已有自定义指令的节点` : ''}）${prereqNote}；绝不改动已有正文与确认状态`
-            : `项目《${projectName}》当前没有需要补齐节点库指令的节点（扫描 ${pre.scanned} 节，命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，其中 ${pre.skippedCustom} 节已有自定义指令已跳过` : ''}）${prereqNote}`)
+          const affectedIdSet = new Set<string>()
+          const affectedUnits: Array<ReturnType<typeof toUnitCandidate>> = []
+          for (const it of pre.items) {
+            if (!it.willApply || affectedIdSet.has(it.unitId)) continue
+            const u = unitById.get(it.unitId)
+            if (u != null) {
+              affectedIdSet.add(it.unitId)
+              affectedUnits.push(toUnitCandidate(u))
+            }
+          }
+          for (const fid of formPre.updatedUnitIds) {
+            if (affectedIdSet.has(fid)) continue
+            const u = unitById.get(fid)
+            if (u != null) {
+              affectedIdSet.add(fid)
+              affectedUnits.push(toUnitCandidate(u))
+            }
+          }
+          const hasAnyChange = pre.willApply > 0 || willAddPrereqs > 0 || formPre.formsUpdated > 0
+          const preview = (hasAnyChange
+            ? (pre.willApply > 0 || willAddPrereqs > 0
+              ? `将为项目《${projectName}》中 ${pre.willApply} 个节点补齐同名节点库写作指令、技能与验收标准（共命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，保护并跳过 ${pre.skippedCustom} 个已有自定义指令的节点` : ''}）${prereqNote}${formSyncNote}；绝不改动已有正文与确认状态`
+              : `将为项目《${projectName}》${formSyncNote.replace(/^，并/, '')}；绝不改动已有正文与确认状态`)
+            : `项目《${projectName}》当前没有需要补齐节点库指令或表单字段的节点（扫描正文 ${pre.scanned} 节、命中 ${pre.matched} 节${pre.skippedCustom > 0 ? `，其中 ${pre.skippedCustom} 节已有自定义指令已跳过` : ''}${syncForms ? `；检查表单 ${formPre.formsScanned} 张，均已最新` : ''}）${prereqNote}`)
             + confirmBlockSuffix(matchGuard)
           return {
             ok: true,
@@ -1778,13 +1845,17 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             confirmToken: matchGuard.confirmToken,
             project: projectDir,
             name: projectName,
-            affectedCount: pre.willApply + willAddPrereqs,
+            affectedCount: pre.willApply + willAddPrereqs + formPre.formsUpdated,
             affectedUnits: affectedUnits.slice(0, 30),
             matchedCount: pre.matched,
             appliedCount: 0,
             skippedCustomCount: pre.skippedCustom,
             missingPrereqs,
             prereqsAdded: 0,
+            formsScanned: formPre.formsScanned,
+            formsUpdated: 0,
+            fieldsAdded: 0,
+            updatedFormTitles: formPre.updatedFormTitles,
             preview,
           }
         }
@@ -1801,6 +1872,9 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             dryRun: false,
             overwriteCustom,
           })
+          const formRes = syncForms
+            ? syncBoardFormsFromLibrary({ board: fresh.board, nodesDir, dryRun: false })
+            : { dryRun: false, nodesDir, formsScanned: 0, formsUpdated: 0, fieldsAdded: 0, updatedFormTitles: [], updatedUnitIds: [] }
           const missingPrereqs = !hasBoardPrereqNodes(fresh.board)
           let prereqsAdded = 0
           let prereqTitles: string[] = []
@@ -1816,12 +1890,25 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             prereqTitles = pRes.titles
           }
           const unitById = new Map(fresh.board.nodes.map((n) => [n.id, n]))
-          const affectedUnits = res.items
-            .filter((it) => it.willApply)
-            .map((it) => unitById.get(it.unitId))
-            .filter((u): u is Unit => u != null)
-            .map((u) => toUnitCandidate(u))
-          if (res.applied > 0 || prereqsAdded > 0) {
+          const affectedIdSet = new Set<string>()
+          const affectedUnits: Array<ReturnType<typeof toUnitCandidate>> = []
+          for (const it of res.items) {
+            if (!it.willApply || affectedIdSet.has(it.unitId)) continue
+            const u = unitById.get(it.unitId)
+            if (u != null) {
+              affectedIdSet.add(it.unitId)
+              affectedUnits.push(toUnitCandidate(u))
+            }
+          }
+          for (const fid of formRes.updatedUnitIds) {
+            if (affectedIdSet.has(fid)) continue
+            const u = unitById.get(fid)
+            if (u != null) {
+              affectedIdSet.add(fid)
+              affectedUnits.push(toUnitCandidate(u))
+            }
+          }
+          if (res.applied > 0 || prereqsAdded > 0 || formRes.formsUpdated > 0) {
             const saved = save(projectDir, fresh.board, { actor: 'chat:tool-match-library' })
             appendEvent(projectDir, {
               kind: 'board_edit',
@@ -1829,35 +1916,48 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
               applied: res.applied,
               skippedCustom: res.skippedCustom,
               ...(prereqsAdded > 0 ? { prereqsAdded } : {}),
+              ...(formRes.formsUpdated > 0 ? { formsUpdated: formRes.formsUpdated, fieldsAdded: formRes.fieldsAdded } : {}),
               version: saved.version,
             })
             invalidateStateSnapshot(projectDir)
           }
-          return { ok: true as const, res, affectedUnits, missingPrereqs: !hasBoardPrereqNodes(fresh.board), prereqsAdded, prereqTitles }
+          return { ok: true as const, res, formRes, affectedUnits, missingPrereqs: !hasBoardPrereqNodes(fresh.board), prereqsAdded, prereqTitles }
         })
         if (!matchedOut.ok) return { ok: false, action, error: matchedOut.error }
-        if (matchedOut.res.applied > 0 || matchedOut.prereqsAdded > 0) {
+        if (matchedOut.res.applied > 0 || matchedOut.prereqsAdded > 0 || matchedOut.formRes.formsUpdated > 0) {
           try { deps.cloudDaemon?.notifyLocalProjectWrite(projectDir) } catch { /* ignore */ }
         }
         const prereqDoneMsg = matchedOut.prereqsAdded > 0
           ? `，并已补齐前置环节 ${matchedOut.prereqsAdded} 项（${matchedOut.prereqTitles.join('、')}，不进正文合稿）`
           : ''
+        const formDoneMsg = matchedOut.formRes.formsUpdated > 0
+          ? (matchedOut.formRes.fieldsAdded > 0
+            ? `，同步补齐 ${matchedOut.formRes.formsUpdated} 张表单共 ${matchedOut.formRes.fieldsAdded} 个新增字段/表格（${matchedOut.formRes.updatedFormTitles.join('、')}），已填数据零改动`
+            : `，同步补齐 ${matchedOut.formRes.formsUpdated} 张表单的字段选项/表格列定义（${matchedOut.formRes.updatedFormTitles.join('、')}），已填数据零改动`)
+          : ''
+        const anyApplied = matchedOut.res.applied > 0 || matchedOut.prereqsAdded > 0 || matchedOut.formRes.formsUpdated > 0
         return {
           ok: true,
           action,
           needsConfirmation: false,
           project: projectDir,
           name: projectName,
-          affectedCount: matchedOut.res.applied + matchedOut.prereqsAdded,
+          affectedCount: matchedOut.res.applied + matchedOut.prereqsAdded + matchedOut.formRes.formsUpdated,
           affectedUnits: matchedOut.affectedUnits.slice(0, 30),
           matchedCount: matchedOut.res.matched,
           appliedCount: matchedOut.res.applied,
           skippedCustomCount: matchedOut.res.skippedCustom,
           missingPrereqs: matchedOut.missingPrereqs,
           prereqsAdded: matchedOut.prereqsAdded,
-          preview: matchedOut.res.applied > 0 || matchedOut.prereqsAdded > 0
-            ? `已为项目《${projectName}》的 ${matchedOut.res.applied} 个节点补齐同名节点库写作指令、技能与验收标准${matchedOut.res.skippedCustom > 0 ? `（跳过 ${matchedOut.res.skippedCustom} 个已有自定义指令节点）` : ''}${prereqDoneMsg}，未改动任何正文与确认状态`
-            : `项目《${projectName}》没有需要补齐的节点（命中 ${matchedOut.res.matched} 节，跳过自定义指令 ${matchedOut.res.skippedCustom} 节）`,
+          formsScanned: matchedOut.formRes.formsScanned,
+          formsUpdated: matchedOut.formRes.formsUpdated,
+          fieldsAdded: matchedOut.formRes.fieldsAdded,
+          updatedFormTitles: matchedOut.formRes.updatedFormTitles,
+          preview: anyApplied
+            ? (matchedOut.res.applied > 0 || matchedOut.prereqsAdded > 0
+              ? `已为项目《${projectName}》的 ${matchedOut.res.applied} 个节点补齐同名节点库写作指令、技能与验收标准${matchedOut.res.skippedCustom > 0 ? `（跳过 ${matchedOut.res.skippedCustom} 个已有自定义指令节点）` : ''}${prereqDoneMsg}${formDoneMsg}，未改动任何正文与确认状态`
+              : `已为项目《${projectName}》${formDoneMsg.replace(/^，/, '')}，未改动任何正文与确认状态`)
+            : `项目《${projectName}》没有需要补齐的节点或表单字段（命中 ${matchedOut.res.matched} 节，跳过自定义指令 ${matchedOut.res.skippedCustom} 节${syncForms ? `，检查表单 ${matchedOut.formRes.formsScanned} 张` : ''}）`,
           uiAction: {
             kind: 'open_project',
             label: `查看项目「${projectName}」`,
@@ -2307,17 +2407,40 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         const rawScopeUnits = Array.isArray(args.scopeUnits)
           ? args.scopeUnits.map((x) => String(x ?? '').trim()).filter((x) => x !== '')
           : []
+        const includeBlocked = args.includeBlocked === true
+        const reclaimStale = args.reclaimStale === true
+        const isExecutableTask = (u: Unit): boolean =>
+          u.type === 'task'
+          && u.status !== 'canceled'
+          && !isDeliverableNode(board.nodes, u)
+          && !isFormUnit(u)
+          && u.waitsHuman !== true
+        const liveIdSet = new Set(inflight(projectDir).map((x) => x.id))
+        const projectRunning = isRunning(projectDir)
+
+        const reclaimStaleIdsForStartRun = async (reclaimIds: string[]): Promise<number> => {
+          if (reclaimIds.length === 0 || isRunning(projectDir)) return 0
+          let reclaimedCount = 0
+          await withLock(projectDir, () => {
+            const loaded = load(projectDir)
+            if (loaded.errors.length > 0) return
+            const liveIds = inflight(projectDir).map((x) => x.id)
+            const r = reclaimUnits(loaded.board, { liveIds, ids: reclaimIds, ignoreLease: true })
+            reclaimedCount = r.changed.length
+            if (r.changed.length > 0) {
+              save(projectDir, loaded.board, { actor: 'human:reclaim' })
+              invalidateStateSnapshot(projectDir)
+              for (const id of r.changed) clearUnitAlert(projectDir, id)
+            }
+            appendEvent(projectDir, { kind: 'lease_reclaim', ids: r.changed, skipped: r.skipped, by: 'assistant', via: 'start_run' })
+          })
+          return reclaimedCount
+        }
 
         // 局部开工模式（按章/节展开范围并自动补齐未完成的必要上游可执行前置）
         if (rawScopeUnits.length > 0) {
           const nums = headingNumbersOf(board)
           const nodeById = new Map(board.nodes.map((n) => [n.id, n]))
-          const isExecutableTask = (u: Unit): boolean =>
-            u.type === 'task'
-            && u.status !== 'canceled'
-            && !isDeliverableNode(board.nodes, u)
-            && !isFormUnit(u)
-            && u.waitsHuman !== true
 
           const selectedTasks: Unit[] = []
           const selectedIdSet = new Set<string>()
@@ -2386,36 +2509,49 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
 
           const allScopeTasks = [...selectedTasks, ...extraPrereqTasks]
           const scopeUnitIds = allScopeTasks.map((u) => u.id)
+          const scopedUnblockIds = allScopeTasks.filter((u) => u.status === 'blocked').map((u) => u.id)
+          const scopedStaleDoingIds = !projectRunning
+            ? allScopeTasks.filter((u) => u.status === 'doing' && !liveIdSet.has(u.id)).map((u) => u.id)
+            : []
+          const scopedReclaimIds = reclaimStale ? scopedStaleDoingIds : []
           const chapterCount = Math.max(1, coveredChapterIds.size)
           const affectedUnits = allScopeTasks.map((u) => toUnitCandidate(u, nodeById, nums))
 
+          const scopeKeySuffix = (scopedUnblockIds.length > 0 ? ':unblock' : '') + (scopedReclaimIds.length > 0 ? ':reclaim' : '')
           const startGuard = checkLibraryConfirmGuard(
             exec,
             'project:start_run',
-            { projectDir, scopeUnitIds },
+            { projectDir, scopeUnitIds, ...(scopedUnblockIds.length > 0 ? { unblockIds: scopedUnblockIds } : {}), ...(scopedReclaimIds.length > 0 ? { reclaimIds: scopedReclaimIds } : {}) },
             args.confirmed === true,
             args.confirmToken,
-            buildConfirmTargetKey('start_run', projectDir, [...scopeUnitIds].sort().join(',')),
+            buildConfirmTargetKey('start_run', projectDir, [...scopeUnitIds].sort().join(',') + scopeKeySuffix),
           )
           const unitListPreview = selectedTasks.slice(0, 8).map((u) => `${u.id}(${u.title})`).join('、')
             + (selectedTasks.length > 8 ? ` 等 ${selectedTasks.length} 节` : '')
           const prereqNote = extraPrereqTasks.length > 0
             ? `（另含 ${extraPrereqTasks.length} 节未完成必要前置：${extraPrereqTasks.slice(0, 5).map((u) => `${u.id}(${u.title})`).join('、')}）`
             : ''
+          const recoveryBits: string[] = []
+          if (scopedUnblockIds.length > 0) recoveryBits.push(`含 ${scopedUnblockIds.length} 节阻塞重试`)
+          if (scopedReclaimIds.length > 0) recoveryBits.push(`含 ${scopedReclaimIds.length} 节卡死恢复`)
+          const recoveryNote = recoveryBits.length > 0 ? `（${recoveryBits.join('、')}）` : ''
+          const scopedWarnings: string[] = []
+          if (unsubmittedFormWarning !== '') scopedWarnings.push(unsubmittedFormWarning)
+          if (scopedStaleDoingIds.length > 0 && !reclaimStale) {
+            scopedWarnings.push(`所选范围内有 ${scopedStaleDoingIds.length} 个中断卡在「生成中」的节点，如需免等租约立即恢复并开跑，请传 reclaimStale=true。`)
+          }
           if (!startGuard.ok) {
-            const warnSuffix = unsubmittedFormWarning !== '' ? `\n${unsubmittedFormWarning}` : ''
-            const preview = `将启动项目《${projectName}》局部开工（共 ${scopeUnitIds.length} 节，覆盖 ${chapterCount} 章）：${unitListPreview}${prereqNote}${warnSuffix}${confirmBlockSuffix(startGuard)}`
+            const warnSuffix = scopedWarnings.length > 0 ? `\n${scopedWarnings.join('\n')}` : ''
+            const preview = `将启动项目《${projectName}》局部开工（共 ${scopeUnitIds.length} 节，覆盖 ${chapterCount} 章）${recoveryNote}：${unitListPreview}${prereqNote}${warnSuffix}${confirmBlockSuffix(startGuard)}`
             const confirmDetails: string[] = [
               `项目：${projectName}`,
-              `局部开工范围：覆盖 ${chapterCount} 章，共 ${scopeUnitIds.length} 节（选中 ${selectedTasks.length} 节${extraPrereqTasks.length > 0 ? ` + 必要前置 ${extraPrereqTasks.length} 节` : ''}）`,
+              `局部开工范围：覆盖 ${chapterCount} 章，共 ${scopeUnitIds.length} 节（选中 ${selectedTasks.length} 节${extraPrereqTasks.length > 0 ? ` + 必要前置 ${extraPrereqTasks.length} 节` : ''}${recoveryBits.length > 0 ? `；${recoveryBits.join('、')}` : ''}）`,
               `目标节清单：${unitListPreview}`,
             ]
             if (extraPrereqTasks.length > 0) {
               confirmDetails.push(`自动补齐前置：${extraPrereqTasks.slice(0, 8).map((u) => `${u.id}(${u.title})`).join('、')}`)
             }
-            if (unsubmittedFormWarning !== '') {
-              confirmDetails.push(unsubmittedFormWarning)
-            }
+            for (const w of scopedWarnings) confirmDetails.push(w)
             return {
               ok: true,
               action,
@@ -2425,13 +2561,13 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
               name: projectName,
               affectedCount: affectedUnits.length,
               affectedUnits: affectedUnits.slice(0, 30),
-              ...(unsubmittedFormWarning !== '' ? { warnings: [unsubmittedFormWarning] } : {}),
+              ...(scopedWarnings.length > 0 ? { warnings: scopedWarnings } : {}),
               preview,
               uiAction: {
                 kind: 'confirm_action',
                 label: '确认局部开工',
                 confirmToken: startGuard.confirmToken,
-                confirmSummary: `局部开工（共 ${scopeUnitIds.length} 节，覆盖 ${chapterCount} 章）`,
+                confirmSummary: `局部开工（共 ${scopeUnitIds.length} 节，覆盖 ${chapterCount} 章${recoveryBits.length > 0 ? ` · ${recoveryBits.join('、')}` : ''}）`,
                 confirmDetails,
                 confirmPreview: preview.slice(0, 160),
                 confirmStatus: 'pending',
@@ -2441,12 +2577,23 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           if (drv == null) return { ok: false, action, error: '当前运行环境未注入调度驱动（driver），无法启动派工' }
           if (isAutoRunning(projectDir)) return { ok: false, action, error: '该项目已有一轮自动派工正在运行中' }
           if (isAbortRequested(projectDir)) return { ok: false, action, error: '该项目当前正在中止中，暂不可派工' }
+          await reclaimStaleIdsForStartRun(scopedReclaimIds)
+          const notifyRunRefresh = (): void => {
+            try { invalidateStateSnapshot(projectDir) } catch { /* ignore */ }
+            try { emitImEvent(projectDir, { type: 'thread_updated', boardChanged: true }) } catch { /* ignore */ }
+          }
+          notifyRunRefresh()
           void runWave(projectDir, Number.MAX_SAFE_INTEGER, drv, undefined, {
             autoContinue: true,
             scopeIds: scopeUnitIds,
+            ...(scopedUnblockIds.length > 0 ? { unblockIds: scopedUnblockIds } : {}),
           })
+            .then(() => {
+              notifyRunRefresh()
+            })
             .catch((e: unknown) => {
               deps.log?.('host tool start_run (scoped) failed', { project: projectDir, scopeCount: scopeUnitIds.length, error: e instanceof Error ? e.message : String(e) })
+              notifyRunRefresh()
             })
           return {
             ok: true,
@@ -2457,7 +2604,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             started: true,
             affectedCount: affectedUnits.length,
             affectedUnits: affectedUnits.slice(0, 30),
-            preview: `已启动项目《${projectName}》局部开工（共 ${scopeUnitIds.length} 节，覆盖 ${chapterCount} 章）：${unitListPreview}${prereqNote}`,
+            preview: `已启动项目《${projectName}》局部开工（共 ${scopeUnitIds.length} 节，覆盖 ${chapterCount} 章）${recoveryNote}：${unitListPreview}${prereqNote}`,
             uiAction: {
               kind: 'open_project',
               label: `查看「${projectName}」实时进度`,
@@ -2475,24 +2622,45 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           : board.nodes
             .filter((n) => n.type === 'task' && !isDeliverableNode(board.nodes, n) && !isFormUnit(n) && (n.status === 'planned' || n.status === 'ready'))
             .map((n) => n.id)
-        const affectedUnits = readyIds
+        const allBlockedTasks = board.nodes.filter((u) => isExecutableTask(u) && u.status === 'blocked')
+        const allStaleDoingTasks = !projectRunning
+          ? board.nodes.filter((u) => isExecutableTask(u) && u.status === 'doing' && !liveIdSet.has(u.id))
+          : []
+        const fullUnblockIds = includeBlocked ? allBlockedTasks.map((u) => u.id) : []
+        const fullReclaimIds = reclaimStale ? allStaleDoingTasks.map((u) => u.id) : []
+        const affectedIdList = [...new Set([...readyIds, ...fullUnblockIds, ...fullReclaimIds])]
+        const affectedUnits = affectedIdList
           .map((id) => board.nodes.find((n) => n.id === id))
           .filter((n): n is Unit => n != null)
           .map((u) => toUnitCandidate(u))
 
+        const fullWarnings: string[] = []
+        if (unsubmittedFormWarning !== '') fullWarnings.push(unsubmittedFormWarning)
+        if (allBlockedTasks.length > 0 && !includeBlocked) {
+          fullWarnings.push(`当前有 ${allBlockedTasks.length} 个阻塞（失败暂停）节点，常规开工不会自动重试；如需一并干净重试并续跑下游，请传 includeBlocked=true。`)
+        }
+        if (allStaleDoingTasks.length > 0 && !reclaimStale) {
+          fullWarnings.push(`当前有 ${allStaleDoingTasks.length} 个因上次中断卡在「生成中」的节点；如需立即免等租约恢复并续跑，请传 reclaimStale=true。`)
+        }
+        const fullRecoveryBits: string[] = []
+        if (fullUnblockIds.length > 0) fullRecoveryBits.push(`含 ${fullUnblockIds.length} 节阻塞重试`)
+        if (fullReclaimIds.length > 0) fullRecoveryBits.push(`含 ${fullReclaimIds.length} 节卡死恢复`)
+        const fullRecoveryNote = fullRecoveryBits.length > 0 ? `（${fullRecoveryBits.join('、')}）` : ''
+        const fullKeySuffix = (includeBlocked ? ':unblock' : '') + (reclaimStale ? ':reclaim' : '')
+
         const startGuard = checkLibraryConfirmGuard(
           exec,
           'project:start_run',
-          { projectDir },
+          { projectDir, ...(includeBlocked ? { includeBlocked: true } : {}), ...(reclaimStale ? { reclaimStale: true } : {}) },
           args.confirmed === true,
           args.confirmToken,
-          buildConfirmTargetKey('start_run', projectDir, '*'),
+          buildConfirmTargetKey('start_run', projectDir, '*' + fullKeySuffix),
         )
         if (!startGuard.ok) {
-          const warnSuffix = unsubmittedFormWarning !== '' ? `\n${unsubmittedFormWarning}` : ''
+          const warnSuffix = fullWarnings.length > 0 ? `\n${fullWarnings.join('\n')}` : ''
           const preview = (affectedUnits.length > 0
-            ? `将启动项目《${projectName}》自动派工，当前就绪可派节点 ${affectedUnits.length} 个`
-            : `项目《${projectName}》当前暂无就绪可派节点（可能已全部完成或存在未填前置表单）`)
+            ? `将启动项目《${projectName}》自动派工，当前就绪/待恢复节点 ${affectedUnits.length} 个${fullRecoveryNote}`
+            : `项目《${projectName}》当前暂无就绪可派节点（可能已全部完成或存在未填前置表单/阻塞节点）`)
             + warnSuffix
             + confirmBlockSuffix(startGuard)
           return {
@@ -2504,16 +2672,29 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             name: projectName,
             affectedCount: affectedUnits.length,
             affectedUnits: affectedUnits.slice(0, 30),
-            ...(unsubmittedFormWarning !== '' ? { warnings: [unsubmittedFormWarning] } : {}),
+            ...(fullWarnings.length > 0 ? { warnings: fullWarnings } : {}),
             preview,
           }
         }
         if (drv == null) return { ok: false, action, error: '当前运行环境未注入调度驱动（driver），无法启动派工' }
         if (isAutoRunning(projectDir)) return { ok: false, action, error: '该项目已有一轮自动派工正在运行中' }
         if (isAbortRequested(projectDir)) return { ok: false, action, error: '该项目当前正在中止中，暂不可派工' }
-        void runWave(projectDir, Number.MAX_SAFE_INTEGER, drv, undefined, { autoContinue: true })
+        await reclaimStaleIdsForStartRun(fullReclaimIds)
+        const notifyFullRunRefresh = (): void => {
+          try { invalidateStateSnapshot(projectDir) } catch { /* ignore */ }
+          try { emitImEvent(projectDir, { type: 'thread_updated', boardChanged: true }) } catch { /* ignore */ }
+        }
+        notifyFullRunRefresh()
+        void runWave(projectDir, Number.MAX_SAFE_INTEGER, drv, undefined, {
+          autoContinue: true,
+          ...(fullUnblockIds.length > 0 ? { unblockIds: fullUnblockIds } : {}),
+        })
+          .then(() => {
+            notifyFullRunRefresh()
+          })
           .catch((e: unknown) => {
             deps.log?.('host tool start_run failed', { project: projectDir, error: e instanceof Error ? e.message : String(e) })
+            notifyFullRunRefresh()
           })
         return {
           ok: true,
@@ -2524,7 +2705,7 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
           started: true,
           affectedCount: affectedUnits.length,
           affectedUnits: affectedUnits.slice(0, 30),
-          preview: `已启动项目《${projectName}》自动派工（当前就绪 ${affectedUnits.length} 节）`,
+          preview: `已启动项目《${projectName}》自动派工（当前就绪/待恢复 ${affectedUnits.length} 节）${fullRecoveryNote}`,
           uiAction: {
             kind: 'open_project',
             label: `查看「${projectName}」实时进度`,
@@ -2554,9 +2735,39 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
             const readySet = new Set([...pools.generate, ...pools.script])
             return readySet.has(target.id) || canUnblockForDispatch(board, target)
           })()
-          : (target.status === 'planned' || target.status === 'ready' || target.status === 'blocked')
+          : (() => {
+            const plan = planDispatch({
+              board,
+              params: { ...DEFAULT_DISPATCH_PARAMS, generate: Number.MAX_SAFE_INTEGER, audit: 0 },
+              now: nowIso,
+            })
+            const readySet = new Set([...plan.generate, ...plan.script])
+            return readySet.has(target.id) || canUnblockForDispatch(board, target)
+          })()
         if (!canRun) {
-          return { ok: false, action, error: `节点「${target.title}（${target.id}）」当前不可直接派工（状态：${target.status}；如已完成请使用 regen_unit）` }
+          let reason = '当前节点类型不支持直接派工'
+          if (target.status === 'done') {
+            reason = '已完成，如需重跑请使用 regen_unit'
+          } else if (target.status === 'canceled') {
+            reason = '节点已取消'
+          } else if ((target.output ?? '').trim() === '') {
+            reason = '缺少产物路径 output'
+          } else {
+            const byId = new Map(board.nodes.map((n) => [n.id, n]))
+            const unmetLabels: string[] = []
+            for (const depId of new Set(target.deps ?? [])) {
+              const dep = byId.get(depId)
+              if (dep == null || blocksDownstream(fromUnit(dep))) {
+                const label = dep != null && (dep.title ?? '').trim() !== '' ? dep.title.trim() : depId
+                unmetLabels.push(label)
+              }
+            }
+            if (unmetLabels.length > 0) {
+              const head = unmetLabels.slice(0, 3).join('、')
+              reason = '前置依赖未完成：' + head + (unmetLabels.length > 3 ? ` 等 ${unmetLabels.length} 项` : '')
+            }
+          }
+          return { ok: false, action, error: `节点「${target.title}（${target.id}）」当前不可直接派工（${reason}）` }
         }
         const runGuard = checkLibraryConfirmGuard(
           exec,
@@ -2582,9 +2793,18 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
         }
         if (drv == null) return { ok: false, action, error: '当前运行环境未注入调度驱动（driver），无法派工' }
         if (isAbortRequested(projectDir)) return { ok: false, action, error: '该项目当前正在中止中，暂不可派工' }
+        const notifyUnitRunRefresh = (): void => {
+          try { invalidateStateSnapshot(projectDir) } catch { /* ignore */ }
+          try { emitImEvent(projectDir, { type: 'thread_updated', unitId: target.id, boardChanged: true }) } catch { /* ignore */ }
+        }
+        notifyUnitRunRefresh()
         void runWave(projectDir, 1, drv, [target.id])
+          .then(() => {
+            notifyUnitRunRefresh()
+          })
           .catch((e: unknown) => {
             deps.log?.('host tool run_unit failed', { project: projectDir, unitId: target.id, error: e instanceof Error ? e.message : String(e) })
+            notifyUnitRunRefresh()
           })
         return {
           ok: true,
@@ -2664,9 +2884,18 @@ export function buildProjectActionTool(deps: HostToolsDeps): ToolDefinition {
       let started = false
       if (drv != null && !isAbortRequested(projectDir)) {
         started = true
+        const notifyRegenRefresh = (): void => {
+          try { invalidateStateSnapshot(projectDir) } catch { /* ignore */ }
+          try { emitImEvent(projectDir, { type: 'thread_updated', unitId: target.id, boardChanged: true }) } catch { /* ignore */ }
+        }
+        notifyRegenRefresh()
         void runWave(projectDir, 1, drv, [target.id])
+          .then(() => {
+            notifyRegenRefresh()
+          })
           .catch((e: unknown) => {
             deps.log?.('host tool regen_unit failed', { project: projectDir, unitId: target.id, error: e instanceof Error ? e.message : String(e) })
+            notifyRegenRefresh()
           })
       }
       return {

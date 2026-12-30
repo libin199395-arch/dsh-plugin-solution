@@ -31,7 +31,7 @@ import {
 import { installMissingBuiltinFsTools } from './builtin-fs-tools.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { existingMaterials, LIB_INDEX_FILE, LIB_TRASH, libraryDir, resolveLibraryKey, resolveMaterials, shareLibraryInputs } from '../materials.js'
-import { formatOrigInput, parseImOriginalRef, resolveImOriginalAttachment, resolveImOriginalFromRef, type ResolvedImOriginalAttachment } from '../originals.js'
+import { formatOrigInput, parseImOriginalRef, parseOrigInputId, resolveImOriginalAttachment, resolveImOriginalFromRef, type ResolvedImOriginalAttachment } from '../originals.js'
 import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachCandidate } from '../attach.js'
 import { attachmentBaseName, extractChatMessagesFromEvents, formatImModelErrorMessage, matchPendingToPersisted, safeRelativeAttachRef, sanitizeImErrorText, type ChatMessageItem, type ImModelErrorSource, type SessionMetrics } from '../session-diag.js'
 import { captureImTurnBaseline, extractFreshImTurnReply, sliceImTurnDeltaEvents, type ExtractFreshImTurnReplyResult } from './im-turn-delta.js'
@@ -75,10 +75,10 @@ export async function saveUnitNoteEntry(
     const origInputIds: string[] = []
     const missing: string[] = []
     for (const raw of cleanFiles) {
-      const origId = parseImOriginalRef(raw)
+      const origId = parseImOriginalRef(raw) ?? parseOrigInputId(raw)
       if (origId != null) {
         const origAtt = resolveImOriginalAttachment({ projectDir: project, origId })
-        if (origAtt == null) { missing.push(raw + '（全局原件库里没有这个原件）'); continue }
+        if (origAtt == null) { missing.push(raw + '（全局文件管理中未找到该文件）'); continue }
         let sha1 = ''
         try { sha1 = createHash('sha1').update(readFileSync(origAtt.abs)).digest('hex') } catch { sha1 = '' }
         attachments.push({ name: origAtt.name, bytes: origAtt.bytes, sha1, ref: origAtt.ref })

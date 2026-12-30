@@ -25,6 +25,7 @@ import { writeFileSyncRetry } from './fsretry.js'
 import { applyVarLineBreaks, parseVarKeyAndBreaks } from './varbreaks.js'
 import { isBlankInfoValue, isProjectInfoForm, parseInfoList } from './formschema.js'
 import { formOutputRel, readStoredFormData, renderTableMarkdown } from './form.js'
+import { resolveExternalDeps } from './externaldeps.js'
 import type { Board, Unit } from './schema.js'
 import type { Scenario } from './scenario.js'
 
@@ -344,6 +345,32 @@ export interface BuildVarsInput {
   scenario: Scenario | null
   /** 清单文件绝对路径；缺省 <project>/_源/项目信息清单.md */
   infoFile?: string
+  /** 私有数据根（用于跨项目只读依赖跨设备路径自愈） */
+  dataRoot?: string
+}
+
+function setNestedVarPath(bucket: VarTable, dottedKey: string, value: string): void {
+  if (!Object.prototype.hasOwnProperty.call(bucket, dottedKey)) {
+    bucket[dottedKey] = value
+  }
+  const parts = dottedKey.split('.').filter((p) => p !== '')
+  if (parts.length <= 1) return
+  let cur: VarTable = bucket
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const seg = parts[i]
+    const next = cur[seg]
+    if (next == null || typeof next !== 'object' || Array.isArray(next)) {
+      const child: VarTable = {}
+      cur[seg] = child
+      cur = child
+    } else {
+      cur = next as VarTable
+    }
+  }
+  const leaf = parts[parts.length - 1]
+  if (!Object.prototype.hasOwnProperty.call(cur, leaf)) {
+    cur[leaf] = value
+  }
 }
 
 /**
@@ -422,6 +449,69 @@ export function buildScriptVars(input: BuildVarsInput): VarTable {
   for (const [k, v] of Object.entries(boardVars)) {
     if (Object.prototype.hasOwnProperty.call(fromList, k)) continue
     out[k] = v
+  }
+
+  // 跨项目只读表单变量安全挂载到只读命名空间 ext / extMeta（绝不覆盖当前项目自有变量）
+  if (input.project !== '' && Array.isArray(u.externalDeps) && u.externalDeps.length > 0) {
+    const extResolved = resolveExternalDeps(input.project, u.externalDeps, {
+      currentProject: input.project,
+      dataRoot: input.dataRoot,
+    })
+    const extNamespace: VarTable = {}
+    const extMetaNamespace: VarTable = {}
+    const putFlat = (key: string, val: string): void => {
+      if (!Object.prototype.hasOwnProperty.call(out, key)) {
+        out[key] = val
+      }
+    }
+    for (let i = 0; i < extResolved.length; i += 1) {
+      const ext = extResolved[i]
+      const idxKey = String(i + 1)
+      const unitKey = (ext.ref.unitId ?? '').trim()
+      const metaObj: VarTable = {
+        projectName: ext.resolvedProjectName,
+        unitId: ext.ref.unitId,
+        unitTitle: ext.unitTitle,
+        status: ext.status,
+        warning: ext.warning,
+      }
+      extMetaNamespace[idxKey] = metaObj
+      for (const [mk, mv] of Object.entries(metaObj)) {
+        if (typeof mv === 'string') putFlat(`extMeta.${idxKey}.${mk}`, mv)
+      }
+      if (unitKey !== '' && !Object.prototype.hasOwnProperty.call(extMetaNamespace, unitKey)) {
+        extMetaNamespace[unitKey] = { ...metaObj }
+        for (const [mk, mv] of Object.entries(metaObj)) {
+          if (typeof mv === 'string') putFlat(`extMeta.${unitKey}.${mk}`, mv)
+        }
+      }
+      if (ext.formAnswer != null) {
+        const mergedFields: Record<string, string> = {
+          ...ext.formAnswer.values,
+          ...ext.formAnswer.tableMarkdown,
+        }
+        const idxBucket: VarTable = {}
+        for (const [fk, fv] of Object.entries(mergedFields)) {
+          setNestedVarPath(idxBucket, fk, fv)
+          putFlat(`ext.${idxKey}.${fk}`, fv)
+        }
+        extNamespace[idxKey] = idxBucket
+        if (unitKey !== '' && !Object.prototype.hasOwnProperty.call(extNamespace, unitKey)) {
+          const unitBucket: VarTable = {}
+          for (const [fk, fv] of Object.entries(mergedFields)) {
+            setNestedVarPath(unitBucket, fk, fv)
+            putFlat(`ext.${unitKey}.${fk}`, fv)
+          }
+          extNamespace[unitKey] = unitBucket
+        }
+      }
+    }
+    if (Object.keys(extNamespace).length > 0 && !Object.prototype.hasOwnProperty.call(out, 'ext')) {
+      out.ext = extNamespace
+    }
+    if (Object.keys(extMetaNamespace).length > 0 && !Object.prototype.hasOwnProperty.call(out, 'extMeta')) {
+      out.extMeta = extMetaNamespace
+    }
   }
   return out
 }

@@ -447,15 +447,164 @@ function svgBox(props: { size?: number; active?: boolean }): Record<string, unkn
   }
 }
 
+interface WorkbenchLiveStatusSnapshot {
+  runningProjects: number
+  runningUnits: number
+  pendingApprovals: number
+}
+
+const WORKBENCH_LIVE_STATUS_EVENT = 'sw-workbench-live-status'
+const WORKBENCH_LIVE_POLL_URL = '/_dsh/dsh-plugin-solution/im/pending-approvals'
+const WORKBENCH_LIVE_POLL_MS = 4000
+const WORKBENCH_LIVE_STALE_MS = 5000
+
+let workbenchLiveState: WorkbenchLiveStatusSnapshot = {
+  runningProjects: 0,
+  runningUnits: 0,
+  pendingApprovals: 0,
+}
+let workbenchLiveLastEventAt = 0
+const workbenchLiveListeners = new Set<(snap: WorkbenchLiveStatusSnapshot) => void>()
+let workbenchLivePollTimer: ReturnType<typeof setInterval> | null = null
+let workbenchLiveWindowBound = false
+let workbenchLiveInflight = false
+
+function normalizeLiveCount(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0
+}
+
+function applyWorkbenchLiveSnapshot(next: WorkbenchLiveStatusSnapshot): void {
+  if (
+    workbenchLiveState.runningProjects === next.runningProjects
+    && workbenchLiveState.runningUnits === next.runningUnits
+    && workbenchLiveState.pendingApprovals === next.pendingApprovals
+  ) {
+    return
+  }
+  workbenchLiveState = next
+  for (const fn of workbenchLiveListeners) {
+    try { fn(next) } catch { /* 忽略单个订阅方异常 */ }
+  }
+}
+
+function onWorkbenchLiveStatusEvent(ev: Event): void {
+  const detail = (ev as CustomEvent<Partial<WorkbenchLiveStatusSnapshot> | null> | null)?.detail
+  if (detail == null || typeof detail !== 'object') return
+  workbenchLiveLastEventAt = Date.now()
+  applyWorkbenchLiveSnapshot({
+    runningProjects: normalizeLiveCount(detail.runningProjects),
+    runningUnits: normalizeLiveCount(detail.runningUnits),
+    pendingApprovals: normalizeLiveCount(detail.pendingApprovals),
+  })
+}
+
+async function pollWorkbenchLiveFallback(): Promise<void> {
+  if (workbenchLiveListeners.size === 0 || workbenchLiveInflight) return
+  if (workbenchLiveLastEventAt > 0 && Date.now() - workbenchLiveLastEventAt <= WORKBENCH_LIVE_STALE_MS) return
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+  if (typeof fetch !== 'function') return
+  workbenchLiveInflight = true
+  try {
+    const r = await fetch(WORKBENCH_LIVE_POLL_URL + '?_t=' + String(Date.now()), { cache: 'no-store' })
+    if (!r.ok) return
+    const j = (await r.json()) as {
+      ok?: boolean
+      totalActions?: unknown
+      runningProjects?: unknown
+      runningUnits?: unknown
+      items?: Array<{ count?: unknown }>
+    }
+    if (j == null || j.ok !== true) return
+    if (workbenchLiveLastEventAt > 0 && Date.now() - workbenchLiveLastEventAt <= WORKBENCH_LIVE_STALE_MS) return
+    let pending = normalizeLiveCount(j.totalActions)
+    if (pending === 0 && Array.isArray(j.items)) {
+      for (const it of j.items) pending += normalizeLiveCount(it?.count)
+    }
+    applyWorkbenchLiveSnapshot({
+      runningProjects: normalizeLiveCount(j.runningProjects),
+      runningUnits: normalizeLiveCount(j.runningUnits),
+      pendingApprovals: pending,
+    })
+  } catch { /* 网络或离线环境静默降级 */ } finally {
+    workbenchLiveInflight = false
+  }
+}
+
+function onWorkbenchLiveVisibilityChange(): void {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+    void pollWorkbenchLiveFallback()
+  }
+}
+
+function subscribeWorkbenchLiveStatus(listener: (snap: WorkbenchLiveStatusSnapshot) => void): () => void {
+  workbenchLiveListeners.add(listener)
+  if (!workbenchLiveWindowBound && typeof window !== 'undefined') {
+    workbenchLiveWindowBound = true
+    try { window.addEventListener(WORKBENCH_LIVE_STATUS_EVENT, onWorkbenchLiveStatusEvent as EventListener) } catch { /* ignore */ }
+    try {
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onWorkbenchLiveVisibilityChange)
+      }
+    } catch { /* ignore */ }
+  }
+  if (workbenchLivePollTimer == null && typeof setInterval === 'function') {
+    const timer = setInterval(() => {
+      void pollWorkbenchLiveFallback()
+    }, WORKBENCH_LIVE_POLL_MS)
+    if (timer != null && typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+      ;(timer as unknown as { unref: () => void }).unref()
+    }
+    workbenchLivePollTimer = timer
+  }
+  return () => {
+    workbenchLiveListeners.delete(listener)
+    if (workbenchLiveListeners.size === 0) {
+      if (workbenchLivePollTimer != null) {
+        clearInterval(workbenchLivePollTimer)
+        workbenchLivePollTimer = null
+      }
+      if (workbenchLiveWindowBound && typeof window !== 'undefined') {
+        workbenchLiveWindowBound = false
+        try { window.removeEventListener(WORKBENCH_LIVE_STATUS_EVENT, onWorkbenchLiveStatusEvent as EventListener) } catch { /* ignore */ }
+        try {
+          if (typeof document !== 'undefined') {
+            document.removeEventListener('visibilitychange', onWorkbenchLiveVisibilityChange)
+          }
+        } catch { /* ignore */ }
+      }
+    }
+  }
+}
+
 /** 侧栏入口图标：只交图标本身，行高/内边距/对齐/选中态全部由 shell 的
  *  `sidebar.panellist` 行负责 —— 与「插件」「自动化任务」这些同级入口同一个外观。
  *  早期版本在插件里把整行改写成「新会话」那种大按钮（居中文案 + 边框 + 灰底），
  *  宿主换成了带标签、图钉、hover 底色的导航行之后，那套 `!important` 就成了
- *  「大卡片压在行上、图钉被挤到边上」的双层错位。别再拿 CSS 去改宿主行。 */
+ *  「大卡片压在行上、图钉被挤到边上」的双层错位。别再拿 CSS 去改宿主行。
+ *  有运行中项目或待审批时，仅在等尺寸图标盒右上角叠加微灯，不改变行布局。 */
 export function IconSolution(props: { size?: number; active?: boolean }): unknown {
-  return h('svg', { ...svgBox(props), strokeWidth: 1.8 },
+  const [live, setLive] = useState<WorkbenchLiveStatusSnapshot>(() => workbenchLiveState)
+  useEffect(() => {
+    setLive(workbenchLiveState)
+    return subscribeWorkbenchLiveStatus(setLive)
+  }, [])
+  const svg = h('svg', { ...svgBox(props), strokeWidth: 1.8 },
     h('rect', { x: 3, y: 3.5, width: 18, height: 17, rx: 3 }),
     h('path', { d: 'M9.2 3.5v17M9.2 12h11.8' }),
+  )
+  const hasApproval = live.pendingApprovals > 0
+  const hasRunning = live.runningProjects > 0 || live.runningUnits > 0
+  if (!hasApproval && !hasRunning) return svg
+  const s = Math.max(12, Math.round(props.size ?? 18))
+  return h('span', {
+    className: 'sw-nav-ico-wrap',
+    style: { width: String(s) + 'px', height: String(s) + 'px' },
+  },
+    svg,
+    h('span', {
+      className: 'sw-nav-ico-dot ' + (hasApproval ? 'is-approval' : 'is-run'),
+      'aria-hidden': 'true',
+    }),
   )
 }
 

@@ -741,7 +741,7 @@ export async function castImageAttachmentRef(
   }
   if (service == null || typeof service.saveImage !== 'function') {
     return {
-      warning: '当前宿主环境未提供图像附件能力（attachments.saveImage），仅返回图片元信息；如需直接看图，请确认宿主与模型支持多模态图像输入。',
+      warning: '当前运行环境未提供图像附件能力（attachments.saveImage），仅返回图片元信息；如需直接看图，请确认运行环境与模型支持多模态图像输入。',
     }
   }
   const limits = limitsFrom(service)
@@ -755,12 +755,12 @@ export async function castImageAttachmentRef(
     const data = readFileSync(abs)
     const rawRef = await service.saveImage({ data, mediaType, name: fileName })
     if (rawRef == null || typeof rawRef !== 'object') {
-      return { warning: '宿主 attachments.saveImage 未返回有效图像引用，仅返回图片元信息。' }
+      return { warning: '运行环境 attachments.saveImage 未返回有效图像引用，仅返回图片元信息。' }
     }
     const r = rawRef as Record<string, unknown>
     const attachmentId = typeof r.attachmentId === 'string' ? r.attachmentId.trim() : ''
     if (attachmentId === '') {
-      return { warning: '宿主 attachments.saveImage 缺少 attachmentId，仅返回图片元信息。' }
+      return { warning: '运行环境 attachments.saveImage 缺少 attachmentId，仅返回图片元信息。' }
     }
     const refMediaType = typeof r.mediaType === 'string' && r.mediaType.trim() !== '' ? r.mediaType.trim() : mediaType
     const refBytes = typeof r.bytes === 'number' && Number.isFinite(r.bytes) && r.bytes >= 0 ? Math.round(r.bytes) : totalBytes

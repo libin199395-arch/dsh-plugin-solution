@@ -1,8 +1,9 @@
 /**
- * 项目正规素材库入库与按需节点绑定、多前置表单智能自动路由与正式提交、未提交表单开工护栏（adapter 层）。
+ * 全局「文件管理（orig:<id>）」入库与按需节点绑定、多前置表单智能自动路由与正式提交、未提交表单开工护栏（adapter 层）。
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname } from 'node:path'
+import type { OriginalItemMeta } from '../api.js'
 import { outputAbs } from '../artifact.js'
 import { emitImEvent } from '../driver.js'
 import {
@@ -21,7 +22,8 @@ import {
 } from '../form.js'
 import { isProjectInfoForm } from '../formschema.js'
 import { writeFileAtomic, writeFileSyncRetry } from '../fsretry.js'
-import { normalizeInputs, placeInLibrary, recordImport } from '../materials.js'
+import { normalizeInputs } from '../materials.js'
+import { formatOrigInput, saveOriginalUpload, setActiveOriginalsDataRoot } from '../originals.js'
 import { headingNumbersOf } from '../outline.js'
 import { extractPdfImagesToProject } from '../pdfimages.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
@@ -32,16 +34,18 @@ import { archiveVersion, ensureFirstVersion, isSafeVersionId, listVersions } fro
 import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix } from './confirm-guard.js'
 import {
   agentCwdOf,
+  hostAssetRootOf,
   resolveNodeOrModuleInBoard,
   resolveUnitInBoard,
   resolveWhitelistedAttachment,
   type HostToolsDeps,
+  type UnitCandidate,
 } from './shared.js'
 
-export interface ImportedLibraryMaterial {
-  name: string
-  rel: string
+export interface ImportedOriginalMaterial {
+  item: OriginalItemMeta
   duplicate: boolean
+  origRef: string
 }
 
 export interface ResolvedMaterialCandidate {
@@ -143,41 +147,45 @@ export function resolveMaterialCandidates(
 }
 
 /**
- * 将已通过白名单校验的附件通过正规素材库 API（`placeInLibrary` + `recordImport`）入库到 `<project>/素材库/`：
- *  - 同内容自动 SHA-1 去重（`duplicate: true`，不建冗余副本）；
- *  - 同名异内容自动按 `-v2` 版本链落盘，并登记到 `素材库/索引.md` 台账。
+ * 将已通过白名单校验的附件统一入库至全局「文件管理（originals）」：
+ *  - 调用前同步激活 `setActiveOriginalsDataRoot(dataRoot)`；
+ *  - 同内容按 SHA-1 自动去重复用已有原件（`deduplicate: true`），绝不产生冗余副本；
+ *  - 落盘成功后自动通知 `deps.cloudDaemon?.notifyLocalAssetsWrite?.()`，返回 `orig:<id>` 引用。
  */
-export function importMaterialsToProjectLibrary(
-  projectDir: string,
+export function importMaterialsToGlobalOriginals(
+  deps: HostToolsDeps,
   items: readonly ResolvedMaterialCandidate[],
-  opts?: { nodeId?: string },
-): ImportedLibraryMaterial[] {
+  opts?: { tags?: unknown; note?: string },
+): ImportedOriginalMaterial[] {
   if (items.length === 0) return []
-  const out: ImportedLibraryMaterial[] = []
-  const nodeId = typeof opts?.nodeId === 'string' ? opts.nodeId.trim() : ''
-  for (const item of items) {
-    const buf = readFileSync(item.abs)
-    const placed = placeInLibrary(projectDir, item.name, buf)
-    if (!placed.duplicate) {
-      recordImport(projectDir, {
-        file: placed.name,
-        bytes: placed.bytes,
-        sha1: placed.sha1,
-        how: 'chat',
-        originPath: item.requested,
-        nodeId,
-      })
-    }
-    out.push({
-      name: placed.name,
-      rel: '素材库/' + placed.name,
-      duplicate: placed.duplicate,
+  const dataRoot = hostAssetRootOf(deps)
+  setActiveOriginalsDataRoot(dataRoot)
+  const out: ImportedOriginalMaterial[] = []
+  let wroteNew = false
+  for (const cand of items) {
+    const buffer = readFileSync(cand.abs)
+    const saved = saveOriginalUpload(dataRoot, {
+      fileName: cand.name,
+      buffer,
+      deduplicate: true,
+      ...(opts?.tags !== undefined ? { tags: opts.tags } : {}),
+      ...(opts?.note !== undefined ? { note: opts.note } : {}),
     })
+    const duplicate = saved.duplicateOf != null
+    if (!duplicate) wroteNew = true
+    out.push({
+      item: saved.item,
+      duplicate,
+      origRef: formatOrigInput(saved.item.id),
+    })
+  }
+  if (wroteNew) {
+    try { deps.cloudDaemon?.notifyLocalAssetsWrite?.() } catch { /* ignore */ }
   }
   return out
 }
 
-function collectSubtreeTaskNodes(board: Board, moduleId: string): Unit[] {
+export function collectSubtreeTaskNodes(board: Board, moduleId: string): Unit[] {
   const childrenByParent = new Map<string, Unit[]>()
   for (const n of board.nodes) {
     if (n.status === 'canceled') continue
@@ -202,6 +210,74 @@ function collectSubtreeTaskNodes(board: Board, moduleId: string): Unit[] {
     }
   }
   return out
+}
+
+/** 解析可选绑定目标（units 列表与/或 chapter 模块子树），严格校验不静默忽略 */
+export function resolveAttachTargetUnits(
+  board: Board,
+  unitsRaw: unknown,
+  chapterRaw: unknown,
+): { ok: true; targetUnits: Unit[] } | { ok: false; error: string; unitCandidates?: UnitCandidate[] } {
+  const rawUnits = Array.isArray(unitsRaw)
+    ? unitsRaw.map((x) => (typeof x === 'string' ? x.trim() : '')).filter((x) => x !== '')
+    : []
+  const rawChapter = typeof chapterRaw === 'string' ? chapterRaw.trim() : ''
+  const targetUnits: Unit[] = []
+  const targetIdSet = new Set<string>()
+  const pushTarget = (u: Unit): void => {
+    if (u.type !== 'task' || u.status === 'canceled' || targetIdSet.has(u.id)) return
+    targetIdSet.add(u.id)
+    targetUnits.push(u)
+  }
+
+  for (const uq of rawUnits) {
+    const ru = resolveUnitInBoard(board, uq)
+    if (!ru.ok) {
+      return {
+        ok: false,
+        error: `绑定目标节点「${uq}」无法匹配：${ru.error}`,
+        unitCandidates: ru.candidates,
+      }
+    }
+    if (ru.unit.status === 'canceled') {
+      return { ok: false, error: `绑定目标节点「${ru.unit.title}（${ru.unit.id}）」已取消，无法挂载参考文件` }
+    }
+    pushTarget(ru.unit)
+  }
+
+  if (rawChapter !== '') {
+    const nums = headingNumbersOf(board)
+    const modHit = resolveNodeOrModuleInBoard(board, rawChapter, nums)
+    if (!modHit.ok) {
+      return {
+        ok: false,
+        error: `绑定目标章「${rawChapter}」无法匹配：${modHit.error}`,
+        unitCandidates: modHit.candidates,
+      }
+    }
+    if (modHit.node.type !== 'module' || modHit.node.status === 'canceled') {
+      return {
+        ok: false,
+        error: `「${rawChapter}」命中了非章节点「${modHit.node.title}（${modHit.node.id}）」，绑定单节请改用 units 参数`,
+      }
+    }
+    const subtreeTasks = collectSubtreeTaskNodes(board, modHit.node.id)
+    if (subtreeTasks.length === 0) {
+      return {
+        ok: false,
+        error: `目标章「${modHit.node.title}（${modHit.node.id}）」下没有可挂载参考文件的有效任务节点`,
+      }
+    }
+    for (const t of subtreeTasks) pushTarget(t)
+  }
+
+  if ((rawUnits.length > 0 || rawChapter !== '') && targetUnits.length === 0) {
+    return {
+      ok: false,
+      error: '指定的绑定目标未匹配到任何有效任务节点，请核对节点 id/标题或章标题后重试',
+    }
+  }
+  return { ok: true, targetUnits }
 }
 
 /** 收集项目内全部有效非取消表单节点（项目基础信息表单置前，其余保持看板原顺序） */
@@ -273,8 +349,8 @@ export function formatUnsubmittedFormsWarning(unsubmitted: readonly UnsubmittedF
 
 /**
  * 处理 `solution_project_action(action="attach_material")`：
- * 将白名单聊天附件正规入库至 `<project>/素材库/`（登记 `索引.md` 台账），
- * 并按需通过 `units` / `chapter` 显式绑定到对应节点的取材清单 `unit.inputs`（不传则仅安静入库）。
+ * 将白名单聊天附件按 SHA-1 去重统一入库至全局「文件管理（originals）」，
+ * 并按需通过 `units` / `chapter` 将 `orig:<id>` 显式绑定到对应节点的取材清单 `unit.inputs`（不传则仅安静入库）。
  */
 export async function handleAttachMaterialAction(ctx: {
   deps: HostToolsDeps
@@ -300,81 +376,18 @@ export async function handleAttachMaterialAction(ctx: {
     return { ok: false, action, project: ctx.projectDir, name: ctx.projectName, error: resolved.error }
   }
 
-  // 解析可选绑定目标（units 列表与/或 chapter 模块子树），严格报错不静默忽略
-  const rawUnits = Array.isArray(ctx.unitsRaw)
-    ? ctx.unitsRaw.map((x) => (typeof x === 'string' ? x.trim() : '')).filter((x) => x !== '')
-    : []
-  const rawChapter = typeof ctx.chapterRaw === 'string' ? ctx.chapterRaw.trim() : ''
-  const targetUnits: Unit[] = []
-  const targetIdSet = new Set<string>()
-  const pushTarget = (u: Unit): void => {
-    if (u.type !== 'task' || u.status === 'canceled' || targetIdSet.has(u.id)) return
-    targetIdSet.add(u.id)
-    targetUnits.push(u)
-  }
-
-  for (const uq of rawUnits) {
-    const ru = resolveUnitInBoard(ctx.board, uq)
-    if (!ru.ok) {
-      return {
-        ok: false,
-        action,
-        project: ctx.projectDir,
-        name: ctx.projectName,
-        error: `绑定目标节点「${uq}」无法匹配：${ru.error}`,
-        unitCandidates: ru.candidates,
-      }
-    }
-    if (ru.unit.status === 'canceled') {
-      return { ok: false, action, project: ctx.projectDir, name: ctx.projectName, error: `绑定目标节点「${ru.unit.title}（${ru.unit.id}）」已取消，无法挂载素材` }
-    }
-    pushTarget(ru.unit)
-  }
-
-  if (rawChapter !== '') {
-    const nums = headingNumbersOf(ctx.board)
-    const modHit = resolveNodeOrModuleInBoard(ctx.board, rawChapter, nums)
-    if (!modHit.ok) {
-      return {
-        ok: false,
-        action,
-        project: ctx.projectDir,
-        name: ctx.projectName,
-        error: `绑定目标章「${rawChapter}」无法匹配：${modHit.error}`,
-        unitCandidates: modHit.candidates,
-      }
-    }
-    if (modHit.node.type !== 'module' || modHit.node.status === 'canceled') {
-      return {
-        ok: false,
-        action,
-        project: ctx.projectDir,
-        name: ctx.projectName,
-        error: `「${rawChapter}」命中了非章节点「${modHit.node.title}（${modHit.node.id}）」，绑定单节请改用 units 参数`,
-      }
-    }
-    const subtreeTasks = collectSubtreeTaskNodes(ctx.board, modHit.node.id)
-    if (subtreeTasks.length === 0) {
-      return {
-        ok: false,
-        action,
-        project: ctx.projectDir,
-        name: ctx.projectName,
-        error: `目标章「${modHit.node.title}（${modHit.node.id}）」下没有可挂载素材的有效任务节点`,
-      }
-    }
-    for (const t of subtreeTasks) pushTarget(t)
-  }
-
-  if ((rawUnits.length > 0 || rawChapter !== '') && targetUnits.length === 0) {
+  const targetRes = resolveAttachTargetUnits(ctx.board, ctx.unitsRaw, ctx.chapterRaw)
+  if (!targetRes.ok) {
     return {
       ok: false,
       action,
       project: ctx.projectDir,
       name: ctx.projectName,
-      error: '指定的绑定目标未匹配到任何有效任务节点，请核对节点 id/标题或章标题后重试',
+      error: targetRes.error,
+      ...(targetRes.unitCandidates != null ? { unitCandidates: targetRes.unitCandidates } : {}),
     }
   }
+  const targetUnits = targetRes.targetUnits
 
   const names = resolved.items.map((i) => i.name)
   const targetUnitIds = targetUnits.map((u) => u.id)
@@ -384,22 +397,26 @@ export async function handleAttachMaterialAction(ctx: {
     { projectDir: ctx.projectDir, files: names, targetUnitIds },
     ctx.confirmed,
     ctx.confirmToken,
-    buildConfirmTargetKey('attach_material', ctx.projectDir, targetUnitIds.length > 0 ? [...targetUnitIds].sort().join(',') : '*'),
+    buildConfirmTargetKey(
+      'attach_material',
+      ctx.projectDir,
+      targetUnitIds.length > 0 ? [...targetUnitIds].sort().join(',') : [...names].sort().join(','),
+    ),
   )
   if (!guard.ok) {
     const targetListText = targetUnits.length > 0
       ? targetUnits.slice(0, 10).map((u) => `${u.title}(${u.id})`).join('、') + (targetUnits.length > 10 ? ` 等 ${targetUnits.length} 节` : '')
       : ''
     const bindSummary = targetUnits.length > 0
-      ? `并同时绑定到 ${targetUnits.length} 个节点的取材清单（${targetListText}）`
-      : '（仅入库至项目素材库，暂不自动挂载到具体节点）'
-    const preview = `将把 ${names.length} 份文档入库到项目《${ctx.projectName}》的 素材库/（${names.join('、')}）${bindSummary}${confirmBlockSuffix(guard)}`
+      ? `并以 orig:<id> 绑定到项目《${ctx.projectName}》的 ${targetUnits.length} 个节点（${targetListText}）`
+      : '（仅入库至全局「文件管理」，暂不自动挂载到具体节点）'
+    const preview = `将把 ${names.length} 份文档入库到全局「文件管理」（按内容自动去重复用：${names.join('、')}）${bindSummary}${confirmBlockSuffix(guard)}`
     const confirmDetails = [
       `项目：${ctx.projectName}`,
-      '目标位置：项目素材库（素材库/）',
+      '目标位置：全局「文件管理」（按内容 SHA-1 自动去重复用，节点以 orig:<id> 关联）',
       targetUnits.length > 0
         ? `同时绑定到 ${targetUnits.length} 个节点：${targetListText}`
-        : '仅入库至项目素材库（暂不自动挂载到具体节点，后续可按需指定节点绑定）',
+        : '仅入库至全局「文件管理」（暂不自动挂载到具体节点，后续可按需指定节点绑定）',
       ...names.map((n, idx) => `${idx + 1}. ${n}`),
     ]
     return {
@@ -410,16 +427,15 @@ export async function handleAttachMaterialAction(ctx: {
       project: ctx.projectDir,
       name: ctx.projectName,
       attachedMaterials: names,
-      materialRels: names.map((n) => '素材库/' + n),
       ...(targetUnitIds.length > 0 ? { boundUnitIds: targetUnitIds } : {}),
       preview,
       uiAction: {
         kind: 'confirm_action',
-        label: targetUnitIds.length > 0 ? '确认入库并绑定素材' : '确认入库至素材库',
+        label: targetUnitIds.length > 0 ? '确认入库并绑定文件' : '确认入库至文件管理',
         confirmToken: guard.confirmToken,
         confirmSummary: (targetUnitIds.length > 0
-          ? `入库 ${names.length} 份素材并绑定至 ${targetUnitIds.length} 节`
-          : `入库 ${names.length} 份文档至《${ctx.projectName}》素材库`
+          ? `入库 ${names.length} 份文件至文件管理并绑定至 ${targetUnitIds.length} 节`
+          : `入库 ${names.length} 份文档至全局「文件管理」`
         ).slice(0, 80),
         confirmDetails,
         confirmPreview: preview.slice(0, 160),
@@ -428,22 +444,21 @@ export async function handleAttachMaterialAction(ctx: {
     }
   }
 
-  let imported: ImportedLibraryMaterial[]
+  let imported: ImportedOriginalMaterial[]
   const boundUnitIds: string[] = []
   try {
-    imported = await withLock(ctx.projectDir, () => {
-      const placed = importMaterialsToProjectLibrary(ctx.projectDir, resolved.items, {
-        nodeId: targetUnitIds.length === 1 ? targetUnitIds[0] : '',
-      })
-      if (targetUnitIds.length > 0 && placed.length > 0) {
-        const rels = placed.map((p) => p.rel)
+    imported = importMaterialsToGlobalOriginals(ctx.deps, resolved.items)
+    if (targetUnitIds.length > 0 && imported.length > 0) {
+      const origRefs = imported.map((p) => p.origRef)
+      const originalIds = imported.map((p) => p.item.id)
+      await withLock(ctx.projectDir, () => {
         const loaded = load(ctx.projectDir)
         const liveById = new Map(loaded.board.nodes.map((n) => [n.id, n]))
         const at = new Date().toISOString()
         for (const uid of targetUnitIds) {
           const liveNode = liveById.get(uid)
           if (liveNode == null || liveNode.type !== 'task' || liveNode.status === 'canceled') continue
-          liveNode.inputs = normalizeInputs([...(liveNode.inputs ?? []), ...rels])
+          liveNode.inputs = normalizeInputs([...(liveNode.inputs ?? []), ...origRefs])
           liveNode.updatedAt = at
           boundUnitIds.push(uid)
         }
@@ -451,39 +466,41 @@ export async function handleAttachMaterialAction(ctx: {
           const saved = save(ctx.projectDir, loaded.board, { actor: 'solution:attach_material' })
           appendEvent(ctx.projectDir, {
             kind: 'attach_material',
-            files: placed.map((p) => p.name),
-            rels,
+            files: imported.map((p) => p.item.fileName),
+            rels: origRefs,
+            originalIds,
             units: boundUnitIds,
             version: saved.version,
           })
         }
-      }
-      return placed
-    })
+      })
+    }
   } catch (e) {
     return {
       ok: false,
       action,
       project: ctx.projectDir,
       name: ctx.projectName,
-      error: '入库项目素材库失败：' + (e instanceof Error ? e.message : String(e)),
+      error: '入库全局「文件管理」失败：' + (e instanceof Error ? e.message : String(e)),
     }
   }
   if (boundUnitIds.length > 0) {
     invalidateStateSnapshot(ctx.projectDir)
+    emitImEvent(ctx.projectDir, { type: 'thread_updated', boardChanged: true })
     for (const uid of boundUnitIds) {
-      emitImEvent(ctx.projectDir, { type: 'thread_updated', threadId: 'unit:' + uid, unitId: uid })
+      emitImEvent(ctx.projectDir, { type: 'thread_updated', threadId: 'unit:' + uid, unitId: uid, boardChanged: true })
     }
+    try { ctx.deps.cloudDaemon?.notifyLocalProjectWrite(ctx.projectDir) } catch { /* ignore */ }
   }
-  try { ctx.deps.cloudDaemon?.notifyLocalProjectWrite(ctx.projectDir) } catch { /* ignore */ }
 
-  const attachedMaterials = imported.map((x) => x.name)
-  const materialRels = imported.map((x) => x.rel)
+  const attachedMaterials = imported.map((x) => x.item.fileName)
+  const materialRels = imported.map((x) => x.origRef)
+  const originalIds = imported.map((x) => x.item.id)
   const dupCount = imported.filter((x) => x.duplicate).length
   const dupNote = dupCount > 0 ? `（其中 ${dupCount} 份内容相同已自动去重复用）` : ''
   const preview = boundUnitIds.length > 0
-    ? `已将 ${attachedMaterials.length} 份文档入库至项目《${ctx.projectName}》素材库/（${attachedMaterials.join('、')}）${dupNote}，并绑定到 ${boundUnitIds.length} 个节点的取材清单 inputs`
-    : `已将 ${attachedMaterials.length} 份文档入库至项目《${ctx.projectName}》素材库/（${attachedMaterials.join('、')}）${dupNote}；当前仅入库未挂载到具体节点，如需供指定章节写手读取可按需绑定 units 或 chapter`
+    ? `已将 ${attachedMaterials.length} 份文档入库至全局「文件管理」（${attachedMaterials.join('、')}，${materialRels.join('、')}）${dupNote}，并绑定到项目《${ctx.projectName}》的 ${boundUnitIds.length} 个节点（unit.inputs）`
+    : `已将 ${attachedMaterials.length} 份文档入库至全局「文件管理」（${attachedMaterials.join('、')}，${materialRels.join('、')}）${dupNote}；当前仅入库未挂载到具体节点，如需供指定章节写手读取可按需绑定 units 或 chapter`
 
   return {
     ok: true,
@@ -493,6 +510,7 @@ export async function handleAttachMaterialAction(ctx: {
     name: ctx.projectName,
     attachedMaterials,
     materialRels,
+    originalIds,
     ...(boundUnitIds.length > 0 ? { boundUnitIds } : {}),
     preview,
     uiAction: {

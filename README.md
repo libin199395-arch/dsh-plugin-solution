@@ -1,6 +1,6 @@
 # 方案工作台 / Solution Workbench (`dsh-plugin-solution`)
 
-> Current release: **v0.63.57** · Source-Available DSH plugin with prebuilt runtime bundles and zero external runtime dependencies.
+> Current release: **v0.63.58** · Source-Available DSH plugin with prebuilt runtime bundles and zero external runtime dependencies.
 
 方案工作台是 DeepSeek Harness (DSH) 的本地优先端到端解决方案编制与交付平台，采用**悬浮岛 2.0 视觉与全站统一纸桌舞台**，原生适配桌面端、平板/折叠屏与手机端；提供**结构化方案编排、全工作台 AI 助手、块级直编与选区 AI 润色、类 Excel 表格公式栏与 0 Token 在线 `.xlsx` 编辑、16:9 PPT 汇报编辑器、知识库与文件管理全格式高保真预览、技能管理、AI 账单对账、意见修订与版本对比、纯 TypeScript `.docx`/`.pptx`/`.pdf` 出稿**以及 **OneDrive / 华为云增量同步**。
 

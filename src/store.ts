@@ -12,7 +12,18 @@ import { readFileSyncRetry, writeFileAtomic } from './fsretry.js'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { projectKey } from './artifact.js'
-import { type Board, FORMAT_VERSION, migrate, lint } from './schema.js'
+import { isSafeInstructionId, readInstructionText } from './instruction.js'
+import { isSafeUnitScriptFileId, readProjectScriptText } from './scriptrunner.js'
+import { isSafeTemplateId, readProjectTemplateText } from './snippet.js'
+import {
+  type Board,
+  FORMAT_VERSION,
+  formatMissingPromptConfigWarning,
+  hasInlinePromptConfig,
+  isDeliverableNode,
+  lint,
+  migrate,
+} from './schema.js'
 
 export interface Loaded {
   project: string
@@ -65,6 +76,20 @@ export function digestOf(board: Board): string {
   return createHash('sha256').update(stable(board)).digest('hex')
 }
 
+/** 检查项目磁盘上是否存在该节点的非空项目指令、固定模板或直出脚本覆盖文件 */
+export function hasProjectDiskPromptConfig(project: string, unitId: string): boolean {
+  try {
+    if (isSafeInstructionId(unitId) && (readInstructionText(project, unitId) ?? '').trim() !== '') return true
+  } catch { /* ignore */ }
+  try {
+    if (isSafeTemplateId(unitId) && (readProjectTemplateText(project, unitId) ?? '').trim() !== '') return true
+  } catch { /* ignore */ }
+  try {
+    if (isSafeUnitScriptFileId(unitId) && (readProjectScriptText(project, unitId) ?? '').trim() !== '') return true
+  } catch { /* ignore */ }
+  return false
+}
+
 export function load(project: string): Loaded {
   const file = boardFile(project)
   if (!existsSync(file)) throw Object.assign(new Error('未找到 ' + file), { code: 'BOARD_NOT_FOUND' })
@@ -72,13 +97,28 @@ export function load(project: string): Loaded {
   const raw = JSON.parse(text) as Record<string, unknown>
   const m = migrate(raw)
   const l = lint(m.board)
+  let migrateWarnings = m.warnings
+  if (migrateWarnings.some((w) => w.includes('未配置写作要求'))) {
+    const missing = m.board.nodes.filter(
+      (n) => n.type === 'task'
+        && n.status !== 'done'
+        && n.status !== 'canceled'
+        && !hasInlinePromptConfig(n)
+        && !isDeliverableNode(m.board.nodes, n)
+        && !hasProjectDiskPromptConfig(project, n.id),
+    )
+    migrateWarnings = migrateWarnings.filter((w) => !w.includes('未配置写作要求'))
+    if (missing.length > 0) {
+      migrateWarnings.push(formatMissingPromptConfigWarning(missing))
+    }
+  }
   return {
     project,
     file,
     board: m.board,
     from: m.from,
     needsMigration: m.from < FORMAT_VERSION || m.changed,
-    warnings: [...m.warnings, ...l.warnings],
+    warnings: [...migrateWarnings, ...l.warnings],
     errors: l.errors,
     bytes: Buffer.byteLength(text, 'utf8'),
   }

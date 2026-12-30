@@ -21,15 +21,23 @@ import {
 } from '../deliverable.js'
 import { driverWithRunOptions, emitImEvent, runScopedSubagent } from '../driver.js'
 import { runQuickLlmText } from '../quickllm.js'
-import { addUnit, applyUnitEdit } from '../edit.js'
+import { addUnit, applyUnitEdit, type UnitPatch } from '../edit.js'
+import {
+  externalDepStatusLabel,
+  normalizeExternalDeps,
+  readExternalProjectBoard,
+  resolveExternalDeps,
+  type ResolvedExternalDep,
+} from '../externaldeps.js'
 import { writeFileAtomic } from '../fsretry.js'
 import { isPreludeHeadingItem } from '../headingnum.js'
 import { INSTRUCTION_MAX_BYTES, isSafeInstructionId, removeInstructionText, writeInstructionText } from '../instruction.js'
+import { allocUniqueNodeOutput } from '../libraryedit.js'
 import { headingNumbersOf, type HeadingNumbers } from '../outline.js'
-import { recordSubagentBillingAsync } from '../routes/shared.js'
+import { dirKey, recordSubagentBillingAsync } from '../routes/shared.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { resolveBoardScenario } from '../scenario.js'
-import { artifactPathOf, isDeliverableNode, type Board, type Unit } from '../schema.js'
+import { artifactPathOf, isDeliverableNode, type Board, type ExternalDepRef, type Unit } from '../schema.js'
 import type { ChatUiAction } from '../session-diag.js'
 import {
   buildScriptVars,
@@ -50,9 +58,11 @@ import {
   inspectFixedTemplateSummary,
   parseQueryNumAndTitle,
   resolveNodeOrModuleInBoard,
+  resolveRegisteredProject,
   resolveUnitInBoard,
   toUnitCandidate,
   type HostToolsDeps,
+  type ProjectCandidate,
   type UnitCandidate,
 } from './shared.js'
 
@@ -63,12 +73,18 @@ export type ProjectExtraActionName =
   | 'add_unit'
   | 'update_unit_deps'
 
+export interface ExternalDepToolInput {
+  project: string
+  unit: string
+}
+
 export interface AddUnitChildInput {
   title: string
   mode?: 'fixed' | 'generated'
   prompt?: string
   content?: string
   deps?: string[]
+  externalDeps?: ExternalDepToolInput[]
   tags?: string[]
 }
 
@@ -88,6 +104,7 @@ export interface ProjectExtraActionArgs {
   content?: string
   mode?: 'fixed' | 'generated'
   deps?: string[]
+  externalDeps?: ExternalDepToolInput[]
   tags?: string[]
   deliverableId?: string
   deliverableTitle?: string
@@ -133,6 +150,7 @@ export interface ProjectExtraActionResult {
   needsConfirmation?: boolean
   error?: string
   preview?: string
+  projectCandidates?: ProjectCandidate[]
   unitCandidates?: UnitCandidate[]
   project?: string
   name?: string
@@ -300,7 +318,113 @@ interface PreparedAddUnitTaskSpec {
   rawContent: string
   tplSummaryText?: string
   depIds: string[]
+  externalDeps: ExternalDepRef[]
+  externalDepsResolved: ResolvedExternalDep[]
   tags: string[]
+}
+
+function resolveExternalDepToolInputs(
+  deps: HostToolsDeps,
+  currentProjectDir: string,
+  rawItems: unknown,
+): {
+  ok: true
+  refs: ExternalDepRef[]
+  resolved: ResolvedExternalDep[]
+} | {
+  ok: false
+  error: string
+  projectCandidates?: ProjectCandidate[]
+  unitCandidates?: UnitCandidate[]
+} {
+  if (!Array.isArray(rawItems)) {
+    return { ok: false, error: 'externalDeps 必须是 { project, unit } 对象数组' }
+  }
+  const curKey = dirKey(currentProjectDir)
+  const rawRefs: ExternalDepRef[] = []
+  for (let i = 0; i < rawItems.length; i += 1) {
+    const item = rawItems[i]
+    if (item == null || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, error: `externalDeps[${i}] 必须是 { project, unit } 对象` }
+    }
+    const rec = item as { project?: unknown; unit?: unknown }
+    const projQuery = typeof rec.project === 'string' ? rec.project.trim() : ''
+    const unitQuery = typeof rec.unit === 'string' ? rec.unit.trim() : ''
+    if (projQuery === '') {
+      return { ok: false, error: `externalDeps[${i}] 缺少来源项目名称或路径（project）` }
+    }
+    if (unitQuery === '') {
+      return { ok: false, error: `externalDeps[${i}] 缺少来源节点 ID、章节编号或标题（unit）` }
+    }
+    const projRes = resolveRegisteredProject(deps, projQuery)
+    if (!projRes.ok) {
+      return {
+        ok: false,
+        error: `跨项目依赖来源项目「${projQuery}」匹配失败：${projRes.error}`,
+        projectCandidates: projRes.candidates,
+      }
+    }
+    if (dirKey(projRes.entry.dir) === curKey) {
+      return {
+        ok: false,
+        error: `不能将当前项目《${projRes.entry.name}》自身配置为跨项目依赖（同项目依赖请使用 deps）`,
+      }
+    }
+    const extBoardEntry = readExternalProjectBoard(projRes.entry.dir)
+    if (extBoardEntry == null) {
+      return {
+        ok: false,
+        error: `来源项目《${projRes.entry.name}》的项目板无法读取`,
+      }
+    }
+    const unitRes = resolveUnitInBoard(extBoardEntry.board, unitQuery)
+    if (!unitRes.ok) {
+      return {
+        ok: false,
+        error: `来源项目《${projRes.entry.name}》中无法匹配节点「${unitQuery}」：${unitRes.error}`,
+        unitCandidates: unitRes.candidates,
+      }
+    }
+    rawRefs.push({
+      ...(extBoardEntry.planId !== '' ? { projectId: extBoardEntry.planId } : {}),
+      projectName: extBoardEntry.planName !== '' ? extBoardEntry.planName : projRes.entry.name,
+      projectDir: extBoardEntry.dir,
+      unitId: unitRes.unit.id,
+      unitTitle: unitRes.unit.title,
+    })
+  }
+  let normalized: ExternalDepRef[]
+  try {
+    normalized = normalizeExternalDeps(rawRefs, currentProjectDir)
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) }
+  }
+  const resolved = resolveExternalDeps(currentProjectDir, normalized, {
+    currentProject: currentProjectDir,
+    dataRoot: hostAssetRootOf(deps),
+  })
+  return { ok: true, refs: normalized, resolved }
+}
+
+function formatExternalDepsSummary(resolved: readonly ResolvedExternalDep[]): string {
+  if (resolved.length === 0) return '（无跨项目依赖）'
+  return resolved
+    .slice(0, 10)
+    .map((r) => `《${r.resolvedProjectName}》· ${r.unitTitle}（${r.ref.unitId}，${externalDepStatusLabel(r.status)}）`)
+    .join('、') + (resolved.length > 10 ? ` 等 ${resolved.length} 项` : '')
+}
+
+function formatExternalDepsDetailLines(resolved: readonly ResolvedExternalDep[]): string[] {
+  if (resolved.length === 0) return ['跨项目只读依赖：清空（无）']
+  const lines = [`跨项目只读依赖（${resolved.length} 项，仅只读不阻塞派工）：`]
+  for (let i = 0; i < Math.min(resolved.length, 12); i += 1) {
+    const r = resolved[i]
+    const st = externalDepStatusLabel(r.status)
+    const warnPart = r.warning !== '' ? ` ｜ 提醒：${r.warning}` : ''
+    lines.push(`  ${i + 1}. 《${r.resolvedProjectName}》· ${r.unitTitle}（${r.ref.unitId}）｜ 状态：${st}${warnPart}`)
+  }
+  if (resolved.length > 12) lines.push(`  …等共 ${resolved.length} 项`)
+  return lines
 }
 
 function cleanAddUnitTags(raw: unknown): string[] {
@@ -410,10 +534,11 @@ function prepareAddUnitTaskSpec(params: {
     prompt?: unknown
     content?: unknown
     deps?: unknown
+    externalDeps?: unknown
     tags?: unknown
   }
   labelPrefix?: string
-}): { ok: true; spec: PreparedAddUnitTaskSpec } | { ok: false; error: string; candidates?: UnitCandidate[] } {
+}): { ok: true; spec: PreparedAddUnitTaskSpec } | { ok: false; error: string; projectCandidates?: ProjectCandidate[]; candidates?: UnitCandidate[] } {
   const { deps, projectDir, board, parentPreviewId, input, labelPrefix = '' } = params
   const title = String(input.title ?? '').trim().slice(0, 120)
   if (title === '') {
@@ -483,6 +608,22 @@ function prepareAddUnitTaskSpec(params: {
     }
   }
 
+  let externalDeps: ExternalDepRef[] = []
+  let externalDepsResolved: ResolvedExternalDep[] = []
+  if (input.externalDeps !== undefined) {
+    const extRes = resolveExternalDepToolInputs(deps, projectDir, input.externalDeps)
+    if (!extRes.ok) {
+      return {
+        ok: false,
+        error: `${labelPrefix}${extRes.error}`,
+        projectCandidates: extRes.projectCandidates,
+        candidates: extRes.unitCandidates,
+      }
+    }
+    externalDeps = extRes.refs
+    externalDepsResolved = extRes.resolved
+  }
+
   return {
     ok: true,
     spec: {
@@ -492,6 +633,8 @@ function prepareAddUnitTaskSpec(params: {
       rawContent,
       tplSummaryText,
       depIds,
+      externalDeps,
+      externalDepsResolved,
       tags: cleanAddUnitTags(input.tags),
     },
   }
@@ -1011,6 +1154,9 @@ export async function handleProjectExtraAction(
       if (Array.isArray(args.deps) && args.deps.length > 0) {
         return { ok: false, action, project: projectDir, name: projectName, error: '章/子章（nodeType="module"）不支持设置前置依赖 deps，请在各子节 children[].deps 中配置' }
       }
+      if (Array.isArray(args.externalDeps) && args.externalDeps.length > 0) {
+        return { ok: false, action, project: projectDir, name: projectName, error: '章/子章（nodeType="module"）不支持设置跨项目依赖 externalDeps，请在各子节 children[].externalDeps 中配置' }
+      }
     }
 
     const beforeRaw = typeof args.beforeUnit === 'string' ? args.beforeUnit.trim() : ''
@@ -1146,12 +1292,13 @@ export async function handleProjectExtraAction(
           prompt: args.prompt,
           content: args.content,
           deps: args.deps,
+          externalDeps: args.externalDeps,
           tags: args.tags,
         },
         labelPrefix: 'add_unit ',
       })
       if (!prep.ok) {
-        return { ok: false, action, project: projectDir, name: projectName, error: prep.error, unitCandidates: prep.candidates }
+        return { ok: false, action, project: projectDir, name: projectName, error: prep.error, projectCandidates: prep.projectCandidates, unitCandidates: prep.candidates }
       }
       singleTaskSpec = prep.spec
     } else if (args.children !== undefined) {
@@ -1178,7 +1325,7 @@ export async function handleProjectExtraAction(
           labelPrefix: `第 ${i + 1} 个子节`,
         })
         if (!prep.ok) {
-          return { ok: false, action, project: projectDir, name: projectName, error: prep.error, unitCandidates: prep.candidates }
+          return { ok: false, action, project: projectDir, name: projectName, error: prep.error, projectCandidates: prep.projectCandidates, unitCandidates: prep.candidates }
         }
         preparedChildren.push(prep.spec)
       }
@@ -1216,11 +1363,12 @@ export async function handleProjectExtraAction(
         title: singleTaskSpec.title,
         lead: true,
         deps: singleTaskSpec.depIds,
+        ...(singleTaskSpec.externalDeps.length > 0 ? { externalDeps: singleTaskSpec.externalDeps } : {}),
         mode: singleTaskSpec.mode,
         ...(singleTaskSpec.mode === 'fixed' ? { cmd: 'snippet:' + probeTaskId } : {}),
         ...(singleTaskSpec.tags.length > 0 ? { tags: singleTaskSpec.tags } : {}),
         insertPosition: 'start',
-      })
+      }, undefined, { currentProject: projectDir })
       if (probeTaskRes.changed.length === 0) {
         return { ok: false, action, project: projectDir, name: projectName, error: probeTaskRes.skipped[0]?.reason ?? '新增同名内容节点预检未通过' }
       }
@@ -1233,13 +1381,14 @@ export async function handleProjectExtraAction(
         title: singleTaskSpec.title,
         ...(directTaskLead ? { lead: true } : {}),
         deps: singleTaskSpec.depIds,
+        ...(singleTaskSpec.externalDeps.length > 0 ? { externalDeps: singleTaskSpec.externalDeps } : {}),
         mode: singleTaskSpec.mode,
         ...(singleTaskSpec.mode === 'fixed' ? { cmd: 'snippet:' + probeId } : {}),
         ...(singleTaskSpec.tags.length > 0 ? { tags: singleTaskSpec.tags } : {}),
         ...(beforeNode != null ? { insertBefore: beforeNode.id } : {}),
         ...(afterNode != null ? { insertAfter: afterNode.id } : {}),
         ...(effectiveInsertPosition !== '' ? { insertPosition: effectiveInsertPosition } : {}),
-      })
+      }, undefined, { currentProject: projectDir })
       if (probeRes.changed.length === 0) {
         return { ok: false, action, project: projectDir, name: projectName, error: probeRes.skipped[0]?.reason ?? '新增节点预检未通过' }
       }
@@ -1272,11 +1421,12 @@ export async function handleProjectExtraAction(
           title: c.title,
           ...(childLead ? { lead: true } : {}),
           deps: c.depIds,
+          ...(c.externalDeps.length > 0 ? { externalDeps: c.externalDeps } : {}),
           mode: c.mode,
           ...(c.mode === 'fixed' ? { cmd: 'snippet:' + probeChildId } : {}),
           ...(c.tags.length > 0 ? { tags: c.tags } : {}),
           ...(i === 0 ? { insertPosition: 'start' } : { insertAfter: prevProbeChildId }),
-        })
+        }, undefined, { currentProject: projectDir })
         if (probeChildRes.changed.length === 0) {
           return {
             ok: false,
@@ -1308,6 +1458,7 @@ export async function handleProjectExtraAction(
         prompt: singleTaskSpec?.normalizedPrompt ?? '',
         content: singleTaskSpec?.rawContent ?? '',
         deps: singleTaskSpec?.depIds ?? [],
+        externalDeps: singleTaskSpec?.externalDeps ?? [],
         tags: singleTaskSpec?.tags ?? cleanedTags,
         children: preparedChildren.map((c) => ({
           title: c.title,
@@ -1315,6 +1466,7 @@ export async function handleProjectExtraAction(
           prompt: c.normalizedPrompt,
           content: c.rawContent,
           deps: c.depIds,
+          externalDeps: c.externalDeps,
           tags: c.tags,
         })),
       },
@@ -1364,6 +1516,9 @@ export async function handleProjectExtraAction(
         }
         if (singleTaskSpec.depIds.length > 0) {
           details.push(`前置依赖（${singleTaskSpec.depIds.length} 项）：${formatDepsSummary(board, singleTaskSpec.depIds)}`)
+        }
+        if (singleTaskSpec.externalDepsResolved.length > 0) {
+          details.push(...formatExternalDepsDetailLines(singleTaskSpec.externalDepsResolved))
         }
         if (singleTaskSpec.tags.length > 0) {
           details.push(`标签：${singleTaskSpec.tags.join('、')}`)
@@ -1439,13 +1594,36 @@ export async function handleProjectExtraAction(
       }
 
       const sc = deps.resolveScenario?.(b) ?? resolveBoardScenario(b, deps.scenarioRoots)
-      const usedOutputs = new Set(
-        b.nodes
-          .filter((n) => n.type === 'task')
-          .map((n) => (n.output ?? '').trim().replace(/\\/g, '/').toLowerCase())
-          .filter((p) => p !== ''),
-      )
+      const usedOutputs = new Set<string>()
+      for (const n of b.nodes) {
+        if (n.type !== 'task') continue
+        const mainOut = (n.output ?? '').trim().replace(/\\/g, '/').toLowerCase()
+        if (mainOut !== '') usedOutputs.add(mainOut)
+        for (const p of n.products ?? []) {
+          const pOut = String(p ?? '').trim().replace(/\\/g, '/').toLowerCase()
+          if (pOut !== '') usedOutputs.add(pOut)
+        }
+      }
+      const rawOutTpl = (sc?.units.output ?? '').trim()
+      const isDefaultIdTpl = rawOutTpl === '' || /\{(?:id|seq)\}/i.test(rawOutTpl)
       const allocOutput = (uid: string, uTitle: string): string => {
+        const isRandomShortId = /^(?:n|u)-/i.test(uid)
+        if (isDefaultIdTpl && isRandomShortId) {
+          const safeTitle = String(uTitle ?? '')
+            .trim()
+            .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
+            .replace(/\.{2,}/g, '_')
+            .replace(/\s+/g, ' ')
+            .replace(/^[._\s]+|[._\s]+$/g, '')
+            .slice(0, 80)
+            .trim()
+          if (safeTitle !== '') {
+            return allocUniqueNodeOutput(usedOutputs, safeTitle, '_源/内容源/节/', '.md')
+          }
+          const fallback = `_源/内容源/节/${uid}.md`
+          usedOutputs.add(fallback.toLowerCase())
+          return fallback
+        }
         let out = artifactPathOf(uid, uTitle, sc?.units.output).trim().replace(/\\/g, '/')
         if (out === '' || usedOutputs.has(out.toLowerCase())) {
           out = `_源/内容源/节/${uid}.md`
@@ -1552,12 +1730,13 @@ export async function handleProjectExtraAction(
             title: singleTaskSpec.title,
             lead: true,
             deps: singleTaskSpec.depIds,
+            ...(singleTaskSpec.externalDeps.length > 0 ? { externalDeps: singleTaskSpec.externalDeps } : {}),
             output,
             mode: singleTaskSpec.mode,
             ...(cmd != null ? { cmd } : {}),
             ...(singleTaskSpec.tags.length > 0 ? { tags: singleTaskSpec.tags } : {}),
             insertPosition: 'start',
-          }, at)
+          }, at, { currentProject: projectDir })
           if (r.changed.length === 0) {
             rollbackWritten()
             return { ok: false as const, error: r.skipped[0]?.reason ?? '新增同名内容节点失败' }
@@ -1583,6 +1762,7 @@ export async function handleProjectExtraAction(
             title: singleTaskSpec.title,
             ...(markLead ? { lead: true } : {}),
             deps: singleTaskSpec.depIds,
+            ...(singleTaskSpec.externalDeps.length > 0 ? { externalDeps: singleTaskSpec.externalDeps } : {}),
             output,
             mode: singleTaskSpec.mode,
             ...(cmd != null ? { cmd } : {}),
@@ -1590,7 +1770,7 @@ export async function handleProjectExtraAction(
             ...(beforeNode != null ? { insertBefore: beforeNode.id } : {}),
             ...(afterNode != null ? { insertAfter: afterNode.id } : {}),
             ...(effectiveInsertPosition !== '' ? { insertPosition: effectiveInsertPosition } : {}),
-          }, at)
+          }, at, { currentProject: projectDir })
           if (r.changed.length === 0) {
             return { ok: false as const, error: r.skipped[0]?.reason ?? '新增节点失败' }
           }
@@ -1636,12 +1816,13 @@ export async function handleProjectExtraAction(
               title: c.title,
               ...(childLead ? { lead: true } : {}),
               deps: c.depIds,
+              ...(c.externalDeps.length > 0 ? { externalDeps: c.externalDeps } : {}),
               output,
               mode: c.mode,
               ...(cmd != null ? { cmd } : {}),
               ...(c.tags.length > 0 ? { tags: c.tags } : {}),
               ...(i === 0 ? { insertPosition: 'start' } : { insertAfter: prevChildId }),
-            }, at)
+            }, at, { currentProject: projectDir })
             if (cRes.changed.length === 0) {
               rollbackWritten()
               return { ok: false as const, error: `新增第 ${i + 1} 个子节「${c.title}」失败：${cRes.skipped[0]?.reason ?? '未知错误'}` }
@@ -1722,24 +1903,62 @@ export async function handleProjectExtraAction(
     }
   }
 
-  // 5) update_unit_deps（防成环更新节前置依赖，两阶段确认）
+  // 5) update_unit_deps（防成环更新节前置依赖与/或跨项目只读上游依赖，两阶段确认）
   const resolvedUnit = resolveUnitInBoard(board, args.unit ?? '')
   if (!resolvedUnit.ok) {
     return { ok: false, action, project: projectDir, name: projectName, error: resolvedUnit.error, unitCandidates: resolvedUnit.candidates }
   }
   const target = resolvedUnit.unit
-  if (!Array.isArray(args.deps)) {
-    return { ok: false, action, project: projectDir, name: projectName, unitId: target.id, error: 'update_unit_deps 需要提供 deps 数组（空数组 [] 表示清空依赖）' }
+  const hasDeps = Array.isArray(args.deps)
+  const hasExtDeps = Array.isArray(args.externalDeps)
+  if (!hasDeps && !hasExtDeps) {
+    return {
+      ok: false,
+      action,
+      project: projectDir,
+      name: projectName,
+      unitId: target.id,
+      error: 'update_unit_deps 需要提供 deps 或 externalDeps 数组（传空数组 [] 表示清空）',
+    }
   }
-  const depRes = resolveUnitDepsList(board, args.deps, false)
-  if (!depRes.ok) {
-    return { ok: false, action, project: projectDir, name: projectName, unitId: target.id, error: depRes.error, unitCandidates: depRes.candidates }
+
+  let resolvedIds: string[] | undefined
+  if (hasDeps) {
+    const depRes = resolveUnitDepsList(board, args.deps!, false)
+    if (!depRes.ok) {
+      return { ok: false, action, project: projectDir, name: projectName, unitId: target.id, error: depRes.error, unitCandidates: depRes.candidates }
+    }
+    resolvedIds = depRes.ids
   }
-  const resolvedIds = depRes.ids
+
+  let resolvedExtRefs: ExternalDepRef[] | undefined
+  let resolvedExtViews: ResolvedExternalDep[] | undefined
+  if (hasExtDeps) {
+    const extRes = resolveExternalDepToolInputs(deps, projectDir, args.externalDeps!)
+    if (!extRes.ok) {
+      return {
+        ok: false,
+        action,
+        project: projectDir,
+        name: projectName,
+        unitId: target.id,
+        error: extRes.error,
+        projectCandidates: extRes.projectCandidates,
+        unitCandidates: extRes.unitCandidates,
+      }
+    }
+    resolvedExtRefs = extRes.refs
+    resolvedExtViews = extRes.resolved
+  }
+
+  const patch: UnitPatch = {
+    ...(resolvedIds !== undefined ? { deps: resolvedIds } : {}),
+    ...(resolvedExtRefs !== undefined ? { externalDeps: resolvedExtRefs } : {}),
+  }
 
   // 确认前在板子副本上运行 applyUnitEdit 做完整防成环与合法性校验
   const clone = structuredClone(board)
-  const preEdit = applyUnitEdit(clone, target.id, { deps: resolvedIds })
+  const preEdit = applyUnitEdit(clone, target.id, patch, undefined, { currentProject: projectDir })
   if (preEdit.changed.length === 0) {
     return {
       ok: false,
@@ -1754,16 +1973,46 @@ export async function handleProjectExtraAction(
   const guard = checkLibraryConfirmGuard(
     exec,
     'project:update_unit_deps',
-    { projectDir, unitId: target.id, deps: resolvedIds },
+    {
+      projectDir,
+      unitId: target.id,
+      ...(resolvedIds !== undefined ? { deps: resolvedIds } : {}),
+      ...(resolvedExtRefs !== undefined ? { externalDeps: resolvedExtRefs } : {}),
+    },
     args.confirmed === true,
     args.confirmToken,
     buildConfirmTargetKey('update_unit_deps', projectDir, target.id),
   )
   if (!guard.ok) {
     const oldDeps = Array.isArray(target.deps) ? target.deps : []
-    const oldDesc = formatDepsSummary(board, oldDeps)
-    const newDesc = formatDepsSummary(board, resolvedIds)
-    const preview = `将更新项目《${projectName}》节点「${target.title}（${target.id}）」的前置依赖：${oldDesc} → ${newDesc}${confirmBlockSuffix(guard)}`
+    const oldExt = Array.isArray(target.externalDeps) ? target.externalDeps : []
+    const confirmDetails: string[] = [
+      `项目：${projectName}`,
+      `目标节点：${target.title}（${target.id}）`,
+    ]
+    const summaryParts: string[] = []
+    if (resolvedIds !== undefined) {
+      const oldDesc = formatDepsSummary(board, oldDeps)
+      const newDesc = formatDepsSummary(board, resolvedIds)
+      confirmDetails.push(`原项目内前置依赖：${oldDesc}`)
+      confirmDetails.push(`新项目内前置依赖：${newDesc}`)
+      summaryParts.push(`项目内依赖 ${oldDeps.length} → ${resolvedIds.length} 项`)
+    }
+    if (resolvedExtViews !== undefined) {
+      confirmDetails.push(...formatExternalDepsDetailLines(resolvedExtViews))
+      summaryParts.push(`跨项目只读依赖 ${oldExt.length} → ${resolvedExtViews.length} 项`)
+    }
+    const previewParts: string[] = []
+    if (resolvedIds !== undefined) {
+      previewParts.push(`项目内前置依赖：${formatDepsSummary(board, oldDeps)} → ${formatDepsSummary(board, resolvedIds)}`)
+    }
+    if (resolvedExtViews !== undefined) {
+      const warnCount = resolvedExtViews.filter((r) => r.warning !== '').length
+      previewParts.push(
+        `跨项目只读依赖：${formatExternalDepsSummary(resolvedExtViews)}${warnCount > 0 ? `（含 ${warnCount} 项未就绪/缺失提醒，不阻塞派工）` : ''}`,
+      )
+    }
+    const preview = `将更新项目《${projectName}》节点「${target.title}（${target.id}）」的依赖配置（${previewParts.join('；')}）${confirmBlockSuffix(guard)}`
     return {
       ok: true,
       action,
@@ -1779,13 +2028,8 @@ export async function handleProjectExtraAction(
         kind: 'confirm_action',
         label: '确认更新前置依赖',
         confirmToken: guard.confirmToken,
-        confirmSummary: `调整「${target.title}」前置依赖（${oldDeps.length} → ${resolvedIds.length} 项）`.slice(0, 80),
-        confirmDetails: [
-          `项目：${projectName}`,
-          `目标节点：${target.title}（${target.id}）`,
-          `原前置依赖：${oldDesc}`,
-          `新前置依赖：${newDesc}`,
-        ],
+        confirmSummary: `调整「${target.title}」${summaryParts.join('、')}`.slice(0, 80),
+        confirmDetails,
         confirmPreview: preview.slice(0, 160),
         confirmStatus: 'pending',
       },
@@ -1797,18 +2041,23 @@ export async function handleProjectExtraAction(
     if (fresh.errors.length > 0) {
       return { ok: false as const, error: '节点表校验未通过，无法更新前置依赖' }
     }
-    const r = applyUnitEdit(fresh.board, target.id, { deps: resolvedIds })
+    const r = applyUnitEdit(fresh.board, target.id, patch, undefined, { currentProject: projectDir })
     if (r.changed.length === 0) {
       return { ok: false as const, error: r.skipped[0]?.reason ?? '更新前置依赖失败' }
     }
     const saved = save(projectDir, fresh.board, { actor: 'chat:tool-update-unit-deps' })
-    appendEvent(projectDir, { kind: 'board_edit', id: target.id, mode: 'edit', fields: ['deps'], version: saved.version })
+    appendEvent(projectDir, { kind: 'board_edit', id: target.id, mode: 'edit', fields: Object.keys(patch), version: saved.version })
     invalidateStateSnapshot(projectDir)
     const node = fresh.board.nodes.find((n) => n.id === target.id)!
     return { ok: true as const, node }
   })
   if (!applied.ok) return { ok: false, action, project: projectDir, name: projectName, unitId: target.id, error: applied.error }
+  emitImEvent(projectDir, { type: 'thread_updated', boardChanged: true })
   try { deps.cloudDaemon?.notifyLocalProjectWrite(projectDir) } catch { /* ignore */ }
+
+  const doneParts: string[] = []
+  if (resolvedIds !== undefined) doneParts.push(`项目内前置依赖：${formatDepsSummary(board, resolvedIds)}`)
+  if (resolvedExtViews !== undefined) doneParts.push(`跨项目只读依赖：${formatExternalDepsSummary(resolvedExtViews)}`)
 
   return {
     ok: true,
@@ -1819,7 +2068,7 @@ export async function handleProjectExtraAction(
     unitId: target.id,
     affectedCount: 1,
     affectedUnits: [toUnitCandidate(applied.node)],
-    preview: `已更新节点「${target.title}（${target.id}）」的前置依赖：${formatDepsSummary(board, resolvedIds)}`,
+    preview: `已更新节点「${target.title}（${target.id}）」的依赖配置（${doneParts.join('；')}）`,
     uiAction: {
       kind: 'open_unit',
       label: `在工作台定位节点「${target.title}」`,

@@ -79,6 +79,15 @@ export function inflight(dialog: string): InflightUnit[] {
   return [...st.units.values()].map(copyUnit)
 }
 
+/** 返回当前在飞节点数 > 0 的全部规范化 dialog 键（纯内存，零副作用）。 */
+export function inflightProjectKeys(): string[] {
+  const out: string[] = []
+  for (const [key, st] of dialogs) {
+    if (st.units.size > 0) out.push(key)
+  }
+  return out
+}
+
 /** 请求中止：true = 本次从「未中止」变成「已中止」，重复请求返回 false。 */
 export function requestAbort(dialog: string): boolean {
   const st = stateOf(dialog)

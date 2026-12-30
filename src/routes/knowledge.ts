@@ -549,10 +549,14 @@ export async function rewriteKnowledgeForProject(
   }
 
   if (dialog !== '' && board != null) {
+    const fallbackPrompt = prompt.includes('structured_output')
+      ? prompt
+      : prompt + '\n\n若环境提供 structured_output 工具，请调用 structured_output 并将最终正文放入 text 字段；否则直接输出最终正文 Markdown。'
     const r = await runScopedSubagent(dialog, board, effDriver, {
       label: 'kb-rewrite',
-      prompt,
+      prompt: fallbackPrompt,
       readOnly: true,
+      role: 'text_only',
       outputSchema: POLISH_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
       timeoutMs: 45_000,
     })

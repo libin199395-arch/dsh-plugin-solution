@@ -7,8 +7,18 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { projectKey } from '../artifact.js'
-import { applyCardModes, displayStage, isDeliverableNode, isScriptedUnit, scriptedUnits, type Board, type Unit } from '../schema.js'
-import { eventsFile, load, readSessions, sessionsFile, tailEvents } from '../store.js'
+import {
+  applyCardModes,
+  displayStage,
+  formatMissingPromptConfigWarning,
+  hasInlinePromptConfig,
+  isDeliverableNode,
+  isScriptedUnit,
+  scriptedUnits,
+  type Board,
+  type Unit,
+} from '../schema.js'
+import { eventsFile, hasProjectDiskPromptConfig, load, readSessions, sessionsFile, tailEvents } from '../store.js'
 import {
   concurrencyOf, dispatchableCount, driverWithRunOptions, getProjectAnomalyCount, getUnitAlert,
   getUnitLiveProgress, isRunning, isStaleRunningReview, liveStampOf, recoverStaleReviews,
@@ -21,8 +31,14 @@ import { resolveBoardScenario, type Scenario } from '../scenario.js'
 import { cardDirAbs, figureCardDirAbs } from '../packet.js'
 import { handlerOf } from '../gatelogic.js'
 import { INSTRUCTION_DIR_REL, instructionPath } from '../instruction.js'
+import { libraryTemplateOf, openLibraryWithFallback } from '../libview.js'
 import { finalMaterialsOf, libraryMeta, resolveMaterials, versionOf } from '../materials.js'
 import { buildInfo as readBuildInfo } from '../buildinfo.js'
+import {
+  resolveExternalDeps,
+  toExternalDepResolvedView,
+  type ExternalBoardCache,
+} from '../externaldeps.js'
 import { headingNumbersOf } from '../outline.js'
 import { projectOf, resolveBoardFrameworkFile, sendErr, stampDocHidden, type AssembleState, type Res, type RunState } from './shared.js'
 
@@ -78,7 +94,7 @@ function readAnchor(project: string): string {
  * 命中且未过 TTL 时直接回缓存的 JSON 字节，连序列化都省了。
  */
 const SNAPSHOT_TTL_MS = 5000
-const snapshots = new Map<string, { key: string; at: number; body: string; fwFile: string | null; fwFp: string }>()
+const snapshots = new Map<string, { key: string; at: number; body: string; fwFile: string | null; fwFp: string; extFps?: ReadonlyArray<readonly [string, string]> }>()
 
 function fileFp(file: string | null): string {
   if (file == null) return 'none'
@@ -152,6 +168,7 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
     && cachedSnap.key === snapKey
     && Date.now() - cachedSnap.at < SNAPSHOT_TTL_MS
     && fileFp(cachedSnap.fwFile) === cachedSnap.fwFp
+    && (cachedSnap.extFps == null || cachedSnap.extFps.every(([f, expected]) => fileFp(f) === expected))
   ) {
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
     res.end(cachedSnap.body)
@@ -207,10 +224,51 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
   }
   const mainNodes = b.nodes.filter((n) => !isDeliverableNode(b.nodes, n))
   const taskNodes = mainNodes.filter((n) => n.type === 'task')
+  // 对现代框架节点库项目按真实运行态精确核验写作配置（库模板 / 表单 / 固定模板 / 脚本 / 项目磁盘指令任一存在即零误报）
+  let stateWarnings = [...loaded.warnings]
+  if (b.lock?.framework?.kind === 'framework') {
+    const stateLib = openLibraryWithFallback(stateScenario, ctx.scenarioRoots)
+    const missingPromptUnits = taskNodes.filter(
+      (n) => n.status !== 'done'
+        && n.status !== 'canceled'
+        && !hasInlinePromptConfig(n)
+        && !hasProjectDiskPromptConfig(project, n.id)
+        && libraryTemplateOf(stateLib, n.id).template == null,
+    )
+    stateWarnings = stateWarnings.filter((w) => !w.includes('未配置写作要求'))
+    if (missingPromptUnits.length > 0) {
+      stateWarnings.push(formatMissingPromptConfigWarning(missingPromptUnits))
+    }
+  }
   // 先按当前有效任务节点清理陈旧/已删/已正常 done 的非熔断瞬时告警，保证 stats.anomalyCount 与面板可见 liveAlert 100% 一致
   const anomalyCount = getProjectAnomalyCount(project, taskNodes)
+  const extBoardCache: ExternalBoardCache = new Map()
+  let hasUnresolvedExtDep = false
+  const extWatchedFiles = new Map<string, string>()
   const units = taskNodes
-    .map((n) => ({
+    .map((n) => {
+      const extDeps = Array.isArray(n.externalDeps) ? n.externalDeps : []
+      const extResolved = extDeps.length > 0
+        ? resolveExternalDeps(project, extDeps, {
+          currentProject: project,
+          dataRoot: ctx.driver.dataRoot,
+          boardCache: extBoardCache,
+        })
+        : null
+      if (extResolved != null) {
+        for (const item of extResolved) {
+          if (item.resolvedProjectDir === '' || item.status !== 'ready') {
+            hasUnresolvedExtDep = true
+          } else {
+            const bFile = join(item.resolvedProjectDir, '.plan-board', 'plan.board.json')
+            if (!extWatchedFiles.has(bFile)) extWatchedFiles.set(bFile, fileFp(bFile))
+            for (const f of item.files) {
+              if (f.abs !== '' && !extWatchedFiles.has(f.abs)) extWatchedFiles.set(f.abs, fileFp(f.abs))
+            }
+          }
+        }
+      }
+      return {
       id: n.id, title: n.title, status: n.status, phase: n.phase ?? null, stage: displayStage(n),
       mode: n.mode ?? null, config: n.config ?? '', answer: n.answer ?? null,
       // 表单声明原样给面板（有它才显示「填写关键信息」按钮；没有=旧行为）
@@ -248,6 +306,8 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       outputVersion: n.outputVersion ?? null,
       confirmedVersion: n.confirmedVersion ?? null,
       lastReject: n.lastReject ?? null, review: reviewOf(n), deps: n.deps ?? [],
+      externalDeps: extDeps,
+      ...(extResolved != null ? { externalDepsResolved: extResolved.map(toExternalDepResolvedView) } : {}),
       // P2-6：deps 里板子不存在的 id（面板据此显示「依赖不存在」并可定位）
       depsMissing: (n.deps ?? []).filter((d) => !byId.has(d)),
       // Prompt 159：节点级默认模型与供应商（null = 跟随插件默认）
@@ -281,14 +341,16 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
       // 兼容旧契约字段：上下游过期提醒已统一由 retain.ts affectedUnits(board) → /audit 承担
       baseline: n.baseline ?? null,
       stale: false,
-    }))
+    }})
   const count = (s: string): number => units.filter((x) => x.status === s).length
   // 并发只认三个槽（写手/审稿/宿主）；不再有项目级 perWave
   const drv = driverWithRunOptions(project, ctx.driver)
-  const readyIds = stateDispatchIds(b, drv, new Date().toISOString()).generate
-  // R12：开工是一次跑到底，`ready` 只是"这一波能派几个"（写池并发，最多 waveCap）。
+  const nowIso = new Date().toISOString()
+  const statePools = stateDispatchIds(b, drv, nowIso)
+  const readyIds = [...new Set([...statePools.generate, ...statePools.script])]
+  // R12：开工是一次跑到底，`ready` 只是"这一波能派几个"（含写池并发上限与固定模板/脚本池）。
   // 面板要显示"还有多少能派"，所以另给一个不截断的口径。
-  const dispatchable = dispatchableCount(b, drv, new Date().toISOString())
+  const dispatchable = dispatchableCount(b, drv, nowIso)
   // 脚本段统计：总数与已完成数（面板据此区分"等人处理"与"脚本产出"）
   const scriptedAll = scriptedUnits(b)
   const payload = {
@@ -304,7 +366,7 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
     plan: b.plan,
     needsMigration: loaded.needsMigration,
     errors: loaded.errors,
-    warnings: loaded.warnings,
+    warnings: stateWarnings,
     ready: readyIds,
     dispatchable,
     stats: {
@@ -358,8 +420,15 @@ export function handleState(ctx: StateCtx, res: Res, u: URL): void {
   // T-24：序列化一次、存快照、直接回（不经过 sendJson，省掉重复序列化）
   const body = JSON.stringify(payload)
   const fwFile = resolveBoardFrameworkFile(b, stateScenario)
-  if (!hasStaleReview) {
-    snapshots.set(cacheKey, { key: snapKey, at: Date.now(), body, fwFile, fwFp: fileFp(fwFile) })
+  if (!hasStaleReview && !hasUnresolvedExtDep) {
+    snapshots.set(cacheKey, {
+      key: snapKey,
+      at: Date.now(),
+      body,
+      fwFile,
+      fwFp: fileFp(fwFile),
+      ...(extWatchedFiles.size > 0 ? { extFps: [...extWatchedFiles.entries()] } : {}),
+    })
   }
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
   res.end(body)

@@ -818,6 +818,12 @@ export interface DialogView {
   starredAt?: string
   /** 项目绑定的工作区（v0.26.0 起新建项目默认绑定；老项目没有这个字段） */
   workspace?: WorkspaceSummary | null
+  /** 内存实时运行态（仅运行时动态叠加，不落盘缓存） */
+  running?: boolean
+  /** 内存实时在跑节点数（含写手、占位与审稿，不落盘缓存） */
+  doing?: number
+  /** 板子中当前阻塞态主任务节点数 */
+  blocked?: number
 }
 
 /** GET /workspaces：可关联的工作区列表 + 新建项目时工作区目录的父目录 */
@@ -893,6 +899,45 @@ export interface UnitMaterialView {
   /** 来源（从索引流水解析；没有就空数组，不造） */
   sources?: MaterialSourceView[]
 }
+/** 跨项目只读上游依赖引用（挂在 Unit.externalDeps） */
+export interface ExternalDepRef {
+  /** 来源项目 plan.id（存在时优先用于跨设备/改名自愈匹配） */
+  projectId?: string
+  /** 来源项目显示名称（展示与跨设备兜底匹配） */
+  projectName: string
+  /** 来源项目目录路径（本机优先直连；跨设备失效时按 projectId / projectName / 目录名自愈） */
+  projectDir: string
+  /** 来源项目内的目标任务节点 ID */
+  unitId: string
+  /** 缓存的来源节点标题（来源离线或缺失时用于清晰提示） */
+  unitTitle?: string
+}
+
+/** 跨项目只读上游依赖解析状态 */
+export type ExternalDepStatus =
+  | 'ready'
+  | 'unfinished'
+  | 'missing_file'
+  | 'missing_unit'
+  | 'missing_project'
+
+/** GET /state units[].externalDepsResolved 脱敏展示视图 */
+export interface ExternalDepResolvedView {
+  projectId?: string
+  projectName: string
+  projectDir: string
+  resolvedProjectDir: string
+  unitId: string
+  unitTitle: string
+  unitKind: 'form' | 'figure' | 'script' | 'text' | 'unknown'
+  unitStatus: string
+  status: ExternalDepStatus
+  warning: string
+  filesCount: number
+  existingFilesCount: number
+  versionN: number
+}
+
 /** GET /state 里 units 元素：面板看到的单元视图 */
 export interface UnitView {
   id: string; title: string; status: UnitStatus; phase: UnitPhase | null; stage: string
@@ -912,6 +957,10 @@ export interface UnitView {
   /** Prompt 174：哨兵告警摘要，无告警时省略 */
   liveAlert?: { category: string; label?: string; code: string; summary: string; at: string; shouldAbort?: boolean } | null
   lastReject: unknown | null; review: unknown | null; deps: string[]; answer?: string | null
+  /** 跨项目只读上游依赖引用 */
+  externalDeps?: ExternalDepRef[]
+  /** 跨项目只读上游依赖实时脱敏解析状态（仅 externalDeps 非空时附带） */
+  externalDepsResolved?: ExternalDepResolvedView[]
   /** deps 里板子中不存在的 id（悬空依赖：挡派工/挡表单，但只警告不阻断保存） */
   depsMissing?: string[]
   /** 表单声明；null/缺省 = 不是表单节点（旧板子行为不变） */
@@ -1140,6 +1189,8 @@ export interface UnitPatch {
    */
   skills?: string[]
   deps?: string[]
+  /** 跨项目只读上游依赖（软依赖，不参与本地成环校验） */
+  externalDeps?: ExternalDepRef[]
   output?: string
   /** 2026-11-25：附加产物（项目内相对路径）；主产物仍是 output */
   products?: string[]

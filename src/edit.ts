@@ -10,7 +10,7 @@
  * 机器口径以 schema.ts 的 lint() 为准：deps 悬空 / 依赖自身 / 成环 / task 共用 output 都是错误，
  * 这里必须在写入前全部拦掉，不能让板子带着 lint 错误离开这个模块。
  */
-import type { Board, Unit, UnitAction, UnitForm, UnitImageAlign, UnitImageRotate, UnitRole } from './schema.js'
+import type { Board, ExternalDepRef, Unit, UnitAction, UnitForm, UnitImageAlign, UnitImageRotate, UnitRole } from './schema.js'
 import {
   EXTENDED_REASONING_EFFORTS,
   isDeliverableNode,
@@ -24,6 +24,7 @@ import {
   UNIT_ROLES,
   type ReasoningEffort,
 } from './schema.js'
+import { normalizeExternalDeps } from './externaldeps.js'
 import { CANONICAL_PRELUDE_MODULE_TITLE, normalizePreludeModuleTitle } from './headingnum.js'
 import { resolveNodeType } from './nodetype.js'
 
@@ -35,6 +36,8 @@ export interface UnitPatch {
   /** 换父模块（拖放用）：null = 顶层；任务必须挂在模块下 */
   parent?: string | null
   deps?: string[]
+  /** 跨项目只读上游依赖（软依赖，不参与本地成环校验） */
+  externalDeps?: ExternalDepRef[]
   output?: string
   acceptance?: string[]
   /** 2026-11-25：附加产物（相对项目根）；主产物仍是 output */
@@ -81,6 +84,8 @@ export interface NewUnit {
   parent?: string | null
   title: string
   deps?: string[]
+  /** 跨项目只读上游依赖（软依赖，不参与本地成环校验） */
+  externalDeps?: ExternalDepRef[]
   acceptance?: string[]
   scope?: string[]
   mode?: 'question' | 'fixed' | 'generated'
@@ -271,7 +276,13 @@ function fail(id: string, reason: string): EditResult {
  * 改一个单元（一次只改一个；patch 里没出现的字段不动）。
  * 失败一律零改动：校验全部在副本上做完、任一不过就 return，写回只发生在最后一段。
  */
-export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: string): EditResult {
+export function applyUnitEdit(
+  board: Board,
+  id: string,
+  patch: UnitPatch,
+  now?: string,
+  opts?: { currentProject?: string },
+): EditResult {
   const at = now ?? new Date().toISOString()
   const byId = new Map(board.nodes.map((n) => [n.id, n]))
   const node = byId.get(id)
@@ -303,6 +314,21 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
     // 叠加本次 deps 后判环：从每个依赖出发能不能走回自己
     const depsOf = (unitId: string): string[] => (unitId === id ? deps : (byId.get(unitId)?.deps ?? []))
     if (reachesSelf(deps, id, depsOf)) return fail(id, '会形成依赖环')
+  }
+
+  // 跨项目只读上游依赖：不参与本地 deps 成环校验，拦截自项目与非法结构
+  let nextExternalDeps: ExternalDepRef[] | undefined
+  if (patch.externalDeps !== undefined) {
+    if (node.type === 'module') return fail(id, '模块节点不支持配置跨项目依赖')
+    try {
+      nextExternalDeps = normalizeExternalDeps(patch.externalDeps, opts?.currentProject)
+    } catch (e) {
+      return fail(id, e instanceof Error ? e.message : String(e))
+    }
+    const curPlanId = typeof board.plan?.id === 'string' ? board.plan.id.trim() : ''
+    if (curPlanId !== '' && nextExternalDeps.some((d) => (d.projectId ?? '').trim() === curPlanId)) {
+      return fail(id, '不能将当前项目自身添加为跨项目依赖（同项目依赖请使用 deps）')
+    }
   }
 
   let out: string | null = null
@@ -461,6 +487,10 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
   // ---- 写回段（到这里所有校验都过了）----
   const next: Unit = { ...node }
   if (depsGiven) next.deps = [...deps]
+  if (nextExternalDeps !== undefined) {
+    if (nextExternalDeps.length === 0) delete next.externalDeps
+    else next.externalDeps = nextExternalDeps
+  }
   if (parentGiven) next.parent = nextParent
   if (patch.title !== undefined) next.title = patch.title
   if (out != null) next.output = out
@@ -543,6 +573,8 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
   if (nextImageWidth === null) delete node.imageWidth
   if (nextImageAlign === null) delete node.imageAlign
   if (nextImageRotate === null) delete node.imageRotate
+  // 跨项目依赖清空 = 删键（Object.assign 不会删键）
+  if (patch.externalDeps !== undefined && (nextExternalDeps ?? []).length === 0) delete node.externalDeps
   return { changed: [id], skipped: [] }
 }
 
@@ -550,7 +582,12 @@ export function applyUnitEdit(board: Board, id: string, patch: UnitPatch, now?: 
  * 加一个单元。type 缺省 task；task 必须挂在一个已存在的 module 下。
  * 新节点还没入板，判环时把它的 deps 叠进视图里，等价于"加入之后再判"。
  */
-export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
+export function addUnit(
+  board: Board,
+  unit: NewUnit,
+  now?: string,
+  opts?: { currentProject?: string },
+): EditResult {
   const at = now ?? new Date().toISOString()
   const id = String(unit.id ?? '')
   const byId = new Map(board.nodes.map((n) => [n.id, n]))
@@ -590,6 +627,22 @@ export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
   const depsOf = (unitId: string): string[] => (unitId === id ? deps : (byId.get(unitId)?.deps ?? []))
   if (deps.length > 0 && reachesSelf(deps, id, depsOf)) return fail(id, '会形成依赖环')
 
+  let externalDeps: ExternalDepRef[] = []
+  if (unit.externalDeps !== undefined) {
+    if (type === 'module' && Array.isArray(unit.externalDeps) && unit.externalDeps.length > 0) {
+      return fail(id, '模块节点不支持配置跨项目依赖')
+    }
+    try {
+      externalDeps = normalizeExternalDeps(unit.externalDeps, opts?.currentProject)
+    } catch (e) {
+      return fail(id, e instanceof Error ? e.message : String(e))
+    }
+    const curPlanId = typeof board.plan?.id === 'string' ? board.plan.id.trim() : ''
+    if (curPlanId !== '' && externalDeps.some((d) => (d.projectId ?? '').trim() === curPlanId)) {
+      return fail(id, '不能将当前项目自身添加为跨项目依赖（同项目依赖请使用 deps）')
+    }
+  }
+
   const out = normOutput(unit.output ?? '')
   if (out !== '') {
     const err = relPathIssue(out, '产物路径')
@@ -615,6 +668,7 @@ export function addUnit(board: Board, unit: NewUnit, now?: string): EditResult {
     createdAt: at,
     updatedAt: at,
   }
+  if (externalDeps.length > 0) node.externalDeps = externalDeps
   if (unit.mode !== undefined) node.mode = unit.mode
   if (unit.figure === true) node.figure = true
   if (type === 'task' && unit.lead === true) node.lead = true
@@ -925,8 +979,9 @@ export function removeUnitsBatch(board: Board, ids: readonly string[]): EditResu
  */
 export function batchEditUnitDeps(
   board: Board,
-  updates: ReadonlyArray<{ id: string; deps: readonly string[] }>,
+  updates: ReadonlyArray<{ id: string; deps?: readonly string[]; externalDeps?: ExternalDepRef[] }>,
   now?: string,
+  opts?: { currentProject?: string },
 ): EditResult {
   if (!Array.isArray(updates) || updates.length === 0) {
     return fail('', '需要至少一项依赖修改')
@@ -938,47 +993,72 @@ export function batchEditUnitDeps(
     return title !== '' ? '「' + title + '」' : unitId
   }
 
-  // 同 id 重复出现以最后一项为准
-  const latestById = new Map<string, readonly string[]>()
+  // 同 id 重复出现以最后一项为准（按字段合并，未传的字段保持原样）
+  const latestById = new Map<string, { deps?: readonly string[]; externalDeps?: ExternalDepRef[] }>()
   for (const item of updates) {
     const id = typeof item?.id === 'string' ? item.id.trim() : ''
     if (id === '') return fail('', '存在空的节点 ID')
-    if (!Array.isArray(item.deps)) return fail(id, labelOf(id) + ' 的依赖列表格式非法')
-    latestById.set(id, item.deps)
+    const hasDeps = item.deps !== undefined
+    const hasExt = item.externalDeps !== undefined
+    if (!hasDeps && !hasExt) return fail(id, labelOf(id) + ' 需要提供 deps 或 externalDeps')
+    if (hasDeps && !Array.isArray(item.deps)) return fail(id, labelOf(id) + ' 的依赖列表格式非法')
+    if (hasExt && !Array.isArray(item.externalDeps)) return fail(id, labelOf(id) + ' 的跨项目依赖列表格式非法')
+    const prev = latestById.get(id) ?? {}
+    latestById.set(id, {
+      ...(hasDeps ? { deps: item.deps } : (prev.deps !== undefined ? { deps: prev.deps } : {})),
+      ...(hasExt ? { externalDeps: item.externalDeps } : (prev.externalDeps !== undefined ? { externalDeps: prev.externalDeps } : {})),
+    })
   }
 
   // ---- 全图预检（只读，零改动）----
-  const normalized = new Map<string, string[]>()
-  for (const [id, rawDeps] of latestById.entries()) {
+  const normalizedDeps = new Map<string, string[]>()
+  const normalizedExtDeps = new Map<string, ExternalDepRef[]>()
+  const curPlanId = typeof board.plan?.id === 'string' ? board.plan.id.trim() : ''
+  for (const [id, entry] of latestById.entries()) {
     const node = byId.get(id)
     if (node == null) return fail(id, '节点不存在：' + id)
     if (node.type === 'module') return fail(id, '模块节点' + labelOf(id) + '不支持配置前置依赖')
 
-    const seen = new Set<string>()
-    const clean: string[] = []
-    for (const raw of rawDeps) {
-      const d = typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim()
-      if (d === '' || seen.has(d)) continue
-      seen.add(d)
-      clean.push(d)
+    if (entry.deps !== undefined) {
+      const seen = new Set<string>()
+      const clean: string[] = []
+      for (const raw of entry.deps) {
+        const d = typeof raw === 'string' ? raw.trim() : String(raw ?? '').trim()
+        if (d === '' || seen.has(d)) continue
+        seen.add(d)
+        clean.push(d)
+      }
+
+      for (const d of clean) {
+        if (d === id) return fail(id, labelOf(id) + '不能依赖自己')
+        const depNode = byId.get(d)
+        if (depNode == null) return fail(id, labelOf(id) + '的前置依赖不存在：' + d)
+        if (depNode.type === 'module') return fail(id, labelOf(id) + '不能依赖模块节点' + labelOf(d))
+      }
+
+      normalizedDeps.set(id, clean)
     }
 
-    for (const d of clean) {
-      if (d === id) return fail(id, labelOf(id) + '不能依赖自己')
-      const depNode = byId.get(d)
-      if (depNode == null) return fail(id, labelOf(id) + '的前置依赖不存在：' + d)
-      if (depNode.type === 'module') return fail(id, labelOf(id) + '不能依赖模块节点' + labelOf(d))
+    if (entry.externalDeps !== undefined) {
+      let cleanExt: ExternalDepRef[]
+      try {
+        cleanExt = normalizeExternalDeps(entry.externalDeps, opts?.currentProject)
+      } catch (e) {
+        return fail(id, labelOf(id) + '：' + (e instanceof Error ? e.message : String(e)))
+      }
+      if (curPlanId !== '' && cleanExt.some((d) => (d.projectId ?? '').trim() === curPlanId)) {
+        return fail(id, labelOf(id) + '：不能将当前项目自身添加为跨项目依赖（同项目依赖请使用 deps）')
+      }
+      normalizedExtDeps.set(id, cleanExt)
     }
-
-    normalized.set(id, clean)
   }
 
   // 叠加全部待更新依赖后的全图视图，防止跨节点互环（如 A→B 与 B→A 同批提交）
   const mergedDepsOf = (unitId: string): string[] => (
-    normalized.get(unitId) ?? (byId.get(unitId)?.deps ?? [])
+    normalizedDeps.get(unitId) ?? (byId.get(unitId)?.deps ?? [])
   )
 
-  for (const [id, nextDeps] of normalized.entries()) {
+  for (const [id, nextDeps] of normalizedDeps.entries()) {
     if (!reachesSelf(nextDeps, id, mergedDepsOf)) continue
     const culprit = nextDeps.find((d) => reachesSelf([d], id, mergedDepsOf))
     const reason = culprit != null
@@ -990,14 +1070,35 @@ export function batchEditUnitDeps(
   // ---- 写回段（仅写回真正发生变化的节点）----
   const at = now ?? new Date().toISOString()
   const changed: string[] = []
-  for (const [id, nextDeps] of normalized.entries()) {
+  for (const id of latestById.keys()) {
     const node = byId.get(id)!
-    const prevDeps = Array.isArray(node.deps) ? node.deps : []
-    const same = prevDeps.length === nextDeps.length && prevDeps.every((d, i) => d === nextDeps[i])
-    if (same) continue
-    node.deps = [...nextDeps]
-    node.updatedAt = at
-    changed.push(id)
+    let nodeChanged = false
+
+    const nextDeps = normalizedDeps.get(id)
+    if (nextDeps !== undefined) {
+      const prevDeps = Array.isArray(node.deps) ? node.deps : []
+      const same = prevDeps.length === nextDeps.length && prevDeps.every((d, i) => d === nextDeps[i])
+      if (!same) {
+        node.deps = [...nextDeps]
+        nodeChanged = true
+      }
+    }
+
+    const nextExt = normalizedExtDeps.get(id)
+    if (nextExt !== undefined) {
+      const prevExt = Array.isArray(node.externalDeps) ? node.externalDeps : []
+      const sameExt = JSON.stringify(prevExt) === JSON.stringify(nextExt)
+      if (!sameExt) {
+        if (nextExt.length === 0) delete node.externalDeps
+        else node.externalDeps = nextExt
+        nodeChanged = true
+      }
+    }
+
+    if (nodeChanged) {
+      node.updatedAt = at
+      changed.push(id)
+    }
   }
 
   if (changed.length === 0) {

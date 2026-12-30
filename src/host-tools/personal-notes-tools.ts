@@ -4,6 +4,7 @@
  *  - 严守安全边界：仅提供只读查询与非破坏性增改/状态切换，绝不提供任何物理删除动作；
  *  - 所有写操作均受 `checkLibraryConfirmGuard` 跨轮两阶段确认门控并输出结构化 `confirmSummary` / `confirmDetails`。
  */
+import { createHash } from 'node:crypto'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { HomeMemoItem, HomeTodoItem, MemoColor } from '../api.js'
 import {
@@ -30,7 +31,7 @@ import {
   type AddHomeTodoInput,
   type UpdateHomeTodoPatch,
 } from '../todos.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 import {
   assertNotScopedSubagent,
   hostAssetRootOf,
@@ -454,12 +455,17 @@ export function buildPersonalNotesTool(deps: HostToolsDeps): ToolDefinition {
           return { ok: false, action, error: `新增后将超过首页待办总量上限（${MAX_HOME_TODOS} 条，当前已有 ${curCount} 条）` }
         }
 
+        const todoDigest = createHash('sha1')
+          .update(normalizedEntries.map((it) => `${it.text}|${it.dueDate ?? ''}|${it.dueTime ?? ''}`).join('\n'))
+          .digest('hex')
+          .slice(0, 12)
         const guard = checkLibraryConfirmGuard(
           exec,
           'personal_notes:add_todo',
           { assetRoot, items: normalizedEntries },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('personal_notes:add_todo', null, normalizedEntries[0].text.slice(0, 24), todoDigest),
         )
         if (!guard.ok) {
           const confirmSummary = normalizedEntries.length === 1
@@ -573,6 +579,7 @@ export function buildPersonalNotesTool(deps: HostToolsDeps): ToolDefinition {
           { assetRoot, id: target.id, done: nextDone },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('personal_notes:toggle_todo', null, target.id),
         )
         if (!guard.ok) {
           const statusLabel = nextDone ? '已完成' : '未完成'
@@ -673,6 +680,7 @@ export function buildPersonalNotesTool(deps: HostToolsDeps): ToolDefinition {
           { assetRoot, id: target.id, patch },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('personal_notes:update_todo', null, target.id),
         )
         if (!guard.ok) {
           const confirmSummary = `修改待办「${target.text.slice(0, 30)}」`
@@ -732,12 +740,17 @@ export function buildPersonalNotesTool(deps: HostToolsDeps): ToolDefinition {
           return { ok: false, action, error: `便签数量已达上限（${MAX_HOME_MEMOS} 条），请先在首页清理旧便签` }
         }
 
+        const memoDigest = createHash('sha1')
+          .update(`${title}\n${content}`)
+          .digest('hex')
+          .slice(0, 12)
         const guard = checkLibraryConfirmGuard(
           exec,
           'personal_notes:add_memo',
           { assetRoot, title, content, color, pinned },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('personal_notes:add_memo', null, title || content.slice(0, 24), memoDigest),
         )
         if (!guard.ok) {
           const displayTitle = title || content.replace(/\n+/g, ' ').slice(0, 24)
@@ -835,6 +848,7 @@ export function buildPersonalNotesTool(deps: HostToolsDeps): ToolDefinition {
         { assetRoot, id: targetMemo.id, patch: memoPatch },
         args.confirmed === true,
         args.confirmToken,
+        buildConfirmTargetKey('personal_notes:update_memo', null, targetMemo.id),
       )
       if (!memoGuard.ok) {
         const displayName = targetMemo.title || targetMemo.content.replace(/\n+/g, ' ').slice(0, 24)

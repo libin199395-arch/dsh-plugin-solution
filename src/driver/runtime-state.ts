@@ -12,7 +12,7 @@ import { parseModelField, parseReasoningEffort, type Board, type Unit, type Reas
 import type { Scenario } from '../scenario.js'
 import { notesOfEvents } from '../packet.js'
 import type { RenderNote } from '../render.js'
-import { clearDialog, inflight, requestAbort, requestUnitAbort } from '../control.js'
+import { clearDialog, inflight, inflightProjectKeys, requestAbort, requestUnitAbort } from '../control.js'
 import { clearAllPluginSessions, clearScopedAgentLlmTarget, getScopedAgentLlmTarget, pluginSessionRoleOf, registerPluginSession, unregisterPluginSession, type ScopedAgentLlmTargetRef } from '../host-isolation.js'
 import { clearImChatGuard, clearReadScope, imChatGuardOf, readScopeOf } from '../readscope.js'
 import { HOME_IM_SCOPE } from '../imstore.js'
@@ -79,6 +79,8 @@ export interface DriverDeps {
   buildXlsxBuffer?: BuildXlsxBufferFn
   /** 可选：单次子代理 dispose 兜底超时毫秒数（默认 5000，便于单测缩短等待） */
   disposeTimeoutMs?: number
+  /** 可选：写手与受控子代理启动阶段超时毫秒数（默认 30000，便于单测注入短超时验证） */
+  startTimeoutMs?: number
   /** 可选：覆盖 DSH 会话日志根目录（缺省回退 DSH_HOME / ~/.dsh，便于单测隔离不扫描本机真实会话目录） */
   dshHome?: string
 }
@@ -405,7 +407,7 @@ export function unregisterController(project: string, unitId: string): void {
   if (m.size === 0) inflightControllers.delete(pk)
 }
 
-function abortControllers(project: string, unitId?: string): void {
+export function abortControllers(project: string, unitId?: string): void {
   const m = inflightControllers.get(projectKey(project))
   if (m == null) return
   if (unitId != null) {
@@ -1428,6 +1430,48 @@ function sessionBelongsToProject(sid: string, targetPk: string): boolean {
   return false
 }
 
+function resolveLiveProjectKey(raw: string | undefined | null): string | null {
+  const s = String(raw ?? '').trim()
+  if (s === '' || s === HOME_IM_SCOPE) return null
+  const pk = projectKey(s)
+  return pk === '' || pk === HOME_IM_SCOPE ? null : pk
+}
+
+function projectKeyOfImSession(sid: string): string | null {
+  const handle = imAgentHandles.get(sid)
+  if (handle?.projectKey === HOME_IM_SCOPE) return null
+  const fromHandle = resolveLiveProjectKey(handle?.projectKey)
+  if (fromHandle != null) return fromHandle
+
+  const guard = imChatGuardOf(sid)
+  if (guard != null) {
+    if (guard.scopeProject === HOME_IM_SCOPE) return null
+    const fromScope = resolveLiveProjectKey(guard.scopeProject)
+    if (fromScope != null) return fromScope
+    const fromCwd = resolveLiveProjectKey(guard.sessionCwd)
+    if (fromCwd != null) return fromCwd
+  }
+
+  const rs = readScopeOf(sid)
+  const fromRs = resolveLiveProjectKey(rs?.project)
+  if (fromRs != null) return fromRs
+
+  const meta = activeChildMeta.get(sid)
+  if (meta != null) {
+    if (meta.project === HOME_IM_SCOPE) return null
+    const fromMeta = resolveLiveProjectKey(meta.project)
+    if (fromMeta != null) return fromMeta
+  }
+
+  const owner = liveChildOwner.get(sid)
+  if (owner != null) {
+    if (owner.projectKey === HOME_IM_SCOPE) return null
+    const fromOwner = resolveLiveProjectKey(owner.projectKey)
+    if (fromOwner != null) return fromOwner
+  }
+  return null
+}
+
 /** 检查是否存在归属指定项目（路径规范化匹配或子路径）的在飞 IM 会话轮次 */
 export function hasActiveImSessionForProject(projectDir: string): boolean {
   const raw = String(projectDir ?? '').trim()
@@ -1438,6 +1482,65 @@ export function hasActiveImSessionForProject(projectDir: string): boolean {
     if (sessionBelongsToProject(sid, targetPk)) return true
   }
   return false
+}
+
+export interface ProjectLiveRunStatus {
+  running: boolean
+  doing: number
+}
+
+/** 纯内存零磁盘 I/O：聚合单项目当前实时运行态与在跑节点数（含写手、占位、审稿与项目级助手会话） */
+export function projectLiveRunStatus(projectDir: string): ProjectLiveRunStatus {
+  const pk = resolveLiveProjectKey(projectDir)
+  if (pk == null) return { running: false, doing: 0 }
+  const doing = writingCountOf(pk) + (reviewing.get(pk)?.size ?? 0)
+  const running = isRunning(pk) || doing > 0 || hasActiveImSessionForProject(pk)
+  return { running, doing }
+}
+
+export interface GlobalLiveRunSummary {
+  runningProjects: number
+  runningUnits: number
+  runningProjectKeys: string[]
+}
+
+/** 纯内存零磁盘 I/O：汇总全工作台当前实时在跑项目与节点计数（按 projectKey 去重，排除非项目作用域） */
+export function globalLiveRunSummary(): GlobalLiveRunSummary {
+  const keys = new Set<string>()
+  const addKey = (raw: string | undefined | null): void => {
+    const pk = resolveLiveProjectKey(raw)
+    if (pk != null) keys.add(pk)
+  }
+
+  for (const [pk, cnt] of activeWaves.entries()) {
+    if (cnt > 0) addKey(pk)
+  }
+  for (const pk of inflightProjectKeys()) {
+    addKey(pk)
+  }
+  for (const [pk, set] of reserving.entries()) {
+    if (set.size > 0) addKey(pk)
+  }
+  for (const [pk, set] of reviewing.entries()) {
+    if (set.size > 0) addKey(pk)
+  }
+  for (const meta of activeChildMeta.values()) {
+    addKey(meta.project)
+  }
+  for (const sid of imActiveSessions) {
+    addKey(projectKeyOfImSession(sid))
+  }
+
+  const runningProjectKeys = [...keys]
+  let runningUnits = 0
+  for (const pk of runningProjectKeys) {
+    runningUnits += writingCountOf(pk) + (reviewing.get(pk)?.size ?? 0)
+  }
+  return {
+    runningProjects: runningProjectKeys.length,
+    runningUnits,
+    runningProjectKeys,
+  }
 }
 
 /** 登记或刷新交互型 IM / 节点追问内存会话句柄及其活跃时间、模型配置与归属作用域 */

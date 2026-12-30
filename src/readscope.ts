@@ -102,7 +102,7 @@ export function readAllowed(scope: ReadScope, abs: string): boolean {
 
 export interface BuildScopeInput {
   project: string
-  unit: Pick<Unit, 'id' | 'output' | 'figures' | 'products' | 'deps' | 'skills' | 'lastReject'>
+  unit: Pick<Unit, 'id' | 'output' | 'figures' | 'products' | 'deps' | 'externalDeps' | 'skills' | 'lastReject'>
   nodes: ReadonlyArray<Pick<Unit, 'id' | 'output' | 'type' | 'form'>>
   /** 本节材料（绝对路径，已解析） */
   materials?: readonly string[]

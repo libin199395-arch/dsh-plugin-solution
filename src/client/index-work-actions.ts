@@ -555,10 +555,13 @@ const selNode = all.find((n) => n.id === sel) ?? null
   /** 按状态筛：'' = 全部；其余键 = 统计条上那几格（点格子设，再点一次清）＋ 上游内容已更新提示条 */
   const matchFilter = (n: Node): boolean => {
     switch (filter) {
-      case 'pending': return n.stage === 'pending' || n.stage === 'rework'
+      case 'pending':
+        return n.stage === 'pending'
+          || n.stage === 'rework'
+          || (n.human === true && n.stage !== 'done' && n.stage !== 'blocked' && n.stage !== 'writing')
       case 'writing': return n.stage === 'writing'
-      // 统计格叫「待审核」、数字 = 待 AI 审核 + 人工节点，点进去必须跟数字对得上，所以带上 human
-      case 'review': return n.stage === 'review' || n.human === true
+      // 「待审核」仅统计待 AI 审核节点，未填表单与人工待办统一归入「待生成」
+      case 'review': return n.stage === 'review' && n.human !== true
       // 待确认 / 已确认只按 confirmed 区分；上游版本更新改为可选提醒，不强行归入「待确认」
       case 'toSign': return n.stage === 'done' && n.human !== true && n.confirmed === false
       case 'signed': return n.stage === 'done' && n.confirmed === true

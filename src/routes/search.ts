@@ -636,6 +636,7 @@ export function createSearchHandlers(ctx: SearchCtx): RouteHandler[] {
         if (!r.ok) {
           return sendErr(res, 400, r.error, {
             ...(r.binary === true ? { binary: true, bytes: r.bytes ?? 0 } : {}),
+            ...(r.missing === true ? { missing: true } : {}),
             ...capMetaExtra,
           })
         }

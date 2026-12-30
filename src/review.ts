@@ -216,25 +216,33 @@ export function rejectUnits(board: Board, ids: string[], reasons: string[], opts
  *
  * attempts 故意不变：回收是环境事故，不算节点自己的失败次数。
  */
-export function reclaimUnits(board: Board, opts: { now?: string; liveIds?: string[]; leaseGraceMs?: number } = {}): ReviewResult {
+export function reclaimUnits(
+  board: Board,
+  opts: { now?: string; liveIds?: string[]; leaseGraceMs?: number; ids?: string[]; ignoreLease?: boolean } = {},
+): ReviewResult {
   const atMs = opts.now != null ? Date.parse(opts.now) : Date.now()
   const at = stampOf(opts.now)
   const live = new Set((opts.liveIds ?? []).filter((x) => x !== ''))
+  const want = opts.ids != null && opts.ids.length > 0 ? new Set(uniqueIds(opts.ids)) : null
+  const ignoreLease = opts.ignoreLease === true
   const grace = opts.leaseGraceMs ?? 0
   const changed: string[] = []
   const skipped: ReviewSkip[] = []
   for (const n of board.nodes) {
     if (n.type !== 'task') continue
     if (n.status !== 'doing') continue
+    if (want != null && !want.has(n.id)) continue
     if (live.has(n.id)) {
       skipped.push({ id: n.id, reason: '正在跑（要停下来请用中止）' })
       continue
     }
-    const leaseAt = n.lease?.at != null ? Date.parse(String(n.lease.at)) : NaN
-    const leaseMs = typeof n.lease?.ms === 'number' ? n.lease.ms : 0
-    if (Number.isFinite(leaseAt) && Number.isFinite(atMs) && leaseAt + leaseMs + grace > atMs) {
-      skipped.push({ id: n.id, reason: '租约还没过期（' + Math.max(0, Math.round((leaseAt + leaseMs - atMs) / 1000)) + ' 秒后再说）' })
-      continue
+    if (!ignoreLease) {
+      const leaseAt = n.lease?.at != null ? Date.parse(String(n.lease.at)) : NaN
+      const leaseMs = typeof n.lease?.ms === 'number' ? n.lease.ms : 0
+      if (Number.isFinite(leaseAt) && Number.isFinite(atMs) && leaseAt + leaseMs + grace > atMs) {
+        skipped.push({ id: n.id, reason: '租约还没过期（' + Math.max(0, Math.round((leaseAt + leaseMs - atMs) / 1000)) + ' 秒后再说）' })
+        continue
+      }
     }
     n.status = 'planned'
     n.phase = 'rework'

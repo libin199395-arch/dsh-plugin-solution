@@ -23,7 +23,7 @@ import { boardFile } from '../store.js'
 import { renderXlsxForEdit, searchXlsxWorkbook } from '../xlsxedit.js'
 import { parseXlsxFile, renderXlsxToMarkdown } from '../xlsxparse.js'
 import { agentCwdOf, assertNotScopedSubagent, castImageAttachmentRef, hostAssetRootOf, hostProjectBaseOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectRasterImageMeta, listRegisteredProjects, MAX_SVG_READ_BYTES, parseSvgReadableInfo, RASTER_IMAGE_EXTS, readFileHeadBytes, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, textBlock, uiActionSchema } from './shared.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 import {
   buildAttachmentCacheKey,
   estimateWorkbookCacheBytes,
@@ -1539,6 +1539,7 @@ export function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
           },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('solution_import_project', null, abs),
         )
         if (!importGuard.ok) {
           const summary = previewImportedProject({

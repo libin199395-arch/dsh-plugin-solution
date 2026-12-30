@@ -118,6 +118,8 @@ export type UnitContentProps = {
   art: string | null
   artSha1?: string
   artErr: string
+  /** 产物文件尚未落盘（空章节待生成或文件缺失）；为真时放行纯文本节点编辑并显示友好引导文案 */
+  artMissing?: boolean
   /** 产物是二进制（xlsx / docx / pdf…）：不显示文本/错误，改显示文件卡 */
   artBinary: boolean
   /** 产物字节数（0 = 还不知道）；文件卡上显示大小 */
@@ -187,14 +189,15 @@ export function UnitContent(p: UnitContentProps): unknown {
   const displayBody = n.deliverable === true && rawDisplayBody != null
     ? stripDeliverableMarkers(rawDisplayBody)
     : rawDisplayBody
-  /** 读取出错（或超长被截断）：编辑按钮要禁用，别让人拿着截断稿去保存 */
-  const artBad = artErr !== ''
   /**
    * 2026-11-24（老板：生成文件时这里不能这样显示）：
    * 非 md/txt 的产物按「文件」对待 —— 正文区顶部先给一行文件卡（图标 + 文件名 + 类型/大小 + 打开文件），
    * 二进制产物不再显示「不是文本文件（含 NUL 字节）」这种内部原因；图片仍照旧在卡片下面渲染。
    */
   const outIsPlainText = /\.(md|markdown|txt)$/i.test(n.output)
+  const artMissing = p.artMissing === true || /^产物不存在[：:]/.test(artErr)
+  /** 读取出错（或超长被截断）：编辑按钮要禁用，别让人拿着截断稿去保存；待生成空章节允许直接进入节点编辑 */
+  const artBad = artErr !== '' && !(outIsPlainText && artMissing && !artBinary)
   const canReadAloud = hasDshmReadAloudBridge()
   const canShareText = hasDshmTextShareBridge()
   const outName = n.output === '' ? '' : (n.output.split(/[\\/]/).pop() ?? '')
@@ -584,11 +587,17 @@ export function UnitContent(p: UnitContentProps): unknown {
           : artBinary
             ? null
             : artErr !== ''
-              // v0.39.1：表单节点的产物（项目信息清单）本来就要提交后才存在 ——
-              // 别把「产物不存在：C:\…」这条内部错误直接糊给用户看
+              // v0.39.1：表单节点的产物（项目信息清单）与待生成空章节本来就要提交/生成后才存在 ——
+              // 别把含本机绝对路径的「产物不存在：…」内部错误直接展示给用户
               ? h('span', { className: 'sw-dim' }, isForm
                 ? '还没有提交：点上方「' + primary.label + '」填完并提交后，这里会出现《项目信息清单》（' + n.output + '）。'
-                : artErr)
+                : artMissing
+                  ? (n.status === 'planned' || n.status === 'blocked' || n.status === 'canceled'
+                    ? (primary.kind === 'gen'
+                      ? '这一节尚未生成。可点上方「' + primary.label + '」或右上角「开工」自动生成，也可点「节点编辑」直接编写，或在下方「附件管理」添加参考文件。'
+                      : '这一节尚未生成内容，可点上方「节点编辑」直接编写，或在下方「附件管理」添加参考文件。')
+                    : '未找到本节产物文件（' + n.output + '），可点「节点编辑」重新编写或点「重新生成」恢复。')
+                  : artErr)
               : body == null
                 ? h('span', { className: 'sw-dim' }, '读取中…')
                 : body.trim() === ''
@@ -641,7 +650,7 @@ export function UnitContent(p: UnitContentProps): unknown {
         captionNumbering: p.captionNumbering,
         onNodeTitleSaved: () => p.onContentChanged(),
         initialText: art ?? '',
-        initialSha1: p.artSha1 ?? n.outputVersion?.sha1,
+        initialSha1: artMissing ? '' : (p.artSha1 ?? n.outputVersion?.sha1),
         defaultView: 'edit',
         initialQuery: activeSearch?.query ?? '',
         initialCaseSensitive: activeSearch?.caseSensitive ?? false,

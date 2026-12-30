@@ -7,12 +7,14 @@
  */
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, isAbsolute } from 'node:path'
 import type { AvailableModelView, AvailableModelsResponse, AvailableReasoningEffortView } from '../api.js'
 import { outputAbs } from '../artifact.js'
+import { externalUnitKindOf, readExternalProjectBoard, resolveSafeExternalFile } from '../externaldeps.js'
 import { renameSyncRetry } from '../fsretry.js'
 import { isPreludeHeadingItem, shouldSkipHeadingNumber } from '../headingnum.js'
-import { hasFreezeEvidence, isDeliverableNode, isProjectInfoForm, type Unit } from '../schema.js'
+import { headingNumbersOf } from '../outline.js'
+import { hasFreezeEvidence, isDeliverableNode, isProjectInfoForm, type ExternalDepRef, type Unit } from '../schema.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { buildGlobalAiModelConfigResponse, clearUnitAlert } from '../driver.js'
 import {
@@ -45,9 +47,10 @@ import {
 } from '../snippet.js'
 import { isScriptCmd, removeProjectScriptText } from '../scriptrunner.js'
 import { normalizeInputs, resolveMaterials } from '../materials.js'
-import { INFO_LIST_REL } from '../form.js'
+import { formOutputRel, INFO_LIST_REL } from '../form.js'
+import { listDialogs } from './dialogs.js'
 import {
-  assetRootOf, errText, projectOf, readBody, sameOrigin, scenarioEditTarget,
+  assetRootOf, dirKey, errText, isUncPath, projectOf, readBody, sameOrigin, scenarioEditTarget,
   scenarioNodesDir, scenarioTemplateVarsOf, sendErr, sendJson, shareMaterialsOf, snippetDirFor, targetOf,
   type RouteDeps, type RouteHandler,
 } from './shared.js'
@@ -121,7 +124,7 @@ export async function editProjectUnit(
       }
     }
 
-    const r = applyUnitEdit(loaded.board, id, effectiveFields)
+    const r = applyUnitEdit(loaded.board, id, effectiveFields, undefined, { currentProject: project })
     if (r.changed.length === 0) {
       return { ok: false as const, code: 400, error: (r.skipped[0]?.reason ?? '没有改动') + '', extra: { skipped: r.skipped } }
     }
@@ -495,6 +498,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
         const fields = (body.fields ?? {}) as UnitPatch
         const r = await editProjectUnit(project, id, fields, { syncMergedParent: body.syncMergedParent === true })
         if (!r.ok) return sendErr(res, r.code, r.error, r.extra)
+        try { deps.cloudDaemon?.notifyLocalProjectWrite?.(project) } catch { /* ignore */ }
         return sendJson(res, 200, {
           ok: true,
           node: r.node,
@@ -1085,7 +1089,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
             source = 'inline'
             text = inlineText
           }
-          const vars = listTemplateVars({ project, board: loaded.board, unit: node, scenario: sc })
+          const vars = listTemplateVars({ project, board: loaded.board, unit: node, scenario: sc, dataRoot: assetRootOf(deps) })
           return sendJson(res, 200, {
             ok: true,
             id,
@@ -1126,7 +1130,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
               ?? { id: id || 'preview', type: 'task' as const, parent: null, title: '预览', status: 'planned' as const, deps: [], acceptance: [], scope: [] }
             let sc: Scenario | null = null
             sc = resolveBoardScenario(loaded.board, deps.scenarioRoots)
-            const vars = buildScriptVars({ project, board: loaded.board, unit: node, scenario: sc })
+            const vars = buildScriptVars({ project, board: loaded.board, unit: node, scenario: sc, dataRoot: assetRootOf(deps) })
             const r = previewVars(text, vars)
             return sendJson(res, 200, {
               ok: r.ok,
@@ -1409,7 +1413,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
             delete taskInput.insertBefore
             delete taskInput.insertAfter
             delete taskInput.prepend
-            const rTask = addUnit(loaded.board, taskInput)
+            const rTask = addUnit(loaded.board, taskInput, undefined, { currentProject: project })
             if (rTask.changed.length === 0) {
               return sendErr(res, 400, rTask.skipped[0]?.reason ?? '新增同名内容节点失败', { skipped: rTask.skipped })
             }
@@ -1443,7 +1447,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
             return sendJson(res, 200, { ok: true, node, moduleNode, skipped: [...rMod.skipped, ...rTask.skipped] })
           }
 
-          const r = addUnit(loaded.board, raw)
+          const r = addUnit(loaded.board, raw, undefined, { currentProject: project })
           if (r.changed.length === 0) return sendErr(res, 400, r.skipped[0]?.reason ?? '新增失败', { skipped: r.skipped })
           const newId = r.changed[0]
           let tplWrittenBytes = 0
@@ -1534,22 +1538,37 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
         if (!Array.isArray(body.updates) || body.updates.length === 0) {
           return sendErr(res, 400, '需要 updates（非空依赖修改数组）')
         }
-        const updates: Array<{ id: string; deps: string[] }> = []
+        const updates: Array<{ id: string; deps?: string[]; externalDeps?: ExternalDepRef[] }> = []
         for (const raw of body.updates as unknown[]) {
           if (raw == null || typeof raw !== 'object' || Array.isArray(raw)) {
-            return sendErr(res, 400, 'updates 每项必须为 { id, deps } 对象')
+            return sendErr(res, 400, 'updates 每项必须为 { id, deps?, externalDeps? } 对象')
           }
-          const rec = raw as { id?: unknown; deps?: unknown }
+          const rec = raw as { id?: unknown; deps?: unknown; externalDeps?: unknown }
           const id = typeof rec.id === 'string' ? rec.id.trim() : ''
-          if (id === '' || !Array.isArray(rec.deps)) {
-            return sendErr(res, 400, 'updates 每项必须包含非空字符串 id 与 deps 数组')
+          const hasDeps = rec.deps !== undefined
+          const hasExtDeps = rec.externalDeps !== undefined
+          if (id === '' || (!hasDeps && !hasExtDeps)) {
+            return sendErr(res, 400, 'updates 每项必须包含非空字符串 id 以及 deps 或 externalDeps 数组')
           }
-          const depsList: string[] = []
-          for (const d of rec.deps) {
-            if (typeof d !== 'string') return sendErr(res, 400, 'deps 数组元素必须为字符串')
-            depsList.push(d)
+          const item: { id: string; deps?: string[]; externalDeps?: ExternalDepRef[] } = { id }
+          if (hasDeps) {
+            if (!Array.isArray(rec.deps)) {
+              return sendErr(res, 400, 'updates 每项的 deps 必须为字符串数组')
+            }
+            const depsList: string[] = []
+            for (const d of rec.deps) {
+              if (typeof d !== 'string') return sendErr(res, 400, 'deps 数组元素必须为字符串')
+              depsList.push(d)
+            }
+            item.deps = depsList
           }
-          updates.push({ id, deps: depsList })
+          if (hasExtDeps) {
+            if (!Array.isArray(rec.externalDeps)) {
+              return sendErr(res, 400, 'updates 每项的 externalDeps 必须为数组')
+            }
+            item.externalDeps = rec.externalDeps as ExternalDepRef[]
+          }
+          updates.push(item)
         }
         return await withLock(project, () => {
           const loaded = load(project)
@@ -1557,7 +1576,7 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
             return sendErr(res, 409, '节点表校验未通过，先修这些再配置依赖：', { code: 'BOARD_INVALID', errors: loaded.errors })
           }
           const seen = loaded.board.version
-          const r = batchEditUnitDeps(loaded.board, updates)
+          const r = batchEditUnitDeps(loaded.board, updates, undefined, { currentProject: project })
           if (r.changed.length === 0) {
             return sendErr(res, 400, r.skipped[0]?.reason ?? '没有依赖改动', { skipped: r.skipped })
           }
@@ -1566,6 +1585,114 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           appendEvent(project, { kind: 'board_edit', id: r.changed[0], ids: r.changed, mode: 'batch-deps', version: saved.version })
           try { deps.cloudDaemon?.notifyLocalProjectWrite?.(project) } catch { /* ignore */ }
           return sendJson(res, 200, { ok: true, changed: r.changed, version: saved.version })
+        })
+      },
+    },
+    {
+      match: (method, sub) => method === 'GET' && sub === '/external-dep/candidates',
+      run: async (req, res, u) => {
+        if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
+        const project = projectOf(u)
+        if (project === '') return sendErr(res, 400, '需要 project 查询参数（当前项目绝对路径）')
+        const curKey = dirKey(project)
+        const allDialogs = listDialogs(
+          deps.dialogsRoot,
+          deps.stateDir,
+          deps.workspaces,
+          deps.projectRoot,
+          deps.scenarioRoots,
+        )
+        const candidates = allDialogs.filter((d) => dirKey(d.dir) !== curKey)
+        const rawSource = (u.searchParams.get('source') ?? '').trim()
+
+        if (rawSource === '') {
+          const projects = candidates.map((d) => {
+            const extEntry = readExternalProjectBoard(d.dir)
+            return {
+              dir: d.dir,
+              id: extEntry?.planId ?? '',
+              name: (extEntry?.planName ?? '') !== '' ? extEntry!.planName : d.name,
+              scenario: d.scenario,
+              tasks: d.tasks,
+              done: d.done,
+              updatedAt: d.updatedAt,
+            }
+          })
+          return sendJson(res, 200, { ok: true, projects })
+        }
+
+        if (isUncPath(rawSource) || !isAbsolute(rawSource)) {
+          return sendErr(res, 400, 'source 必须是合法的项目绝对路径')
+        }
+        const srcKey = dirKey(rawSource)
+        if (srcKey === curKey) {
+          return sendErr(res, 400, '不能将当前项目自身作为跨项目依赖来源')
+        }
+        const hit = candidates.find((d) => dirKey(d.dir) === srcKey)
+        if (hit == null) {
+          return sendErr(res, 403, '来源项目不在已登记项目白名单内，已拒绝访问')
+        }
+        const extEntry = readExternalProjectBoard(hit.dir)
+        if (extEntry == null) {
+          return sendErr(res, 404, '来源项目板子不存在或无法读取')
+        }
+        const extBoard = extEntry.board
+        const headingNums = headingNumbersOf(extBoard)
+        const mainNodes = extBoard.nodes.filter(
+          (n) => n.status !== 'canceled' && !isDeliverableNode(extBoard.nodes, n),
+        )
+        const modules = mainNodes
+          .filter((n) => n.type === 'module')
+          .map((n) => ({
+            id: n.id,
+            title: n.title,
+            parent: n.parent ?? null,
+            headingNum: headingNums.tree[n.id] ?? headingNums.detail[n.id] ?? '',
+          }))
+        const units = mainNodes
+          .filter((n) => n.type === 'task')
+          .map((n) => {
+            const mainRel = n.form != null ? formOutputRel(n) : String(n.output ?? '').trim().replace(/\\/g, '/')
+            const mainCheck = mainRel !== ''
+              ? resolveSafeExternalFile(extEntry.dir, extEntry.realDir, mainRel)
+              : null
+            const seenExtra = new Set<string>()
+            if (mainCheck != null && !mainCheck.escaped && mainCheck.rel !== '') {
+              seenExtra.add(mainCheck.rel.toLowerCase())
+            }
+            let productCount = 0
+            for (const rawRel of [...(n.products ?? []), ...(n.figures ?? [])]) {
+              if (typeof rawRel !== 'string') continue
+              const clean = rawRel.trim().replace(/\\/g, '/')
+              if (clean === '' || seenExtra.has(clean.toLowerCase())) continue
+              const chk = resolveSafeExternalFile(extEntry.dir, extEntry.realDir, clean)
+              if (chk.escaped || chk.abs === '') continue
+              seenExtra.add(chk.rel.toLowerCase())
+              productCount += 1
+            }
+            return {
+              id: n.id,
+              title: n.title,
+              parent: n.parent ?? null,
+              headingNum: headingNums.tree[n.id] ?? headingNums.detail[n.id] ?? '',
+              kind: externalUnitKindOf(n),
+              status: n.status,
+              confirmed: n.confirmed === true,
+              hasOutput: mainCheck != null && !mainCheck.escaped && mainCheck.exists,
+              productCount,
+              outputVersion: n.outputVersion ?? null,
+            }
+          })
+        return sendJson(res, 200, {
+          ok: true,
+          project: {
+            dir: extEntry.dir,
+            id: extEntry.planId,
+            name: extEntry.planName !== '' ? extEntry.planName : hit.name,
+          },
+          headingNums,
+          modules,
+          units,
         })
       },
     },

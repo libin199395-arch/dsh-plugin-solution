@@ -6,7 +6,7 @@ import { createPortal } from 'react-dom'
 import { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockInfo, getActiveImDockSide, getActiveImDockWidth, getWorkspaceHorizontalBounds, notifyLibraryMutated, syncDocumentImDock, type ActiveImDockInfo, type ImDockSide } from './im-dock-state.js'
 export { SW_IM_DOCK_CHANGE_EVENT, SW_LIBRARY_MUTATED_EVENT, getActiveImDockInfo, getActiveImDockSide, getActiveImDockWidth, getWorkspaceHorizontalBounds, notifyLibraryMutated, syncDocumentImDock, type ActiveImDockInfo, type ImDockSide }
 import { API } from './http.js'
-import type { ReasoningEffortValue, ScenarioNodeRowView, UnitForm } from '../api.js'
+import type { ExternalDepRef, ExternalDepResolvedView, ReasoningEffortValue, ScenarioNodeRowView, UnitForm } from '../api.js'
 import { DEFAULT_NODE_FORMAT_PROMPT, PROMPT_SECTION_TITLES } from '../template.js'
 export { DEFAULT_NODE_FORMAT_PROMPT }
 import type { NodeHandler } from '../gatelogic.js'
@@ -38,6 +38,9 @@ export type Node = {
   } | null
   /** 悬空依赖（v0.22.3，/state units[].depsMissing）：客户端只读显示，绝不自动改 deps */
   depsMissing?: string[]
+  /** 跨项目只读上游依赖引用与实时脱敏状态 */
+  externalDeps?: ExternalDepRef[]
+  externalDepsResolved?: ExternalDepResolvedView[]
   human?: boolean; childId?: string
   /** Prompt 174/175：运行中节点的实时步骤副行（如「第 6 步 · 正在写入正文」） */
   livePhase?: string
@@ -1009,6 +1012,9 @@ export type RUnit = {
   deps: string[]
   /** 悬空依赖（v0.22.3，S4 下发）：deps 里指向不存在节点的 id；老服务端没有 → undefined（按空处理） */
   depsMissing?: string[]
+  /** 跨项目只读上游依赖引用与实时脱敏状态 */
+  externalDeps?: ExternalDepRef[]
+  externalDepsResolved?: ExternalDepResolvedView[]
   /** 编辑面板要回填的原值（老服务端可能不返回，缺了就当空） */
   acceptance?: string[]; config?: string | null; note?: string
   /** 第几批（服务端 /state 里是 `n.batch ?? 1`，老服务端不返回时按第 1 批） */

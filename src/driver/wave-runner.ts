@@ -7,7 +7,7 @@ import { randomUUID, createHash } from 'node:crypto'
 import { projectKey } from '../artifact.js'
 import { activeUnits, applyCardModes, type Board, type Unit, type ReviewReason, type ReviewState } from '../schema.js'
 import { isGenerateType, resolveNodeType } from '../nodetype.js'
-import { runScriptedUnit, type ScriptedOutcome } from '../scripted.js'
+import { runScriptedUnit, scriptedUnitUsesAiSlots, type ScriptedOutcome } from '../scripted.js'
 import { cardDirAbs, figureCardDirAbs, outputAbs } from '../packet.js'
 import { openLibraryWithFallback } from '../briefkit.js'
 import { clearAbort, clearPause, clearUnitAbort, inflight, isAbortRequested, isPauseRequested, isUnitAbortRequested, trackUnit, untrackUnit } from '../control.js'
@@ -15,35 +15,97 @@ import { buildReadScope, clearReadScope, markReadScopeAborted, readScopeOf, setR
 import { registerPluginSession, unregisterPluginSession } from '../host-isolation.js'
 import { buildSharedPrefixForProject, clearSharedPrefixForChild, setSharedPrefixForChild, unitUsesSharedPrefix } from '../shared-prefix.js'
 import { outputInsideProject, upstreamPathsOf } from '../scope.js'
+import { resolveExternalDeps } from '../externaldeps.js'
 import { ensureXlsxSidecar, isParseableXlsxPath } from '../xlsxparse.js'
 import { AUDIT_VERDICT_SCHEMA, buildAuditPrompt, parseAuditVerdict, type AuditCheck, type AuditRefItem, type AuditVerdict } from '../aicheck.js'
 import { hostFree, hostLimitOf, reviewCapacity, waveCapacity } from '../slots.js'
 import { upstreamRefsOf } from '../retain.js'
 import { isRegenReasons } from '../gatelogic.js'
 import { toBoardPatch } from '../statemachine.js'
-import { reclaimIfExpired } from '../lease.js'
+import { isLeaseValid, reclaimIfExpired } from '../lease.js'
 import { appendEvent, appendSession, load, save, withLock, writeRun } from '../store.js'
 import { existingMaterials, resolveMaterials } from '../materials.js'
 import { archiveVersion, ensureFirstVersion } from '../versions.js'
 import { deleteImHistorySnapshot, persistSessionHistorySnapshot, projectImHistoryDir } from '../imhistory.js'
 import { deleteImSessionSeed, persistImSessionSeed, projectImSeedsDir } from '../imseeds.js'
-import { activeChildMeta, activeWaves, addReviewSession, attachFor, autoRunning, bumpLiveStamp, clearUnitAlert, clearUnitTransientAlert, concurrencyOf, type DisposeActivationStatus, disposeActivationWithStatus, type DriverDeps, ensureAnchor, getLiveSessionEvents, isAutoRunning, liveProgressByChild, notesCacheOf, OUT_SCHEMA, pendingUnitQueue, promptOf, pushEvidence, registerController, registerLiveChild, releaseReserved, removeReviewSession, reserving, resolveAgentOptionsOf, type ReviewAudit, reviewSet, unitNotes, type UnitResult, unregisterController, unregisterLiveChild, type WaveResult, writingCountOf } from './runtime-state.js'
-import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, driverWithRunOptions, interruptChildSafe, judge, materializeSettledUnitImages, type MaterializeSettledImagesResult, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, restorePrevMedia, settleScripted, slotsOf, stashPrev, stashPrevMedia, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
+import { desensitizePaths, formatLivePhase } from '../session-diag.js'
+import { abortControllers, activeChildMeta, activeWaves, addReviewSession, attachFor, autoRunning, bumpLiveStamp, clearUnitAlert, clearUnitTransientAlert, concurrencyOf, type DisposeActivationStatus, disposeActivationWithStatus, type DriverDeps, emitImEvent, ensureAnchor, getLiveSessionEvents, getUnitAlert, isAutoRunning, isRunning, liveProgressByChild, notesCacheOf, OUT_SCHEMA, pendingUnitQueue, promptOf, pushEvidence, registerController, registerLiveChild, releaseReserved, removeReviewSession, reserving, resolveAgentOptionsOf, type ReviewAudit, reviewSet, unitNotes, type UnitResult, unregisterController, unregisterLiveChild, type WaveResult, writingCountOf } from './runtime-state.js'
+import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, driverWithRunOptions, interruptChildSafe, isOwnedByCurrentRun, judge, materializeSettledUnitImages, type MaterializeSettledImagesResult, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, restorePrevMedia, settleScripted, slotsOf, stashPrev, stashPrevMedia, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
 import { cancelDirectAgent, shouldUseDirectAgent, startDirectAgentActivation } from './direct-agent.js'
 
-const DEFERRED_DISPOSE_CLEANUP_MAX_MS = 10 * 60 * 1000
+export { isOwnedByCurrentRun }
 
-/**
- * 写手结算/波次异常回滚归属栅栏判定：
- * 要求节点仍为 `doing` 且 `owner === runId + '/' + unitId`（若存在结构化 `lease.runId` 则一并要求等于 `runId`），
- * 防止超时回收重派后的旧写手迟到结算覆写新波次产物与租约。
- */
-export function isOwnedByCurrentRun(node: Unit | null | undefined, runId: string, unitId: string): boolean {
-  if (node == null || runId === '' || unitId === '') return false
-  if (node.status !== 'doing') return false
-  if (node.owner !== runId + '/' + unitId) return false
-  if (node.lease?.runId != null && node.lease.runId !== '' && node.lease.runId !== runId) return false
-  return true
+const DEFERRED_DISPOSE_CLEANUP_MAX_MS = 10 * 60 * 1000
+const DEFAULT_START_TIMEOUT_MS = 30_000
+
+function startTimeoutMsOf(deps: DriverDeps, maxMs: number): number {
+  const configured = typeof deps.startTimeoutMs === 'number' && Number.isFinite(deps.startTimeoutMs) && deps.startTimeoutMs > 0
+    ? Math.floor(deps.startTimeoutMs)
+    : DEFAULT_START_TIMEOUT_MS
+  return Math.max(10, Math.min(maxMs, configured))
+}
+
+async function withStartTimeout<T>(
+  p: Promise<T>,
+  ms: number,
+  onLateResolve?: (value: T) => void,
+): Promise<T> {
+  let settled = false
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => {
+      if (settled) return
+      settled = true
+      reject(new Error(TIMEOUT_PREFIX + ms + 'ms'))
+    }, ms)
+    if (typeof (t as { unref?: () => void }).unref === 'function') {
+      (t as { unref: () => void }).unref()
+    }
+    p.then(
+      (v) => {
+        if (settled) {
+          try { onLateResolve?.(v) } catch { /* 忽略迟到清理异常 */ }
+          return
+        }
+        settled = true
+        clearTimeout(t)
+        resolve(v)
+      },
+      (e) => {
+        if (settled) return
+        settled = true
+        clearTimeout(t)
+        reject(e)
+      },
+    )
+  })
+}
+
+function updateLiveChildPhase(
+  project: string,
+  childId: string,
+  threadId: string,
+  unitId: string,
+  phaseText: string,
+): void {
+  const cid = childId.trim()
+  const phase = phaseText.trim()
+  if (cid === '' || phase === '') return
+  const lp = liveProgressByChild.get(cid)
+  if (lp == null) return
+  const now = Date.now()
+  lp.phaseText = phase
+  lp.updatedAt = now
+  bumpLiveStamp(project)
+  emitImEvent(project, {
+    type: 'progress',
+    threadId,
+    unitId,
+    childId: cid,
+    step: lp.step,
+    phaseText: phase,
+    livePhase: formatLivePhase(lp.step, phase),
+    updatedAt: now,
+  })
 }
 
 /**
@@ -193,7 +255,20 @@ export function drainPendingUnits(project: string): void {
       continue
     }
     if (readyScript.has(id)) {
-      pickedScript.push(id)
+      const usesAi = scriptedUnitUsesAiSlots({
+        project,
+        unit: node,
+        scenario,
+        cardDir,
+        snippetDir: deps.snippetDir,
+      })
+      if (!usesAi) {
+        pickedScript.push(id)
+      } else if (pickedGen.length < cap) {
+        pickedGen.push(id)
+      } else {
+        keptPlanned.push(id)
+      }
       continue
     }
     if (readyGen.has(id)) {
@@ -241,7 +316,7 @@ export function drainPendingUnits(project: string): void {
   const hasActiveProgress = activeWaveCount > 0 || picked.length > 0 || liveOrRunningIds.size > 0
   for (const id of keptPlanned) {
     if (!entry.ids.has(id)) continue
-    if (readyGen.has(id)) continue
+    if (readyGen.has(id) || readyScript.has(id)) continue
     const node = nodeById.get(id)
     if (node == null) { entry.ids.delete(id); continue }
     const depsList = node.deps ?? []
@@ -256,6 +331,37 @@ export function drainPendingUnits(project: string): void {
   void runWave(project, Math.max(1, picked.length), deps, picked).catch((e: unknown) => {
     deps.log('drain pending units failed', { project, ids: picked, error: e instanceof Error ? e.message : String(e) })
   })
+}
+
+/** 派工前幂等预热跨项目 .xlsx 侧车（落在当前项目缓存，绝不写来源项目）并记录轻量软依赖告警事件 */
+function prepareExternalDepsForDispatch(project: string, u: Unit, runId: string, deps: DriverDeps): void {
+  if (!Array.isArray(u.externalDeps) || u.externalDeps.length === 0) return
+  try {
+    const extResolved = resolveExternalDeps(project, u.externalDeps, {
+      currentProject: project,
+      dataRoot: deps.dataRoot,
+    })
+    for (const ext of extResolved) {
+      for (const f of ext.files) {
+        if (!f.exists || f.abs === '') continue
+        if (isParseableXlsxPath(f.abs)) {
+          try { ensureXlsxSidecar(project, f.abs, { log: deps.log }) } catch { /* 侧车预热失败绝不阻断派工 */ }
+        }
+      }
+    }
+    const warnings = extResolved
+      .filter((e) => e.warning !== '')
+      .map((e) => ({
+        projectName: e.resolvedProjectName,
+        unitId: e.ref.unitId,
+        unitTitle: e.unitTitle,
+        status: e.status,
+        warning: e.warning,
+      }))
+    if (warnings.length > 0) {
+      appendEvent(project, { kind: 'external_dep_warn', id: u.id, runId, warnings })
+    }
+  } catch { /* 跨项目依赖预热或日志异常绝不阻断派工 */ }
 }
 
 /**
@@ -348,10 +454,23 @@ async function startReview(
   const mats = existingMaterials(resolveMaterials(project, u, { board, scenario: reviewScenario })).map((m) => m.abs)
   const rawUpstreams = upstreamPathsOf(project, u, board.nodes)
     .filter((x) => x.abs !== '' && existsSync(x.abs))
-  // Prompt 390：审稿前幂等预热本节素材与上游中的 .xlsx 预解析侧车（异常静默兜底不阻断审稿），
+  const extResolvedForReview = Array.isArray(u.externalDeps) && u.externalDeps.length > 0
+    ? resolveExternalDeps(project, u.externalDeps, { currentProject: project, dataRoot: deps.dataRoot })
+    : []
+  const extReviewFiles: Array<{ path: string; title: string }> = []
+  for (const ext of extResolvedForReview) {
+    for (const f of ext.files) {
+      if (!f.exists || f.abs === '') continue
+      extReviewFiles.push({
+        path: f.abs,
+        title: '跨项目参考｜《' + ext.resolvedProjectName + '》· ' + ext.unitTitle,
+      })
+    }
+  }
+  // Prompt 390：审稿前幂等预热本节素材与上游（含跨项目只读依赖）中的 .xlsx 预解析侧车（落当前项目目录，绝不阻断审稿），
   // 确保随后 buildReadScope({ readOnly: true }) 与 buildAuditPrompt 同步放行并展示侧车路径
   const sidecarByPath = new Map<string, string>()
-  for (const p of [...mats, ...rawUpstreams.map((x) => x.abs)]) {
+  for (const p of [...mats, ...rawUpstreams.map((x) => x.abs), ...extReviewFiles.map((x) => x.path)]) {
     if (!isParseableXlsxPath(p)) continue
     const key = p.toLowerCase()
     if (sidecarByPath.has(key)) continue
@@ -365,16 +484,26 @@ async function startReview(
     return sc != null ? { path: p, sidecar: sc } : { path: p }
   })
   const nodeById = new Map(board.nodes.map((n) => [n.id, n]))
-  const upstreamRefs: AuditRefItem[] = rawUpstreams.map((x) => {
-    const node = nodeById.get(x.id)
-    const title = typeof node?.title === 'string' ? node.title.trim() : ''
-    const sc = sidecarByPath.get(x.abs.toLowerCase())
-    return {
-      path: x.abs,
-      ...(title !== '' ? { title } : {}),
-      ...(sc != null ? { sidecar: sc } : {}),
-    }
-  })
+  const upstreamRefs: AuditRefItem[] = [
+    ...rawUpstreams.map((x) => {
+      const node = nodeById.get(x.id)
+      const title = typeof node?.title === 'string' ? node.title.trim() : ''
+      const sc = sidecarByPath.get(x.abs.toLowerCase())
+      return {
+        path: x.abs,
+        ...(title !== '' ? { title } : {}),
+        ...(sc != null ? { sidecar: sc } : {}),
+      }
+    }),
+    ...extReviewFiles.map((x) => {
+      const sc = sidecarByPath.get(x.path.toLowerCase())
+      return {
+        path: x.path,
+        title: x.title,
+        ...(sc != null ? { sidecar: sc } : {}),
+      }
+    }),
+  ]
   const notes = (audit.notes ?? unitNotes(project, u.id).map((n) => n.text))
     .map((s) => String(s ?? '').trim())
     .filter((s) => s !== '')
@@ -397,7 +526,7 @@ async function startReview(
     let memReviewEvents: readonly unknown[] | null = null
     const ac = new AbortController()
     try {
-      // F-13：审稿只读范围（清空写范围与技能、禁写与 shell，放行上游产物供核对）在 startActivation 前预构
+      // F-13：审稿只读范围（清空写范围与技能、禁写与 shell，放行上游与跨项目只读产物供核对）在 startActivation 前预构
       const reviewScope = buildReadScope({
         project,
         unit: u,
@@ -405,6 +534,7 @@ async function startReview(
         materials: mats,
         includeUpstreams: true,
         readOnly: true,
+        dataRoot: deps.dataRoot,
       })
       // 初审也带上材料（图能直接看；文件给只读副本句柄），失败同样降级留痕
       // Prompt 250：启动阶段增加 30s 超时保护，避免 attachFor / startActivation 挂死永久锁住 running
@@ -638,7 +768,41 @@ async function startReview(
 const STALE_REVIEW_NO_CHILD_MS = 2 * 60 * 1000
 const STALE_REVIEW_MAX_MS = 3 * 60 * 1000
 const STALE_REVIEW_RECOVER_THROTTLE_MS = 15 * 1000
+const STALE_DOING_NO_CHILD_MS = 2 * 60 * 1000
+const STALE_DOING_LIVE_ACTIVE_MS = 3 * 60 * 1000
 const staleReviewRecoverAt = new Map<string, number>()
+
+/**
+ * 统一僵尸 `doing`（非审稿阶段）判据：
+ *  - 仅当 `node.status === 'doing'` 且 `node.phase !== 'review'` 时参与判定；
+ *  - 若本进程 `inflight` / `reserving` / 活动波次 `isRunning` 或 `liveProgressByChild` 有近期活跃记录 → 返回 `false`；
+ *  - 若 `node.lease == null` → 返回 `false`（兼容无租约的测试夹具与历史静态板）；
+ *  - 否则，若租约已过期（`!isLeaseValid`），或 `childId` 为空且租约已超 2 分钟 → 返回 `true`。
+ */
+export function isStaleDoingUnit(
+  project: string,
+  node: Pick<Unit, 'id' | 'status' | 'phase' | 'lease' | 'childId'>,
+  now: number = Date.now(),
+): boolean {
+  if (node.status !== 'doing' || node.phase === 'review') return false
+  if (inflight(project).some((x) => x.id === node.id)) return false
+  if (reserving.get(projectKey(project))?.has(node.id) === true) return false
+  if (isRunning(project)) return false
+  const cid = typeof node.childId === 'string' ? node.childId.trim() : ''
+  if (cid !== '') {
+    const lp = liveProgressByChild.get(cid)
+    if (lp != null && Number.isFinite(lp.updatedAt) && now - lp.updatedAt < STALE_DOING_LIVE_ACTIVE_MS) {
+      return false
+    }
+  }
+  if (node.lease == null) return false
+  if (!isLeaseValid(node.lease, new Date(now).toISOString())) return true
+  if (cid === '') {
+    const atMs = Date.parse(node.lease.at)
+    if (!Number.isFinite(atMs) || now - atMs >= STALE_DOING_NO_CHILD_MS) return true
+  }
+  return false
+}
 
 /**
  * Prompt 250：统一僵尸 AI 审查判据。
@@ -764,8 +928,8 @@ export async function retryReview(project: string, id: string, deps: DriverDeps)
 
 export interface RunWaveOptions {
   /**
-   * R12：开工 = **跑到没有可派单元为止**（一波接一波），不是只跑一波。
-   * 并发池（slots.write）只是每波的上限，不是流程闸门；确认/打回不挡派工。
+   * R12：开工 = **跑到没有可派单元为止**（滑动窗口自动推进），不是只跑一波。
+   * 并发池（slots.write）只是同时在飞的上限，不是流程闸门；确认/打回不挡派工。
    */
   autoContinue?: boolean
   /** 安全上限：每波至少 1 个单元，正常远用不到；只为防"某个 bug 导致永远有就绪集"把进程拖死 */
@@ -775,13 +939,1580 @@ export interface RunWaveOptions {
    * 保持 autoRunning 锁与 autoContinue 自动逐波续跑语义不变，且绝不自动解封 blocked 节点。
    */
   scopeIds?: string[]
+  /**
+   * 显式指定本轮开工允许干净解封的 `blocked` 节点 ID 列表：
+   * 仅当某节点满足 `canUnblockForDispatch` 时解封并纳入本轮调度，且每节本轮最多解封一次（防止重试再失败后死循环）。
+   */
+  unblockIds?: string[]
+}
+
+const DEFAULT_SENTINEL_ABORT_REASON = '异常监测触发自动熔断，请检查节点配置、依赖或参考素材后重试'
+
+/** 提取哨兵熔断告警原因并脱敏本机绝对路径，供写手与 AI 槽位模板统一落盘到 blocked.lastReject */
+function sentinelReasonsOf(project: string, unitId: string, childId?: string | null): string[] {
+  const alert = getUnitAlert(project, unitId, childId)
+  if (alert == null) return [DEFAULT_SENTINEL_ABORT_REASON]
+  const reasons: string[] = []
+  const summary = desensitizePaths(String(alert.summary ?? ''), project).trim()
+  const code = String(alert.code ?? '').trim()
+  if (summary !== '') {
+    const withCode = code !== '' && !summary.includes(code) ? `[${code}] ${summary}` : summary
+    reasons.push(withCode)
+  } else if (code !== '') {
+    reasons.push(`[${code}] ${DEFAULT_SENTINEL_ABORT_REASON}`)
+  }
+  const detail = desensitizePaths(String(alert.detail ?? ''), project).trim()
+  if (detail !== '' && detail !== summary) {
+    reasons.push(detail.length > 260 ? detail.slice(0, 259) + '…' : detail)
+  }
+  return reasons.length > 0 ? reasons : [DEFAULT_SENTINEL_ABORT_REASON]
+}
+
+/**
+ * 统一解封指定清单中当前已满足前置依赖与合法性校验的 `blocked` 节点：
+ * 抛开旧失败历史（清 `lastReject` / `childId` / IM 快照与种子 / 残留告警），写入 `regenerate` 事件并返回实际解封 ID。
+ */
+async function unblockReadyUnitsForRun(
+  project: string,
+  ids: Iterable<string>,
+  runId: string,
+  cardDir: string,
+  figureCardDir: string,
+): Promise<string[]> {
+  const clean = [...new Set([...ids].map((x) => String(x).trim()).filter((x) => x !== ''))]
+  if (clean.length === 0) return []
+  const unblocked: string[] = []
+  await withLock(project, () => {
+    const cur = load(project).board
+    const probeBoard: Board = { ...cur, nodes: cur.nodes.map((n) => ({ ...n })) }
+    applyCardModes(probeBoard, cardDir, figureCardDir)
+    let changed = false
+    for (const id of clean) {
+      const node = cur.nodes.find((n) => n.id === id)
+      const probe = probeBoard.nodes.find((n) => n.id === id)
+      if (node == null || probe == null || node.status !== 'blocked') continue
+      if (!canUnblockForDispatch(probeBoard, probe)) continue
+      Object.assign(node, toBoardPatch('to-write'))
+      // 阻塞节点重试 = 抛开失败历史、新开干净对话重新生成：同步清理残留的失败 lastReject 与旧 childId
+      node.lastReject = null
+      delete node.childId
+      unblocked.push(id)
+      changed = true
+    }
+    if (changed) {
+      save(project, cur, { actor: 'solution:regenerate' })
+      appendEvent(project, { kind: 'regenerate', ids: unblocked, runId })
+      const histDir = projectImHistoryDir(project)
+      const seedsDir = projectImSeedsDir(project)
+      for (const id of unblocked) {
+        clearUnitAlert(project, id)
+        deleteImHistorySnapshot(histDir, 'unit:' + id)
+        deleteImHistorySnapshot(histDir, 'review:' + id)
+        deleteImSessionSeed(seedsDir, 'unit:' + id)
+        deleteImSessionSeed(seedsDir, 'review:' + id)
+      }
+    }
+  })
+  return unblocked
+}
+
+type DispatchedJob = { u: Unit; act: Activation; ac: AbortController; t0: number; childId: string; freshSession: boolean }
+
+type SubagentsServiceLike = {
+  startActivation(spec: unknown): Promise<Activation>
+  interrupt?(id: string, authority: unknown): void
+}
+
+function buildEmptyDispatchHint(opts: {
+  board: Board
+  want: readonly string[]
+  hasScope: boolean
+  noOut: number
+}): string {
+  if (opts.want.length > 0) {
+    return '指定单元当前不可派工：' + opts.want.join(',') + '（可能已完成 / 依赖未满足 / 人审形态 / 缺产物路径 / 不是就绪脚本段）'
+  }
+  if (opts.hasScope) {
+    return '所选范围内暂无可派工节点（可能上游依赖尚未生成或均已完成/阻塞）'
+  }
+  if (opts.noOut > 0) {
+    return '没有可派工的单元：' + opts.noOut + ' 个未完成单元缺产物路径，先点「补全产物路径」'
+  }
+  const pausedCount = opts.board.nodes.filter((n) => n.type === 'task' && n.status === 'blocked').length
+  return pausedCount > 0
+    ? '没有可派工的单元：' + pausedCount + ' 个节点失败暂停（阻塞），点工具条「重试阻塞 ' + pausedCount + '」重新开工'
+    : '没有就绪单元（依赖未完成或都在跑）'
+}
+
+function buildCapacityFullHint(
+  slots: ReturnType<typeof slotsOf>,
+  conc: ReturnType<typeof concurrencyOf>,
+  direct: boolean,
+): string {
+  return direct
+    ? '写手并发名额已满（write=' + slots.write + '）：在跑写手 ' + conc.writing + '，这一波先不派工。等当前任务结束再继续'
+    : '宿主子代理名额已满（host=' + conc.host + '）：在跑写手 ' + conc.writing + ' + 审稿 ' + conc.reviewing
+      + '，这一波先不派工。等这批结束再点「开工」，或把宿主「设置 → 插件 → Subagent → 子智能体并行数量上限」调大'
+      + '（插件配置 slots.host 要跟着改，两者必须一致）'
+}
+
+/** 快路径（纯本地 0-Token）：无 AI 槽位的固定模板与 JS 脚本直出，不占写手并发槽。 */
+async function executeFastScriptedUnit(ctx: {
+  project: string
+  boardSnap: Board
+  u: Unit
+  runId: string
+  deps: DriverDeps
+  scenario: ReturnType<NonNullable<DriverDeps['resolveScenario']>>
+  cardDir: string
+  unitTimeoutMs: number
+  onDispatched: (id: string) => void
+}): Promise<UnitResult | null> {
+  const { project, boardSnap, u, runId, deps, scenario, cardDir, unitTimeoutMs } = ctx
+  if (!await claimUnit(project, u, runId, deps, unitTimeoutMs)) {
+    deps.log('scripted claim refused (valid lease)', { id: u.id, runId })
+    return null
+  }
+  ctx.onDispatched(u.id)
+  appendEvent(project, { kind: 'claim', id: u.id, runId, scripted: true })
+  try {
+    await withLock(project, () => {
+      const cur = load(project).board
+      const node = cur.nodes.find((n) => n.id === u.id)
+      if (node == null) return
+      const first = ensureFirstVersion(project, node)
+      if (first != null && first.ok) save(project, cur, { actor: 'solution:driver' })
+    })
+  } catch { /* 补建 v1 失败不阻断脚本执行 */ }
+  const prevScriptedMedia = stashPrevMedia(project, u)
+  prepareExternalDepsForDispatch(project, u, runId, deps)
+  const t0 = Date.now()
+  const scriptedMats = existingMaterials(resolveMaterials(project, u, { board: boardSnap, scenario }))
+    .map((m) => ({ rel: m.rel, abs: m.abs, name: m.name }))
+  let outcome: ScriptedOutcome
+  try {
+    outcome = await runScriptedUnit({
+      project,
+      board: boardSnap,
+      unit: u,
+      scenario,
+      cardDir,
+      snippetDir: deps.snippetDir,
+      dataRoot: deps.dataRoot,
+      materials: scriptedMats,
+      buildXlsxBuffer: deps.buildXlsxBuffer,
+      isAborted: () => isAbortRequested(project) || isUnitAbortRequested(project, u.id),
+      aiSlotRunner: (req) => runScopedSubagent(project, boardSnap, deps, {
+        ...req,
+        readOnly: true,
+        role: 'text_only',
+        writeUnit: u,
+      }),
+      log: deps.log,
+    })
+  } catch (e) {
+    outcome = {
+      ok: false,
+      kind: (u.cmd ?? '').trim().startsWith('snippet:') ? 'snippet' : 'command',
+      reasons: ['脚本段异常：' + (e instanceof Error ? e.message : String(e))],
+      bytes: 0,
+      outputAbs: '',
+    }
+  }
+  const scriptedRes = await settleScripted(
+    project,
+    u,
+    runId,
+    deps,
+    outcome,
+    Date.now() - t0,
+    prevScriptedMedia,
+    { requireOwnership: true },
+  )
+  if (scriptedRes.ok && !isAbortRequested(project)) {
+    clearUnitTransientAlert(project, u.id)
+  }
+  if ((!scriptedRes.ok || isAbortRequested(project)) && scriptedRes.status !== 'stale') {
+    restorePrevMedia(project, prevScriptedMedia)
+  }
+  return scriptedRes
+}
+
+/** 含 `{{ai:...}}` 槽位的固定模板节点并发执行器：纳入写手并发窗口，打通实时进度、childId 落盘与单节即时中止。 */
+async function executeAiSlotScriptedUnit(ctx: {
+  project: string
+  boardSnap: Board
+  u: Unit
+  runId: string
+  deps: DriverDeps
+  scenario: ReturnType<NonNullable<DriverDeps['resolveScenario']>>
+  cardDir: string
+  unitTimeoutMs: number
+  ac: AbortController
+  unreserveOne: (id: string) => void
+  isRunAborted: () => boolean
+  onDispatched: (id: string) => void
+}): Promise<UnitResult | null> {
+  const { project, boardSnap, u, runId, deps, scenario, cardDir, unitTimeoutMs, ac, unreserveOne } = ctx
+  if (ctx.isRunAborted() || isAbortRequested(project) || ac.signal.aborted) {
+    unreserveOne(u.id)
+    return null
+  }
+  if (!await claimUnit(project, u, runId, deps, unitTimeoutMs)) {
+    unreserveOne(u.id)
+    deps.log('ai-slot scripted claim refused (valid lease)', { id: u.id, runId })
+    return null
+  }
+  ctx.onDispatched(u.id)
+  appendEvent(project, { kind: 'claim', id: u.id, runId, scripted: true, aiSlots: true })
+  try {
+    await withLock(project, () => {
+      const cur = load(project).board
+      const node = cur.nodes.find((n) => n.id === u.id)
+      if (node == null) return
+      const first = ensureFirstVersion(project, node)
+      if (first != null && first.ok) save(project, cur, { actor: 'solution:driver' })
+    })
+  } catch { /* 补建 v1 失败不阻断模板执行 */ }
+  const prevBackup = stashPrev(project, u)
+  const prevScriptedMedia = stashPrevMedia(project, u)
+  try {
+    deleteImHistorySnapshot(projectImHistoryDir(project), 'unit:' + u.id)
+    deleteImSessionSeed(projectImSeedsDir(project), 'unit:' + u.id)
+  } catch { /* 清理旧会话快照失败不阻断执行 */ }
+
+  const threadId = 'unit:' + u.id
+  const prepCid = 'tpl-' + runId + '-' + u.id
+  const ensurePrepProgress = (phaseText: string): void => {
+    if (!activeChildMeta.has(prepCid)) {
+      registerLiveChild(prepCid, {
+        project,
+        unitId: u.id,
+        threadId,
+        role: 'write',
+        deps,
+        ac,
+      })
+    }
+    updateLiveChildPhase(project, prepCid, threadId, u.id, phaseText)
+  }
+
+  registerController(project, u.id, ac)
+  trackUnit(project, { id: u.id, childId: prepCid })
+  unreserveOne(u.id)
+  ensurePrepProgress('准备填充固定模板 AI 槽位…')
+  prepareExternalDepsForDispatch(project, u, runId, deps)
+
+  const t0 = Date.now()
+  let lastSlotCid = ''
+  let sentinelAborted: boolean = false
+  const scriptedMats = existingMaterials(resolveMaterials(project, u, { board: boardSnap, scenario }))
+    .map((m) => ({ rel: m.rel, abs: m.abs, name: m.name }))
+  let outcome: ScriptedOutcome
+  try {
+    outcome = await runScriptedUnit({
+      project,
+      board: boardSnap,
+      unit: u,
+      scenario,
+      cardDir,
+      snippetDir: deps.snippetDir,
+      dataRoot: deps.dataRoot,
+      materials: scriptedMats,
+      buildXlsxBuffer: deps.buildXlsxBuffer,
+      signal: ac.signal,
+      isAborted: () => ctx.isRunAborted() || isAbortRequested(project) || isUnitAbortRequested(project, u.id) || ac.signal.aborted,
+      onSlotProgress: ({ slotIndex, slotTotal, slotKey }) => {
+        const phase = '填充 AI 槽位 ' + String(slotIndex) + '/' + String(slotTotal) + ' · ' + slotKey
+        trackUnit(project, { id: u.id, childId: prepCid })
+        ensurePrepProgress(phase)
+      },
+      aiSlotRunner: async (req) => {
+        const phase = req.slotIndex != null && req.slotTotal != null && req.slotKey != null && req.slotKey !== ''
+          ? '填充 AI 槽位 ' + String(req.slotIndex) + '/' + String(req.slotTotal) + ' · ' + req.slotKey
+          : '填充固定模板 AI 槽位'
+        const res = await runScopedSubagent(project, boardSnap, deps, {
+          ...req,
+          readOnly: true,
+          role: 'text_only',
+          writeUnit: u,
+          signal: req.signal ?? ac.signal,
+          liveTrack: {
+            unitId: u.id,
+            threadId,
+            initialPhaseText: phase,
+            bindUnitChildId: true,
+            runId,
+          },
+        })
+        if (typeof res.childId === 'string' && res.childId !== '') {
+          lastSlotCid = res.childId
+        }
+        if (res.abortedBySentinel === true) sentinelAborted = true
+        return res
+      },
+      log: deps.log,
+    })
+  } catch (e) {
+    outcome = {
+      ok: false,
+      kind: (u.cmd ?? '').trim().startsWith('snippet:') ? 'snippet' : 'command',
+      reasons: ['脚本段异常：' + (e instanceof Error ? e.message : String(e))],
+      bytes: 0,
+      outputAbs: '',
+    }
+  }
+
+  // 必须先于 unregisterLiveChild 读取哨兵熔断标记与告警，且哨兵熔断优先于用户中止（reportLiveAlert 内部会同步置位 isUnitAbortRequested）
+  const isSentinelAborted = Boolean(sentinelAborted)
+    || activeChildMeta.get(prepCid)?.abortedBySentinel === true
+    || (lastSlotCid !== '' && activeChildMeta.get(lastSlotCid)?.abortedBySentinel === true)
+  const sentinelReasons = isSentinelAborted ? sentinelReasonsOf(project, u.id, lastSlotCid || prepCid) : []
+  const isUserAborted = !isSentinelAborted && (
+    ctx.isRunAborted()
+    || isAbortRequested(project)
+    || isUnitAbortRequested(project, u.id)
+    || ac.signal.aborted
+  )
+  unregisterLiveChild(prepCid)
+  untrackUnit(project, u.id)
+  unregisterController(project, u.id)
+  clearUnitAbort(project, u.id)
+  unreserveOne(u.id)
+  if (!isPauseRequested(project)) drainPendingUnits(project)
+
+  const elapsedMs = Date.now() - t0
+  if (isSentinelAborted) {
+    let staleSettle = false
+    await withLock(project, () => {
+      const cur = load(project).board
+      const node = cur.nodes.find((n) => n.id === u.id)
+      if (node == null || !isOwnedByCurrentRun(node, runId, u.id)) {
+        staleSettle = true
+        deps.log('stale ai-slot scripted sentinel abort settle skipped', {
+          id: u.id,
+          runId,
+          currentStatus: node?.status ?? '',
+          currentOwner: node?.owner ?? '',
+        })
+        return
+      }
+      restorePrev(project, u.id, prevBackup)
+      restorePrevMedia(project, prevScriptedMedia)
+      Object.assign(node, toBoardPatch('to-write', true))
+      node.owner = null
+      node.lease = null
+      node.review = null
+      const prevBytes = prevBackup != null && existsSync(prevBackup) ? statSync(prevBackup).size : undefined
+      node.lastReject = {
+        at: new Date().toISOString(),
+        by: 'solution:sentinel',
+        level: 'accept',
+        reasons: sentinelReasons,
+        prevOutput: prevBackup ?? undefined,
+        prevBytes,
+      }
+      save(project, cur, { actor: 'solution:driver' })
+    })
+    if (staleSettle) {
+      return {
+        id: u.id,
+        ok: false,
+        status: 'stale',
+        reasons: ['租约归属已变更，跳过过期模板异常熔断结算'],
+        bytes: 0,
+        elapsedMs,
+      }
+    }
+    appendEvent(project, {
+      kind: 'settle',
+      id: u.id,
+      ok: false,
+      bytes: 0,
+      reasons: sentinelReasons,
+      runId,
+      scripted: true,
+      sentinelAborted: true,
+    })
+    deps.log('ai-slot scripted sentinel aborted', { id: u.id, elapsedMs, reasons: sentinelReasons })
+    return { id: u.id, ok: false, status: 'blocked', reasons: sentinelReasons, bytes: 0, elapsedMs }
+  }
+  if (isUserAborted) {
+    let staleSettle = false
+    await withLock(project, () => {
+      const cur = load(project).board
+      const node = cur.nodes.find((n) => n.id === u.id)
+      if (node == null || !isOwnedByCurrentRun(node, runId, u.id)) {
+        staleSettle = true
+        deps.log('stale ai-slot scripted abort rollback skipped', {
+          id: u.id,
+          runId,
+          currentStatus: node?.status ?? '',
+          currentOwner: node?.owner ?? '',
+        })
+        return
+      }
+      restorePrev(project, u.id, prevBackup)
+      restorePrevMedia(project, prevScriptedMedia)
+      const attempts = node.attempts ?? 1
+      Object.assign(node, toBoardPatch('to-write'))
+      node.owner = null
+      node.lease = null
+      node.attempts = Math.max(0, attempts - 1)
+      node.review = null
+      save(project, cur, { actor: 'solution:driver' })
+    })
+    if (staleSettle) {
+      return {
+        id: u.id,
+        ok: false,
+        status: 'stale',
+        reasons: ['租约归属已变更，跳过过期模板中止回滚'],
+        bytes: 0,
+        elapsedMs,
+      }
+    }
+    appendEvent(project, {
+      kind: 'settle',
+      id: u.id,
+      ok: false,
+      bytes: 0,
+      reasons: ['已中止'],
+      runId,
+      scripted: true,
+    })
+    deps.log('ai-slot scripted aborted', { id: u.id, elapsedMs })
+    return { id: u.id, ok: false, status: 'planned', reasons: ['已中止'], bytes: 0, elapsedMs }
+  }
+
+  const scriptedRes = await settleScripted(
+    project,
+    u,
+    runId,
+    deps,
+    outcome,
+    elapsedMs,
+    prevScriptedMedia,
+    { requireOwnership: true },
+  )
+  if (scriptedRes.ok && !isAbortRequested(project)) {
+    clearUnitTransientAlert(project, u.id, lastSlotCid || prepCid)
+  }
+  if ((!scriptedRes.ok || isAbortRequested(project)) && scriptedRes.status !== 'stale') {
+    restorePrevMedia(project, prevScriptedMedia)
+  }
+  if (!isPauseRequested(project)) drainPendingUnits(project)
+  return scriptedRes
+}
+
+/** 统一写手任务结算器：单波模式与滑动窗口模式共用同一套归属栅栏、版本归档、图片入库、会话快照与初审触发。 */
+async function settleWriterJob(ctx: {
+  job: DispatchedJob
+  project: string
+  board: Board
+  runId: string
+  deps: DriverDeps
+  scenario: ReturnType<NonNullable<DriverDeps['resolveScenario']>>
+  unitTimeoutMs: number
+  anchorAgent: unknown
+  sub: SubagentsServiceLike | undefined
+  notesOf: ReturnType<typeof notesCacheOf>
+  prevBackup: Map<string, string | null>
+  prevMediaBackup: Map<string, Map<string, Buffer>>
+  settledJobs: Set<string>
+  isRunAborted: () => boolean
+}): Promise<UnitResult> {
+  const { job, project, board, runId, deps, scenario, unitTimeoutMs, anchorAgent, sub, notesOf, prevBackup, prevMediaBackup, settledJobs } = ctx
+  let stopReason = 'timeout'
+  let lastWords = ''
+  // 剩余额度按**派工（spawn）时刻**算，不是"轮到 await 的这一刻"（2026-11-12 修 Bug B）。
+  const wait = await awaitDispatched(job.act.result, job.t0, unitTimeoutMs)
+  if (wait.ok) {
+    stopReason = wait.r.stopReason
+    try {
+      const rRec = wait.r as unknown as { output?: Array<{ type?: string; text?: string }>; text?: unknown }
+      const blocks = rRec.output ?? []
+      const fromBlocks = blocks.filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => String(b.text)).join(' ')
+      const rawText = fromBlocks !== '' ? fromBlocks : (typeof rRec.text === 'string' ? rRec.text : '')
+      lastWords = rawText.slice(-300)
+    } catch { /* 忽略 */ }
+  } else {
+    stopReason = wait.reason
+  }
+  deps.log('job await', { id: job.u.id, remainingMs: wait.remainingMs, elapsedMs: Date.now() - job.t0, timedOut: !wait.ok })
+  // F-01：必须先读取单节中止与哨兵熔断标记再清除，否则无法区分哨兵熔断与用户手动中止
+  // 哨兵熔断（abortedBySentinel）须先于 disposeChildFailClosed/unregisterLiveChild 读取，且严格优先于 isUnitAbortRequested
+  const isSentinelAborted = activeChildMeta.get(job.childId)?.abortedBySentinel === true
+  const sentinelReasons = isSentinelAborted ? sentinelReasonsOf(project, job.u.id, job.childId) : []
+  const isUserAborted = !isSentinelAborted && (
+    ctx.isRunAborted()
+    || isAbortRequested(project)
+    || isUnitAbortRequested(project, job.u.id)
+  )
+  const anyAborted = isSentinelAborted || isUserAborted
+  // F-13：超时或中止立刻调 ac.abort() 并补调 sub.interrupt 通知底层中止
+  if (!wait.ok || anyAborted) {
+    try { job.ac.abort() } catch { /* 忽略 */ }
+    if (!cancelDirectAgent(job.childId, 'user')) {
+      interruptChildSafe(sub, anchorAgent, job.childId, (err) => {
+        deps.log('interrupt on settle failed', { id: job.u.id, childId: job.childId, error: err instanceof Error ? err.message : String(err) })
+      })
+    }
+  }
+  let memJobEvents: readonly unknown[] | null = null
+  if (job.childId !== '') {
+    try { memJobEvents = getLiveSessionEvents(job.childId, deps) } catch { memJobEvents = null }
+  }
+  await disposeChildFailClosed({
+    act: job.act,
+    childId: job.childId,
+    timeoutMs: deps.disposeTimeoutMs ?? 5000,
+    onTimeout: () => {
+      deps.log('act.dispose timeout', { id: job.u.id, childId: job.childId, phase: 'write' })
+    },
+  })
+  untrackUnit(project, job.u.id)
+  unregisterController(project, job.u.id)
+  clearUnitAbort(project, job.u.id)
+  settledJobs.add(job.u.id)
+  // 写手槽位已释放：若有满槽排队的单节任务，立即续跑
+  drainPendingUnits(project)
+
+  const elapsedMs = Date.now() - job.t0
+  // 锁前快速只读预判：若节点已被新波次接管，直接跳过锁前磁盘写入辅助（图片入库/公式重算），最终仍以锁内归属校验为准
+  let ownedPreLock = true
+  try {
+    const preBoard = load(project).board
+    const preNode = preBoard.nodes.find((n) => n.id === job.u.id)
+    ownedPreLock = isOwnedByCurrentRun(preNode, runId, job.u.id)
+  } catch { ownedPreLock = true }
+  // 本轮到底有没有真的动过产物（mtime >= 派工时刻）。必须在自动入库改写正文之前读取，避免改写刷高旧产物 mtime。
+  let wroteThisRound = false
+  try { wroteThisRound = statSync(join(project, String(job.u.output ?? '').replace(/\\/g, '/'))).mtimeMs >= job.t0 } catch { wroteThisRound = false }
+  let materializedImages: MaterializeSettledImagesResult | null = null
+  if (ownedPreLock && !anyAborted && (wait.ok || wroteThisRound)) {
+    try {
+      materializedImages = materializeSettledUnitImages({ project, unit: job.u, board, scenario })
+      if (materializedImages.copied > 0 || materializedImages.rewritten > 0) {
+        deps.log('settled images materialized', {
+          id: job.u.id,
+          copied: materializedImages.copied,
+          rewritten: materializedImages.rewritten,
+        })
+      }
+      if (materializedImages.missing.length > 0) {
+        deps.log('settled images missing', {
+          id: job.u.id,
+          missingImages: materializedImages.missing,
+        })
+      }
+    } catch (err) {
+      deps.log('materialize settled images failed', {
+        id: job.u.id,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+  let v: { ok: boolean; reasons: string[]; bytes: number } = isSentinelAborted
+    ? { ok: false, reasons: sentinelReasons, bytes: 0 }
+    : (isUserAborted || !ownedPreLock
+      ? { ok: false, reasons: [isUserAborted ? '已中止' : '归属已变更'], bytes: 0 }
+      : judge(project, job.u, { board, scenario }))
+  if (!anyAborted && !wait.ok && v.ok) {
+    if (!wroteThisRound) {
+      v = { ok: false, reasons: ['超时且本轮没有写产物（旧产物不算）：' + stopReason], bytes: v.bytes }
+      deps.log('stale artifact on timeout', { id: job.u.id, stopReason })
+    }
+  }
+  const noRun = !anyAborted && !wait.ok && !wroteThisRound && stopReason.startsWith(TIMEOUT_PREFIX)
+  if (ownedPreLock && !anyAborted && v.ok) {
+    const nextBytes = recalcArtifactFormulasIfNeeded(project, job.u.output, deps, job.u.id)
+    if (nextBytes != null) v = { ...v, bytes: nextBytes }
+  }
+  let staleSettle = false
+  await withLock(project, () => {
+    const cur = load(project).board
+    const node = cur.nodes.find((n) => n.id === job.u.id)
+    if (node == null || !isOwnedByCurrentRun(node, runId, job.u.id)) {
+      staleSettle = true
+      deps.log('stale writer settle skipped', {
+        id: job.u.id,
+        runId,
+        currentStatus: node?.status ?? '',
+        currentOwner: node?.owner ?? '',
+        currentLeaseRunId: node?.lease?.runId ?? '',
+      })
+      return 0
+    }
+    if (anyAborted) {
+      restorePrev(project, job.u.id, prevBackup.get(job.u.id) ?? null)
+      restorePrevMedia(project, prevMediaBackup.get(job.u.id))
+    }
+    const attempts = node.attempts ?? 1
+    if (v.ok) {
+      const prevConfirmed = node.confirmed
+      const prevConfirmedVersion = node.confirmedVersion
+      const prevReconfirm = node.reconfirm
+      Object.assign(node, toBoardPatch('to-confirm'))
+      node.owner = null
+      node.lease = null
+      node.lastReject = null
+      pushEvidence(node, {
+        check: 'file', path: node.output, ok: true, at: new Date().toISOString(),
+        note: 'solution.run ' + runId + ' · ' + v.bytes + 'B',
+      })
+      const upstream = upstreamRefsOf(cur, node.deps ?? [])
+      const prevMedia = prevMediaBackup.get(job.u.id)
+      const arch = archiveVersion(project, node, 'ok', attempts, {
+        upstream,
+        ...(prevMedia != null && prevMedia.size > 0 ? { prevMediaBuffers: prevMedia } : {}),
+      })
+      if (!arch.ok) deps.log('version archive failed', { id: node.id, error: arch.error })
+      if (arch.ok) {
+        appendEvent(project, {
+          kind: 'unit_version', id: node.id, n: arch.n, outcome: 'ok', unchanged: arch.unchanged,
+          runId, ...(arch.unchanged ? { reason: '内容未变' } : {}),
+        })
+      }
+      const wasConfirmed = prevConfirmed === true
+      if (!arch.ok || !arch.unchanged) {
+        node.review = null
+        job.u.review = null
+      }
+      if (!arch.ok) {
+        node.confirmed = false
+        node.reconfirm = wasConfirmed ? 'content' : 'none'
+      } else if (!arch.unchanged) {
+        node.confirmed = false
+        node.confirmedVersion = undefined
+        node.reconfirm = wasConfirmed ? 'content' : 'none'
+      }
+      if (arch.ok && arch.unchanged) {
+        node.confirmed = prevConfirmed
+        node.confirmedVersion = prevConfirmedVersion
+        node.reconfirm = prevReconfirm
+      } else {
+        node.confirmed = false
+        node.reconfirm = wasConfirmed ? 'content' : 'none'
+      }
+    } else if (isUserAborted) {
+      Object.assign(node, toBoardPatch('to-write'))
+      node.owner = null
+      node.lease = null
+      node.attempts = Math.max(0, attempts - 1)
+      node.review = null
+      job.u.review = null
+    } else if (isSentinelAborted) {
+      Object.assign(node, toBoardPatch('to-write', true))
+      node.owner = null
+      node.lease = null
+      const prevPath = prevBackup.get(job.u.id) ?? null
+      const prevBytes = prevPath != null && existsSync(prevPath) ? statSync(prevPath).size : undefined
+      node.lastReject = {
+        at: new Date().toISOString(),
+        by: 'solution:sentinel',
+        level: 'accept',
+        reasons: sentinelReasons,
+        prevOutput: prevPath ?? undefined,
+        prevBytes,
+      }
+      node.review = null
+      job.u.review = null
+    } else {
+      const effective = noRun ? Math.max(0, attempts - 1) : attempts
+      if (noRun) node.attempts = effective
+      Object.assign(node, toBoardPatch('to-write', true))
+      node.owner = null
+      node.lease = null
+      const prevPath = prevBackup.get(job.u.id) ?? null
+      const prevBytes = prevPath != null && existsSync(prevPath) ? statSync(prevPath).size : undefined
+      node.lastReject = {
+        at: new Date().toISOString(), by: 'solution:driver', level: 'accept',
+        reasons: [...v.reasons, 'stopReason=' + stopReason, lastWords === '' ? '' : '子代理最后说：' + lastWords].filter((x) => x !== ''),
+        prevOutput: prevPath ?? undefined,
+        prevBytes,
+      }
+      node.review = null
+      job.u.review = null
+    }
+    save(project, cur, { actor: 'solution:driver' })
+    return node.attempts ?? attempts
+  })
+  if (staleSettle) {
+    return {
+      id: job.u.id,
+      ok: false,
+      status: 'stale',
+      reasons: ['租约归属已变更，跳过过期写手结算'],
+      bytes: 0,
+      elapsedMs,
+    }
+  }
+  const unitRes: UnitResult = {
+    id: job.u.id,
+    ok: v.ok,
+    status: v.ok ? 'done' : (isUserAborted ? 'planned' : 'blocked'),
+    reasons: isUserAborted ? ['已中止'] : v.reasons,
+    bytes: v.bytes,
+    elapsedMs,
+  }
+  appendEvent(project, {
+    kind: 'settle',
+    id: job.u.id,
+    ok: v.ok,
+    bytes: v.bytes,
+    reasons: isUserAborted ? ['已中止'] : v.reasons,
+    runId,
+    ...(isSentinelAborted ? { sentinelAborted: true } : {}),
+    ...(materializedImages != null && materializedImages.missing.length > 0
+      ? { missingImages: materializedImages.missing }
+      : {}),
+  })
+  if (!isPauseRequested(project)) drainPendingUnits(project)
+  if (job.childId !== '') {
+    try {
+      persistSessionHistorySnapshot(projectImHistoryDir(project), {
+        threadId: 'unit:' + job.u.id,
+        sessionId: job.childId,
+        projectDir: project,
+        memoryEvents: memJobEvents,
+        replace: job.freshSession,
+        ...(deps.dshHome != null ? { dshHome: deps.dshHome } : {}),
+      })
+      try {
+        persistImSessionSeed(projectImSeedsDir(project), {
+          threadId: 'unit:' + job.u.id,
+          sessionId: job.childId,
+          memoryEvents: memJobEvents,
+          log: deps.log,
+          ...(deps.dshHome != null ? { dshHome: deps.dshHome } : {}),
+        })
+      } catch { /* 种子落盘失败不影响结算主流程 */ }
+      deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
+    } catch { /* 快照落盘失败不影响结算主流程 */ }
+  }
+  if (v.ok && !anyAborted) {
+    clearUnitTransientAlert(project, job.u.id, job.childId)
+    const auditChecks: AuditCheck[] = []
+    await startReview(project, board, job.u, deps, anchorAgent, sub, {
+      points: [],
+      selfCheck: (job.u.acceptance ?? []).map(String),
+      checks: auditChecks,
+      skipped: true,
+      notes: notesOf(job.u.id).map((n) => n.text),
+    })
+  }
+  deps.log('settle', { id: job.u.id, ok: v.ok, bytes: v.bytes, aborted: isUserAborted, sentinelAborted: isSentinelAborted, stopReason })
+  return unitRes
+}
+
+/**
+ * 事件驱动滑动窗口补位调度器（用于 `autoContinue === true && !isTargeted`）：
+ * 任一在飞写手或含 AI 槽位模板节点结算完毕，立即由 `Promise.race` 唤醒重算就绪集并补位，
+ * 彻底消除整波末尾 `Promise.all` 硬栅栏导致的尾延迟并发空转。
+ */
+async function runSlidingWindowWave(opts: {
+  project: string
+  count: number
+  deps: DriverDeps
+  runId: string
+  resetAbort: boolean
+  maxWaves: number
+  scopeSet?: ReadonlySet<string>
+  unblockSet?: ReadonlySet<string>
+}): Promise<{
+  ok: boolean
+  dispatched: string[]
+  skipped: string[]
+  results: UnitResult[]
+  waves: number
+  error?: string
+  paused: boolean
+}> {
+  const { project, count, deps, runId, resetAbort, maxWaves, scopeSet, unblockSet } = opts
+  if (resetAbort) clearAbort(project)
+  const loaded = load(project)
+  if (loaded.errors.length > 0) {
+    return {
+      ok: false,
+      dispatched: [],
+      skipped: [],
+      results: [],
+      waves: 1,
+      error: '节点表校验未通过：' + loaded.errors.slice(0, 3).join('；'),
+      paused: false,
+    }
+  }
+
+  const scenario = deps.resolveScenario?.(loaded.board) ?? null
+  const cardDir = scenario != null ? cardDirAbs(scenario) : deps.cardDir
+  const figureCardDir = scenario != null ? figureCardDirAbs(scenario) : ''
+  const promptTemplateMeta: { repaired?: boolean; source?: string } = {}
+  const promptTemplate = readPromptTemplate(scenario, deps.sharedRoot ?? '', promptTemplateMeta)
+  if (promptTemplateMeta.repaired === true) {
+    deps.log('prompt template missing placeholders, fell back to builtin 6-section shell', {
+      runId,
+      scenario: scenario?.name ?? '',
+      source: promptTemplateMeta.source ?? '',
+    })
+  }
+  const lib = openLibraryWithFallback(scenario, deps.scenarioRoots, deps.dataRoot)
+  const unitTimeoutMs = unitTimeoutMsOf(deps.maxUnitMs, scenario)
+  const startTimeoutMs = startTimeoutMsOf(deps, unitTimeoutMs)
+
+  // 项目级前置租约回收（只收租约已失效的 generating）
+  await withLock(project, () => {
+    const cur = load(project).board
+    const nowIso = new Date().toISOString()
+    const reclaimed: string[] = []
+    const kept: string[] = []
+    for (const node of cur.nodes) {
+      if (node.status !== 'doing') continue
+      const r = reclaimIfExpired(node, nowIso)
+      if (r.reclaimed) reclaimed.push(node.id)
+      else kept.push(node.id)
+    }
+    if (reclaimed.length > 0) save(project, cur, { actor: 'solution:reclaim' })
+    if (reclaimed.length > 0 || kept.length > 0) {
+      appendEvent(project, { kind: 'lease_reclaim', count: reclaimed.length, kept: kept.length, ids: reclaimed, keptIds: kept, runId })
+      deps.log('lease reclaim', { runId, count: reclaimed.length, kept: kept.length, ids: reclaimed, keptIds: kept })
+    }
+  })
+
+  await withLock(project, () => {
+    const cur = load(project).board
+    const n = applyCardModes(cur, cardDir, figureCardDir)
+    if (n > 0) {
+      save(project, cur, { actor: 'solution:driver' })
+      appendEvent(project, { kind: 'skip_non_writer', count: n, runId, note: 'question / fixed（无 cmd）形态转人审；脚本段不算' })
+    }
+  })
+
+  const pk = projectKey(project)
+  const hasScope = scopeSet != null && scopeSet.size > 0
+  /** 本轮显式允许干净解封的 blocked 节点集合（每节最多解封一次，重试再失败绝不二次自动解封） */
+  const pendingUnblock = new Set<string>(unblockSet ?? [])
+  const dispatched: string[] = []
+  const results: UnitResult[] = []
+  const settledJobs = new Set<string>()
+  const reservedIds = new Set<string>()
+  const prevBackup = new Map<string, string | null>()
+  const prevMediaBackup = new Map<string, Map<string, Buffer>>()
+  const inFlight = new Map<string, Promise<{ id: string; result: UnitResult | null }>>()
+  /** 本轮内被用户单节中止的节点集合：不再在本次连跑中立刻重新补派，待用户调整后下次开工再跑 */
+  const abortedUnitIds = new Set<string>()
+  const recordSettledSliding = (finished: { id: string; result: UnitResult | null }): void => {
+    inFlight.delete(finished.id)
+    if (finished.result != null) {
+      results.push(finished.result)
+      if (!finished.result.ok && finished.result.reasons.includes('已中止')) {
+        abortedUnitIds.add(finished.id)
+      }
+    }
+  }
+
+  const unreserveOne = (id: string): void => {
+    if (!reservedIds.delete(id)) return
+    releaseReserved(project, [id])
+  }
+
+  let waves = 0
+  let abortedByUser = false
+  let paused = false
+  let error: string | undefined
+  let fatalError = false
+  let hostLimitHit = false
+  let hostLimitError: string | undefined
+  let anchorAgent: unknown = null
+  let cachedSub: SubagentsServiceLike | undefined = undefined
+
+  const launchSlidingWriterUnit = async (
+    u: Unit,
+    boardSnap: Board,
+    direct: boolean,
+    sub: SubagentsServiceLike | undefined,
+    notesOf: ReturnType<typeof notesCacheOf>,
+    sharedPrefixBundle: ReturnType<typeof buildSharedPrefixForProject> | null,
+  ): Promise<UnitResult | null> => {
+    if (abortedByUser || isAbortRequested(project)) {
+      unreserveOne(u.id)
+      return null
+    }
+    if (!await claimUnit(project, u, runId, deps, unitTimeoutMs)) {
+      unreserveOne(u.id)
+      deps.log('claim refused (valid lease)', { id: u.id, runId })
+      return null
+    }
+    dispatched.push(u.id)
+    appendEvent(project, { kind: 'claim', id: u.id, runId })
+
+    if (!outputInsideProject(project, u.output)) {
+      unreserveOne(u.id)
+      const why = '产物路径不在项目内：' + String(u.output ?? '')
+      await blockBeforeDispatch(project, u.id, runId, why, deps.log, 'skip_bad_output')
+      const idx = dispatched.lastIndexOf(u.id)
+      if (idx >= 0) dispatched.splice(idx, 1)
+      deps.log('output outside project, blocked before dispatch', { id: u.id, output: u.output })
+      return { id: u.id, ok: false, status: 'blocked', reasons: [why], bytes: 0, elapsedMs: 0 }
+    }
+
+    try { mkdirSync(dirname(join(project, (u.output ?? '').replace(/\\/g, '/'))), { recursive: true }) } catch { /* 忽略 */ }
+    try {
+      await withLock(project, () => {
+        const cur = load(project).board
+        const node = cur.nodes.find((n) => n.id === u.id)
+        if (node == null) return
+        const first = ensureFirstVersion(project, node)
+        if (first != null && first.ok) save(project, cur, { actor: 'solution:driver' })
+      })
+    } catch { /* 补建 v1 失败不阻断派工 */ }
+    prevBackup.set(u.id, stashPrev(project, u))
+    prevMediaBackup.set(u.id, stashPrevMedia(project, u))
+    try {
+      const preMats = existingMaterials(resolveMaterials(project, u, { board: boardSnap, scenario })).map((m) => m.abs)
+      const preUps = upstreamPathsOf(project, u, boardSnap.nodes).map((x) => x.abs)
+      for (const p of [...preMats, ...preUps]) {
+        if (isParseableXlsxPath(p)) ensureXlsxSidecar(project, p, { log: deps.log })
+      }
+    } catch { /* 侧车预热失败绝不阻断派工 */ }
+    prepareExternalDepsForDispatch(project, u, runId, deps)
+
+    const startT0 = Date.now()
+    const ac = new AbortController()
+    const humanReject = u.lastReject != null && u.lastReject.by === 'human' && !isRegenReasons(u.lastReject.reasons)
+    const resumeChildId = humanReject ? String(u.childId ?? '').trim() : ''
+    let startedPendingSid = ''
+    let stage = 'packet'
+
+    const cleanupStartupScopes = (): void => {
+      for (const sid of new Set([startedPendingSid, resumeChildId].filter((s) => s !== ''))) {
+        clearReadScope(sid)
+        unregisterPluginSession(sid)
+        clearSharedPrefixForChild(sid)
+        cancelDirectAgent(sid, 'user')
+      }
+    }
+
+    const rollbackUnitStartupError = async (rawErr: unknown): Promise<UnitResult | null> => {
+      const msg = rawErr instanceof Error ? rawErr.message : String(rawErr)
+      try { ac.abort() } catch { /* 忽略 */ }
+      cleanupStartupScopes()
+      unreserveOne(u.id)
+      untrackUnit(project, u.id)
+      unregisterController(project, u.id)
+      clearUnitAbort(project, u.id)
+
+      if (/ACTIVATION_LIMIT_REACHED|active child limit/i.test(msg)) {
+        const now = concurrencyOf(project, deps)
+        appendEvent(project, {
+          kind: 'host_limit', id: u.id, runId,
+          host: now.host, writing: now.writing, reviewing: now.reviewing,
+        })
+        deps.log('host capacity exhausted', { id: u.id, host: now.host, writing: now.writing, reviewing: now.reviewing })
+        const idx = dispatched.lastIndexOf(u.id)
+        if (idx >= 0) dispatched.splice(idx, 1)
+        try {
+          await withLock(project, () => {
+            const cur = load(project).board
+            const node = cur.nodes.find((n) => n.id === u.id)
+            if (node == null || !isOwnedByCurrentRun(node, runId, u.id)) return
+            node.status = u.status === 'ready' ? 'ready' : 'planned'
+            if (u.phase == null) delete node.phase
+            else node.phase = u.phase
+            node.owner = null
+            node.lease = null
+            node.attempts = Math.max(0, (node.attempts ?? 1) - 1)
+            save(project, cur, { actor: 'solution:driver' })
+          })
+        } catch { /* 忽略 */ }
+        hostLimitHit = true
+        hostLimitError = '宿主子代理名额已满（host=' + now.host + ' · 在跑写手 ' + now.writing
+          + ' + 审稿 ' + now.reviewing + '）：' + u.id + ' 没派出去，不算这节失败。'
+          + '把「设置 → 插件 → Subagent → 子智能体并行数量上限」调大（插件 slots.host 同步改），或等这一批结束'
+        return null
+      }
+
+      const wasAborted = abortedByUser || isAbortRequested(project) || isUnitAbortRequested(project, u.id)
+      const isStartTimeout = msg.startsWith(TIMEOUT_PREFIX)
+      const reason = wasAborted
+        ? '已中止'
+        : (isStartTimeout
+          ? '派工启动超时（' + u.id + ' · ' + stage + '）：' + msg
+          : '派工失败（' + u.id + ' · ' + stage + '）：' + msg)
+      let staleSettle = false
+      try {
+        await withLock(project, () => {
+          const cur = load(project).board
+          const node = cur.nodes.find((n) => n.id === u.id)
+          if (node == null || !isOwnedByCurrentRun(node, runId, u.id)) {
+            staleSettle = true
+            return
+          }
+          const attempts = node.attempts ?? 1
+          if (wasAborted) {
+            restorePrev(project, u.id, prevBackup.get(u.id) ?? null)
+            restorePrevMedia(project, prevMediaBackup.get(u.id))
+            Object.assign(node, toBoardPatch('to-write'))
+            node.owner = null
+            node.lease = null
+            node.attempts = Math.max(0, attempts - 1)
+            node.review = null
+          } else {
+            restorePrev(project, u.id, prevBackup.get(u.id) ?? null)
+            restorePrevMedia(project, prevMediaBackup.get(u.id))
+            Object.assign(node, toBoardPatch('to-write', true))
+            node.owner = null
+            node.lease = null
+            if (isStartTimeout) node.attempts = Math.max(0, attempts - 1)
+            const prevPath = prevBackup.get(u.id) ?? null
+            const prevBytes = prevPath != null && existsSync(prevPath) ? statSync(prevPath).size : undefined
+            node.lastReject = {
+              at: new Date().toISOString(),
+              by: 'solution:driver',
+              level: 'accept',
+              reasons: [reason],
+              prevOutput: prevPath ?? undefined,
+              prevBytes,
+            }
+            node.review = null
+          }
+          save(project, cur, { actor: 'solution:driver' })
+        })
+      } catch { /* 回滚异常不影响同窗健康任务 */ }
+      if (staleSettle) {
+        return { id: u.id, ok: false, status: 'stale', reasons: ['租约归属已变更'], bytes: 0, elapsedMs: Date.now() - startT0 }
+      }
+      appendEvent(project, { kind: 'settle', id: u.id, ok: false, bytes: 0, reasons: [reason], runId })
+      deps.log('writer startup failed (isolated)', { id: u.id, stage, reason })
+      return {
+        id: u.id,
+        ok: false,
+        status: wasAborted ? 'planned' : 'blocked',
+        reasons: [reason],
+        bytes: 0,
+        elapsedMs: Date.now() - startT0,
+      }
+    }
+
+    let text = ''
+    let att: Awaited<ReturnType<typeof attachFor>>
+    const useSharedPrefix = sharedPrefixBundle != null && unitUsesSharedPrefix(u, sharedPrefixBundle)
+    const sharedPrefixNodeIds = useSharedPrefix ? sharedPrefixBundle.includedNodeIds : undefined
+    try {
+      const out = packetText(project, boardSnap, u, scenario, promptTemplate, notesOf(u.id), lib, deps.dataRoot, sharedPrefixNodeIds)
+      if (!out.ok) {
+        unreserveOne(u.id)
+        await blockBeforeDispatch(project, u.id, runId, out.reason, deps.log)
+        const idx = dispatched.lastIndexOf(u.id)
+        if (idx >= 0) dispatched.splice(idx, 1)
+        deps.log('prompt missing, blocked before dispatch', { id: u.id, reason: out.reason })
+        return { id: u.id, ok: false, status: 'blocked', reasons: [out.reason], bytes: 0, elapsedMs: 0 }
+      }
+      text = out.text
+      stage = 'attach'
+      att = await withStartTimeout(attachFor(project, u, deps, { board: boardSnap, scenario }), startTimeoutMs)
+    } catch (e) {
+      return rollbackUnitStartupError(e)
+    }
+
+    const prompt = promptOf(text, att)
+    let resolvedWriterOptions: Awaited<ReturnType<typeof resolveAgentOptionsOf>>
+    try {
+      stage = 'resolveModel'
+      resolvedWriterOptions = await withStartTimeout(resolveAgentOptionsOf(deps, u, 'writer'), startTimeoutMs)
+    } catch (e) {
+      return rollbackUnitStartupError(e)
+    }
+
+    const childFields = {
+      parent: anchorAgent,
+      agentPreset: deps.agentPreset,
+      agentOptions: resolvedWriterOptions,
+      cwd: project,
+      prompt,
+      outputSchema: OUT_SCHEMA,
+    }
+    stage = 'startActivation'
+    const mats = existingMaterials(resolveMaterials(project, u, { board: boardSnap, scenario })).map((m) => m.abs)
+    const writeScope = buildReadScope({ project, unit: u, nodes: boardSnap.nodes, materials: mats, redo: humanReject, dataRoot: deps.dataRoot })
+    const sharedBinding = useSharedPrefix && sharedPrefixBundle != null
+      ? {
+          prefixHash: sharedPrefixBundle.prefixHash,
+          text: sharedPrefixBundle.text,
+          includedNodeIds: sharedPrefixBundle.includedNodeIds,
+        }
+      : null
+
+    let act: Activation | null = null
+    let lastErr: unknown = null
+    if (direct) {
+      try {
+        act = await withStartTimeout(
+          startDirectAgentActivation({
+            deps,
+            role: 'writer',
+            sessionIdPrefix: 'wb-w-' + u.id + '-',
+            resumeSessionId: resumeChildId !== '' ? resumeChildId : undefined,
+            cwd: project,
+            agentPreset: deps.agentPreset,
+            agentOptions: childFields.agentOptions,
+            prompt,
+            outputSchema: OUT_SCHEMA,
+            signal: ac.signal,
+            onBeforeStart: (sid) => {
+              startedPendingSid = sid
+              setReadScope(sid, writeScope)
+              if (sharedBinding != null) setSharedPrefixForChild(sid, sharedBinding)
+            },
+            onSessionFallback: (oldSid) => {
+              clearReadScope(oldSid)
+              clearSharedPrefixForChild(oldSid)
+              unregisterPluginSession(oldSid)
+            },
+          }),
+          startTimeoutMs,
+          (lateAct) => {
+            const lateCid = String((lateAct as unknown as { childId?: unknown }).childId ?? '')
+            void disposeChildFailClosed({ act: lateAct, childId: lateCid, timeoutMs: deps.disposeTimeoutMs ?? 5000 })
+          },
+        )
+      } catch (e) {
+        lastErr = e
+      }
+    } else {
+      if (resumeChildId !== '') {
+        registerPluginSession(resumeChildId, 'writer')
+        setReadScope(resumeChildId, writeScope)
+        if (sharedBinding != null) setSharedPrefixForChild(resumeChildId, sharedBinding)
+      }
+      const activate = async (childId: string): Promise<Activation> => withStartTimeout(
+        sub!.startActivation({
+          provider: 'spawn',
+          label: 'wb-' + u.id,
+          delivery: 'caller',
+          signal: ac.signal,
+          ...(childId === '' ? {} : { childId }),
+          ...childFields,
+          request: childFields,
+        } as unknown),
+        startTimeoutMs,
+        (lateAct) => {
+          const lateCid = String((lateAct as unknown as { childId?: unknown }).childId ?? '')
+          interruptChildSafe(sub, anchorAgent, lateCid)
+          void disposeChildFailClosed({ act: lateAct, childId: lateCid, timeoutMs: deps.disposeTimeoutMs ?? 5000 })
+        },
+      )
+      for (const cid of (resumeChildId === '' ? [''] : [resumeChildId, ''])) {
+        try {
+          act = await activate(cid)
+          break
+        } catch (e) {
+          lastErr = e
+          if (cid !== '') {
+            clearReadScope(cid)
+            unregisterPluginSession(cid)
+            clearSharedPrefixForChild(cid)
+            deps.log('child resume failed, spawning new', { id: u.id, childId: cid, error: e instanceof Error ? e.message : String(e) })
+          }
+        }
+      }
+    }
+
+    if (act == null) {
+      return rollbackUnitStartupError(lastErr ?? new Error('启动子代理失败'))
+    }
+
+    const cid = String((act as unknown as { childId?: unknown }).childId ?? '')
+    const freshSession = resumeChildId === '' || cid !== resumeChildId
+    if (resumeChildId !== '' && cid !== resumeChildId) {
+      clearReadScope(resumeChildId)
+      unregisterPluginSession(resumeChildId)
+      clearSharedPrefixForChild(resumeChildId)
+    }
+    if (cid !== '') {
+      registerPluginSession(cid, 'writer')
+      setReadScope(cid, writeScope)
+      if (sharedBinding != null) setSharedPrefixForChild(cid, sharedBinding)
+      registerLiveChild(cid, {
+        project,
+        unitId: u.id,
+        threadId: 'unit:' + u.id,
+        role: 'write',
+        expectedProvider: childFields.agentOptions.provider,
+        expectedModel: childFields.agentOptions.model,
+        expectedReasoningEffort: childFields.agentOptions.reasoningEffort,
+        deps,
+        ac,
+      })
+    }
+    registerController(project, u.id, ac)
+    try {
+      if (cid !== '') {
+        trackUnit(project, { id: u.id, childId: cid })
+        unreserveOne(u.id)
+        appendSession(project, u.id, cid, 'write')
+        await withLock(project, () => {
+          const cur = load(project).board
+          const node = cur.nodes.find((n) => n.id === u.id)
+          if (node == null || !isOwnedByCurrentRun(node, runId, u.id)) return
+          if (freshSession) {
+            deleteImHistorySnapshot(projectImHistoryDir(project), 'unit:' + u.id)
+            deleteImSessionSeed(projectImSeedsDir(project), 'unit:' + u.id)
+          }
+          node.childId = cid
+          save(project, cur, { actor: 'solution:driver' })
+        })
+      } else {
+        unreserveOne(u.id)
+      }
+    } catch {
+      unreserveOne(u.id)
+    }
+
+    return settleWriterJob({
+      job: { u, act, ac, t0: Date.now(), childId: cid, freshSession },
+      project,
+      board: boardSnap,
+      runId,
+      deps,
+      scenario,
+      unitTimeoutMs,
+      anchorAgent,
+      sub,
+      notesOf,
+      prevBackup,
+      prevMediaBackup,
+      settledJobs,
+      isRunAborted: () => abortedByUser,
+    })
+  }
+
+  try {
+    for (;;) {
+      if (isAbortRequested(project)) {
+        abortedByUser = true
+        abortControllers(project)
+        for (const item of inflight(project)) {
+          if (!inFlight.has(item.id)) continue
+          if (!cancelDirectAgent(item.childId, 'user')) {
+            interruptChildSafe(cachedSub, anchorAgent, item.childId)
+          }
+        }
+        break
+      }
+      if (isPauseRequested(project)) {
+        paused = true
+        break
+      }
+
+      if (waves >= maxWaves) {
+        if (inFlight.size === 0) {
+          error = '达到单次开工的波次上限（' + maxWaves + '），先停在这里'
+          break
+        }
+        recordSettledSliding(await Promise.race(inFlight.values()))
+        continue
+      }
+
+      if (hostLimitHit) {
+        if (inFlight.size === 0) {
+          if (dispatched.length === 0 && hostLimitError != null) error = hostLimitError
+          break
+        }
+        recordSettledSliding(await Promise.race(inFlight.values()))
+        continue
+      }
+
+      let board = load(project).board
+      applyCardModes(board, cardDir, figureCardDir)
+      if (pendingUnblock.size > 0) {
+        const unblocked = await unblockReadyUnitsForRun(project, pendingUnblock, runId, cardDir, figureCardDir)
+        if (unblocked.length > 0) {
+          for (const id of unblocked) pendingUnblock.delete(id)
+          board = load(project).board
+          applyCardModes(board, cardDir, figureCardDir)
+        }
+      }
+      const slots = slotsOf(project, deps)
+      const nowIso = new Date().toISOString()
+      const pools0 = allDispatchIds(board, { ...deps, slots }, nowIso)
+
+      // 1) 瞬时执行当前就绪且在范围的「纯本地 0-Token 脚本/模板节点」（不占写手槽）
+      const liveNow0 = new Set(inflight(project).map((x) => x.id))
+      const resSet0 = reserving.get(pk)
+      const fastScripted: Unit[] = []
+      for (const id of pools0.script) {
+        if (hasScope && !scopeSet.has(id)) continue
+        if (abortedUnitIds.has(id) || inFlight.has(id) || liveNow0.has(id) || resSet0?.has(id) === true) continue
+        const node = board.nodes.find((n) => n.id === id)
+        if (node == null) continue
+        if (!scriptedUnitUsesAiSlots({ project, unit: node, scenario, cardDir, snippetDir: deps.snippetDir })) {
+          fastScripted.push(node)
+        }
+      }
+
+      let dispatchedThisTick = 0
+      let localRanCount = 0
+      for (const u of fastScripted) {
+        if (isAbortRequested(project)) {
+          abortedByUser = true
+          break
+        }
+        if (isPauseRequested(project)) {
+          paused = true
+          break
+        }
+        const r = await executeFastScriptedUnit({
+          project,
+          boardSnap: board,
+          u,
+          runId,
+          deps,
+          scenario,
+          cardDir,
+          unitTimeoutMs,
+          onDispatched: (id) => dispatched.push(id),
+        })
+        if (r != null) {
+          results.push(r)
+          dispatchedThisTick += 1
+          localRanCount += 1
+        }
+      }
+      if (abortedByUser || paused) {
+        if (dispatchedThisTick > 0) waves += 1
+        continue
+      }
+
+      // 纯本地脚本有产出时重读板子，立刻解锁下游 AI 槽位模板、串联阻塞与写手
+      if (localRanCount > 0) {
+        board = load(project).board
+        applyCardModes(board, cardDir, figureCardDir)
+        if (pendingUnblock.size > 0) {
+          const unblocked2 = await unblockReadyUnitsForRun(project, pendingUnblock, runId, cardDir, figureCardDir)
+          if (unblocked2.length > 0) {
+            for (const id of unblocked2) pendingUnblock.delete(id)
+            board = load(project).board
+            applyCardModes(board, cardDir, figureCardDir)
+          }
+        }
+      }
+
+      // 2) 重算当前就绪的「含 AI 槽位模板 + 普通 AI 写手」，按实时剩余写手槽一次性拉满派发
+      const pools = allDispatchIds(board, { ...deps, slots }, new Date().toISOString())
+      const liveNow = new Set(inflight(project).map((x) => x.id))
+      const existingResSet = reserving.get(pk)
+      const readyAsync: Array<{ u: Unit; kind: 'aislot' | 'writer' }> = []
+      for (const id of pools.script) {
+        if (hasScope && !scopeSet.has(id)) continue
+        if (abortedUnitIds.has(id) || inFlight.has(id) || liveNow.has(id) || existingResSet?.has(id) === true) continue
+        const node = board.nodes.find((n) => n.id === id)
+        if (node == null) continue
+        if (scriptedUnitUsesAiSlots({ project, unit: node, scenario, cardDir, snippetDir: deps.snippetDir })) {
+          readyAsync.push({ u: node, kind: 'aislot' })
+        }
+      }
+      for (const id of pools.generate) {
+        if (hasScope && !scopeSet.has(id)) continue
+        if (abortedUnitIds.has(id) || inFlight.has(id) || liveNow.has(id) || existingResSet?.has(id) === true) continue
+        const node = board.nodes.find((n) => n.id === id)
+        if (node != null) readyAsync.push({ u: node, kind: 'writer' })
+      }
+
+      const direct = shouldUseDirectAgent(deps)
+      const concNow = concurrencyOf(project, deps)
+      const capNow = Math.min(writeCapacityFor(slots, concNow, direct), Math.max(0, Math.trunc(count) - inFlight.size))
+
+      if (readyAsync.length > 0 && capNow > 0) {
+        const agents = deps.resolve('agents') as { create(o: unknown): Promise<{ agent: unknown; dispose(): Promise<void> }> } | undefined
+        const sub = direct
+          ? undefined
+          : (deps.resolve('subagents') as SubagentsServiceLike | undefined)
+        cachedSub = sub
+        if (direct) {
+          if (agents == null || typeof agents.create !== 'function') {
+            error = '缺少 agents 服务（宿主未提供）'
+            fatalError = true
+            break
+          }
+        } else if (agents == null || sub == null) {
+          error = '缺少 agents / subagents 服务（宿主未提供）'
+          fatalError = true
+          break
+        }
+
+        if (!direct && anchorAgent == null) {
+          const ensured = await ensureAnchor(project, board, deps, runId)
+          if (!ensured.ok) {
+            error = ensured.error
+            fatalError = true
+            break
+          }
+          anchorAgent = ensured.anchorAgent
+        }
+
+        // 同步占位：把本轮要拉起的所有项写入 reserving，防超发与并发双派
+        const liveCheck = new Set(inflight(project).map((x) => x.id))
+        const concCheck = concurrencyOf(project, deps)
+        const capCheck = Math.min(writeCapacityFor(slots, concCheck, direct), Math.max(0, Math.trunc(count) - inFlight.size))
+        let resSet = reserving.get(pk)
+        if (resSet == null) {
+          resSet = new Set<string>()
+          reserving.set(pk, resSet)
+        }
+        const picked: Array<{ u: Unit; kind: 'aislot' | 'writer' }> = []
+        for (const item of readyAsync) {
+          if (inFlight.has(item.u.id) || liveCheck.has(item.u.id) || resSet.has(item.u.id)) continue
+          if (picked.length < capCheck) {
+            resSet.add(item.u.id)
+            reservedIds.add(item.u.id)
+            picked.push(item)
+          }
+        }
+        if (resSet.size === 0) reserving.delete(pk)
+
+        if (picked.length > 0) {
+          deps.log('wave start', {
+            runId,
+            project,
+            picked: picked.map((p) => p.u.id),
+            slots,
+            host: concCheck.host,
+            writing: concCheck.writing,
+            reviewing: concCheck.reviewing,
+            width: capCheck,
+            direct,
+            sliding: true,
+          })
+          const hasWriters = picked.some((p) => p.kind === 'writer')
+          const notesOf = hasWriters ? notesCacheOf(project) : notesCacheOf(project)
+          const sharedPrefixBundle = hasWriters && supportsSharedPrefix(deps)
+            ? buildSharedPrefixForProject(project, board)
+            : null
+          if (sharedPrefixBundle != null) {
+            deps.log('shared prefix ready', {
+              runId,
+              prefixHash: sharedPrefixBundle.prefixHash,
+              files: sharedPrefixBundle.items.length,
+              totalChars: sharedPrefixBundle.totalChars,
+            })
+          }
+
+          for (const item of picked) {
+            const uid = item.u.id
+            const taskPromise: Promise<{ id: string; result: UnitResult | null }> = (item.kind === 'aislot'
+              ? executeAiSlotScriptedUnit({
+                project,
+                boardSnap: board,
+                u: item.u,
+                runId,
+                deps,
+                scenario,
+                cardDir,
+                unitTimeoutMs,
+                ac: new AbortController(),
+                unreserveOne,
+                isRunAborted: () => abortedByUser,
+                onDispatched: (id) => dispatched.push(id),
+              })
+              : launchSlidingWriterUnit(item.u, board, direct, sub, notesOf, sharedPrefixBundle)
+            )
+              .then((res) => ({ id: uid, result: res }))
+              .catch((err) => {
+                unreserveOne(uid)
+                deps.log('sliding unit unexpected error', { id: uid, error: err instanceof Error ? err.message : String(err) })
+                return {
+                  id: uid,
+                  result: {
+                    id: uid,
+                    ok: false,
+                    status: 'blocked',
+                    reasons: ['执行异常：' + (err instanceof Error ? err.message : String(err))],
+                    bytes: 0,
+                    elapsedMs: 0,
+                  },
+                }
+              })
+            inFlight.set(uid, taskPromise)
+            dispatchedThisTick += 1
+          }
+        }
+      }
+
+      if (dispatchedThisTick > 0) waves += 1
+
+      if (inFlight.size === 0) {
+        if (localRanCount > 0) {
+          // 刚跑完一批本地 0-Token 脚本，可能解锁了链式本地脚本，再检查一轮
+          continue
+        }
+        if (waves === 0) {
+          waves = 1
+          if (readyAsync.length > 0 && capNow === 0) {
+            error = buildCapacityFullHint(slots, concNow, direct)
+          } else {
+            const noOut = activeUnits(board).filter((n) => isGenerateType(resolveNodeType(n)) && (n.output ?? '') === '').length
+            error = buildEmptyDispatchHint({ board, want: [], hasScope, noOut })
+          }
+        }
+        break
+      }
+
+      // 事件驱动核心：任一在飞任务最早完成，立即从 inFlight 移除并回到循环顶部补位
+      recordSettledSliding(await Promise.race(inFlight.values()))
+    }
+
+    // 跳出主循环后等待所有仍在飞的任务干净结算落盘
+    if (inFlight.size > 0) {
+      if (abortedByUser || isAbortRequested(project)) {
+        abortControllers(project)
+        for (const item of inflight(project)) {
+          if (!inFlight.has(item.id)) continue
+          if (!cancelDirectAgent(item.childId, 'user')) {
+            interruptChildSafe(cachedSub, anchorAgent, item.childId)
+          }
+        }
+      }
+      const rest = await Promise.allSettled(inFlight.values())
+      inFlight.clear()
+      for (const s of rest) {
+        if (s.status === 'fulfilled' && s.value.result != null) {
+          results.push(s.value.result)
+        }
+      }
+    }
+
+    if (abortedByUser || isAbortRequested(project)) {
+      error = '已中止'
+      appendEvent(project, { kind: 'abort', runId, units: dispatched })
+    } else if (isPauseRequested(project)) {
+      paused = true
+    } else if (error === undefined && hostLimitHit && dispatched.length === 0 && hostLimitError != null) {
+      error = hostLimitError
+    }
+
+    return {
+      ok: !fatalError && (error === undefined || dispatched.length > 0),
+      dispatched,
+      skipped: [],
+      results,
+      waves,
+      ...(error !== undefined ? { error } : {}),
+      paused,
+    }
+  } finally {
+    if (reservedIds.size > 0) {
+      releaseReserved(project, reservedIds)
+      reservedIds.clear()
+    }
+  }
 }
 
 /**
  * 跑一轮：最多 count 个单元，返回每个单元的结果。`onlyIds` 非空时只派这些单元（单节重生成）。
  *
- * `opts.autoContinue`（开工默认开）：一波结算完再重新算就绪集，接着派下一波，
- * 直到没有可派单元 / 人点了中止 / 达到 `maxWaves`。单节重生成（带 onlyIds）永远只跑一波。
+ * `opts.autoContinue`（开工默认开）：采用事件驱动滑动窗口补位调度，任一任务结算即刻补位，
+ * 直到没有可派单元 / 人点了暂停或中止 / 达到 `maxWaves`。单节重生成（带 onlyIds）与显式单波走精确单波语义。
  */
 export async function runWave(project: string, count: number, deps: DriverDeps, onlyIds?: string[], opts: RunWaveOptions = {}): Promise<WaveResult> {
   const runId = 'run-' + Date.now().toString(36) + '-' + randomUUID().slice(0, 4)
@@ -800,7 +2531,11 @@ export async function runWave(project: string, count: number, deps: DriverDeps, 
   const auto = opts.autoContinue === true && !isTargeted
   const maxWaves = Math.max(1, Math.trunc(opts.maxWaves ?? 500))
   const cleanScopeIds = (opts.scopeIds ?? []).map((x) => String(x).trim()).filter((x) => x !== '')
-  const scopeSet: ReadonlySet<string> | undefined = cleanScopeIds.length > 0 ? new Set(cleanScopeIds) : undefined
+  const cleanUnblockIds = [...new Set((opts.unblockIds ?? []).map((x) => String(x).trim()).filter((x) => x !== ''))]
+  const unblockSet: ReadonlySet<string> | undefined = cleanUnblockIds.length > 0 ? new Set(cleanUnblockIds) : undefined
+  const scopeSet: ReadonlySet<string> | undefined = cleanScopeIds.length > 0
+    ? new Set([...cleanScopeIds, ...cleanUnblockIds])
+    : undefined
   const dispatched: string[] = []
   const skipped: string[] = []
   const results: UnitResult[] = []
@@ -816,26 +2551,43 @@ export async function runWave(project: string, count: number, deps: DriverDeps, 
       // 重启后把「盘上 running、内存无协程」的审稿恢复成 error，面板才能重试
       await recoverStaleReviews(project)
     }
-    for (;;) {
-      // 仅首个活动波次的第一波清中止标记；后续波与并发单节波**不清**
-      const r = await wave(project, count, deps, runId, onlyIds, prevActive === 0 && waves === 0, scopeSet)
-      waves += 1
-      dispatched.push(...r.dispatched)
-      skipped.push(...r.skipped)
-      results.push(...r.results)
-      if (r.ok === false) { error = r.error; break }
-      // 中止：wave 已经停下（没再派新单元），连跑也到此为止，别把"已中止"吞成一次正常跑完
-      if (r.error === '已中止' || isAbortRequested(project)) { error = '已中止'; break }
-      // 暂停（v0.45.17）：这一波已结算完，不再派下一波；**不打断**任何在飞单元
-      if (isPauseRequested(project)) { paused = true; break }
-      if (r.dispatched.length === 0) {
-        // 没有可派单元 = 正常收尾（第一波就空时把原因带出去：阻塞/缺产物路径/全在跑）
-        if (waves === 1) error = r.error
+    if (auto) {
+      const sw = await runSlidingWindowWave({
+        project,
+        count,
+        deps,
+        runId,
+        resetAbort: prevActive === 0,
+        maxWaves,
+        scopeSet,
+        unblockSet,
+      })
+      waves = sw.waves
+      dispatched.push(...sw.dispatched)
+      skipped.push(...sw.skipped)
+      results.push(...sw.results)
+      error = sw.error
+      paused = sw.paused
+    } else {
+      for (;;) {
+        // 仅首个活动波次的第一波清中止标记；后续波与并发单节波**不清**
+        const r = await wave(project, count, deps, runId, onlyIds, prevActive === 0 && waves === 0, scopeSet, unblockSet)
+        waves += 1
+        dispatched.push(...r.dispatched)
+        skipped.push(...r.skipped)
+        results.push(...r.results)
+        if (r.ok === false) { error = r.error; break }
+        // 中止：wave 已经停下（没再派新单元），连跑也到此为止，别把"已中止"吞成一次正常跑完
+        if (r.error === '已中止' || isAbortRequested(project)) { error = '已中止'; break }
+        // 暂停（v0.45.17）：这一波已结算完，不再派下一波；**不打断**任何在飞单元
+        if (isPauseRequested(project)) { paused = true; break }
+        if (r.dispatched.length === 0) {
+          // 没有可派单元 = 正常收尾（第一波就空时把原因带出去：阻塞/缺产物路径/全在跑）
+          if (waves === 1) error = r.error
+          break
+        }
         break
       }
-      if (!auto) break
-      if (isAbortRequested(project)) break
-      if (waves >= maxWaves) { error = '达到单次开工的波次上限（' + maxWaves + '），先停在这里'; break }
     }
     // 一整次开工一份运行记录（REQ §6）：事后能回答"那次跑哪几节失败、为什么"
     try {
@@ -890,6 +2642,7 @@ async function wave(
   onlyIds?: string[],
   resetAbort = true,
   scopeSet?: ReadonlySet<string>,
+  unblockSet?: ReadonlySet<string>,
 ): Promise<WaveResult> {
   if (resetAbort) clearAbort(project)
   const loaded = load(project)
@@ -955,49 +2708,19 @@ async function wave(
   const want = (onlyIds ?? []).filter((x) => x !== '')
   let before = modeBoard
 
-  // R9/F-15：单节"重新生成"入口（/unit/run 带 onlyIds）—— 解封 blocked 前先验类型/产物/依赖，
+  // R9/F-15：单节"重新生成"入口（/unit/run 带 onlyIds）或显式传入 unblockSet —— 解封 blocked 前先验类型/产物/依赖，
   // 只有真正可派的任务节点才清回 to-write；否则计划器永远不派它，也不误解封人工/未满足依赖节点。
-  if (want.length > 0) {
-    await withLock(project, () => {
-      const cur = load(project).board
-      const probeBoard: Board = { ...cur, nodes: cur.nodes.map((n) => ({ ...n })) }
-      applyCardModes(probeBoard, cardDir, figureCardDir)
-      let changed = false
-      const unblocked: string[] = []
-      for (const id of want) {
-        const node = cur.nodes.find((n) => n.id === id)
-        const probe = probeBoard.nodes.find((n) => n.id === id)
-        if (node == null || probe == null || !canUnblockForDispatch(probeBoard, probe)) continue
-        Object.assign(node, toBoardPatch('to-write'))
-        // 阻塞节点重试 = 抛开失败历史、新开干净对话重新生成：同步清理残留的失败 lastReject 与旧 childId
-        node.lastReject = null
-        delete node.childId
-        unblocked.push(id)
-        changed = true
-      }
-      if (changed) {
-        save(project, cur, { actor: 'solution:regenerate' })
-        appendEvent(project, { kind: 'regenerate', ids: unblocked, runId })
-        const histDir = projectImHistoryDir(project)
-        const seedsDir = projectImSeedsDir(project)
-        for (const id of unblocked) {
-          clearUnitAlert(project, id)
-          deleteImHistorySnapshot(histDir, 'unit:' + id)
-          deleteImHistorySnapshot(histDir, 'review:' + id)
-          deleteImSessionSeed(seedsDir, 'unit:' + id)
-          deleteImSessionSeed(seedsDir, 'review:' + id)
-        }
-      }
-    })
+  const toUnblock = want.length > 0 ? want : (unblockSet != null && unblockSet.size > 0 ? [...unblockSet] : [])
+  if (toUnblock.length > 0) {
+    await unblockReadyUnitsForRun(project, toUnblock, runId, cardDir, figureCardDir)
     before = load(project).board
     applyCardModes(before, cardDir, figureCardDir)
   }
 
   /**
    * 两池（契约 §6）：
-   *  - 脚本组：fixed + cmd，串行跑、**不占 agent 槽**（确定性产出，很快）；
-   *  - 派工组：其余就绪单元，仍走子代理派工与并发限制。
-   * 脚本段的产物可能让下游立刻就绪，所以脚本跑完再重新读盘、重算派工池。
+   *  - 纯本地 0-Token 脚本/模板：瞬时串行跑、**不占写手槽**，产物立即解锁下游；
+   *  - 含 `{{ai:...}}` 槽位的固定模板 + 普通 AI 写手：共同进入写手并发窗口并行执行。
    */
   const hasScope = scopeSet != null && scopeSet.size > 0
   const scriptedReady = planForBoard(before, deps, new Date().toISOString()).script
@@ -1006,11 +2729,18 @@ async function wave(
   const scriptedWanted = want.length > 0
     ? scriptedReady.filter((n) => want.includes(n.id))
     : (hasScope ? scriptedReady.filter((n) => scopeSet.has(n.id)) : scriptedReady)
+  const fastScriptedWanted = scriptedWanted.filter((u) => !scriptedUnitUsesAiSlots({
+    project,
+    unit: u,
+    scenario,
+    cardDir,
+    snippetDir: deps.snippetDir,
+  }))
 
   const dispatched: string[] = []
   const results: UnitResult[] = []
-  type DispatchedJob = { u: Unit; act: Activation; ac: AbortController; t0: number; childId: string; freshSession: boolean }
   const jobs: DispatchedJob[] = []
+  const aiSlotRuns: Array<{ u: Unit; ac: AbortController; promise: Promise<UnitResult | null> }> = []
   /**
    * T-17：记下哪些 job 已经走完"dispose + untrack"的正常收尾。
    * 必须声明在 try 之前 —— 派工中断的 catch 要用它判断"还有哪些子代理没停"。
@@ -1021,81 +2751,36 @@ async function wave(
   /** F-16：宿主名额满中途停派的提示（不杀已派健康任务；若 0 个已派则带回 error） */
   let hostLimitError: string | undefined
 
-  for (const u of scriptedWanted) {
+  for (const u of fastScriptedWanted) {
     if (isAbortRequested(project)) {
       abortedByUser = true
-      deps.log('abort requested, stop scripted group', { runId, done: results.length, remaining: scriptedWanted.length - results.length })
+      deps.log('abort requested, stop scripted group', { runId, done: results.length, remaining: fastScriptedWanted.length - results.length })
       break
     }
-    if (!await claimUnit(project, u, runId, deps, unitTimeoutMs)) {
-      deps.log('scripted claim refused (valid lease)', { id: u.id, runId })
-      continue
-    }
-    dispatched.push(u.id)
-    appendEvent(project, { kind: 'claim', id: u.id, runId, scripted: true })
-    // 已有产物但尚无版本链的老节点，派工前先锁定 v1 与旧图快照
-    try {
-      await withLock(project, () => {
-        const cur = load(project).board
-        const node = cur.nodes.find((n) => n.id === u.id)
-        if (node == null) return
-        const first = ensureFirstVersion(project, node)
-        if (first != null && first.ok) save(project, cur, { actor: 'solution:driver' })
-      })
-    } catch { /* 补建 v1 失败不阻断脚本执行 */ }
-    const prevScriptedMedia = stashPrevMedia(project, u)
-    const t0 = Date.now()
-    const scriptedMats = existingMaterials(resolveMaterials(project, u, { board: before, scenario }))
-      .map((m) => ({ rel: m.rel, abs: m.abs, name: m.name }))
-    let outcome: ScriptedOutcome
-    try {
-      outcome = await runScriptedUnit({
-        project,
-        board: before,
-        unit: u,
-        scenario,
-        cardDir,
-        snippetDir: deps.snippetDir,
-        materials: scriptedMats,
-        buildXlsxBuffer: deps.buildXlsxBuffer,
-        isAborted: () => isAbortRequested(project),
-        aiSlotRunner: (req) => runScopedSubagent(project, before, deps, {
-          ...req,
-          readOnly: true,
-          writeUnit: u,
-        }),
-        log: deps.log,
-      })
-    } catch (e) {
-      // 执行器承诺不抛；真抛了也落成失败结算，绝不把节点留在 doing
-      outcome = {
-        ok: false,
-        kind: (u.cmd ?? '').trim().startsWith('snippet:') ? 'snippet' : 'command',
-        reasons: ['脚本段异常：' + (e instanceof Error ? e.message : String(e))],
-        bytes: 0,
-        outputAbs: '',
-      }
-    }
-    const scriptedRes = await settleScripted(project, u, runId, deps, outcome, Date.now() - t0, prevScriptedMedia)
-    if (scriptedRes.ok && !isAbortRequested(project)) {
-      clearUnitTransientAlert(project, u.id)
-    }
-    if (!scriptedRes.ok || isAbortRequested(project)) {
-      restorePrevMedia(project, prevScriptedMedia)
-    }
-    results.push(scriptedRes)
+    const scriptedRes = await executeFastScriptedUnit({
+      project,
+      boardSnap: before,
+      u,
+      runId,
+      deps,
+      scenario,
+      cardDir,
+      unitTimeoutMs,
+      onDispatched: (id) => dispatched.push(id),
+    })
+    if (scriptedRes != null) results.push(scriptedRes)
   }
 
   if (abortedByUser) {
     appendEvent(project, { kind: 'abort', runId, units: dispatched })
     return {
       ok: true, runId, dispatched, results,
-      skipped: scriptedWanted.filter((n) => !dispatched.includes(n.id)).map((n) => n.id),
+      skipped: fastScriptedWanted.filter((n) => !dispatched.includes(n.id)).map((n) => n.id),
       error: '已中止',
     }
   }
 
-  // 脚本跑完再读盘：下游单元可能刚因脚本产物就绪。
+  // 纯本地脚本跑完再读盘：下游单元可能刚因脚本产物就绪。
   // 重新 load 会丢掉上一步"从卡头补的 mode"，所以这里再补一次（只改内存，用来算派工池）。
   const board = load(project).board
   applyCardModes(board, cardDir, figureCardDir)
@@ -1104,44 +2789,48 @@ async function wave(
   const nowIso = new Date().toISOString()
   // F-15 / Prompt 320：want 非空或 scopeSet 非空时先不设写池上限全量排程，再按目标集合过滤后由 picked 按写池余量截断，
   // 避免写池配额被范围外的未勾选节点提前占满导致选中节点漏派
+  const allPools = allDispatchIds(board, { ...deps, slots }, nowIso)
   const genIds = want.length > 0
-    ? allDispatchIds(board, { ...deps, slots }, nowIso).generate
+    ? allPools.generate
     : (hasScope
       ? planForBoard(board, { ...deps, slots: { ...slots, write: Number.MAX_SAFE_INTEGER } }, nowIso).generate
       : planForBoard(board, { ...deps, slots }, nowIso).generate)
-  const allReady = genIds.map((id) => board.nodes.find((n) => n.id === id)).filter((n): n is Unit => n != null)
-  const ready = want.length > 0
-    ? allReady.filter((n) => want.includes(n.id))
-    : (hasScope ? allReady.filter((n) => scopeSet.has(n.id)) : allReady)
+  const allReadyWriters = genIds.map((id) => board.nodes.find((n) => n.id === id)).filter((n): n is Unit => n != null)
+  const readyWriters = want.length > 0
+    ? allReadyWriters.filter((n) => want.includes(n.id))
+    : (hasScope ? allReadyWriters.filter((n) => scopeSet.has(n.id)) : allReadyWriters)
+  const allReadyAiSlots = allPools.script
+    .map((id) => board.nodes.find((n) => n.id === id))
+    .filter((n): n is Unit => n != null && scriptedUnitUsesAiSlots({
+      project,
+      unit: n,
+      scenario,
+      cardDir,
+      snippetDir: deps.snippetDir,
+    }))
+  const readyAiSlots = want.length > 0
+    ? allReadyAiSlots.filter((n) => want.includes(n.id))
+    : (hasScope ? allReadyAiSlots.filter((n) => scopeSet.has(n.id)) : allReadyAiSlots)
+  const readyAsync: Array<{ u: Unit; kind: 'aislot' | 'writer' }> = [
+    ...readyAiSlots.map((u) => ({ u, kind: 'aislot' as const })),
+    ...readyWriters.map((u) => ({ u, kind: 'writer' as const })),
+  ]
   // 只数「生成类 + 缺产物路径」的活跃单元：未定义/人工/脚本段不该被算成"缺产物路径"
   const noOut = activeUnits(board).filter((n) => isGenerateType(resolveNodeType(n)) && (n.output ?? '') === '').length
-  // R10：阻塞（失败暂停）按设计不自动重试，所以"开工"永远捡不到它；报错必须点名，
-  // 否则人只看到"没有就绪单元（依赖未完成或都在跑）"，以为是自己点错了。
-  const pausedCount = board.nodes.filter((n) => n.type === 'task' && n.status === 'blocked').length
-  const pausedHint = pausedCount > 0
-    ? '没有可派工的单元：' + pausedCount + ' 个节点失败暂停（阻塞），点工具条「重试阻塞 ' + pausedCount + '」重新开工'
-    : '没有就绪单元（依赖未完成或都在跑）'
-  if (ready.length === 0) {
+  if (readyAsync.length === 0) {
     if (results.length > 0) return { ok: true, runId, dispatched, skipped: [], results }
-    if (want.length > 0) {
-      return {
-        ok: false, runId, dispatched, skipped: [], results,
-        error: '指定单元当前不可派工：' + want.join(',') + '（可能已完成 / 依赖未满足 / 人审形态 / 缺产物路径 / 不是就绪脚本段）',
-      }
-    }
-    if (hasScope) {
-      return {
-        ok: true, runId, dispatched, skipped: [], results,
-        error: '所选范围内暂无可派工节点（可能上游依赖尚未生成或均已完成/阻塞）',
-      }
-    }
+    const emptyErr = buildEmptyDispatchHint({ board, want, hasScope, noOut })
     return {
-      ok: true, runId, dispatched, skipped: [], results,
-      error: noOut > 0 ? '没有可派工的单元：' + noOut + ' 个未完成单元缺产物路径，先点「补全产物路径」' : pausedHint,
+      ok: want.length === 0,
+      runId,
+      dispatched,
+      skipped: [],
+      results,
+      error: emptyErr,
     }
   }
 
-  // 直连模式仅受写手池 slots.write 控制，摆脱宿主 slots.host 限制（仅在存在就绪生成单元时探测宿主服务）
+  // 直连模式仅受写手池 slots.write 控制，摆脱宿主 slots.host 限制（仅在存在就绪生成/AI槽位单元时探测宿主服务）
   const direct = shouldUseDirectAgent(deps)
   const width = Math.min(writeCapacityFor(slots, conc, direct), Math.max(0, Math.trunc(count)))
   // F-16：有就绪单元但本波 width===0（名额已满）→ 立刻明确回报名额已满
@@ -1149,28 +2838,20 @@ async function wave(
     if (want.length > 0 && count > 0 && !isAbortRequested(project) && !isPauseRequested(project)) {
       const liveIds = new Set(inflight(project).map((x) => x.id))
       const resSet = reserving.get(projectKey(project))
-      const overflow = ready.map((u) => u.id).filter((id) => !liveIds.has(id) && !(resSet?.has(id) === true))
+      const overflow = readyAsync.map((x) => x.u.id).filter((id) => !liveIds.has(id) && !(resSet?.has(id) === true))
       if (overflow.length > 0) enqueuePendingUnits(project, overflow, deps)
       return { ok: true, runId, dispatched, skipped: [], results }
     }
     return {
       ok: true, runId, dispatched, skipped: [], results,
-      error: direct
-        ? '写手并发名额已满（write=' + slots.write + '）：在跑写手 ' + conc.writing + '，这一波先不派工。等当前任务结束再继续'
-        : '宿主子代理名额已满（host=' + conc.host + '）：在跑写手 ' + conc.writing + ' + 审稿 ' + conc.reviewing
-          + '，这一波先不派工。等这批结束再点「开工」，或把宿主「设置 → 插件 → Subagent → 子智能体并行数量上限」调大'
-          + '（插件配置 slots.host 要跟着改，两者必须一致）',
+      error: buildCapacityFullHint(slots, conc, direct),
     }
   }
 
   const agents = deps.resolve('agents') as { create(o: unknown): Promise<{ agent: unknown; dispose(): Promise<void> }> } | undefined
   const sub = direct
     ? undefined
-    : (deps.resolve('subagents') as {
-      startActivation(spec: unknown): Promise<Activation>
-      /** 中止用（T-17）：中断在飞的子代理，宿主没有这个能力时为 undefined */
-      interrupt?(id: string, authority: unknown): void
-    } | undefined)
+    : (deps.resolve('subagents') as SubagentsServiceLike | undefined)
   if (direct) {
     if (agents == null || typeof agents.create !== 'function') {
       return { ok: false, runId, dispatched, skipped: [], results, error: '缺少 agents 服务（宿主未提供）' }
@@ -1190,17 +2871,17 @@ async function wave(
     resSet = new Set<string>()
     reserving.set(pk, resSet)
   }
-  const picked: Unit[] = []
+  const picked: Array<{ u: Unit; kind: 'aislot' | 'writer' }> = []
   const reservedIds = new Set<string>()
   const overflowIds: string[] = []
-  for (const u of ready) {
-    if (liveNow.has(u.id) || resSet.has(u.id)) continue
+  for (const item of readyAsync) {
+    if (liveNow.has(item.u.id) || resSet.has(item.u.id)) continue
     if (picked.length < capNow) {
-      resSet.add(u.id)
-      reservedIds.add(u.id)
-      picked.push(u)
+      resSet.add(item.u.id)
+      reservedIds.add(item.u.id)
+      picked.push(item)
     } else if (want.length > 0 && count > 0) {
-      overflowIds.push(u.id)
+      overflowIds.push(item.u.id)
     }
   }
   if (resSet.size === 0) reserving.delete(pk)
@@ -1214,7 +2895,7 @@ async function wave(
     if (!reservedIds.delete(id)) return
     releaseReserved(project, [id])
   }
-  deps.log('wave start', { runId, project, picked: picked.map((p) => p.id), noOut, slots, host: concNow.host, writing: concNow.writing, reviewing: concNow.reviewing, width: capNow, direct })
+  deps.log('wave start', { runId, project, picked: picked.map((p) => p.u.id), noOut, slots, host: concNow.host, writing: concNow.writing, reviewing: concNow.reviewing, width: capNow, direct })
 
   // 直连模式跳过父调度锚点；仅旧 subagents 回退分支创建常驻锚点
   let anchorAgent: unknown = null
@@ -1235,11 +2916,12 @@ async function wave(
    */
   const prevBackup = new Map<string, string | null>()
   const prevMediaBackup = new Map<string, Map<string, Buffer>>()
+  const startTimeoutMs = startTimeoutMsOf(deps, unitTimeoutMs)
 
   // T-25：整波共用一份事件快照（派工包里的"节点交代"从这里取，不再每节全量读盘）
   const notesOf = notesCacheOf(project)
   // Prompt 190：宿主支持 system-prompt/assemble 前置注入时，全自动识别被 >=3 个活跃任务节点共同依赖的公共底座
-  const sharedPrefixBundle = supportsSharedPrefix(deps)
+  const sharedPrefixBundle = picked.some((p) => p.kind === 'writer') && supportsSharedPrefix(deps)
     ? buildSharedPrefixForProject(project, board)
     : null
   if (sharedPrefixBundle != null) {
@@ -1252,7 +2934,35 @@ async function wave(
   }
 
   try {
-    for (const u of picked) {
+    // 1) 含 AI 槽位固定模板并发启动（不阻塞后续写手派发）
+    for (const item of picked) {
+      if (item.kind !== 'aislot') continue
+      if (isAbortRequested(project)) {
+        abortedByUser = true
+        break
+      }
+      const ac = new AbortController()
+      const promise = executeAiSlotScriptedUnit({
+        project,
+        boardSnap: board,
+        u: item.u,
+        runId,
+        deps,
+        scenario,
+        cardDir,
+        unitTimeoutMs,
+        ac,
+        unreserveOne,
+        isRunAborted: () => abortedByUser,
+        onDispatched: (id) => dispatched.push(id),
+      })
+      aiSlotRuns.push({ u: item.u, ac, promise })
+    }
+
+    // 2) 普通 AI 写手派发（保留显式单波中途抛错中断同波的回归契约，同时补齐启动阶段 30s 超时保护）
+    for (const item of picked) {
+      if (item.kind !== 'writer') continue
+      const u = item.u
       // 人到按钮后，下一个检查点就不再派新单元（已派的交给 interrupt 收尾）
       if (isAbortRequested(project)) {
         abortedByUser = true
@@ -1294,8 +3004,6 @@ async function wave(
       // 旧产物复制进 prev/：本轮没写成功就不会被当成"写完"（否则打回重跑会假通过）；原件保留
       prevBackup.set(u.id, stashPrev(project, u))
       prevMediaBackup.set(u.id, stashPrevMedia(project, u))
-      // 派工段逐步打点：宿主服务抛的错往往只有一句 "Cannot read properties of undefined"，
-      // 不带是哪一步、哪个节点，实机排障根本看不出（§90）。这里把 stage 写进错误与事件。
       // Prompt 143：派工与写后审计基准时间之前幂等预热本节素材/上游中的 .xlsx 预解析侧车（失败静默跳过，绝不阻断派工）
       try {
         const preMats = existingMaterials(resolveMaterials(project, u, { board, scenario })).map((m) => m.abs)
@@ -1306,6 +3014,7 @@ async function wave(
           }
         }
       } catch { /* 侧车预热失败绝不阻断派工 */ }
+      prepareExternalDepsForDispatch(project, u, runId, deps)
       let stage = 'packet'
       let text = ''
       let att: Awaited<ReturnType<typeof attachFor>>
@@ -1315,8 +3024,6 @@ async function wave(
         const out = packetText(project, board, u, scenario, promptTemplate, notesOf(u.id), lib, deps.dataRoot, sharedPrefixNodeIds)
         if (!out.ok) {
           unreserveOne(u.id)
-          // 2026-11-23（老板：不要再兜底）：缺提示词就不派，标阻塞把原因写清楚；
-          // 以前这里会退回"内置文案 + 节卡"，写手照旧卡写完，人还以为配置生效了。
           await blockBeforeDispatch(project, u.id, runId, out.reason, deps.log)
           dispatched.pop()
           results.push({ id: u.id, ok: false, status: 'blocked', reasons: [out.reason], bytes: 0, elapsedMs: 0 })
@@ -1325,35 +3032,32 @@ async function wave(
         }
         text = out.text
         stage = 'attach'
-        // 材料 → 附件块：图片进 image 块（模型直接看），其它进 file 块（不可变只读副本 + 路径）
-        att = await attachFor(project, u, deps, { board, scenario })
+        att = await withStartTimeout(attachFor(project, u, deps, { board, scenario }), startTimeoutMs)
       } catch (e) {
+        unreserveOne(u.id)
         throw new Error('派工失败（' + u.id + ' · ' + stage + '）：' + (e instanceof Error ? e.message : String(e)))
       }
-      // 契约（按宿主 0.2.2-rc.3 实测/文档）：**扁平** spec
-      //   startActivation({ provider, label, name?, prompt, parent, signal, delivery,
-      //                     cwd?, agentPreset?, agentOptions?, outputSchema? })
-      // 旧宿主（0.2.x 早期）从 spec.request 里取同一批字段 —— 于是同时带一份 request，
-      // 新宿主忽略这个多余键，老宿主照旧能跑（§91：新宿主 spec.parent 为 undefined 就是那句 reading 'id'）。
       const prompt = promptOf(text, att)
+      let resolvedWriterOptions: Awaited<ReturnType<typeof resolveAgentOptionsOf>>
+      try {
+        stage = 'resolveModel'
+        resolvedWriterOptions = await withStartTimeout(resolveAgentOptionsOf(deps, u, 'writer'), startTimeoutMs)
+      } catch (e) {
+        unreserveOne(u.id)
+        throw new Error('派工失败（' + u.id + ' · ' + stage + '）：' + (e instanceof Error ? e.message : String(e)))
+      }
       const childFields = {
         parent: anchorAgent,
         agentPreset: deps.agentPreset,
-        // v0.49.0 / Prompt 159 & Prompt 505：写手派工按 writer 角色解析（节点级覆盖优先）并校验推理能力
-        agentOptions: await resolveAgentOptionsOf(deps, u, 'writer'),
+        agentOptions: resolvedWriterOptions,
         cwd: project,
         prompt,
         outputSchema: OUT_SCHEMA,
       }
       const ac = new AbortController()
       stage = 'startActivation'
-      /**
-       * 只有人工打回（lastReject.by === 'human' 且非 regen）才在原派工对话里继续（复用 unit.childId）；
-       * 系统失败（solution:driver / precheck / scripted）或重新生成 → 抛开历史新开干净对话（不带 childId），与 prompt 口径一致。
-       */
       const humanReject = u.lastReject != null && u.lastReject.by === 'human' && !isRegenReasons(u.lastReject.reasons)
       const resumeChildId = humanReject ? String(u.childId ?? '').trim() : ''
-      // F-13：在 startActivation 前预构 scope；续聊已知 childId 时提前登记，消除启动空窗
       const mats = existingMaterials(resolveMaterials(project, u, { board, scenario })).map((m) => m.abs)
       const redo = humanReject
       const writeScope = buildReadScope({ project, unit: u, nodes: board.nodes, materials: mats, redo, dataRoot: deps.dataRoot })
@@ -1366,29 +3070,38 @@ async function wave(
         : null
       let act: Activation | null = null
       let lastErr: unknown = null
+      let startedPendingSid = ''
       if (direct) {
         try {
-          act = await startDirectAgentActivation({
-            deps,
-            role: 'writer',
-            sessionIdPrefix: 'wb-w-' + u.id + '-',
-            resumeSessionId: resumeChildId !== '' ? resumeChildId : undefined,
-            cwd: project,
-            agentPreset: deps.agentPreset,
-            agentOptions: childFields.agentOptions,
-            prompt,
-            outputSchema: OUT_SCHEMA,
-            signal: ac.signal,
-            onBeforeStart: (sid) => {
-              setReadScope(sid, writeScope)
-              if (sharedBinding != null) setSharedPrefixForChild(sid, sharedBinding)
+          act = await withStartTimeout(
+            startDirectAgentActivation({
+              deps,
+              role: 'writer',
+              sessionIdPrefix: 'wb-w-' + u.id + '-',
+              resumeSessionId: resumeChildId !== '' ? resumeChildId : undefined,
+              cwd: project,
+              agentPreset: deps.agentPreset,
+              agentOptions: childFields.agentOptions,
+              prompt,
+              outputSchema: OUT_SCHEMA,
+              signal: ac.signal,
+              onBeforeStart: (sid) => {
+                startedPendingSid = sid
+                setReadScope(sid, writeScope)
+                if (sharedBinding != null) setSharedPrefixForChild(sid, sharedBinding)
+              },
+              onSessionFallback: (oldSid) => {
+                clearReadScope(oldSid)
+                clearSharedPrefixForChild(oldSid)
+                unregisterPluginSession(oldSid)
+              },
+            }),
+            startTimeoutMs,
+            (lateAct) => {
+              const lateCid = String((lateAct as unknown as { childId?: unknown }).childId ?? '')
+              void disposeChildFailClosed({ act: lateAct, childId: lateCid, timeoutMs: deps.disposeTimeoutMs ?? 5000 })
             },
-            onSessionFallback: (oldSid) => {
-              clearReadScope(oldSid)
-              clearSharedPrefixForChild(oldSid)
-              unregisterPluginSession(oldSid)
-            },
-          })
+          )
         } catch (e) {
           lastErr = e
         }
@@ -1398,16 +3111,23 @@ async function wave(
           setReadScope(resumeChildId, writeScope)
           if (sharedBinding != null) setSharedPrefixForChild(resumeChildId, sharedBinding)
         }
-        const activate = async (childId: string): Promise<Activation> => sub!.startActivation({
-          provider: 'spawn',
-          label: 'wb-' + u.id,
-          delivery: 'caller',
-          signal: ac.signal,
-          ...(childId === '' ? {} : { childId }),
-          ...childFields,
-          // 只为兼容旧宿主；新宿主把 spec.request 当普通多余字段忽略
-          request: childFields,
-        } as unknown)
+        const activate = async (childId: string): Promise<Activation> => withStartTimeout(
+          sub!.startActivation({
+            provider: 'spawn',
+            label: 'wb-' + u.id,
+            delivery: 'caller',
+            signal: ac.signal,
+            ...(childId === '' ? {} : { childId }),
+            ...childFields,
+            request: childFields,
+          } as unknown),
+          startTimeoutMs,
+          (lateAct) => {
+            const lateCid = String((lateAct as unknown as { childId?: unknown }).childId ?? '')
+            interruptChildSafe(sub, anchorAgent, lateCid)
+            void disposeChildFailClosed({ act: lateAct, childId: lateCid, timeoutMs: deps.disposeTimeoutMs ?? 5000 })
+          },
+        )
         for (const cid of (resumeChildId === '' ? [''] : [resumeChildId, ''])) {
           try {
             act = await activate(cid)
@@ -1424,14 +3144,15 @@ async function wave(
         }
       }
       if (act == null) {
-        if (resumeChildId !== '') {
-          clearReadScope(resumeChildId)
-          unregisterPluginSession(resumeChildId)
-          clearSharedPrefixForChild(resumeChildId)
+        try { ac.abort() } catch { /* 忽略 */ }
+        for (const sid of new Set([startedPendingSid, resumeChildId].filter((s) => s !== ''))) {
+          clearReadScope(sid)
+          unregisterPluginSession(sid)
+          clearSharedPrefixForChild(sid)
+          cancelDirectAgent(sid, 'user')
         }
+        unreserveOne(u.id)
         const msg = lastErr instanceof Error ? lastErr.message : String(lastErr)
-        // F-16：宿主名额满 ≠ 派工中断、更 ≠ 这节失败：
-        // 只释放当前单元（回退 attempts、不写 lastReject）并 break，已派出的健康任务照常跑完结算。
         if (/ACTIVATION_LIMIT_REACHED|active child limit/i.test(msg)) {
           const now = concurrencyOf(project, deps)
           appendEvent(project, {
@@ -1492,7 +3213,6 @@ async function wave(
         if (cid !== '') {
           trackUnit(project, { id: u.id, childId: cid })
           unreserveOne(u.id)
-          // 2026-11-24：记进会话台账 —— 重新生成/打回换会话后，token 统计仍要把旧会话算上
           appendSession(project, u.id, cid, 'write')
           await withLock(project, () => {
             const cur = load(project).board
@@ -1519,298 +3239,39 @@ async function wave(
       reservedIds.clear()
     }
 
-    // F-16：并行独立结算每个已派 job（Promise.all），消除队头阻塞；各自独立超时、独立落盘与启动审稿
-    const settleJob = async (job: DispatchedJob): Promise<UnitResult> => {
-      let stopReason = 'timeout'
-      let lastWords = ''
-      // 剩余额度按**派工（spawn）时刻**算，不是"轮到 await 的这一刻"（2026-11-12 修 Bug B）。
-      const wait = await awaitDispatched(job.act.result, job.t0, unitTimeoutMs)
-      if (wait.ok) {
-        stopReason = wait.r.stopReason
-        try {
-          const rRec = wait.r as unknown as { output?: Array<{ type?: string; text?: string }>; text?: unknown }
-          const blocks = rRec.output ?? []
-          const fromBlocks = blocks.filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => String(b.text)).join(' ')
-          const rawText = fromBlocks !== '' ? fromBlocks : (typeof rRec.text === 'string' ? rRec.text : '')
-          lastWords = rawText.slice(-300)
-        } catch { /* 忽略 */ }
-      } else {
-        stopReason = wait.reason
-      }
-      deps.log('job await', { id: job.u.id, remainingMs: wait.remainingMs, elapsedMs: Date.now() - job.t0, timedOut: !wait.ok })
-      // F-01：必须先读取单节中止标记再清除，否则 wasAborted 永远拿不到 isUnitAbortRequested=true
-      // Prompt 250：同步检查 activeChildMeta.abortedBySentinel（须在 unregisterLiveChild 前读取），避免哨兵异步中止与写手返回竞态导致误结算为 done
-      const wasAborted = abortedByUser
-        || isAbortRequested(project)
-        || isUnitAbortRequested(project, job.u.id)
-        || activeChildMeta.get(job.childId)?.abortedBySentinel === true
-      // F-13：超时或中止立刻调 ac.abort() 并补调 sub.interrupt 通知底层中止
-      if (!wait.ok || wasAborted) {
-        try { job.ac.abort() } catch { /* 忽略 */ }
-        if (!cancelDirectAgent(job.childId, 'user')) {
-          interruptChildSafe(sub, anchorAgent, job.childId, (err) => {
-            deps.log('interrupt on settle failed', { id: job.u.id, childId: job.childId, error: err instanceof Error ? err.message : String(err) })
-          })
-        }
-      }
-      let memJobEvents: readonly unknown[] | null = null
-      if (job.childId !== '') {
-        try { memJobEvents = getLiveSessionEvents(job.childId, deps) } catch { memJobEvents = null }
-      }
-      await disposeChildFailClosed({
-        act: job.act,
-        childId: job.childId,
-        timeoutMs: deps.disposeTimeoutMs ?? 5000,
-        onTimeout: () => {
-          deps.log('act.dispose timeout', { id: job.u.id, childId: job.childId, phase: 'write' })
-        },
-      })
-      untrackUnit(project, job.u.id)
-      unregisterController(project, job.u.id)
-      clearUnitAbort(project, job.u.id)
-      settledJobs.add(job.u.id)
-      // 写手槽位已释放：若有满槽排队的单节任务，立即续跑
-      drainPendingUnits(project)
-
-      const elapsedMs = Date.now() - job.t0
-      // 锁前快速只读预判：若节点已被新波次接管，直接跳过锁前磁盘写入辅助（图片入库/公式重算），最终仍以锁内归属校验为准
-      let ownedPreLock = true
-      try {
-        const preBoard = load(project).board
-        const preNode = preBoard.nodes.find((n) => n.id === job.u.id)
-        ownedPreLock = isOwnedByCurrentRun(preNode, runId, job.u.id)
-      } catch { ownedPreLock = true }
-      // 本轮到底有没有真的动过产物（mtime >= 派工时刻）。必须在自动入库改写正文之前读取，避免改写刷高旧产物 mtime。
-      let wroteThisRound = false
-      try { wroteThisRound = statSync(join(project, String(job.u.output ?? '').replace(/\\/g, '/'))).mtimeMs >= job.t0 } catch { wroteThisRound = false }
-      let materializedImages: MaterializeSettledImagesResult | null = null
-      if (ownedPreLock && !wasAborted && (wait.ok || wroteThisRound)) {
-        try {
-          materializedImages = materializeSettledUnitImages({ project, unit: job.u, board, scenario })
-          if (materializedImages.copied > 0 || materializedImages.rewritten > 0) {
-            deps.log('settled images materialized', {
-              id: job.u.id,
-              copied: materializedImages.copied,
-              rewritten: materializedImages.rewritten,
-            })
-          }
-          if (materializedImages.missing.length > 0) {
-            deps.log('settled images missing', {
-              id: job.u.id,
-              missingImages: materializedImages.missing,
-            })
-          }
-        } catch (err) {
-          deps.log('materialize settled images failed', {
-            id: job.u.id,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        }
-      }
-      // 被判据卡住的原因只剩"没有东西"（缺失 / 空）；篇幅与占位词都不参与判定（2026-11-16 / 11-22 定调）。
-      // 被中止的单元：不判"不合格"、也不算完成，回 planned 并把旧产物放回去（§7.3 承诺档 1）
-      let v: { ok: boolean; reasons: string[]; bytes: number } = wasAborted || !ownedPreLock
-        ? { ok: false, reasons: [wasAborted ? '已中止' : '归属已变更'], bytes: 0 }
-        : judge(project, job.u, { board, scenario })
-      // 超时（含排队超时）时不能拿"旧产物"判过（v0.20.1 验收补）：返工节点的原路径上往往还留着上一版，
-      // 若本轮一个字都没写（mtime 早于派工时刻），判过就是拿旧内容冒充新内容。这种情况按超时失败结算。
-      if (!wait.ok && v.ok) {
-        if (!wroteThisRound) {
-          v = { ok: false, reasons: ['超时且本轮没有写产物（旧产物不算）：' + stopReason], bytes: v.bytes }
-          deps.log('stale artifact on timeout', { id: job.u.id, stopReason })
-        }
-      }
-      /** B6：超时且本轮没跑起来（没写产物）→ 这次不算单元自己的 attempts */
-      const noRun = !wait.ok && !wroteThisRound && stopReason.startsWith(TIMEOUT_PREFIX)
-      if (ownedPreLock && !wasAborted && v.ok) {
-        const nextBytes = recalcArtifactFormulasIfNeeded(project, job.u.output, deps, job.u.id)
-        if (nextBytes != null) v = { ...v, bytes: nextBytes }
-      }
-      // 2026-11-26（配了必检、多写不拦）：取消写后审计 auditWrites 对合格节点的失败/blocked 拦截，
-      // 结算只看 judge（主产物/products/figures 存在且非空）；写手允许在项目内自由落盘多图或辅助文件。
-      // Prompt 451：严禁在 withLock 之外还原磁盘；进锁后核对归属栅栏，防止被回收重派后的旧写手回盖新产物与新租约。
-      let staleSettle = false
-      await withLock(project, () => {
-        const cur = load(project).board
-        const node = cur.nodes.find((n) => n.id === job.u.id)
-        if (node == null || !isOwnedByCurrentRun(node, runId, job.u.id)) {
-          staleSettle = true
-          deps.log('stale writer settle skipped', {
-            id: job.u.id,
-            runId,
-            currentStatus: node?.status ?? '',
-            currentOwner: node?.owner ?? '',
-            currentLeaseRunId: node?.lease?.runId ?? '',
-          })
-          return 0
-        }
-        if (wasAborted) {
-          restorePrev(project, job.u.id, prevBackup.get(job.u.id) ?? null)
-          restorePrevMedia(project, prevMediaBackup.get(job.u.id))
-        }
-        const attempts = node.attempts ?? 1
-        if (v.ok) {
-          // R9：同字节重跑要保留原确认（R2-P1-4）；先记住旧值，归档后再按 unchanged 决定。
-          const prevConfirmed = node.confirmed
-          const prevConfirmedVersion = node.confirmedVersion
-          const prevReconfirm = node.reconfirm
-          // generating --generated--> to-check --check-pass--> to-review --review-pass--> to-confirm
-          // （AI审核是异步只读意见，不阻塞状态）；落板统一用 toBoardPatch。
-          Object.assign(node, toBoardPatch('to-confirm'))
-          node.owner = null
-          node.lease = null
-          node.lastReject = null
-          pushEvidence(node, {
-            check: 'file', path: node.output, ok: true, at: new Date().toISOString(),
-            note: 'solution.run ' + runId + ' · ' + v.bytes + 'B',
-          })
-          // 生成内容版本（v0.21.0）：判过 = 这一版内容定稿 → 归档新版本 + 挪指针；
-          // 内容与当前版本相同则只留事件（"内容未变"），不新建、不改 attempt/at。
-          // R5：归档前按 node.deps 抄本次读到的上游版本（n=0/sha1='' = 上游未登记版本）。
-          const upstream = upstreamRefsOf(cur, node.deps ?? [])
-          const prevMedia = prevMediaBackup.get(job.u.id)
-          const arch = archiveVersion(project, node, 'ok', attempts, {
-            upstream,
-            ...(prevMedia != null && prevMedia.size > 0 ? { prevMediaBuffers: prevMedia } : {}),
-          })
-          if (!arch.ok) deps.log('version archive failed', { id: node.id, error: arch.error })
-          if (arch.ok) {
-            appendEvent(project, {
-              kind: 'unit_version', id: node.id, n: arch.n, outcome: 'ok', unchanged: arch.unchanged,
-              runId, ...(arch.unchanged ? { reason: '内容未变' } : {}),
-            })
-          }
-          const wasConfirmed = prevConfirmed === true
-          if (!arch.ok || !arch.unchanged) {
-            node.review = null
-            job.u.review = null
-          }
-          if (!arch.ok) {
-            node.confirmed = false
-            node.reconfirm = wasConfirmed ? 'content' : 'none'
-          } else if (!arch.unchanged) {
-            node.confirmed = false
-            node.confirmedVersion = undefined
-            node.reconfirm = wasConfirmed ? 'content' : 'none'
-          }
-          if (arch.ok && arch.unchanged) {
-            node.confirmed = prevConfirmed
-            node.confirmedVersion = prevConfirmedVersion
-            node.reconfirm = prevReconfirm
-          } else {
-            node.confirmed = false
-            node.reconfirm = wasConfirmed ? 'content' : 'none'
-          }
-        } else if (wasAborted) {
-          Object.assign(node, toBoardPatch('to-write'))
-          node.owner = null
-          node.lease = null
-          node.attempts = Math.max(0, attempts - 1)
-          // F-17：中止保留原有 lastReject（人打回理由与 prevOutput 不丢）
-          // T-13：中止也可能已经写了一部分正文 → 旧意见不再代表盘上的内容
-          node.review = null
-          job.u.review = null
-        } else {
-          // B6：排队/超时但本轮实际没跑（没写产物）→ 这次不算 attempts；状态按扣后的 attempts 判。
-          const effective = noRun ? Math.max(0, attempts - 1) : attempts
-          if (noRun) node.attempts = effective
-          // check-fail / fail --> to-write + paused（板子 blocked）；不按 attempts 自动重试。
-          Object.assign(node, toBoardPatch('to-write', true))
-          node.owner = null
-          node.lease = null
-          // 上一版产物：指向本轮派工前复制的那份副本（原件还在原位，不会被悄悄藏走）
-          const prevPath = prevBackup.get(job.u.id) ?? null
-          const prevBytes = prevPath != null && existsSync(prevPath) ? statSync(prevPath).size : undefined
-          node.lastReject = {
-            at: new Date().toISOString(), by: 'solution:driver', level: 'accept',
-            reasons: [...v.reasons, 'stopReason=' + stopReason, lastWords === '' ? '' : '子代理最后说：' + lastWords].filter((x) => x !== ''),
-            prevOutput: prevPath ?? undefined,
-            prevBytes,
-          }
-          // T-13：失败轮写了一半的正文不能留着上一版的审稿结论
-          node.review = null
-          job.u.review = null
-        }
-        save(project, cur, { actor: 'solution:driver' })
-        return node.attempts ?? attempts
-      })
-      if (staleSettle) {
-        return {
-          id: job.u.id,
-          ok: false,
-          status: 'stale',
-          reasons: ['租约归属已变更，跳过过期写手结算'],
-          bytes: 0,
-          elapsedMs,
-        }
-      }
-      const unitRes: UnitResult = {
-        id: job.u.id,
-        ok: v.ok,
-        status: v.ok ? 'done' : (wasAborted ? 'planned' : 'blocked'),
-        reasons: wasAborted ? ['已中止'] : v.reasons,
-        bytes: v.bytes,
-        elapsedMs,
-      }
-      appendEvent(project, {
-        kind: 'settle',
-        id: job.u.id,
-        ok: v.ok,
-        bytes: v.bytes,
-        reasons: wasAborted ? ['已中止'] : v.reasons,
+    const [aiSettled, writerSettled] = await Promise.all([
+      Promise.all(aiSlotRuns.map((x) => x.promise)),
+      Promise.all(jobs.map((job) => settleWriterJob({
+        job,
+        project,
+        board,
         runId,
-        ...(materializedImages != null && materializedImages.missing.length > 0
-          ? { missingImages: materializedImages.missing }
-          : {}),
-      })
-      // 落盘结算完成后再触发一次依赖感知排空：同批等待本节产出的链式下游可立即接力启动
-      if (!isPauseRequested(project)) drainPendingUnits(project)
-      if (job.childId !== '') {
-        try {
-          persistSessionHistorySnapshot(projectImHistoryDir(project), {
-            threadId: 'unit:' + job.u.id,
-            sessionId: job.childId,
-            projectDir: project,
-            memoryEvents: memJobEvents,
-            replace: job.freshSession,
-            ...(deps.dshHome != null ? { dshHome: deps.dshHome } : {}),
-          })
-          try {
-            persistImSessionSeed(projectImSeedsDir(project), {
-              threadId: 'unit:' + job.u.id,
-              sessionId: job.childId,
-              memoryEvents: memJobEvents,
-              log: deps.log,
-              ...(deps.dshHome != null ? { dshHome: deps.dshHome } : {}),
-            })
-          } catch { /* 种子落盘失败不影响结算主流程 */ }
-          deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
-        } catch { /* 快照落盘失败不影响结算主流程 */ }
-      }
-      // 正常落盘 done 时同步清理非熔断瞬时告警，避免残留幽灵红标；同时起一次只读 AI审核（不阻塞本轮：写完就返回，意见稍后落到 node.review）
-      if (v.ok && !wasAborted) {
-        clearUnitTransientAlert(project, job.u.id, job.childId)
-        const auditChecks: AuditCheck[] = []
-        await startReview(project, board, job.u, deps, anchorAgent, sub, {
-          points: [],
-          selfCheck: (job.u.acceptance ?? []).map(String),
-          checks: auditChecks,
-          skipped: true,
-          notes: notesOf(job.u.id).map((n) => n.text),
-        })
-      }
-      deps.log('settle', { id: job.u.id, ok: v.ok, bytes: v.bytes, aborted: wasAborted, stopReason })
-      return unitRes
+        deps,
+        scenario,
+        unitTimeoutMs,
+        anchorAgent,
+        sub,
+        notesOf,
+        prevBackup,
+        prevMediaBackup,
+        settledJobs,
+        isRunAborted: () => abortedByUser,
+      }))),
+    ])
+    for (const r of aiSettled) {
+      if (r != null) results.push(r)
     }
-    const settled = await Promise.all(jobs.map(settleJob))
-    results.push(...settled)
+    results.push(...writerSettled)
     if (abortedByUser) appendEvent(project, { kind: 'abort', runId, units: dispatched })
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e)
+    for (const item of aiSlotRuns) {
+      try { item.ac.abort() } catch { /* 忽略 */ }
+    }
+    if (aiSlotRuns.length > 0) {
+      await Promise.allSettled(aiSlotRuns.map((x) => x.promise))
+    }
     // T-17（2026-11-17）：**先停子代理，再回滚状态**。
-    // 以前这里只把节点重置回 planned：已经起来的子代理还在写产物（孤儿写手），
-    // control.ts 的 inflight 也没清 → writing 计数虚高，此后整个项目派不出工。
-    // 口径对照正常收尾（上面的 dispose + untrackUnit），只多补一记 interrupt 让它别接着写。
     for (const job of jobs) {
       if (settledJobs.has(job.u.id)) continue
       try { job.ac.abort() } catch { /* 忽略 */ }
@@ -1832,7 +3293,6 @@ async function wave(
       clearUnitAbort(project, job.u.id)
       settledJobs.add(job.u.id)
     }
-    // 已占位但没跑起来的单元要放回去，否则会永久卡在 doing（严格校验归属栅栏，绝不误清已被新波次接管的节点）
     try {
       await withLock(project, () => {
         const cur = load(project).board
@@ -1844,7 +3304,6 @@ async function wave(
           node.phase = 'rework'
           node.owner = null
           node.lease = null
-          // 2026-11-23：msg 自己已经带「派工失败（…）」前缀，别再加一层（面板会印成"派工失败：派工失败（…）"）
           node.lastReject = { at: new Date().toISOString(), by: 'solution:driver', level: 'accept', reasons: [msg] }
           changed = true
         }
@@ -1854,19 +3313,17 @@ async function wave(
     appendEvent(project, { kind: 'dispatch_failed', runId, error: msg, ids: dispatched })
     return { ok: false, runId, dispatched, skipped: [], results, error: '派工中断：' + msg }
   } finally {
-    // 任何异常/提前退出路径都要清理残留的同步占位，避免槽位泄漏
     if (reservedIds.size > 0) {
       releaseReserved(project, reservedIds)
       reservedIds.clear()
     }
-    // 保留锚点：子代理会话靠父会话在线才可写
   }
 
   return {
     ok: true,
     runId,
     dispatched,
-    skipped: picked.filter((p) => !dispatched.includes(p.id)).map((p) => p.id),
+    skipped: picked.filter((p) => !dispatched.includes(p.u.id)).map((p) => p.u.id),
     results,
     ...(hostLimitError !== undefined && dispatched.length === 0 ? { error: hostLimitError } : {}),
   }
@@ -1881,6 +3338,14 @@ export interface ScopedSubagentOptions {
   writeUnit?: Unit
   outputSchema?: Record<string, unknown>
   timeoutMs?: number
+  signal?: AbortSignal
+  liveTrack?: {
+    unitId: string
+    threadId: string
+    initialPhaseText?: string
+    bindUnitChildId?: boolean
+    runId?: string
+  }
 }
 
 export interface ScopedSubagentResult {
@@ -1889,6 +3354,7 @@ export interface ScopedSubagentResult {
   text?: string
   childId?: string
   error?: string
+  abortedBySentinel?: boolean
 }
 
 const IGNORED_CONTENT_BLOCK_TYPES = new Set(['thinking', 'reasoning', 'thought', 'tool_use', 'tool_result'])
@@ -1956,6 +3422,10 @@ export async function runScopedSubagent(
   deps: DriverDeps,
   opts: ScopedSubagentOptions,
 ): Promise<ScopedSubagentResult> {
+  const isSignalAborted = (): boolean => opts.signal?.aborted === true
+  if (isSignalAborted()) {
+    return { ok: false, error: '已中止' }
+  }
   const direct = shouldUseDirectAgent(deps)
   const sub = direct
     ? undefined
@@ -1972,10 +3442,11 @@ export async function runScopedSubagent(
     }
     anchorAgent = ensured.anchorAgent
   }
+  if (isSignalAborted()) {
+    return { ok: false, error: '已中止' }
+  }
 
-  const readFiles = (opts.allowReadPaths ?? [])
-    .map((p) => String(p ?? '').trim())
-    .filter((p) => p !== '')
+  const readFiles = (opts.allowReadPaths ?? []).map((p) => String(p ?? '').trim()).filter((p) => p !== '')
   const scope = opts.readOnly || opts.writeUnit == null
     ? {
         project,
@@ -1992,26 +3463,28 @@ export async function runScopedSubagent(
           denyText: '只读模式仅允许读取指定的意见原件或关联节点产物',
         },
       }
-    : buildReadScope({
-        project,
-        unit: opts.writeUnit,
-        nodes: board.nodes,
-        materials: readFiles,
-        redo: true,
-        includeUpstreams: true,
-        readOnly: false,
-        dataRoot: deps.dataRoot,
-      })
+    : buildReadScope({ project, unit: opts.writeUnit, nodes: board.nodes, materials: readFiles, redo: true, includeUpstreams: true, readOnly: false, dataRoot: deps.dataRoot })
 
-  const preset = opts.readOnly && deps.reviewerPreset != null && deps.reviewerPreset !== ''
+  const scopedRole = opts.role ?? (opts.readOnly || opts.writeUnit == null ? 'reviewer' : 'writer')
+  const preset = scopedRole === 'reviewer' && deps.reviewerPreset != null && deps.reviewerPreset !== ''
     ? deps.reviewerPreset
     : deps.agentPreset
-  const scopedRole = opts.role ?? (opts.readOnly || opts.writeUnit == null ? 'reviewer' : 'writer')
-  const resolvedAgentOptions = await resolveAgentOptionsOf(
-    deps,
-    scopedRole === 'writer' ? (opts.writeUnit ?? null) : null,
-    scopedRole,
-  )
+  const timeoutMs = Math.min(Math.max(30000, opts.timeoutMs ?? deps.maxUnitMs), Math.max(deps.maxUnitMs, 240000))
+  const startTimeoutMs = startTimeoutMsOf(deps, timeoutMs)
+
+  let resolvedAgentOptions: Awaited<ReturnType<typeof resolveAgentOptionsOf>>
+  try {
+    resolvedAgentOptions = await withStartTimeout(
+      resolveAgentOptionsOf(deps, scopedRole === 'writer' ? (opts.writeUnit ?? null) : null, scopedRole),
+      startTimeoutMs,
+    )
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) }
+  }
+  if (isSignalAborted()) {
+    return { ok: false, error: '已中止' }
+  }
+
   const fields: Record<string, unknown> = {
     parent: anchorAgent,
     agentPreset: preset,
@@ -2024,83 +3497,183 @@ export async function runScopedSubagent(
   const ac = new AbortController()
   let act: Activation | null = null
   let childId = ''
+  let pendingStartSid = ''
+  let externalAborted = false
+  let sentinelAborted = false
+  let interruptSent = false
+  const sendCancelOnce = (cid: string): void => {
+    if (interruptSent || cid === '') return
+    interruptSent = true
+    if (!cancelDirectAgent(cid, 'user')) {
+      interruptChildSafe(sub, anchorAgent, cid, (err) => {
+        deps.log('interrupt on scoped subagent failed', { label: opts.label, childId: cid, error: err instanceof Error ? err.message : String(err) })
+      })
+    }
+  }
+  const onExternalAbort = (): void => {
+    externalAborted = true
+    try { ac.abort() } catch { /* 忽略 */ }
+    sendCancelOnce(childId || pendingStartSid)
+  }
+  if (opts.signal != null) {
+    if (isSignalAborted()) return { ok: false, error: '已中止' }
+    opts.signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+
   try {
     act = direct
-      ? await startDirectAgentActivation({
-        deps,
-        role: scopedRole,
-        sessionIdPrefix: 'wb-a-',
-        cwd: project,
-        agentPreset: preset,
-        agentOptions: resolvedAgentOptions,
-        prompt: [{ type: 'text', text: opts.prompt }],
-        outputSchema: opts.outputSchema,
-        signal: ac.signal,
-        onBeforeStart: (sid) => {
-          setReadScope(sid, scope)
+      ? await withStartTimeout(
+        startDirectAgentActivation({
+          deps,
+          role: scopedRole,
+          sessionIdPrefix: 'wb-a-',
+          cwd: project,
+          agentPreset: preset,
+          agentOptions: resolvedAgentOptions,
+          prompt: [{ type: 'text', text: opts.prompt }],
+          outputSchema: opts.outputSchema,
+          signal: ac.signal,
+          onBeforeStart: (sid) => { pendingStartSid = sid; setReadScope(sid, scope) },
+          onSessionFallback: (oldSid) => { clearReadScope(oldSid); unregisterPluginSession(oldSid) },
+        }),
+        startTimeoutMs,
+        (lateAct) => {
+          const lateCid = String((lateAct as unknown as { childId?: unknown }).childId ?? '')
+          void disposeChildFailClosed({ act: lateAct, childId: lateCid, timeoutMs: deps.disposeTimeoutMs ?? 5000 })
         },
-        onSessionFallback: (oldSid) => {
-          clearReadScope(oldSid)
-          unregisterPluginSession(oldSid)
+      )
+      : await withStartTimeout(
+        sub!.startActivation!({ provider: 'spawn', label: opts.label, delivery: 'caller', signal: ac.signal, ...fields, request: fields } as unknown),
+        startTimeoutMs,
+        (lateAct) => {
+          const lateCid = String((lateAct as unknown as { childId?: unknown }).childId ?? '')
+          interruptChildSafe(sub, anchorAgent, lateCid)
+          void disposeChildFailClosed({ act: lateAct, childId: lateCid, timeoutMs: deps.disposeTimeoutMs ?? 5000 })
         },
-      })
-      : await sub!.startActivation!({
-        provider: 'spawn',
-        label: opts.label,
-        delivery: 'caller',
-        signal: ac.signal,
-        ...fields,
-        request: fields,
-      } as unknown)
+      )
     childId = String((act as unknown as { childId?: unknown }).childId ?? '')
     if (childId !== '') {
       registerPluginSession(childId, scopedRole)
       setReadScope(childId, scope)
       if (opts.writeUnit != null) {
-        appendSession(project, opts.writeUnit.id, childId, opts.readOnly ? 'review' : 'write')
+        appendSession(project, opts.writeUnit.id, childId, opts.liveTrack != null ? 'write' : (opts.readOnly ? 'review' : 'write'))
+      }
+      if (opts.liveTrack != null) {
+        const lt = opts.liveTrack
+        registerLiveChild(childId, {
+          project,
+          unitId: lt.unitId,
+          threadId: lt.threadId,
+          role: 'write',
+          expectedProvider: resolvedAgentOptions.provider,
+          expectedModel: resolvedAgentOptions.model,
+          expectedReasoningEffort: resolvedAgentOptions.reasoningEffort,
+          deps,
+          ac,
+        })
+        if (typeof lt.initialPhaseText === 'string' && lt.initialPhaseText.trim() !== '') {
+          updateLiveChildPhase(project, childId, lt.threadId, lt.unitId, lt.initialPhaseText)
+        }
+        trackUnit(project, { id: lt.unitId, childId })
+        if (lt.bindUnitChildId === true) {
+          try {
+            await withLock(project, () => {
+              const cur = load(project).board
+              const node = cur.nodes.find((n) => n.id === lt.unitId)
+              if (node == null) return
+              if (lt.runId != null && lt.runId !== '' && !isOwnedByCurrentRun(node, lt.runId, lt.unitId)) return
+              node.childId = childId
+              save(project, cur, { actor: 'solution:driver' })
+            })
+            bumpLiveStamp(project)
+            emitImEvent(project, { type: 'thread_updated', threadId: lt.threadId, unitId: lt.unitId, childId })
+          } catch { /* 写回 node.childId 失败不阻断槽位执行 */ }
+        }
       }
     }
-    const timeoutMs = Math.min(Math.max(30000, opts.timeoutMs ?? deps.maxUnitMs), Math.max(deps.maxUnitMs, 240000))
-    const raw = await withTimeout(act.result, timeoutMs)
+    if (externalAborted || ac.signal.aborted || isSignalAborted()) {
+      sendCancelOnce(childId)
+      return { ok: false, error: '已中止', ...(childId !== '' ? { childId } : {}) }
+    }
+    const raw = opts.signal != null
+      ? await new Promise<unknown>((resolveP, rejectP) => {
+        if (ac.signal.aborted || isSignalAborted()) { rejectP(new Error('已中止')); return }
+        const onAbortWait = (): void => { rejectP(new Error('已中止')) }
+        ac.signal.addEventListener('abort', onAbortWait, { once: true })
+        withTimeout(act!.result, timeoutMs).then(
+          (v) => { ac.signal.removeEventListener('abort', onAbortWait); resolveP(v) },
+          (e) => { ac.signal.removeEventListener('abort', onAbortWait); rejectP(e) },
+        )
+      })
+      : await withTimeout(act.result, timeoutMs)
+    if (childId !== '' && activeChildMeta.get(childId)?.abortedBySentinel === true) {
+      sentinelAborted = true
+    }
     const rec = raw != null && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
     const structured = rec.structured ?? undefined
     const stopReason = typeof rec.stopReason === 'string' ? rec.stopReason : ''
     const rawError = typeof rec.error === 'string' ? rec.error.trim() : ''
+    if (externalAborted || isSignalAborted() || sentinelAborted) {
+      return { ok: false, error: '已中止', ...(childId !== '' ? { childId } : {}), ...(sentinelAborted ? { abortedBySentinel: true } : {}) }
+    }
     if ((stopReason === 'error' || stopReason === 'aborted') && structured == null) {
-      const errMsg = rawError !== ''
-        ? rawError
-        : (stopReason === 'aborted' ? '子代理执行已中止' : '子代理执行异常')
-      deps.log('scoped subagent failed', {
-        label: opts.label,
-        stopReason,
-        error: errMsg,
-      })
+      const errMsg = rawError !== '' ? rawError : (stopReason === 'aborted' ? '子代理执行已中止' : '子代理执行异常')
+      deps.log('scoped subagent failed', { label: opts.label, stopReason, error: errMsg })
       return { ok: false, error: errMsg, ...(childId !== '' ? { childId } : {}) }
     }
     const text = extractSubagentText(raw)
     if (text == null && structured == null) {
-      deps.log('scoped subagent returned no text', {
-        label: opts.label,
-        keys: Object.keys(rec),
-      })
+      deps.log('scoped subagent returned no text', { label: opts.label, keys: Object.keys(rec) })
     }
     return { ok: true, structured, text, ...(childId !== '' ? { childId } : {}) }
   } catch (e) {
+    if (childId !== '' && activeChildMeta.get(childId)?.abortedBySentinel === true) sentinelAborted = true
     try { ac.abort() } catch { /* 忽略 */ }
-    if (!cancelDirectAgent(childId, 'user')) {
-      interruptChildSafe(sub, anchorAgent, childId, (err) => {
-        deps.log('interrupt on scoped subagent failed', { label: opts.label, childId, error: err instanceof Error ? err.message : String(err) })
-      })
+    sendCancelOnce(childId || pendingStartSid)
+    const abortedNow = externalAborted || isSignalAborted() || sentinelAborted
+    return {
+      ok: false,
+      error: abortedNow ? '已中止' : (e instanceof Error ? e.message : String(e)),
+      ...(childId !== '' ? { childId } : {}),
+      ...(sentinelAborted ? { abortedBySentinel: true } : {}),
     }
-    return { ok: false, error: e instanceof Error ? e.message : String(e) }
   } finally {
+    try { opts.signal?.removeEventListener('abort', onExternalAbort) } catch { /* 忽略 */ }
+    let memScopedEvents: readonly unknown[] | null = null
+    if (opts.liveTrack != null && childId !== '') {
+      try { memScopedEvents = getLiveSessionEvents(childId, deps) } catch { memScopedEvents = null }
+    }
+    if (act == null && pendingStartSid !== '') {
+      clearReadScope(pendingStartSid)
+      unregisterPluginSession(pendingStartSid)
+    }
     await disposeChildFailClosed({
       act,
       childId,
       timeoutMs: deps.disposeTimeoutMs ?? 5000,
-      onTimeout: () => {
-        deps.log('act.dispose timeout', { label: opts.label, childId, phase: 'scoped' })
-      },
+      onTimeout: () => { deps.log('act.dispose timeout', { label: opts.label, childId, phase: 'scoped' }) },
     })
+    if (opts.liveTrack != null && childId !== '') {
+      try {
+        persistSessionHistorySnapshot(projectImHistoryDir(project), {
+          threadId: opts.liveTrack.threadId,
+          sessionId: childId,
+          projectDir: project,
+          memoryEvents: memScopedEvents,
+          replace: false,
+          ...(deps.dshHome != null ? { dshHome: deps.dshHome } : {}),
+        })
+        try {
+          persistImSessionSeed(projectImSeedsDir(project), {
+            threadId: opts.liveTrack.threadId,
+            sessionId: childId,
+            memoryEvents: memScopedEvents,
+            log: deps.log,
+            ...(deps.dshHome != null ? { dshHome: deps.dshHome } : {}),
+          })
+        } catch { /* 种子落盘失败不影响主流程 */ }
+        deps.cloudDaemon?.notifyLocalProjectWrite?.(project)
+      } catch { /* 快照落盘失败不影响主流程 */ }
+    }
   }
 }

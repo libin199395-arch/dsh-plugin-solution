@@ -14,6 +14,7 @@ import {
   type Board, type UnitSnapshot,
 } from '../schema.js'
 import { isGenerateType, resolveNodeType } from '../nodetype.js'
+import { blocksDownstream, fromUnit } from '../statemachine.js'
 import {
   appendEvent, boardFile, listRunIds, load, readAllEvents, readRun, readSessions, save,
   tailRuns, withLock,
@@ -21,7 +22,7 @@ import {
 import {
   abortUnit, abortWave, allDispatchIds, canUnblockForDispatch, clearUnitAlert, driverWithRunOptions,
   enqueuePendingUnits, extractSubagentText, hasWriteCapacity, isAutoRunning, isRunning,
-  isSharedAnchorSessionId, isUnitBusy, liveReviewChildIds, retryReview, runScopedSubagent,
+  isSharedAnchorSessionId, isUnitBusy, liveReviewChildIds, projectLiveRunStatus, retryReview, runScopedSubagent,
   runWave, slotsOf,
 } from '../driver.js'
 import {
@@ -377,10 +378,12 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
               if (hit != null && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
                 unitSummaryCache.delete(cacheKey)
                 unitSummaryCache.set(cacheKey, hit)
+                const live = projectLiveRunStatus(dir)
                 return {
                   dir,
                   name: hit.name,
-                  running: isRunning(dir),
+                  running: live.running,
+                  doing: live.doing,
                   total: hit.total,
                   done: hit.done,
                   blocked: hit.blocked,
@@ -408,10 +411,12 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
               }
               unitSummaryCache.set(cacheKey, entry)
             }
+            const live = projectLiveRunStatus(dir)
             return {
               dir,
               name: entry.name,
-              running: isRunning(dir),
+              running: live.running,
+              doing: live.doing,
               total: entry.total,
               done: entry.done,
               blocked: entry.blocked,
@@ -420,7 +425,7 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           } catch (e) {
             unitSummaryCache.delete(cacheKey)
             return {
-              dir, name: baseName(dir), running: false, total: 0, done: 0, blocked: 0,
+              dir, name: baseName(dir), running: false, doing: 0, total: 0, done: 0, blocked: 0,
               exists: existsSync(bf),
               error: e instanceof Error ? e.message : String(e),
             }
@@ -693,14 +698,41 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
             .filter((x) => x !== ''),
         )]
         const scoped = scopeIds.length > 0
+        const unblockIds = [...new Set(
+          (Array.isArray(body.unblockIds) ? body.unblockIds : [])
+            .map((x) => (typeof x === 'string' ? x.trim() : ''))
+            .filter((x) => x !== ''),
+        )]
+        const reclaimIds = [...new Set(
+          (Array.isArray(body.reclaimIds) ? body.reclaimIds : [])
+            .map((x) => (typeof x === 'string' ? x.trim() : ''))
+            .filter((x) => x !== ''),
+        )]
         if (isAutoRunning(project)) return sendErr(res, 409, '这个项目已有一轮在跑', { running: true })
+        let reclaimedCount = 0
+        if (reclaimIds.length > 0 && !isRunning(project)) {
+          await withLock(project, () => {
+            const loaded = load(project)
+            if (loaded.errors.length > 0) return
+            const liveIds = inflight(project).map((x) => x.id)
+            const r = reclaimUnits(loaded.board, { liveIds, ids: reclaimIds, ignoreLease: true })
+            reclaimedCount = r.changed.length
+            if (r.changed.length > 0) {
+              save(project, loaded.board, { actor: 'human:reclaim' })
+              invalidateStateSnapshot(project)
+              for (const id of r.changed) clearUnitAlert(project, id)
+            }
+            appendEvent(project, { kind: 'lease_reclaim', ids: r.changed, skipped: r.skipped, by: 'human', via: 'run' })
+          })
+        }
         const pk = projectKey(project)
         runs.set(pk, { startedAt: new Date().toISOString() })
         // 立即返回，前端轮询 /state 看进度（子代理可能跑几分钟，不能挂住 HTTP）
-        // R12 / Prompt 320：开工 = 跑到没有可派单元为止；传入 scopeIds 时仅在所选范围内逐波推进
+        // R12 / Prompt 320 / Prompt 710：开工 = 跑到没有可派单元为止；支持 scopeIds 局部范围、unblockIds 串联解封与非运行态 reclaimIds 免等回收
         void runWave(project, count, drv, undefined, {
           autoContinue: true,
           ...(scoped ? { scopeIds } : {}),
+          ...(unblockIds.length > 0 ? { unblockIds } : {}),
         })
           .then((r) => {
             invalidateStateSnapshot(project)
@@ -721,6 +753,8 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           count: explicit ? count : writeSlots,
           auto: !explicit,
           ...(scoped ? { scoped: true, scopeCount: scopeIds.length } : {}),
+          ...(unblockIds.length > 0 ? { unblockCount: unblockIds.length } : {}),
+          ...(reclaimedCount > 0 ? { reclaimedCount } : {}),
         })
       },
     },
@@ -791,7 +825,7 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         if (project === '') return sendErr(res, 400, '需要 project（项目根绝对路径）')
         if (!isRunning(project)) return sendErr(res, 409, '当前没有在跑的一轮')
         if (requestPause(project)) {
-          appendEvent(project, { kind: 'pause_requested', note: '跑完当前这一波就停' })
+          appendEvent(project, { kind: 'pause_requested', note: '停止派发新节点，等待当前正在生成的完成后自动停下' })
         }
         invalidateStateSnapshot(project)
         return sendJson(res, 200, { ok: true, pausing: true })
@@ -823,8 +857,9 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           const stateIds = allDispatchIds(probe, drv, new Date().toISOString())
           const scriptSet = new Set(stateIds.script)
           const readySet = new Set([...stateIds.generate, ...stateIds.script])
+          const byId = new Map(probe.nodes.map((n) => [n.id, n]))
           for (const want of wanted) {
-            const target = probe.nodes.find((n) => n.id === want)
+            const target = byId.get(want)
             if (target == null) {
               skipped.push({ id: want, reason: '节点不存在' })
               continue
@@ -845,7 +880,28 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
               eligible.push(want)
               if (scriptSet.has(want) || isScriptedUnit(target)) hasScript = true
             } else {
-              skipped.push({ id: want, reason: '已完成 / 依赖未满足 / 人审形态 / 缺产物路径' })
+              let reason = '当前节点类型不支持直接派工'
+              if (target.status === 'done') {
+                reason = '已完成，如需重跑请使用「重新生成」'
+              } else if (target.status === 'canceled') {
+                reason = '节点已取消'
+              } else if ((target.output ?? '').trim() === '') {
+                reason = '缺少产物路径'
+              } else {
+                const unmetLabels: string[] = []
+                for (const depId of new Set(target.deps ?? [])) {
+                  const dep = byId.get(depId)
+                  if (dep == null || blocksDownstream(fromUnit(dep))) {
+                    const label = dep != null && (dep.title ?? '').trim() !== '' ? dep.title.trim() : depId
+                    unmetLabels.push(label)
+                  }
+                }
+                if (unmetLabels.length > 0) {
+                  const head = unmetLabels.slice(0, 3).join('、')
+                  reason = '前置依赖未完成：' + head + (unmetLabels.length > 3 ? ' 等 ' + String(unmetLabels.length) + ' 项' : '')
+                }
+              }
+              skipped.push({ id: want, reason })
             }
           }
           if (eligible.length === 0) {
@@ -1068,9 +1124,19 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         return await withLock(project, () => {
           const loaded = load(project)
           if (loaded.errors.length > 0) return sendErr(res, 409, '节点表校验未通过，先修这些再回收：', { errors: loaded.errors })
-          // 正在跑的不碰：回收只清"没人管"的占用，要停下来用 /abort
+          // 正在跑的不碰：回收只清"没人管"的占用，要停下来用 /abort；项目非运行态或 force=true 时允许免等租约立即回收
           const liveIds = inflight(project).map((x) => x.id)
-          const r = reclaimUnits(loaded.board, { liveIds })
+          const ids = [...new Set(
+            (Array.isArray(body.ids) ? body.ids : [])
+              .map((x) => (typeof x === 'string' ? x.trim() : ''))
+              .filter((x) => x !== ''),
+          )]
+          const ignoreLease = !isRunning(project) || body.force === true
+          const r = reclaimUnits(loaded.board, {
+            liveIds,
+            ...(ids.length > 0 ? { ids } : {}),
+            ...(ignoreLease ? { ignoreLease: true } : {}),
+          })
           if (r.changed.length > 0) {
             save(project, loaded.board, { actor: 'human:reclaim' })
             invalidateStateSnapshot(project)
@@ -1126,6 +1192,7 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         const r = await runScopedSubagent(project, board, drv, {
           label: 'ai-polish',
           readOnly: true,
+          role: 'text_only',
           prompt: buildPolishPrompt(text, modeHint),
           outputSchema: POLISH_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
           timeoutMs: 45_000,

@@ -1,14 +1,15 @@
 /**
  * 场景节点新建、固定模板片段关联、节点复制、引用保护删除与提示词全文检索（project 层）。
  */
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import { checkNodeIndex, keyToRelPath, loadNodeLibrary, loadNodeMd, parseNodeDef, renderNodeDefJson, type NodeDef } from '../nodes.js'
+import { parseScenario } from '../scenario.js'
 import { SNIPPET_INDEX_FILE, SNIPPET_MIN_BYTES, extractTemplateVars, loadSnippetIndex } from '../snippet.js'
 import { SCRIPT_CMD_PREFIX, libraryScriptPath, readLibraryScriptText, scriptIdOfCmd, validateUnitScriptSyntax } from '../scriptrunner.js'
-import { parseUnitForm, type UnitForm } from '../schema.js'
-import { absOf, allocShortNodeId, allocUniqueKey, buildScenarioFormNodeRawDef, type CreateNodeKind, createScenarioFormNode, defaultNodeScriptStarter, type IndexEntryLike, isRecord, issueText, LibraryEditError, MANIFEST_SCHEMA, normalizePrompt, normalizeTemplateText, oneLine, parseAcceptance, parseSkills, parseTagsInput, parseTitle, prepareNewScript, prepareNewSnippet, readBufOrNull, readScenarioNodeDetail, readTextOrThrow, resolveLibSnippetDir, rollback, safeKey, safePathSeg, type ScenarioNodeCreateInput, type ScenarioNodeCreateResult, type ScenarioNodeDeleteInput, type ScenarioNodeDeleteResult, type ScenarioNodeDuplicateInput, sha1Of, type Snapshot, snippetIdOfCmd, sortRecordKeys, writeNewScenarioNode } from './node-read-edit.js'
+import { isProjectInfoForm, parseUnitForm, type UnitForm } from '../schema.js'
+import { absOf, allocShortNodeId, allocUniqueKey, allocUniqueNodeOutput, buildScenarioFormNodeRawDef, bumpPatch, collectLibraryUsedOutputsLower, type CreateNodeKind, createScenarioFormNode, defaultNodeScriptStarter, type IndexEntryLike, isRecord, issueText, LibraryEditError, MANIFEST_SCHEMA, normalizePrompt, normalizeTemplateText, oneLine, parseAcceptance, parseSkills, parseTagsInput, parseTitle, prepareNewScript, prepareNewSnippet, readBufOrNull, readScenarioNodeDetail, readTextOrThrow, resolveLibSnippetDir, rollback, safeKey, safePathSeg, type ScenarioNodeCreateInput, type ScenarioNodeCreateResult, type ScenarioNodeDeleteInput, type ScenarioNodeDeleteResult, type ScenarioNodeDuplicateInput, sha1Of, type Snapshot, snippetIdOfCmd, sortRecordKeys, stripLegacyNodeOutputIdPrefix, writeNewScenarioNode } from './node-read-edit.js'
 
 /**
  * 扩展新建节点：支持 `generated`（生成类）/ `fixed`（固定模板）/ `script`（脚本直出）/ `form`（表单类）。
@@ -51,9 +52,10 @@ export async function createScenarioNode(input: ScenarioNodeCreateInput): Promis
   if (lib.index === null) throw new LibraryEditError(400, '节点库没有可用的 _index.json，不能新建')
   const usedIds = new Set<string>([...lib.defs.map((d) => d.id), ...Object.keys(lib.index.bindings)])
   const usedKeys = new Set<string>(lib.defs.map((d) => d.key))
+  const usedOutputsLower = collectLibraryUsedOutputsLower(lib.defs)
   const id = allocShortNodeId(usedIds)
   const key = allocUniqueKey(usedKeys, groupSeg, titleSeg)
-  const output = '_源/内容源/节/' + id + '_' + titleSeg + '.md'
+  const output = allocUniqueNodeOutput(usedOutputsLower, titleSeg)
 
   if (nodeKind === 'fixed') {
     const tplRaw = typeof input.templateText === 'string' ? input.templateText : ''
@@ -198,6 +200,7 @@ export async function batchCreateScenarioNodes(
 
   const usedIds = new Set<string>([...lib.defs.map((d) => d.id), ...Object.keys(lib.index.bindings)])
   const usedKeys = new Set<string>(lib.defs.map((d) => d.key))
+  const usedOutputsLower = collectLibraryUsedOutputsLower(lib.defs)
 
   const diskByKey = new Map(lib.defs.map((d) => [d.key, d]))
   const diskKeys = [...diskByKey.keys()].sort()
@@ -281,7 +284,7 @@ export async function batchCreateScenarioNodes(
     const key = allocUniqueKey(usedKeys, groupSeg, titleSeg)
     usedKeys.add(key)
 
-    let output = '_源/内容源/节/' + id + '_' + titleSeg + '.md'
+    let output = ''
     let mdText: string | null = null
     let mdRel = ''
     let mdSha1 = ''
@@ -310,8 +313,10 @@ export async function batchCreateScenarioNodes(
         ...(tagsReq != null && tagsReq.length > 0 ? { tags: tagsReq } : {}),
       })
       output = built.output
+      usedOutputsLower.add(output.toLowerCase())
       rawDef = built.rawDef
     } else {
+      output = allocUniqueNodeOutput(usedOutputsLower, titleSeg)
       rawDef = {
         schema: 'dsh-node/1',
         key,
@@ -538,13 +543,14 @@ export async function duplicateScenarioNode(input: ScenarioNodeDuplicateInput): 
 
   const usedIds = new Set<string>([...lib.defs.map((d) => d.id), ...Object.keys(lib.index.bindings)])
   const usedKeys = new Set<string>(lib.defs.map((d) => d.key))
+  const usedOutputsLower = collectLibraryUsedOutputsLower(lib.defs)
   const isForm = src.hasForm && src.form != null
   const isFixed = !isForm && src.mode === 'fixed'
   const id = allocShortNodeId(usedIds)
   const key = allocUniqueKey(usedKeys, groupSeg, titleSeg)
   const output = isForm
     ? '_源/表单_' + id + '.md'
-    : '_源/内容源/节/' + id + '_' + titleSeg + '.md'
+    : allocUniqueNodeOutput(usedOutputsLower, titleSeg)
 
   let snippetWrite: ReturnType<typeof prepareNewSnippet> | null = null
   let scriptWrite: ReturnType<typeof prepareNewScript> | null = null
@@ -1144,4 +1150,431 @@ export async function searchScenarioNodePrompts(
     }
   }
   return matches
+}
+
+export interface LibraryOutputPrefixMigrationResult {
+  migrated: number
+  skipped: number
+  changedKeys: string[]
+  updatedManifests: string[]
+}
+
+const normMigrationPathKey = (p: string): string =>
+  resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
+/**
+ * 原子化全库存量主产物 ID 前缀清洗：
+ *  1. 扫描非表单/非系统信息表节点，安全剥离自身 `<id>_` 前缀及历史复制遗留的孤立 `n-xxxxxxxx_` 前缀，全库按 `_2`/`_3` 自动避重；
+ *  2. 同步更新变更 `<key>.json`（patch 版本递增）、`_index.json` 以及所有共享该库且合法存在的 `nodes.manifest.json`
+ *     （按磁盘最新快照重算 `nodes`、`librarySha1` 与 `counts`，兼容历史轻微漂移清单）；
+ *  3. 写后复核 `loadNodeLibrary` 与 `checkNodeIndex`，若任一步出错或引入新增告警则按快照逐字节全量回滚。
+ */
+export async function migrateLibraryCleanOutputPrefixes(
+  nodesDir: string,
+  manifestFiles: readonly string[] = [],
+  opts?: { _afterWriteHook?: () => void },
+): Promise<LibraryOutputPrefixMigrationResult> {
+  const rootDir = resolve(nodesDir)
+  const indexPath = absOf(rootDir, '_index.json')
+  let hasIndex = false
+  try {
+    hasIndex = existsSync(rootDir) && existsSync(indexPath) && statSync(indexPath).isFile()
+  } catch {
+    hasIndex = false
+  }
+  if (!hasIndex) {
+    return { migrated: 0, skipped: 0, changedKeys: [], updatedManifests: [] }
+  }
+
+  const lib = await loadNodeLibrary(rootDir)
+  if (lib.index === null || lib.defs.length === 0) {
+    return { migrated: 0, skipped: 0, changedKeys: [], updatedManifests: [] }
+  }
+
+  const usedOutputsLower = collectLibraryUsedOutputsLower(lib.defs)
+  const outputRefCounts = new Map<string, number>()
+  const bumpOutputRef = (raw: string | undefined): void => {
+    const n = String(raw ?? '').trim().replace(/\\/g, '/').toLowerCase()
+    if (n !== '') outputRefCounts.set(n, (outputRefCounts.get(n) ?? 0) + 1)
+  }
+  for (const d of lib.defs) {
+    bumpOutputRef(d.output)
+    for (const f of d.figures ?? []) bumpOutputRef(f)
+    const products = (d as { products?: readonly string[] }).products
+    if (Array.isArray(products)) {
+      for (const p of products) bumpOutputRef(p)
+    }
+  }
+
+  const sortedDefs = [...lib.defs].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+
+  interface PlannedOutputMigration {
+    key: string
+    def: NodeDef
+    nextDef: NodeDef
+    jsonAbs: string
+    jsonText: string
+    jsonSha1: string
+  }
+  const planned: PlannedOutputMigration[] = []
+  let skipped = 0
+
+  for (const def of sortedDefs) {
+    const defOutNorm = def.output.trim().replace(/\\/g, '/')
+    if (
+      def.form != null
+      || isProjectInfoForm(def.id, def.form as Pick<UnitForm, 'role'> | undefined)
+      || defOutNorm === '_源/项目信息清单.md'
+    ) {
+      skipped += 1
+      continue
+    }
+    const oldOutLower = defOutNorm.toLowerCase()
+    const oldRefs = outputRefCounts.get(oldOutLower) ?? 0
+    if (oldRefs <= 1) usedOutputsLower.delete(oldOutLower)
+
+    const nextOutput = stripLegacyNodeOutputIdPrefix(def.id, def.output, usedOutputsLower)
+    if (nextOutput === null) {
+      if (oldOutLower !== '') usedOutputsLower.add(oldOutLower)
+      skipped += 1
+      continue
+    }
+
+    if (oldRefs > 0) outputRefCounts.set(oldOutLower, oldRefs - 1)
+    const nextOutLower = nextOutput.toLowerCase()
+    outputRefCounts.set(nextOutLower, (outputRefCounts.get(nextOutLower) ?? 0) + 1)
+
+    const nextDef = parseNodeDef(
+      {
+        ...def,
+        version: bumpPatch(def.version),
+        output: nextOutput,
+      },
+      '迁移节点 ' + def.key,
+    )
+    const jsonAbs = absOf(rootDir, keyToRelPath(def.key))
+    const jsonText = renderNodeDefJson(nextDef)
+    const jsonSha1 = sha1Of(Buffer.from(jsonText, 'utf8'))
+    planned.push({ key: def.key, def, nextDef, jsonAbs, jsonText, jsonSha1 })
+  }
+
+  if (planned.length === 0) {
+    return { migrated: 0, skipped, changedKeys: [], updatedManifests: [] }
+  }
+
+  const beforeIssueTexts = new Set(lib.issues.map(issueText))
+  const beforeIndexTexts = new Set(checkNodeIndex(lib.index, lib.defs).map(issueText))
+  const indexTextBefore = readTextOrThrow(indexPath, '_index.json')
+
+  const plannedByKey = new Map(planned.map((p) => [p.key, p]))
+  const nextIndexNodes: Record<string, IndexEntryLike> = { ...lib.index.nodes }
+  for (const p of planned) {
+    const prevEntry = lib.index.nodes[p.key] as IndexEntryLike | undefined
+    const mdRel = p.nextDef.content !== undefined ? p.nextDef.content.file : ''
+    nextIndexNodes[p.key] = {
+      version: p.nextDef.version,
+      title: p.nextDef.title,
+      kind: p.nextDef.kind,
+      card: p.nextDef.card ?? '',
+      mode: p.nextDef.mode ?? null,
+      md: mdRel,
+      modeSource: prevEntry?.modeSource ?? 'board',
+      sha1: p.nextDef.content !== undefined ? p.nextDef.content.sha1 : '',
+      bytes: p.nextDef.content !== undefined ? p.nextDef.content.bytes : 0,
+    }
+  }
+  const nextIndexObj: Record<string, unknown> = {
+    schema: lib.index.schema,
+    framework: lib.index.framework,
+    nodes: sortRecordKeys(nextIndexNodes),
+    bindings: sortRecordKeys(lib.index.bindings),
+  }
+  if (lib.index.defects !== undefined) nextIndexObj.defects = lib.index.defects
+  const indexTextAfter = JSON.stringify(nextIndexObj, null, 2) + '\n'
+
+  // 基于全库最新磁盘快照重算所有节点的 manifest 条目、librarySha1 与 counts
+  const refreshedManifestNodes: Record<string, Record<string, unknown>> = {}
+  const manifestLines: string[] = []
+  let mdCount = 0
+  for (const d of sortedDefs) {
+    const p = plannedByKey.get(d.key)
+    const curDef = p != null ? p.nextDef : d
+    const curJsonSha1 = p != null ? p.jsonSha1 : sha1Of(readFileSync(absOf(rootDir, keyToRelPath(d.key))))
+    const curMdSha1 = curDef.content !== undefined ? curDef.content.sha1 : ''
+    if (curDef.content !== undefined) mdCount += 1
+    refreshedManifestNodes[d.key] = {
+      version: curDef.version,
+      title: curDef.title,
+      kind: curDef.kind,
+      card: curDef.card ?? '',
+      mode: curDef.mode ?? null,
+      jsonSha1: curJsonSha1,
+      mdSha1: curMdSha1,
+    }
+    manifestLines.push(d.key + '\t' + curDef.version + '\t' + curJsonSha1)
+  }
+  const expectedLibrarySha1 = sha1Of(Buffer.from(manifestLines.join('\n') + '\n', 'utf8'))
+  const nextCounts = { defs: sortedDefs.length, md: mdCount }
+
+  const snapshots: Snapshot[] = []
+  const writes: Array<{ file: string; data: string }> = []
+  for (const p of planned) {
+    snapshots.push({ file: p.jsonAbs, before: readBufOrNull(p.jsonAbs) })
+    writes.push({ file: p.jsonAbs, data: p.jsonText })
+  }
+  snapshots.push({ file: indexPath, before: Buffer.from(indexTextBefore, 'utf8') })
+  writes.push({ file: indexPath, data: indexTextAfter })
+
+  const seenManifests = new Set<string>()
+  const updatedManifests: string[] = []
+  for (const rawMf of manifestFiles) {
+    if (typeof rawMf !== 'string' || rawMf.trim() === '') continue
+    const mfAbs = resolve(rawMf)
+    const mfKey = normMigrationPathKey(mfAbs)
+    if (seenManifests.has(mfKey)) continue
+    seenManifests.add(mfKey)
+    const beforeBuf = readBufOrNull(mfAbs)
+    if (beforeBuf === null) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(beforeBuf.toString('utf8'))
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed) || parsed.schema !== MANIFEST_SCHEMA || !isRecord(parsed.nodes)) {
+      continue
+    }
+    const nextManifest = JSON.parse(beforeBuf.toString('utf8')) as Record<string, unknown>
+    nextManifest.nodes = JSON.parse(JSON.stringify(refreshedManifestNodes))
+    nextManifest.librarySha1 = expectedLibrarySha1
+    if (isRecord(nextManifest.counts)) {
+      nextManifest.counts = { ...nextCounts }
+      if (isRecord(nextManifest.library) && isRecord(nextManifest.library.counts)) {
+        nextManifest.library.counts = { ...nextCounts }
+      }
+    } else if (isRecord(nextManifest.library) && isRecord(nextManifest.library.counts)) {
+      nextManifest.library.counts = { ...nextCounts }
+    } else {
+      nextManifest.counts = { ...nextCounts }
+    }
+    snapshots.push({ file: mfAbs, before: beforeBuf })
+    writes.push({ file: mfAbs, data: JSON.stringify(nextManifest, null, 2) + '\n' })
+    updatedManifests.push(mfAbs)
+  }
+
+  const writeStamp = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
+  try {
+    for (let wi = 0; wi < writes.length; wi += 1) {
+      const w = writes[wi]
+      mkdirSync(dirname(w.file), { recursive: true })
+      const tmp = `${w.file}.tmp.${writeStamp}.${wi}`
+      try {
+        writeFileSyncRetry(tmp, w.data, 'utf8')
+        renameSyncRetry(tmp, w.file)
+      } catch (writeErr) {
+        try { if (existsSync(tmp)) rmSync(tmp, { force: true }) } catch { /* ignore */ }
+        throw writeErr
+      }
+    }
+    if (typeof opts?._afterWriteHook === 'function') opts._afterWriteHook()
+
+    const afterLib = await loadNodeLibrary(rootDir)
+    if (afterLib.index === null) {
+      throw new LibraryEditError(500, '迁移写盘后 _index.json 读不出来')
+    }
+    const newLibIssues = afterLib.issues.map(issueText).filter((t) => !beforeIssueTexts.has(t))
+    if (newLibIssues.length > 0) {
+      throw new LibraryEditError(500, '迁移写盘后节点库校验新增问题：' + newLibIssues.slice(0, 5).join('；'))
+    }
+    const newIdxIssues = checkNodeIndex(afterLib.index, afterLib.defs).map(issueText).filter((t) => !beforeIndexTexts.has(t))
+    if (newIdxIssues.length > 0) {
+      throw new LibraryEditError(500, '迁移写盘后索引校验新增问题：' + newIdxIssues.slice(0, 5).join('；'))
+    }
+    const afterByKey = new Map(afterLib.defs.map((d) => [d.key, d]))
+    for (const p of planned) {
+      const actual = afterByKey.get(p.key)
+      if (actual == null) {
+        throw new LibraryEditError(500, '迁移写盘后库里找不到节点：' + p.key)
+      }
+      if (actual.version !== p.nextDef.version || actual.output !== p.nextDef.output) {
+        throw new LibraryEditError(500, '迁移写盘后节点版本或产物与预期不一致：' + p.key)
+      }
+    }
+    return {
+      migrated: planned.length,
+      skipped,
+      changedKeys: planned.map((p) => p.key),
+      updatedManifests,
+    }
+  } catch (e) {
+    const why = e instanceof LibraryEditError ? e.message : '迁移写盘失败：' + oneLine(e instanceof Error ? e.message : String(e))
+    const failed = rollback(snapshots)
+    const tail = failed.length === 0 ? '已全量回滚恢复原文件' : '回滚也有 ' + String(failed.length) + ' 个文件失败：' + failed.join('；')
+    if (e instanceof LibraryEditError) throw new LibraryEditError(e.status, why + '；' + tail)
+    throw new LibraryEditError(500, why + '；' + tail)
+  }
+}
+
+export interface DataRootOutputPrefixMigrationResult {
+  alreadyDone: boolean
+  librariesProcessed: number
+  migratedTotal: number
+  changedKeys: string[]
+}
+
+/**
+ * 数据根一次性幂等启动迁移：
+ *  - 读取 `<dataRoot>/data.manifest.json`，若 `migrations.cleanNodeOutputIdPrefix === 1` 直接跳过（零额外磁盘 I/O）；
+ *  - 汇总 `<dataRoot>/library/nodes` 及 `scenarioRoots` 下所有有效场景指向的去重节点库目录与关联 `nodes.manifest.json`；
+ *  - 逐库在 `lockFn` 保护下执行 `migrateLibraryCleanOutputPrefixes`，全部无异常后原子写入完成标记；
+ *  - 任一库异常均由单库内部全量回滚并向上抛出，绝不写入完成标记，确保下次启动自动重试。
+ */
+export async function migrateDataRootLibraryOutputPrefixes(opts: {
+  dataRoot: string
+  scenarioRoots: readonly string[]
+  lockFn?: <T>(dir: string, fn: () => Promise<T> | T) => Promise<T>
+  log?: (msg: string, data?: Record<string, unknown>) => void
+  _afterWriteHook?: () => void
+}): Promise<DataRootOutputPrefixMigrationResult> {
+  const dataRootAbs = resolve(opts.dataRoot)
+  const dataManifestFile = join(dataRootAbs, 'data.manifest.json')
+  let prevManifestObj: Record<string, unknown> = {}
+  if (existsSync(dataManifestFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(dataManifestFile, 'utf8')) as unknown
+      if (isRecord(parsed)) {
+        prevManifestObj = parsed
+        if (isRecord(parsed.migrations) && parsed.migrations.cleanNodeOutputIdPrefix === 1) {
+          return { alreadyDone: true, librariesProcessed: 0, migratedTotal: 0, changedKeys: [] }
+        }
+      }
+    } catch {
+      prevManifestObj = {}
+    }
+  }
+
+  const groups = new Map<string, { nodesDir: string; manifestFiles: string[]; manifestKeys: Set<string> }>()
+  const addGroupManifest = (nodesDirRaw: string, manifestFileRaw: string): void => {
+    const nd = resolve(nodesDirRaw)
+    const key = normMigrationPathKey(nd)
+    let group = groups.get(key)
+    if (group == null) {
+      group = { nodesDir: nd, manifestFiles: [], manifestKeys: new Set() }
+      groups.set(key, group)
+    }
+    const mf = resolve(manifestFileRaw)
+    const mk = normMigrationPathKey(mf)
+    if (!group.manifestKeys.has(mk)) {
+      group.manifestKeys.add(mk)
+      group.manifestFiles.push(mf)
+    }
+  }
+
+  // 1) 全局节点库：<dataRoot>/library/nodes
+  addGroupManifest(join(dataRootAbs, 'library', 'nodes'), join(dataRootAbs, 'library', 'nodes.manifest.json'))
+
+  // 2) 扫描 scenarioRoots 下所有场景包，合并共享同一 nodesDir 的场景清单
+  const seenScenarioRoots = new Set<string>()
+  for (const rawRoot of opts.scenarioRoots ?? []) {
+    if (typeof rawRoot !== 'string' || rawRoot.trim() === '') continue
+    const rootAbs = resolve(rawRoot)
+    const rk = normMigrationPathKey(rootAbs)
+    if (seenScenarioRoots.has(rk)) continue
+    seenScenarioRoots.add(rk)
+    if (!existsSync(rootAbs)) continue
+    let entries
+    try {
+      if (!statSync(rootAbs).isDirectory()) continue
+      entries = readdirSync(rootAbs, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue
+      const scDir = join(rootAbs, ent.name)
+      if (!existsSync(join(scDir, 'scenario.json'))) continue
+      let sc
+      try {
+        sc = parseScenario(scDir)
+      } catch {
+        // 单个损坏场景跳过不阻断
+        continue
+      }
+      const relNodes = sc.units.nodesDir.trim()
+      if (relNodes === '') continue
+      const absNodes = resolve(sc.dir, relNodes)
+      addGroupManifest(absNodes, join(sc.dir, 'nodes.manifest.json'))
+    }
+  }
+
+  const runLocked = opts.lockFn ?? (async <T>(_dir: string, fn: () => Promise<T> | T): Promise<T> => await fn())
+  let librariesProcessed = 0
+  let migratedTotal = 0
+  const changedKeys: string[] = []
+
+  for (const group of groups.values()) {
+    const indexPath = absOf(group.nodesDir, '_index.json')
+    let hasIndex = false
+    try {
+      hasIndex = existsSync(indexPath) && statSync(indexPath).isFile()
+    } catch {
+      hasIndex = false
+    }
+    if (!hasIndex) continue
+    const res = await runLocked(group.nodesDir, () =>
+      migrateLibraryCleanOutputPrefixes(
+        group.nodesDir,
+        group.manifestFiles,
+        opts._afterWriteHook != null ? { _afterWriteHook: opts._afterWriteHook } : undefined,
+      ),
+    )
+    librariesProcessed += 1
+    migratedTotal += res.migrated
+    changedKeys.push(...res.changedKeys)
+    if (res.migrated > 0) {
+      opts.log?.('migrated node library output prefixes', {
+        migrated: res.migrated,
+        skipped: res.skipped,
+        manifests: res.updatedManifests.length,
+      })
+    }
+  }
+
+  // 全部库无异常后，原子写回 data.manifest.json，保留原有字段与 schemaVersion: 1
+  mkdirSync(dirname(dataManifestFile), { recursive: true })
+  let latestManifestObj: Record<string, unknown> = prevManifestObj
+  if (existsSync(dataManifestFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(dataManifestFile, 'utf8')) as unknown
+      if (isRecord(parsed)) latestManifestObj = parsed
+    } catch { /* fallback to prevManifestObj */ }
+  }
+  const prevMigrations = isRecord(latestManifestObj.migrations) ? latestManifestObj.migrations : {}
+  const nextDataManifest: Record<string, unknown> = {
+    ...latestManifestObj,
+    schemaVersion: typeof latestManifestObj.schemaVersion === 'number' && latestManifestObj.schemaVersion > 0
+      ? latestManifestObj.schemaVersion
+      : 1,
+    updatedAt: new Date().toISOString(),
+    migrations: {
+      ...prevMigrations,
+      cleanNodeOutputIdPrefix: 1,
+    },
+  }
+  const tmp = `${dataManifestFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
+  try {
+    writeFileSyncRetry(tmp, JSON.stringify(nextDataManifest, null, 2) + '\n', 'utf8')
+    renameSyncRetry(tmp, dataManifestFile)
+  } catch (writeErr) {
+    try { if (existsSync(tmp)) rmSync(tmp, { force: true }) } catch { /* ignore */ }
+    throw writeErr
+  }
+
+  return {
+    alreadyDone: false,
+    librariesProcessed,
+    migratedTotal,
+    changedKeys,
+  }
 }

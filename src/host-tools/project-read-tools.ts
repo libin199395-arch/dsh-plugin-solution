@@ -6,14 +6,18 @@ import { basename } from 'node:path'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { outputAbs } from '../artifact.js'
 import { imageMediaTypeOf } from '../attach.js'
-import { emitImEvent, saveUnitNoteEntry } from '../driver.js'
+import { DEFAULT_DISPATCH_PARAMS } from '../dispatch.js'
+import { allDispatchIds, driverWithRunOptions, emitImEvent, saveUnitNoteEntry } from '../driver.js'
+import { externalDepStatusLabel, resolveExternalDeps, type ExternalBoardCache } from '../externaldeps.js'
 import { formOutputRel, readFormDraft, readFormFullValues, stripDeprecatedCoverField } from '../form.js'
 import { isProjectInfoForm } from '../formschema.js'
 import { recalculateMarkdownTables } from '../formula.js'
 import { readInstructionText } from '../instruction.js'
 import { libraryTemplateOf, openLibraryWithFallback, templatePromptOf, type LibraryView } from '../libview.js'
 import { resolveMaterials } from '../materials.js'
+import { formatOrigInput, getOriginalMeta, parseOrigInputId, setActiveOriginalsDataRoot } from '../originals.js'
 import { headingNumbersOf } from '../outline.js'
+import { planDispatch } from '../pools.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { resolveBoardScenario } from '../scenario.js'
 import { isDeliverableNode, type Board, type Unit } from '../schema.js'
@@ -28,9 +32,192 @@ import {
 } from '../scriptrunner.js'
 import { UNIT_SCRIPT_COMPACT_HINT } from './node-authoring-guide.js'
 import { load, readAllEvents } from '../store.js'
-import { agentCwdOf, allocateCharBudgets, assertNotScopedSubagent, castImageAttachmentRef, collectActiveNotesByUnit, collectModuleTasks, computeBoardStats, formatUnitCandidateLine, headingNumOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectMarkdownFormulaDetails, listRegisteredProjects, type NormalizedImageRef, parseQueryNumAndTitle, projectCandidateSchema, type ProjectProgressStats, readUnitOutputText, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, textBlock, uiActionSchema, type UnitCandidate, unitCandidateSchema } from './shared.js'
+import { agentCwdOf, allocateCharBudgets, assertNotScopedSubagent, castImageAttachmentRef, collectActiveNotesByUnit, collectModuleTasks, computeBoardStats, formatUnitCandidateLine, headingNumOf, hostAssetRootOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectMarkdownFormulaDetails, listRegisteredProjects, type NormalizedImageRef, parseQueryNumAndTitle, projectCandidateSchema, type ProjectProgressStats, readUnitOutputText, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, textBlock, uiActionSchema, type UnitCandidate, unitCandidateSchema } from './shared.js'
 import { buildConfirmTargetKey, checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { listUnsubmittedForms } from './project-form-materials.js'
 import { listProjectWorkspaceFiles, readUnitOutputOrFixedTemplate } from './project-search-tools.js'
+
+const boundOriginalRefSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ref: { type: 'string', required: true },
+    id: { type: 'string', required: true },
+    title: { type: 'string', required: true },
+    fileName: { type: 'string', required: true },
+    kind: { type: 'string', required: true },
+    bytes: { type: 'integer', required: true },
+    exists: { type: 'boolean', required: true },
+  },
+} as const
+
+const projectBoundOriginalSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    ref: { type: 'string', required: true },
+    id: { type: 'string', required: true },
+    title: { type: 'string', required: true },
+    fileName: { type: 'string', required: true },
+    kind: { type: 'string', required: true },
+    bytes: { type: 'integer', required: true },
+    exists: { type: 'boolean', required: true },
+    unitIds: { type: 'array', required: true, items: { type: 'string' } },
+  },
+} as const
+
+interface BoundOriginalRefView {
+  ref: string
+  id: string
+  title: string
+  fileName: string
+  kind: string
+  bytes: number
+  exists: boolean
+}
+
+interface ProjectBoundOriginalView extends BoundOriginalRefView {
+  unitIds: string[]
+}
+
+const externalDepItemSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    projectName: { type: 'string', required: true },
+    unitId: { type: 'string', required: true },
+    unitTitle: { type: 'string', required: true },
+    status: { type: 'string', required: true },
+    statusLabel: { type: 'string', required: true },
+    warning: { type: 'string', required: true },
+    files: {
+      type: 'array',
+      required: true,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          rel: { type: 'string', required: true },
+          kind: { type: 'string', required: true },
+          exists: { type: 'boolean', required: true },
+          bytes: { type: 'integer', required: true },
+        },
+      },
+    },
+  },
+} as const
+
+interface ExternalDepToolView {
+  projectName: string
+  unitId: string
+  unitTitle: string
+  status: string
+  statusLabel: string
+  warning: string
+  files: Array<{ rel: string; kind: string; exists: boolean; bytes: number }>
+}
+
+function resolveUnitExternalDepsView(
+  projectDir: string,
+  unit: Pick<Unit, 'externalDeps'>,
+  dataRoot: string,
+  boardCache?: ExternalBoardCache,
+): ExternalDepToolView[] {
+  if (!Array.isArray(unit.externalDeps) || unit.externalDeps.length === 0) return []
+  return resolveExternalDeps(projectDir, unit.externalDeps, {
+    currentProject: projectDir,
+    dataRoot,
+    boardCache,
+  }).map((r) => ({
+    projectName: r.resolvedProjectName,
+    unitId: r.ref.unitId,
+    unitTitle: r.unitTitle,
+    status: r.status,
+    statusLabel: externalDepStatusLabel(r.status),
+    warning: r.warning,
+    files: r.files.map((f) => ({
+      rel: f.rel,
+      kind: f.kind,
+      exists: f.exists,
+      bytes: f.bytes,
+    })),
+  }))
+}
+
+function renderExternalDepsLines(items: readonly ExternalDepToolView[], headingPrefix = '##'): string[] {
+  if (items.length === 0) return []
+  const lines = [`${headingPrefix} 跨项目只读依赖（${items.length} 项）`]
+  for (const item of items) {
+    const warnPart = item.warning !== '' ? ` ｜ 提醒：${item.warning}` : ''
+    const availFiles = item.files.filter((f) => f.exists)
+    const filesPart = availFiles.length > 0
+      ? availFiles.map((f) => `${f.rel}（${f.kind}，${f.bytes} B）`).join('、')
+      : '（暂无可用产物文件）'
+    lines.push(`- 《${item.projectName}》· ${item.unitTitle}（${item.unitId}）｜ 状态：${item.statusLabel}${warnPart} ｜ 可用产物：${filesPart}`)
+  }
+  return lines
+}
+
+function formatOriginalBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function collectUnitBoundOriginals(dataRoot: string, unit: Pick<Unit, 'inputs'>): BoundOriginalRefView[] {
+  const out: BoundOriginalRefView[] = []
+  const seen = new Set<string>()
+  for (const raw of unit.inputs ?? []) {
+    const id = parseOrigInputId(String(raw ?? ''))
+    if (id == null || seen.has(id)) continue
+    seen.add(id)
+    const meta = getOriginalMeta(dataRoot, id)
+    out.push({
+      ref: formatOrigInput(id),
+      id,
+      title: meta?.title ?? id,
+      fileName: meta?.fileName ?? id,
+      kind: meta?.kind ?? 'other',
+      bytes: meta?.bytes ?? 0,
+      exists: meta != null,
+    })
+  }
+  return out
+}
+
+function collectProjectBoundOriginals(dataRoot: string, nodes: readonly Unit[]): ProjectBoundOriginalView[] {
+  const byId = new Map<string, { view: BoundOriginalRefView; unitIds: string[]; unitSet: Set<string> }>()
+  for (const n of nodes) {
+    for (const raw of n.inputs ?? []) {
+      const id = parseOrigInputId(String(raw ?? ''))
+      if (id == null) continue
+      let entry = byId.get(id)
+      if (entry == null) {
+        const meta = getOriginalMeta(dataRoot, id)
+        entry = {
+          view: {
+            ref: formatOrigInput(id),
+            id,
+            title: meta?.title ?? id,
+            fileName: meta?.fileName ?? id,
+            kind: meta?.kind ?? 'other',
+            bytes: meta?.bytes ?? 0,
+            exists: meta != null,
+          },
+          unitIds: [],
+          unitSet: new Set<string>(),
+        }
+        byId.set(id, entry)
+      }
+      if (!entry.unitSet.has(n.id)) {
+        entry.unitSet.add(n.id)
+        entry.unitIds.push(n.id)
+      }
+    }
+  }
+  return [...byId.values()].map((e) => ({ ...e.view, unitIds: e.unitIds }))
+}
 
 export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
@@ -134,7 +321,7 @@ export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
 export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_snapshot',
-    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、未确认/待补节点列表、项目信息表单字段值摘要、当前项目真实可用模板变量目录（templateVars），以及项目内 素材库/、成果/ 与 _源/ 高价值文件清单（自动排除版本快照目录；传入 fileQuery 时会穿透扫描 _源/媒体/）。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树，通过 fileQuery / fileLimit 按路径、文件名或扩展名（如 ".xlsx"、".svg"、"素材库"、"成果"、"_源/媒体"）筛选工作区文件清单。仅传 fileQuery（未传 query / includeAllOutline）时默认启用 filesOnly 精简返回。只读。',
+    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、实时双池调度就绪摘要与未提交前置表单提醒、项目各节点已绑定的全局「文件管理（orig:<id>）」参考文件汇总、未确认/待补节点列表、项目信息表单字段值摘要、当前项目真实可用模板变量目录（templateVars），以及项目内 成果/、_源/ 等工作区文件清单（自动排除版本快照目录；传入 fileQuery 时会穿透扫描 _源/媒体/）。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树，通过 fileQuery / fileLimit 按路径、文件名或扩展名（如 ".xlsx"、".svg"、"成果"、"_源/媒体"）筛选工作区文件清单。仅传 fileQuery（未传 query / includeAllOutline）时默认启用 filesOnly 精简返回。只读。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称（支持模糊匹配）；省略时自动按当前会话所在项目目录匹配' },
       query: { type: 'string', description: '可选：按章节编号前缀（如 "4.4" / "4.4.5"）、节点标题、ID 或所属父章节模糊过滤目录树，自动附带祖先链与命中章节的全部子孙节点' },
@@ -166,6 +353,46 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
               pendingConfirm: { type: 'integer', required: true },
               blocked: { type: 'integer', required: true },
               pending: { type: 'integer', required: true },
+            },
+          },
+          dispatchSummary: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              readyTotal: { type: 'integer', required: true },
+              readyGenerate: { type: 'integer', required: true },
+              readyScript: { type: 'integer', required: true },
+              unsubmittedFormsCount: { type: 'integer', required: true },
+              unsubmittedFormTitles: { type: 'array', required: true, items: { type: 'string' } },
+            },
+          },
+          boundOriginals: {
+            type: 'array',
+            items: projectBoundOriginalSchema,
+          },
+          externalDepsSummary: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              unitCount: { type: 'integer', required: true },
+              refCount: { type: 'integer', required: true },
+              warningCount: { type: 'integer', required: true },
+              warnings: {
+                type: 'array',
+                required: true,
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    unitId: { type: 'string', required: true },
+                    unitTitle: { type: 'string', required: true },
+                    sourceProjectName: { type: 'string', required: true },
+                    sourceUnitTitle: { type: 'string', required: true },
+                    status: { type: 'string', required: true },
+                    warning: { type: 'string', required: true },
+                  },
+                },
+              },
             },
           },
           outline: {
@@ -295,13 +522,37 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
           return textBlock(lines.join('\n'))
         }
         const st = value.stats!
+        const ds = value.dispatchSummary
         const lines = [
           `# 方案项目快照：${value.name ?? ''}`,
           `- 路径标识：${value.project ?? ''}`,
           `- 场景：${value.scenario || '未指定'}`,
           `- 进度：总计 ${st.totalNodes} 节 ｜ 已完成 ${st.done}（待确认 ${st.pendingConfirm}）｜ 进行中 ${st.doing} ｜ 阻塞 ${st.blocked} ｜ 待生成 ${st.pending}`,
+          ...(ds != null
+            ? [
+              `- 实时调度就绪：可派工 ${ds.readyTotal} 节（写手生成池 ${ds.readyGenerate} 节 / 固定模板与脚本池 ${ds.readyScript} 节）`
+              + (ds.unsubmittedFormsCount > 0
+                ? ` ｜ ⚠️ 未提交前置表单 ${ds.unsubmittedFormsCount} 张（${ds.unsubmittedFormTitles.slice(0, 6).join('、')}${ds.unsubmittedFormsCount > 6 ? ` 等 ${ds.unsubmittedFormsCount} 张` : ''}）`
+                : ' ｜ 前置表单已全部提交'),
+            ]
+            : []),
+          ...(value.externalDepsSummary != null
+            ? [
+              `- 跨项目只读依赖：${value.externalDepsSummary.unitCount} 个节点共引用 ${value.externalDepsSummary.refCount} 项`
+              + (value.externalDepsSummary.warningCount > 0
+                ? ` ｜ ⚠️ ${value.externalDepsSummary.warningCount} 项未就绪或缺失`
+                : ' ｜ 全部就绪'),
+            ]
+            : []),
           ...(value.query ? [`- 目录过滤：${value.query}`] : []),
         ]
+
+        if (value.externalDepsSummary != null && value.externalDepsSummary.warnings.length > 0) {
+          lines.push('', `## 跨项目只读依赖提醒（共 ${value.externalDepsSummary.warningCount} 项，不阻塞派工）`)
+          for (const w of value.externalDepsSummary.warnings) {
+            lines.push(`- [${w.unitId}] ${w.unitTitle} ← 《${w.sourceProjectName}》· ${w.sourceUnitTitle}：${w.warning}`)
+          }
+        }
 
         if (value.formSummary != null && value.formSummary.length > 0) {
           lines.push('', `## 项目信息表单摘要（共 ${value.formSummary.length} 张）`)
@@ -328,6 +579,14 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
           lines.push('', `## 可用模板变量目录（共 ${value.templateVars.length} 项）`)
           for (const v of value.templateVars) {
             lines.push(`- ${v.label}（{{${v.key}}}）：${v.currentValue !== '' ? v.currentValue : '（未填）'}`)
+          }
+        }
+
+        if (value.boundOriginals != null && value.boundOriginals.length > 0) {
+          lines.push('', `## 关联参考文件（文件管理，共 ${value.boundOriginals.length} 项）`)
+          for (const bo of value.boundOriginals) {
+            const sizeText = bo.exists ? formatOriginalBytes(bo.bytes) : '缺失'
+            lines.push(`- \`${bo.ref}\` **${bo.title}**（${bo.fileName} · ${bo.kind} · ${sizeText}）｜ 绑定节点：${bo.unitIds.join('、')}`)
           }
         }
 
@@ -399,7 +658,88 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
       const board = loaded.board
+      const dataRoot = hostAssetRootOf(deps)
+      setActiveOriginalsDataRoot(dataRoot)
       const stats = computeBoardStats(board)
+      const nowIso = new Date().toISOString()
+      const dispatchPools = deps.driver != null
+        ? allDispatchIds(board, driverWithRunOptions(projectDir, deps.driver), nowIso)
+        : (() => {
+          const plan = planDispatch({
+            board,
+            params: { ...DEFAULT_DISPATCH_PARAMS, generate: Number.MAX_SAFE_INTEGER, audit: 0 },
+            now: nowIso,
+          })
+          return { generate: plan.generate, script: plan.script }
+        })()
+      const unsubmittedForms = listUnsubmittedForms(board, projectDir)
+      const dispatchSummary = {
+        readyTotal: new Set([...dispatchPools.generate, ...dispatchPools.script]).size,
+        readyGenerate: dispatchPools.generate.length,
+        readyScript: dispatchPools.script.length,
+        unsubmittedFormsCount: unsubmittedForms.length,
+        unsubmittedFormTitles: unsubmittedForms.slice(0, 10).map((f) => f.title),
+      }
+      const mainNodes = board.nodes.filter((n) => n.status !== 'canceled' && !isDeliverableNode(board.nodes, n))
+      const allBoundOriginals = collectProjectBoundOriginals(dataRoot, mainNodes)
+      let externalDepsSummary:
+        | {
+          unitCount: number
+          refCount: number
+          warningCount: number
+          warnings: Array<{
+            unitId: string
+            unitTitle: string
+            sourceProjectName: string
+            sourceUnitTitle: string
+            status: string
+            warning: string
+          }>
+        }
+        | undefined
+      const extUnits = mainNodes.filter((n) => n.type === 'task' && Array.isArray(n.externalDeps) && n.externalDeps.length > 0)
+      if (extUnits.length > 0) {
+        const extCache: ExternalBoardCache = new Map()
+        let refCount = 0
+        let warningCount = 0
+        const warnings: Array<{
+          unitId: string
+          unitTitle: string
+          sourceProjectName: string
+          sourceUnitTitle: string
+          status: string
+          warning: string
+        }> = []
+        for (const u of extUnits) {
+          const resolvedList = resolveExternalDeps(projectDir, u.externalDeps, {
+            currentProject: projectDir,
+            dataRoot,
+            boardCache: extCache,
+          })
+          refCount += resolvedList.length
+          for (const r of resolvedList) {
+            if (r.warning !== '') {
+              warningCount += 1
+              if (warnings.length < 15) {
+                warnings.push({
+                  unitId: u.id,
+                  unitTitle: u.title,
+                  sourceProjectName: r.resolvedProjectName,
+                  sourceUnitTitle: r.unitTitle,
+                  status: r.status,
+                  warning: r.warning,
+                })
+              }
+            }
+          }
+        }
+        externalDepsSummary = {
+          unitCount: extUnits.length,
+          refCount,
+          warningCount,
+          warnings,
+        }
+      }
       const queryStr = typeof args.query === 'string' ? args.query.trim() : ''
       const fileQueryStr = typeof args.fileQuery === 'string' ? args.fileQuery.trim() : ''
       const fileLimitNum = typeof args.fileLimit === 'number' && Number.isFinite(args.fileLimit)
@@ -413,6 +753,15 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
           ...(fileQueryStr !== '' ? { query: fileQueryStr } : {}),
           ...(fileLimitNum !== undefined ? { limit: fileLimitNum } : {}),
         })
+        const fqLower = fileQueryStr.toLowerCase()
+        const filteredOriginals = fqLower !== ''
+          ? allBoundOriginals.filter((o) =>
+            o.ref.toLowerCase().includes(fqLower)
+            || o.title.toLowerCase().includes(fqLower)
+            || o.fileName.toLowerCase().includes(fqLower)
+            || o.kind.toLowerCase().includes(fqLower),
+          )
+          : allBoundOriginals
         return {
           ok: true,
           project: projectDir,
@@ -420,6 +769,9 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
           scenario: resolved.entry.scenario,
           ...(fileQueryStr !== '' ? { fileQuery: fileQueryStr } : {}),
           stats,
+          dispatchSummary,
+          ...(externalDepsSummary != null ? { externalDepsSummary } : {}),
+          ...(filteredOriginals.length > 0 ? { boundOriginals: filteredOriginals } : {}),
           ...(wsFiles.files.length > 0 || fileQueryStr !== '' ? {
             workspaceFiles: wsFiles.files,
             workspaceFilesTotal: wsFiles.totalCount,
@@ -431,7 +783,6 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
       const notesByUnit = collectActiveNotesByUnit(readAllEvents(projectDir))
       const nums = headingNumbersOf(board)
 
-      const mainNodes = board.nodes.filter((n) => n.status !== 'canceled' && !isDeliverableNode(board.nodes, n))
       const nodeById = new Map(mainNodes.map((n) => [n.id, n]))
       const childrenByParent = new Map<string, Unit[]>()
       for (const n of mainNodes) {
@@ -630,6 +981,9 @@ export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
         ...(queryStr !== '' ? { query: queryStr } : {}),
         ...(fileQueryStr !== '' ? { fileQuery: fileQueryStr } : {}),
         stats,
+        dispatchSummary,
+        ...(externalDepsSummary != null ? { externalDepsSummary } : {}),
+        ...(allBoundOriginals.length > 0 ? { boundOriginals: allBoundOriginals } : {}),
         outline,
         outlineTruncated,
         pendingOrUnconfirmed,
@@ -664,6 +1018,7 @@ const unitSpecSchema = {
         },
       },
     },
+    externalDeps: { type: 'array', items: externalDepItemSchema },
     output: { type: 'string', required: true },
     skills: { type: 'array', required: true, items: { type: 'string' } },
     acceptance: { type: 'array', required: true, items: { type: 'string' } },
@@ -734,6 +1089,7 @@ const formSpecSchema = {
 interface UnitSpecView {
   mode: string
   deps: Array<{ id: string; title: string; status: string; confirmed: boolean }>
+  externalDeps?: ExternalDepToolView[]
   output: string
   skills: string[]
   acceptance: string[]
@@ -787,6 +1143,7 @@ const moduleSectionSchema = {
     truncated: { type: 'boolean', required: true },
     notesCount: { type: 'integer', required: true },
     materialsCount: { type: 'integer', required: true },
+    boundOriginals: { type: 'array', items: boundOriginalRefSchema },
     unitSpec: unitSpecSchema,
     formSpec: formSpecSchema,
   },
@@ -812,6 +1169,7 @@ const batchReadItemSchema = {
     truncated: { type: 'boolean' },
     notesCount: { type: 'integer' },
     materialsCount: { type: 'integer' },
+    boundOriginals: { type: 'array', items: boundOriginalRefSchema },
     unitSpec: unitSpecSchema,
     formSpec: formSpecSchema,
     sections: { type: 'array', items: moduleSectionSchema },
@@ -827,6 +1185,8 @@ function buildUnitSpecView(
     promptMaxChars: number
     boardById: ReadonlyMap<string, Unit>
     libCache: { loaded: boolean; lib: LibraryView | null }
+    dataRoot: string
+    extBoardCache?: ExternalBoardCache
   },
 ): UnitSpecView {
   const mode: 'form' | 'fixed' | 'generated' = unit.form != null
@@ -838,6 +1198,7 @@ function buildUnitSpecView(
       ? { id: d.id, title: d.title, status: d.status, confirmed: d.confirmed === true }
       : { id: depId, title: '（未找到）', status: 'missing', confirmed: false }
   })
+  const externalDeps = resolveUnitExternalDepsView(projectDir, unit, opts.dataRoot, opts.extBoardCache)
   const output = (unit.output ?? '').trim() || (unit.form != null ? formOutputRel(unit) : '')
   const skills = Array.isArray(unit.skills)
     ? unit.skills.map((s) => String(s ?? '').trim()).filter((s) => s !== '')
@@ -881,6 +1242,7 @@ function buildUnitSpecView(
   return {
     mode,
     deps: depItems,
+    ...(externalDeps.length > 0 ? { externalDeps } : {}),
     output,
     skills,
     acceptance,
@@ -969,6 +1331,9 @@ function renderUnitSpecLines(spec: UnitSpecView, headingPrefix = '##'): string[]
   if (spec.promptSummary !== '') {
     lines.push(`- 写作提示词摘要${spec.promptTruncated ? '（已截断）' : ''}：`, spec.promptSummary)
   }
+  if (spec.externalDeps != null && spec.externalDeps.length > 0) {
+    lines.push('', ...renderExternalDepsLines(spec.externalDeps, headingPrefix))
+  }
   return lines
 }
 
@@ -1046,6 +1411,10 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
               properties: {
                 id: { type: 'string', required: true },
                 title: { type: 'string', required: true },
+                external: { type: 'boolean' },
+                projectName: { type: 'string' },
+                status: { type: 'string' },
+                warning: { type: 'string' },
                 files: {
                   type: 'array',
                   required: true,
@@ -1070,10 +1439,12 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           truncated: { type: 'boolean' },
           unitSpec: unitSpecSchema,
           formSpec: formSpecSchema,
+          externalDeps: { type: 'array', items: externalDepItemSchema },
           image: imageAttachmentRefSchema,
           imageInfo: imageMetaSchema,
           sections: { type: 'array', items: moduleSectionSchema },
           items: { type: 'array', items: batchReadItemSchema },
+          boundOriginals: { type: 'array', items: boundOriginalRefSchema },
           materials: {
             type: 'array',
             items: {
@@ -1134,6 +1505,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           totalChars: number
           truncated: boolean
           notesCount: number
+          boundOriginals?: BoundOriginalRefView[]
           unitSpec?: UnitSpecView
           formSpec?: FormSpecView
         }): string[] => {
@@ -1145,6 +1517,12 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           }
           if (sec.formSpec != null) {
             out.push(...renderFormSpecLines(sec.formSpec, '####'))
+          }
+          if (sec.boundOriginals != null && sec.boundOriginals.length > 0) {
+            out.push(`#### 关联参考文件（文件管理）（${sec.boundOriginals.length} 项）`)
+            for (const bo of sec.boundOriginals) {
+              out.push(`- \`${bo.ref}\` **${bo.title}**（${bo.fileName} · ${bo.kind} · ${bo.exists ? formatOriginalBytes(bo.bytes) : '缺失'}）`)
+            }
           }
           if (sec.content === '') {
             out.push(sec.formSpec != null ? '（表单尚未正式提交，暂无已生成正文）' : '（当前暂无已生成正文）')
@@ -1208,6 +1586,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
                 totalChars: it.totalChars ?? 0,
                 truncated: it.truncated === true,
                 notesCount: it.notesCount ?? 0,
+                boundOriginals: it.boundOriginals as BoundOriginalRefView[] | undefined,
                 unitSpec: it.unitSpec as UnitSpecView | undefined,
                 formSpec: it.formSpec as FormSpecView | undefined,
               }))
@@ -1227,9 +1606,18 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         ]
         if (value.unitSpec != null) {
           lines.push('', ...renderUnitSpecLines(value.unitSpec as UnitSpecView, '##'))
+        } else if (value.externalDeps != null && value.externalDeps.length > 0) {
+          lines.push('', ...renderExternalDepsLines(value.externalDeps as ExternalDepToolView[], '##'))
         }
         if (value.formSpec != null) {
           lines.push('', ...renderFormSpecLines(value.formSpec as FormSpecView, '##'))
+        }
+        const boundOrigs = value.boundOriginals ?? []
+        if (boundOrigs.length > 0) {
+          lines.push('', `## 关联参考文件（文件管理）（${boundOrigs.length} 项）`)
+          for (const bo of boundOrigs) {
+            lines.push(`- \`${bo.ref}\` **${bo.title}**（${bo.fileName} · ${bo.kind} · ${bo.exists ? formatOriginalBytes(bo.bytes) : '缺失'}）`)
+          }
         }
         const mats = value.materials ?? []
         if (mats.length > 0) {
@@ -1246,7 +1634,8 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
               const fDesc = dep.files.length > 0
                 ? dep.files.map((f) => `${f.rel}（${f.exists ? `${f.bytes}B` : '未就绪'}${f.isMain ? '·主' : '·附'}）`).join('、')
                 : '无声明文件'
-              lines.push(`- ${dep.title}（${dep.id}）：${fDesc}`)
+              const extTag = dep.external === true ? `[跨项目·《${dep.projectName ?? ''}》] ` : ''
+              lines.push(`- ${extTag}${dep.title}（${dep.id}）：${fDesc}`)
             }
           }
           if (value.scriptHint) lines.push('', `> ${value.scriptHint}`)
@@ -1300,9 +1689,12 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         return { ok: false, error: '读取项目板失败：' + (e instanceof Error ? e.message : String(e)) }
       }
       const board = loaded.board
+      const dataRoot = hostAssetRootOf(deps)
+      setActiveOriginalsDataRoot(dataRoot)
       const nums = headingNumbersOf(board)
       const boardById = new Map(board.nodes.map((n) => [n.id, n]))
       const libCache: { loaded: boolean; lib: LibraryView | null } = { loaded: false, lib: null }
+      const extBoardCache: ExternalBoardCache = new Map()
       const wantSpecExplicit = args.includeSpec === true
       const maxChars = Math.max(200, Math.min(40_000, Math.floor(args.maxChars ?? 16_000)))
       const notesByUnit = collectActiveNotesByUnit(readAllEvents(projectDir))
@@ -1316,7 +1708,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         const formSpec = buildFormSpecView(projectDir, u)
         const needSpec = wantSpecExplicit || formSpec != null || bodyText.trim() === ''
         const unitSpec = needSpec
-          ? buildUnitSpecView(projectDir, board, u, deps, { promptMaxChars, boardById, libCache })
+          ? buildUnitSpecView(projectDir, board, u, deps, { promptMaxChars, boardById, libCache, dataRoot, extBoardCache })
           : undefined
         return {
           ...(unitSpec != null ? { unitSpec } : {}),
@@ -1417,6 +1809,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
               if (trunc) { modTrunc = true; anyTruncated = true }
               const shNum = headingNumOf(nums, slot.unit.id)
               const specs = resolveSpecsFor(slot.unit, slot.text, 400)
+              const secBoundOrigs = collectUnitBoundOriginals(dataRoot, slot.unit)
               return {
                 unitId: slot.unit.id,
                 ...(shNum !== '' ? { headingNum: shNum } : {}),
@@ -1429,6 +1822,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
                 truncated: trunc,
                 notesCount: slot.notesCount,
                 materialsCount: slot.materialsCount,
+                ...(secBoundOrigs.length > 0 ? { boundOriginals: secBoundOrigs } : {}),
                 ...specs,
               }
             })
@@ -1453,6 +1847,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           grandTotalChars += len
           if (trunc) anyTruncated = true
           const specs = resolveSpecsFor(entry.node, slot.text, 400)
+          const itemBoundOrigs = collectUnitBoundOriginals(dataRoot, entry.node)
           return {
             query: entry.query,
             ok: true,
@@ -1468,6 +1863,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
             truncated: trunc,
             notesCount: slot.notesCount,
             materialsCount: slot.materialsCount,
+            ...(itemBoundOrigs.length > 0 ? { boundOriginals: itemBoundOrigs } : {}),
             ...specs,
           }
         })
@@ -1527,6 +1923,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
           if (trunc) anyTruncated = true
           const shNum = headingNumOf(nums, slot.unit.id)
           const specs = resolveSpecsFor(slot.unit, slot.text, 400)
+          const modBoundOrigs = collectUnitBoundOriginals(dataRoot, slot.unit)
           return {
             unitId: slot.unit.id,
             ...(shNum !== '' ? { headingNum: shNum } : {}),
@@ -1539,6 +1936,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
             truncated: trunc,
             notesCount: slot.notesCount,
             materialsCount: slot.materialsCount,
+            ...(modBoundOrigs.length > 0 ? { boundOriginals: modBoundOrigs } : {}),
             ...specs,
           }
         })
@@ -1586,6 +1984,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
       const truncated = totalChars > maxChars
       const content = truncated ? fullOutText.slice(0, maxChars) : fullOutText
 
+      const boundOriginals = collectUnitBoundOriginals(dataRoot, target)
       const materials = resolveMaterials(projectDir, target).map((m) => ({
         name: m.name,
         rel: m.rel,
@@ -1600,6 +1999,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
       }
 
       const specs = resolveSpecsFor(target, fullOutText, 1200)
+      const externalDeps = resolveUnitExternalDepsView(projectDir, target, dataRoot, extBoardCache)
 
       // 若为脚本直出节点（或显式 includeSpec），返回生效脚本源码、来源、前置依赖文件清单与 ctx 速查
       let scriptSource: string | undefined
@@ -1623,10 +2023,10 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
               scriptSource = sid !== '' ? SCRIPT_CMD_PREFIX + sid : 'none'
               scriptText = libJs ?? ''
             }
-            scriptDeps = collectUnitScriptDepsSummary(projectDir, board, target)
+            scriptDeps = collectUnitScriptDepsSummary(projectDir, board, target, { dataRoot })
             scriptHint = UNIT_SCRIPT_COMPACT_HINT
-          } else if (wantSpecExplicit && Array.isArray(target.deps) && target.deps.length > 0) {
-            scriptDeps = collectUnitScriptDepsSummary(projectDir, board, target)
+          } else if (wantSpecExplicit && ((Array.isArray(target.deps) && target.deps.length > 0) || (Array.isArray(target.externalDeps) && target.externalDeps.length > 0))) {
+            scriptDeps = collectUnitScriptDepsSummary(projectDir, board, target, { dataRoot })
           }
         }
       }
@@ -1649,8 +2049,10 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
         totalChars,
         truncated,
         ...specs,
+        ...(externalDeps.length > 0 ? { externalDeps } : {}),
         ...(unitImage != null ? { image: unitImage } : {}),
         ...(out.imageInfo != null ? { imageInfo: out.imageInfo } : {}),
+        boundOriginals,
         materials,
         notes: notes.slice(-30),
       }
@@ -1661,7 +2063,7 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
 export function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_add_unit_note',
-    description: '仅用于向指定或当前项目节点追加补充说明/备忘（支持同时关联项目素材库中的文件）；若用户要求直接修改、替换或删改章节正文，请改用 solution_edit_unit。project 省略时自动按当前会话所在项目目录匹配。在 IM 对话中受跨轮 confirmToken 二次确认门控：首次调用返回待确认预览与 confirmToken，须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘。严禁且不会修改节点正文或确认状态。',
+    description: '仅用于向指定或当前项目节点追加补充说明/备忘（支持同时关联全局「文件管理」的 orig:<id> 参考文件，并兼容已有文件名）；若用户要求直接修改、替换或删改章节正文，请改用 solution_edit_unit。project 省略时自动按当前会话所在项目目录匹配。在 IM 对话中受跨轮 confirmToken 二次确认门控：首次调用返回待确认预览与 confirmToken，须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘。严禁且不会修改节点正文或确认状态。',
     parameters: {
       project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
       unit: { type: 'string', required: true, description: '目标节点 unitId 或节点标题（支持模糊匹配）' },
@@ -1669,7 +2071,7 @@ export function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
       files: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选：同时关联的项目素材库文件名键列表',
+        description: '可选：同时关联的全局「文件管理」文件引用（orig:<id>）或已有文件名列表',
       },
       confirmed: { type: 'boolean', description: '确认标志：IM 对话中须在用户下一轮明确同意后传 true；首次调用省略或传 false 时返回待确认预览' },
       confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）' },
@@ -1784,6 +2186,7 @@ export function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
         }
       }
 
+      setActiveOriginalsDataRoot(hostAssetRootOf(deps))
       const saved = await saveUnitNoteEntry(
         projectDir,
         unit.id,

@@ -654,12 +654,6 @@ function normalizeTargetKeys(raw?: readonly string[]): string[] | undefined {
   return out.length > 0 ? out : undefined
 }
 
-function confirmTargetKeyOf(entry: Pick<PendingLibraryConfirm, 'targetKey' | 'action'>): string {
-  const tk = typeof entry.targetKey === 'string' ? entry.targetKey.trim() : ''
-  if (tk !== '') return tk
-  return typeof entry.action === 'string' ? entry.action.trim() : ''
-}
-
 function confirmTargetKeysOf(entry: Pick<PendingLibraryConfirm, 'targetKey' | 'targetKeys' | 'action'>): string[] {
   const seen = new Set<string>()
   const out: string[] = []
@@ -672,10 +666,14 @@ function confirmTargetKeysOf(entry: Pick<PendingLibraryConfirm, 'targetKey' | 't
       }
     }
   }
-  const single = confirmTargetKeyOf(entry)
-  if (single !== '' && !seen.has(single)) {
-    seen.add(single)
-    out.push(single)
+  const explicitSingle = typeof entry.targetKey === 'string' ? entry.targetKey.trim() : ''
+  if (explicitSingle !== '' && !seen.has(explicitSingle)) {
+    seen.add(explicitSingle)
+    out.push(explicitSingle)
+  }
+  if (out.length === 0) {
+    const fallback = typeof entry.action === 'string' ? entry.action.trim() : ''
+    if (fallback !== '') out.push(fallback)
   }
   return out
 }

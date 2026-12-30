@@ -6,6 +6,7 @@
  *
  * 100% 同源复用 `src/revision.ts`、`src/revisionstore.ts` 与 `src/routes/revision.ts` 底层函数及并发防重守卫。
  */
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { emitImEvent } from '../driver.js'
@@ -22,7 +23,7 @@ import {
 } from '../routes/revision.js'
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { load } from '../store.js'
-import { checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
 import {
   agentCwdOf,
   assertNotScopedSubagent,
@@ -661,12 +662,14 @@ export function buildRevisionsTool(deps: HostToolsDeps): ToolDefinition {
           sectionTitle = uRes.unit.title
         }
 
+        const commentDigest = createHash('sha1').update(`${quote}\n${comment}`).digest('hex').slice(0, 12)
         const guard = checkLibraryConfirmGuard(
           exec,
           'revision:add_comment',
           { projectDir, comment, quote, nodeId, author: author ?? null },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('revision:add_comment', projectDir, nodeId || '*', commentDigest),
         )
         if (!guard.ok) {
           const targetDesc = nodeId !== '' ? `[${nodeId}] ${sectionTitle}` : '全项目（未绑定具体节）'
@@ -787,6 +790,7 @@ export function buildRevisionsTool(deps: HostToolsDeps): ToolDefinition {
           },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('revision:update_item', projectDir, roundId, itemId),
         )
         if (!guard.ok) {
           const changes: string[] = []
@@ -874,6 +878,9 @@ export function buildRevisionsTool(deps: HostToolsDeps): ToolDefinition {
           return { ok: false, action, project: projectDir, projectName, error: '当前环境未配置子代理驱动，无法执行 AI 评审意见拆解与建账' }
         }
 
+        const importTargetId = resolvedFile != null
+          ? resolvedFile.displayPath
+          : (roundName || createHash('sha1').update(pastedText.trim()).digest('hex').slice(0, 12))
         const guard = checkLibraryConfirmGuard(
           exec,
           'revision:import_round',
@@ -886,6 +893,7 @@ export function buildRevisionsTool(deps: HostToolsDeps): ToolDefinition {
           },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('revision:import_round', projectDir, importTargetId),
         )
         if (!guard.ok) {
           const srcDesc = resolvedFile != null
@@ -985,6 +993,7 @@ export function buildRevisionsTool(deps: HostToolsDeps): ToolDefinition {
           { projectDir, roundId, itemId },
           args.confirmed === true,
           args.confirmToken,
+          buildConfirmTargetKey('revision:diagnose_item', projectDir, roundId, itemId),
         )
         if (!guard.ok) {
           const confirmSummary = `对意见 [${curItem.code}] 执行 AI 现状诊断`.slice(0, 80)
@@ -1070,6 +1079,7 @@ export function buildRevisionsTool(deps: HostToolsDeps): ToolDefinition {
         { projectDir, roundId, itemId, decision: curItem.decision.trim(), targetIds: selectedTargets.map((t) => t.unitId) },
         args.confirmed === true,
         args.confirmToken,
+        buildConfirmTargetKey('revision:apply_item', projectDir, roundId, itemId),
       )
       if (!guard.ok) {
         const confirmSummary = `按 DAG 顺序执行意见 [${curItem.code}] 定向修订（${selectedTargets.length} 节）`.slice(0, 80)

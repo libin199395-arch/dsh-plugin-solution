@@ -1204,6 +1204,7 @@ export async function handleLibraryFormatAction(
       },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('library_format_create', assetRoot, name),
     )
 
     const baseLabel = baseRec != null ? `复制自《${baseRec.name}》（${baseRec.id}）` : `基于当前全局默认格式《${readDefaultFormat(assetRoot).name}》`
@@ -1367,6 +1368,7 @@ export async function handleLibraryFormatAction(
       { formatId: hit.id, patch: finalPatch },
       args.confirmed === true,
       args.confirmToken,
+      buildConfirmTargetKey('library_format', assetRoot, hit.id),
     )
 
     if (!guard.ok) {
@@ -1469,6 +1471,7 @@ export async function handleLibraryFormatAction(
     { formatId: hit.id },
     args.confirmed === true,
     args.confirmToken,
+    buildConfirmTargetKey('library_format_default', assetRoot),
   )
   if (!guard.ok) {
     const confirmDetails: string[] = [

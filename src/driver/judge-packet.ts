@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { createHash } from 'node:crypto'
 import { isDeliverableNode, type Board, type Unit } from '../schema.js'
 import { collectExistingUnitMedia, imageExtOf, isImagePath, isInside } from '../editmedia.js'
+import { resolveExternalDeps } from '../externaldeps.js'
 import {
   extractKnowledgeIdFromMaterialPath,
   knowledgeAssetsDir,
@@ -846,13 +847,14 @@ export function canUnblockForDispatch(board: Board, node: Unit): boolean {
 }
 
 /**
- * R12：可派工总数（不按波次、也不按写池并发截断）。
+ * R12：可派工总数（不按波次、也不按写池并发截断；合并统计生成池与固定模板/脚本池）。
  *
  * `stateDispatchIds` 的 generate 是"这一波能派几个"（受 slots.write 限制），
  * 面板要说"还有多少节能派"就得用这个：只看依赖/暂停/租约/产物路径，不看并发。
  */
 export function dispatchableCount(board: Board, deps: DriverDeps, now: string): number {
-  return allDispatchIds(board, deps, now).generate.length
+  const pools = allDispatchIds(board, deps, now)
+  return new Set([...pools.generate, ...pools.script]).size
 }
 
 /** 占位（短临界区）：脚本段与派工组共用，保证"doing + owner + 租约 + attempts"只有一套写法。 */
@@ -912,6 +914,19 @@ export function recalcArtifactFormulasIfNeeded(
   return null
 }
 
+/**
+ * 写手/脚本结算与波次异常回滚归属栅栏判定：
+ * 要求节点仍为 `doing` 且 `owner === runId + '/' + unitId`（若存在结构化 `lease.runId` 则一并要求等于 `runId`），
+ * 防止超时回收重派后的旧写手/旧脚本迟到结算覆写新波次产物与租约。
+ */
+export function isOwnedByCurrentRun(node: Unit | null | undefined, runId: string, unitId: string): boolean {
+  if (node == null || runId === '' || unitId === '') return false
+  if (node.status !== 'doing') return false
+  if (node.owner !== runId + '/' + unitId) return false
+  if (node.lease?.runId != null && node.lease.runId !== '' && node.lease.runId !== runId) return false
+  return true
+}
+
 export async function settleScripted(
   project: string,
   u: Unit,
@@ -920,21 +935,45 @@ export async function settleScripted(
   outcome: ScriptedOutcome,
   elapsedMs: number,
   prevMedia?: ReadonlyMap<string, Buffer> | null,
+  opts?: { requireOwnership?: boolean },
 ): Promise<UnitResult> {
-  if (outcome.ok) recalcArtifactFormulasIfNeeded(project, u.output, deps, u.id)
-  const judged = outcome.ok
-    ? judge(project, u)
-    : { ok: false, reasons: outcome.reasons, bytes: outcome.bytes }
+  const requireOwnership = opts?.requireOwnership === true
+  let ownedPreLock = true
+  if (requireOwnership) {
+    try {
+      const preNode = load(project).board.nodes.find((n) => n.id === u.id)
+      ownedPreLock = isOwnedByCurrentRun(preNode, runId, u.id)
+    } catch { ownedPreLock = true }
+  }
+  if (ownedPreLock && outcome.ok) recalcArtifactFormulasIfNeeded(project, u.output, deps, u.id)
+  const judged = !ownedPreLock
+    ? { ok: false, reasons: ['归属已变更'], bytes: 0 }
+    : (outcome.ok
+      ? judge(project, u)
+      : { ok: false, reasons: outcome.reasons, bytes: outcome.bytes })
   const ok = outcome.ok && judged.ok
   const reasons = judged.ok ? [] : (judged.reasons.length > 0 ? judged.reasons : ['脚本段未产出合格产物'])
   const bytes = judged.bytes
   const at = new Date().toISOString()
   /** 结算后的状态：ok=done；失败要看 attempts 是否用尽（planned / blocked） */
   let settled: string = ok ? 'done' : 'blocked'
+  let staleSettle = false
   await withLock(project, () => {
     const cur = load(project).board
     const node = cur.nodes.find((n) => n.id === u.id)
     if (node == null) return
+    const hasExplicitOwner = typeof node.owner === 'string' && node.owner !== ''
+    if ((requireOwnership || hasExplicitOwner) && !isOwnedByCurrentRun(node, runId, u.id)) {
+      staleSettle = true
+      deps.log('stale scripted settle skipped', {
+        id: u.id,
+        runId,
+        currentStatus: node.status,
+        currentOwner: node.owner ?? '',
+        currentLeaseRunId: node.lease?.runId ?? '',
+      })
+      return
+    }
     node.owner = null
     node.lease = null
     if (ok) {
@@ -975,6 +1014,16 @@ export async function settleScripted(
     }
     save(project, cur, { actor: 'solution:scripted' })
   })
+  if (staleSettle) {
+    return {
+      id: u.id,
+      ok: false,
+      status: 'stale',
+      reasons: ['租约归属已变更，跳过过期脚本结算'],
+      bytes: 0,
+      elapsedMs,
+    }
+  }
   appendEvent(project, {
     kind: 'settle', id: u.id, ok, bytes, reasons, runId,
     scripted: true, snippet: outcome.snippet?.id, varsHash: outcome.snippet?.varsHash,
@@ -1015,7 +1064,7 @@ export function packetText(
 ): PacketOutcome {
   // 2026-11-26：停用派工包自动追加「## 对话背景」（避免把无关的 DSH 主聊天记录串台塞进写手提示词）
   if (promptTemplate === '') {
-    return { ok: true, text: packet(project, board, u, notes) }
+    return { ok: true, text: packet(project, board, u, notes, dataRoot) }
   }
   const b = briefOf({ project, board, unit: u, scenario, lib })
   if (scenario == null) {
@@ -1023,7 +1072,7 @@ export function packetText(
     if (promptMissingReason(b, lib) === '') {
       return { ok: true, text: renderPacket({ dialog: project, board, unit: u, scenario: null, promptTemplate, notes, instruction: '', brief: b, dataRoot, sharedPrefixNodeIds }) }
     }
-    return { ok: true, text: packet(project, board, u, notes) }
+    return { ok: true, text: packet(project, board, u, notes, dataRoot) }
   }
   const reason = promptMissingReason(b, lib)
   if (reason !== '') return { ok: false, reason }
@@ -1263,7 +1312,7 @@ export function restorePrev(project: string, unitId: string, backup: string | nu
   } catch { /* 放不回去也不该让这一轮崩 */ }
 }
 
-export function packet(project: string, board: Board, u: Unit, notes: readonly RenderNote[] = []): string {
+export function packet(project: string, board: Board, u: Unit, notes: readonly RenderNote[] = [], dataRoot?: string): string {
   const facts = join(project, '_源', '项目信息清单.md')
   const lines: string[] = [
     '你是初设文档某一节的写手。只做一件事：把这一节的正文写进指定文件，然后停。',
@@ -1275,6 +1324,24 @@ export function packet(project: string, board: Board, u: Unit, notes: readonly R
   ]
   // 2026-11-23：旧文案里也不再送节卡（卡路径/卡名都不进指令）。
   if (existsSync(facts)) lines.push('【事实来源】只能引用它里面的数字与文件名：', facts, '')
+  if (Array.isArray(u.externalDeps) && u.externalDeps.length > 0) {
+    const extResolved = resolveExternalDeps(project, u.externalDeps, { currentProject: project, dataRoot })
+    if (extResolved.length > 0) {
+      lines.push('【跨项目参考（只读，严禁修改来源项目文件）】')
+      for (const ext of extResolved) {
+        for (const f of ext.files) {
+          if (!f.exists || f.abs === '') continue
+          const isMain = ext.main != null && ext.main.abs === f.abs
+          const kindLabel = isMain ? f.kind : (f.kind === '图' ? '图件' : '附件')
+          lines.push(`- 跨项目参考（只读｜项目《${ext.resolvedProjectName}》· ${ext.unitTitle} · ${kindLabel}）：${f.abs}`)
+        }
+        if (ext.warning !== '') {
+          lines.push(`- 跨项目参考（项目《${ext.resolvedProjectName}》· ${ext.unitTitle}）：【提示：${ext.warning}；允许继续生成，缺失数据请标注【待确认】，严禁编造】`)
+        }
+      }
+      lines.push('')
+    }
+  }
   lines.push('【输出文件】' + join(project, (u.output ?? '').replace(/\\/g, '/')), '')
   const redo = u.lastReject != null && u.lastReject.by === 'human' && !isRegenReasons(u.lastReject.reasons)
   if (redo && u.lastReject != null && u.lastReject.reasons.length > 0) {

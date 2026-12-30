@@ -717,11 +717,16 @@ function createDefaultRunner(project: string, board: Board, deps: DriverDeps, st
       deps.log?.('ppt slide generated', { slideId: req.slideId, channel: 'quickllm', durationMs: Date.now() - t0 })
       return { ok: true, text: quick.text, channel: 'quickllm' }
     }
+    const basePrompt = req.system + '\n\n' + req.prompt
+    const fallbackPrompt = basePrompt.includes('structured_output')
+      ? basePrompt
+      : basePrompt + '\n\n若环境提供 structured_output 工具，请直接调用 structured_output 提交符合上述 JSON 契约的结构化对象；否则直接输出纯 JSON 对象。'
     const sub = await runScopedSubagent(project, board, deps, {
       label: 'ppt-' + req.slideId,
-      prompt: req.system + '\n\n' + req.prompt,
+      prompt: fallbackPrompt,
       allowReadPaths: req.allowReadPaths,
       readOnly: true,
+      role: 'text_only',
       timeoutMs: 90_000,
       outputSchema: PPT_SLIDE_AI_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
     })
@@ -1319,11 +1324,16 @@ function createDefaultPlanRunner(project: string, board: Board, deps: DriverDeps
       deps.log?.('ppt chapters planned', { channel: 'quickllm', durationMs: Date.now() - t0 })
       return { ok: true, text: quick.text, channel: 'quickllm' }
     }
+    const basePrompt = req.system + '\n\n' + req.prompt
+    const fallbackPrompt = basePrompt.includes('structured_output')
+      ? basePrompt
+      : basePrompt + '\n\n若环境提供 structured_output 工具，请直接调用 structured_output 提交 `{ "slides": [...] }` 结构化对象；否则直接输出纯 JSON 对象。'
     const sub = await runScopedSubagent(project, board, deps, {
       label: 'ppt-plan-chapters',
-      prompt: req.system + '\n\n' + req.prompt,
+      prompt: fallbackPrompt,
       allowReadPaths: req.allowReadPaths,
       readOnly: true,
+      role: 'text_only',
       timeoutMs: 90_000,
       outputSchema: PPT_PLAN_CHAPTERS_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
     })

@@ -29,13 +29,93 @@ export interface AiSlotSpec {
   inTableCell: boolean
   tableHeader?: string
   rowTemplate?: string
+  inlineInText?: boolean
+  surroundingTemplate?: string
 }
 
 const CONTEXT_LINE_MAX_CHARS = 240
+const SURROUNDING_TEMPLATE_RADIUS = 3
+const SURROUNDING_TEMPLATE_MAX_CHARS = 800
 
 function truncateLine(line: string, max: number = CONTEXT_LINE_MAX_CHARS): string {
   const trimmed = line.trim()
   return trimmed.length > max ? trimmed.slice(0, max) + '…' : trimmed
+}
+
+function truncateLineKeepingMarker(line: string, marker: string, max: number = CONTEXT_LINE_MAX_CHARS): string {
+  const trimmed = line.trim()
+  if (trimmed.length <= max) return trimmed
+  const idx = trimmed.indexOf(marker)
+  if (idx < 0 || idx + marker.length <= max) return truncateLine(trimmed, max)
+  if (marker.length >= max) return marker
+  const remain = max - marker.length
+  const before = Math.floor(remain / 2)
+  let winStart = Math.max(0, idx - before)
+  const winEnd = Math.min(trimmed.length, winStart + max)
+  winStart = Math.max(0, winEnd - max)
+  return (winStart > 0 ? '…' : '') + trimmed.slice(winStart, winEnd) + (winEnd < trimmed.length ? '…' : '')
+}
+
+function extractSurroundingTemplate(
+  lines: string[],
+  lineIdx: number,
+  matchIndex: number,
+  rawMatch: string,
+  slotKey: string,
+): string | undefined {
+  const marker = `【此处填入：${slotKey}】`
+  const curLine = lines[lineIdx] ?? ''
+  const markedLine = curLine.slice(0, matchIndex) + marker + curLine.slice(matchIndex + rawMatch.length)
+
+  let start = Math.max(0, lineIdx - SURROUNDING_TEMPLATE_RADIUS)
+  let end = Math.min(lines.length - 1, lineIdx + SURROUNDING_TEMPLATE_RADIUS)
+  while (start < lineIdx && lines[start].trim() === '') start += 1
+  while (end > lineIdx && lines[end].trim() === '') end -= 1
+
+  const formatted: string[] = []
+  for (let j = start; j <= end; j += 1) {
+    if (j === lineIdx) {
+      formatted.push(truncateLineKeepingMarker(markedLine, marker, CONTEXT_LINE_MAX_CHARS))
+    } else {
+      formatted.push(lines[j].trim() === '' ? '' : truncateLine(lines[j], CONTEXT_LINE_MAX_CHARS))
+    }
+  }
+
+  let lo = 0
+  let hi = formatted.length - 1
+  const fullJoined = formatted.join('\n')
+  if (fullJoined.length > SURROUNDING_TEMPLATE_MAX_CHARS) {
+    const targetPos = lineIdx - start
+    lo = targetPos
+    hi = targetPos
+    let curLen = formatted[targetPos].length
+    for (;;) {
+      let expanded = false
+      if (lo > 0) {
+        const nextLen = curLen + 1 + formatted[lo - 1].length
+        if (nextLen <= SURROUNDING_TEMPLATE_MAX_CHARS) {
+          lo -= 1
+          curLen = nextLen
+          expanded = true
+        }
+      }
+      if (hi < formatted.length - 1) {
+        const nextLen = curLen + 1 + formatted[hi + 1].length
+        if (nextLen <= SURROUNDING_TEMPLATE_MAX_CHARS) {
+          hi += 1
+          curLen = nextLen
+          expanded = true
+        }
+      }
+      if (!expanded) break
+    }
+    while (lo < targetPos && formatted[lo] === '') lo += 1
+    while (hi > targetPos && formatted[hi] === '') hi -= 1
+  }
+
+  const joined = formatted.slice(lo, hi + 1).join('\n')
+  if (joined.split(marker).join('').trim() === '') return undefined
+  return joined
 }
 
 /** 判断占位符内部文本 `raw.trim()` 是否以 `ai:` 开头（忽略大小写与冒号前后空白）。 */
@@ -231,17 +311,20 @@ function findTableHeaderAbove(lines: string[], lineIdx: number): string | undefi
 }
 
 /**
- * 按行扫描模板，提取去重保序的 AI 槽位列表，并附带表格单元格上下文（`inTableCell` / `tableHeader` / `rowTemplate`）。
+ * 按行扫描模板，提取去重保序的 AI 槽位列表，并附带表格单元格上下文（`inTableCell` / `tableHeader` / `rowTemplate`）
+ * 或非表格槽位的行内判定与局部模板上下文（`inlineInText` / `surroundingTemplate`）。
  */
 export function extractAiSlotsWithContext(template: string): AiSlotSpec[] {
   const out: AiSlotSpec[] = []
   const seen = new Set<string>()
   const lines = String(template ?? '').replace(/\r\n?/g, '\n').split('\n')
   const slotRe = new RegExp(AI_SLOT_RE.source, 'gi')
+  const stripSlotRe = new RegExp(AI_SLOT_RE.source, 'gi')
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]
     const inTableCell = isMarkdownTableLine(line)
+    const inlineInText = inTableCell ? undefined : line.replace(stripSlotRe, '').trim() !== ''
     slotRe.lastIndex = 0
     let m: RegExpExecArray | null
     while ((m = slotRe.exec(line)) != null) {
@@ -259,6 +342,10 @@ export function extractAiSlotsWithContext(template: string): AiSlotSpec[] {
         const header = findTableHeaderAbove(lines, i)
         if (header !== undefined && header !== '') spec.tableHeader = header
         spec.rowTemplate = truncateLine(line)
+      } else {
+        spec.inlineInText = inlineInText
+        const surrounding = extractSurroundingTemplate(lines, i, m.index, m[0], parsed.key)
+        if (surrounding !== undefined) spec.surroundingTemplate = surrounding
       }
       out.push(spec)
     }

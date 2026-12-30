@@ -543,8 +543,8 @@ export async function readProjectUnitScriptState(
       code = libText
     }
     const isScript = node.mode === 'fixed' && (isScriptCmd(cmd) || hasOverride)
-    const depsSummary = collectUnitScriptDepsSummary(project, loaded.board, node)
-    const vars = listTemplateVars({ project, board: loaded.board, unit: node, scenario: sc })
+    const depsSummary = collectUnitScriptDepsSummary(project, loaded.board, node, { dataRoot: assetRootOf(deps) })
+    const vars = listTemplateVars({ project, board: loaded.board, unit: node, scenario: sc, dataRoot: assetRootOf(deps) })
     return {
       ok: true as const,
       id,
@@ -807,6 +807,7 @@ export async function dryRunProjectUnitScript(
     board: loaded.board,
     unit: node,
     scenario: sc,
+    dataRoot: assetRootOf(deps),
     materials: mats,
     buildXlsxBuffer,
   })
@@ -890,6 +891,7 @@ export async function dryRunLibraryNodeScript(
       board: loaded.board,
       unit: unitForRun,
       scenario: sampleSc,
+      dataRoot: assetRootOf(deps),
       materials: mats,
       buildXlsxBuffer,
     })

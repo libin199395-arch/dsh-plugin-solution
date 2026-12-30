@@ -20,6 +20,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, posix as pathPosix, resolve } from 'node:path'
 
 import { outputAbs } from './artifact.js'
+import { resolveExternalDeps } from './externaldeps.js'
 import { formOutputRel } from './form.js'
 import { extractKnowledgeIdFromMaterialPath, knowledgeAssetsDirOfMaterialPath } from './knowledge.js'
 import { extractOriginalIdFromMaterialPath } from './originals.js'
@@ -59,7 +60,7 @@ export interface ScopeSpec {
 export interface ScopeInput {
   /** 项目根（绝对） */
   project: string
-  unit: Pick<Unit, 'id' | 'output' | 'figures' | 'products' | 'deps' | 'skills' | 'lastReject'>
+  unit: Pick<Unit, 'id' | 'output' | 'figures' | 'products' | 'deps' | 'externalDeps' | 'skills' | 'lastReject'>
   /** 板子上的全部节点（把 deps 的 id 换成产物路径） */
   nodes: ReadonlyArray<Pick<Unit, 'id' | 'output' | 'type' | 'form'>>
   /** 本节材料（绝对路径，已解析） */
@@ -246,6 +247,24 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
 
   const upstreams: ScopeEntry[] = (input.includeUpstreams === false ? [] : upstreamPathsOf(project, input.unit, input.nodes))
     .map((u) => ({ label: '上游', abs: u.abs, exists: existsSync(u.abs), nodeId: u.id }))
+
+  // 跨项目只读上游依赖：仅将通过 realpath 校验且真实存在的文件纳入只读白名单（绝不进写范围）
+  if (input.includeUpstreams !== false && Array.isArray(input.unit.externalDeps) && input.unit.externalDeps.length > 0) {
+    const seenUp = new Set<string>(upstreams.map((u) => canonicalScopePath(u.abs)))
+    const extResolved = resolveExternalDeps(project, input.unit.externalDeps, {
+      currentProject: project,
+      dataRoot: input.dataRoot,
+    })
+    for (const ext of extResolved) {
+      for (const f of ext.files) {
+        if (!f.exists || f.abs === '') continue
+        const key = canonicalScopePath(f.abs)
+        if (key === '' || seenUp.has(key)) continue
+        seenUp.add(key)
+        upstreams.push({ label: '跨项目上游', abs: f.abs, exists: true })
+      }
+    }
+  }
 
   const readOnly = input.readOnly === true
   const skills = !readOnly && Array.isArray(input.unit.skills)
