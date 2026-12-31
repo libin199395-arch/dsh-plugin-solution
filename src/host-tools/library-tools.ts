@@ -1,5 +1,5 @@
 /**
- * 工作台助手全局资产库工具：5 合 1 资产只读查询（solution_library_query）与节点/封面/场景框架受控写操作（solution_library_action）。
+ * 工作台助手全局资产库工具：7 类资产只读查询（solution_library_query）与节点/封面/场景框架受控写操作（solution_library_action）。
  */
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -28,8 +28,11 @@ import {
   checkLargeShrink,
   handleLibraryNodeAction,
   nodeFormOutputSchema,
+  nodeFormParamCompactSchema,
   nodeFormParamSchema,
+  nodeFormPatchParamCompactSchema,
   nodeFormPatchParamSchema,
+  nodeTextPatchesParamCompactSchema,
   nodeTextPatchesParamSchema,
   serializeNodeFormDetail,
 } from './library-node-actions.js'
@@ -40,7 +43,23 @@ import {
   isLibraryFormatAction,
   queryLibraryFormats,
 } from './format-tools.js'
-import { BUILTIN_NODE_AUTHORING_EXAMPLES, UNIT_SCRIPT_AUTHORING_SPEC, UNIT_SCRIPT_COMPACT_HINT, formatNodeAuthoringGuideText, sampleLibraryBenchmarkNodes } from './node-authoring-guide.js'
+import {
+  ASSISTANT_MANUAL_CATALOG,
+  formatToolErrorManualHint,
+  formatToolManualPointer,
+  getAssistantManualMeta,
+  getToolsForManualTopic,
+  normalizeAssistantManualTopic,
+  resolvePrimaryManualTopicForTool,
+} from './assistant-manuals.js'
+import {
+  BUILTIN_NODE_AUTHORING_EXAMPLES,
+  UNIT_SCRIPT_AUTHORING_SPEC,
+  UNIT_SCRIPT_COMPACT_HINT,
+  formatNodeAuthoringGuideText,
+  sampleLibraryBenchmarkNodes,
+  type BenchmarkNodeSample,
+} from './node-authoring-guide.js'
 
 const COVER_MD_MAX_BYTES = 200 * 1024
 const COVER_IMPORT_MAX_BYTES = 20 * 1024 * 1024
@@ -536,54 +555,63 @@ async function resolveFrameworkSlotsAndDeps(
 export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_library_query',
-    description: '统一只读查询方案工作台全局资产库（6 合 1）：scenarios（场景库）、nodes（共享节点库或指定场景节点库；传 scenario+boundOnly=true 仅返回该场景默认框架实绑节点及所属章节与依赖，传 includeSummary=true 附带紧凑结构摘要以 1 次摸清整套场景全貌；多场景共用同一节点库或 0 场景时可省略 scenario）、node_detail（支持单条 id 或 ids[] 一次批量读取 1–30 个节点完整详情并按 maxChars 均衡截断）、covers（封面模板库）、formats（合稿格式库，传 id 时展开完整生效配置含 page/margins/body/headings/table/image.pageRules）、deliverables（配套材料模板库）、node_guide（四形态（form / fixed / script / generated）节点配置黄金示范 + 本机节点库高质量标杆动态抽样，首次按参考文档配置新场景或批量建/改节点前建议先调用 1 次对齐标准）。支持 keyword 模糊过滤、tag 精确过滤（如 kind="nodes", tag="场景名", limit=200 可 1 次取齐全部新建节点 key）与 limit/offset 分页；当 kind="nodes"、"covers"、"formats" 或 "deliverables" 且传入 id（或 nodes/node_detail 传入 ids[]）时，返回完整安全详情。只读。',
+    description: `只读查询全局资产库（7 类）：scenarios（场景）、nodes（共享/场景节点；传 scenario+boundOnly=true+includeSummary=true 一次摸清实绑结构）、node_detail（按 id 或 ids[] 批量读 1–30 节详情）、covers（封面）、formats（合稿格式）、deliverables（配套模板）、node_guide（六分册说明书与四形态示范/本库标杆，支持传 topic 或 tool 精准选册）。支持 keyword/tag 过滤与 limit/offset 分页；传 id 返回完整详情。${formatToolManualPointer('solution_library_query')}`,
     parameters: {
       kind: {
         type: 'string',
         required: true,
         enum: ['scenarios', 'nodes', 'node_detail', 'covers', 'formats', 'deliverables', 'node_guide'],
-        description: '资产类别：scenarios | nodes | node_detail（支持单条 id 或 ids[] 批量读取 1–30 个节点详情，含 nodeKind、表单字段、提示词/模板与直出 scriptText）| covers | formats | deliverables | node_guide（四形态配置黄金示范、脚本直出沙箱规范与本库标杆）',
+        description: '资产类别：scenarios|nodes|node_detail|covers|formats|deliverables|node_guide',
+      },
+      topic: {
+        type: 'string',
+        enum: ['all', 'index', 'node', 'scenario', 'script', 'project', 'content', 'publishing'],
+        description: '可选（node_guide，默认 all）：按需读分册（index|node|scenario|script|project|content|publishing|all）',
+      },
+      tool: {
+        type: 'string',
+        description: '可选（kind="node_guide" 且未传 topic 时）：按工具名或 "工具名:动作名" 自动定位对应分册',
       },
       scenario: {
         type: 'string',
-        description: '可选：kind="nodes" 或 kind="node_guide" 时指定优先场景名称（支持模糊匹配；所有场景共用同一共享节点库或尚无场景时可省略）',
+        description: '可选（nodes/node_guide）：优先场景名（模糊匹配，共享库或 0 场景可省略）',
       },
       keyword: {
         type: 'string',
-        description: '可选：按名称、标题、简介或标签模糊过滤',
+        description: '可选：名称/标题/简介/标签模糊过滤',
       },
       tag: {
         type: 'string',
-        description: '可选（kind="nodes"）：按标签精确过滤节点（忽略大小写与前后空白，如传场景名 1 次拿齐全部新建节点与 key）',
+        description: '可选（nodes）：按标签精确过滤（忽略大小写）',
       },
       boundOnly: {
         type: 'boolean',
-        description: '可选（kind="nodes" 且指定 scenario 时）：为 true 时按该场景默认框架实绑槽位顺序严格过滤节点，并自动附带所属章节分组与依赖列表，排除共享节点库无关节点',
+        description: '可选（nodes+scenario）：true 仅按默认框架实绑槽位顺序返回并附分组与依赖',
       },
       includeSummary: {
         type: 'boolean',
-        description: '可选（kind="nodes" 列表）：为 true 时为每项附带紧凑结构摘要（表单：标量字段数+动态表清单；固定模板：字数+变量/AI 槽位数；直出脚本：字节数；生成类：提示词字数+验收条数）',
+        description: '可选（nodes 列表）：true 附带各形态紧凑结构摘要',
       },
       limit: {
         type: 'integer',
-        description: '可选：列表返回数量上限（kind="nodes" 默认 80、上限 400；其他类别默认 40、上限 200）',
+        description: '可选：返回上限（nodes 默认 80/上限 400；其余 40/200）',
       },
       offset: {
         type: 'integer',
-        description: '可选：列表分页起始偏移量（非负整数，默认 0）',
+        description: '可选：分页偏移（默认 0）',
       },
       id: {
         type: 'string',
-        description: '可选：单条详情读取时的目标标识（kind="nodes"/"node_detail" 支持节点 ID/key/精确标题；kind="covers" 支持封面 ID/名称；kind="formats" 支持格式 ID/精确名称；kind="deliverables" 支持模板 ID/精确名称）',
+        description: '可选：单条详情目标（节点 id/key/标题，封面/格式/模板 id/名称）',
       },
       ids: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选（kind="node_detail" 或 kind="nodes"）：一次批量读取 1–30 个节点完整详情（支持节点 id、key 或精确标题），按 maxChars 总预算均衡截断单节正文，未命中项在 missingIds 返回不中断其余节点',
+        description: '可选（node_detail/nodes）：批量读 1–30 节详情，按 maxChars 均衡截断',
       },
       maxChars: {
         type: 'integer',
-        description: '可选：详情读取时的最大返回字符数（单条默认 12000，ids[] 批量模式默认 24000，范围 500–60000）',
+        description: '可选：最大返回字符数（单条默认 12000，批量 24000，范围 500–60000）',
       },
     },
     output: {
@@ -593,6 +621,8 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
         properties: {
           ok: { type: 'boolean', required: true },
           kind: { type: 'string', required: true },
+          topic: { type: 'string' },
+          relatedTools: { type: 'array', items: { type: 'string' } },
           scenario: { type: 'string' },
           error: { type: 'string' },
           scenarioCandidates: { type: 'array', items: scenarioCandidateSchema },
@@ -940,61 +970,121 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
       const assetRoot = hostAssetRootOf(deps)
 
       if (kind === 'node_guide') {
-        let scenarioDirs: string[] = []
-        try {
-          scenarioDirs = scanScenarioRoots(deps.scenarioRoots).scenarios.map((s) => s.dir)
-        } catch {
-          scenarioDirs = []
-        }
+        const rawTopic = typeof args.topic === 'string' ? args.topic.trim() : ''
+        const rawTool = typeof args.tool === 'string' ? args.tool.trim() : ''
+        const topic = rawTopic !== ''
+          ? normalizeAssistantManualTopic(rawTopic)
+          : (rawTool !== '' ? resolvePrimaryManualTopicForTool(rawTool) : 'all')
+        const needsBenchmarks = topic === 'all' || topic === 'node'
         let preferredScenarioDir: string | undefined
         let preferredScenarioName: string | undefined
-        const wantScenario = String(args.scenario ?? '').trim()
-        if (wantScenario !== '') {
-          const scRes = resolveScenarioByQuery(deps, wantScenario, false)
-          if (scRes.ok) {
-            preferredScenarioDir = scRes.scenario.dir
-            preferredScenarioName = scRes.scenario.name
+        let benchmarks: BenchmarkNodeSample[] = []
+        if (needsBenchmarks) {
+          let scenarioDirs: string[] = []
+          try {
+            scenarioDirs = scanScenarioRoots(deps.scenarioRoots).scenarios.map((s) => s.dir)
+          } catch {
+            scenarioDirs = []
           }
+          const wantScenario = String(args.scenario ?? '').trim()
+          if (wantScenario !== '') {
+            const scRes = resolveScenarioByQuery(deps, wantScenario, false)
+            if (scRes.ok) {
+              preferredScenarioDir = scRes.scenario.dir
+              preferredScenarioName = scRes.scenario.name
+            }
+          }
+          benchmarks = await sampleLibraryBenchmarkNodes(scenarioDirs, preferredScenarioDir)
         }
-        const benchmarks = await sampleLibraryBenchmarkNodes(scenarioDirs, preferredScenarioDir)
-        const guideMaxChars = args.maxChars !== undefined ? Math.min(14000, Math.max(2500, maxChars)) : 10000
+        const guideMaxChars = args.maxChars !== undefined ? Math.min(14000, Math.max(1000, maxChars)) : 10000
         const guideText = formatNodeAuthoringGuideText({
           ...(preferredScenarioName !== undefined ? { scenario: preferredScenarioName } : {}),
+          topic,
           benchmarks,
           maxChars: guideMaxChars,
         })
-        const ex = BUILTIN_NODE_AUTHORING_EXAMPLES
-        const items = [
-          { id: 'builtin-form', name: ex.form.title, type: 'form', summary: ex.form.note },
-          { id: 'builtin-fixed', name: ex.fixed.title, type: 'fixed', summary: ex.fixed.note },
-          { id: 'builtin-generated', name: ex.generated.title, type: 'generated', summary: ex.generated.note },
-          { id: 'builtin-script-md', name: ex.script[0].title, type: 'script', summary: ex.script[0].note },
-          { id: 'builtin-script-xlsx', name: ex.script[1].title, type: 'script', summary: ex.script[1].note },
-          ...benchmarks.map((b) => ({
-            id: b.id,
-            key: b.key,
-            name: b.title,
-            type: b.nodeKind,
-            summary: `[本库标杆·${b.scenario}] ${b.summary}`,
-          })),
-        ]
+        if (topic === 'all') {
+          const ex = BUILTIN_NODE_AUTHORING_EXAMPLES
+          const items = [
+            { id: 'builtin-form', name: ex.form.title, type: 'form', summary: ex.form.note },
+            { id: 'builtin-fixed', name: ex.fixed.title, type: 'fixed', summary: ex.fixed.note },
+            { id: 'builtin-generated', name: ex.generated.title, type: 'generated', summary: ex.generated.note },
+            { id: 'builtin-script-md', name: ex.script[0].title, type: 'script', summary: ex.script[0].note },
+            { id: 'builtin-script-xlsx', name: ex.script[1].title, type: 'script', summary: ex.script[1].note },
+            ...benchmarks.map((b) => ({
+              id: b.id,
+              key: b.key,
+              name: b.title,
+              type: b.nodeKind,
+              summary: `[本库标杆·${b.scenario}] ${b.summary}`,
+            })),
+          ]
+          return {
+            ok: true,
+            kind,
+            topic,
+            ...(preferredScenarioName !== undefined ? { scenario: preferredScenarioName } : {}),
+            total: items.length,
+            shown: items.length,
+            items,
+            benchmarks: benchmarks.map((b) => ({
+              nodeKind: b.nodeKind,
+              scenario: b.scenario,
+              id: b.id,
+              key: b.key,
+              title: b.title,
+              summary: b.summary,
+              ...(b.truncated === true ? { truncated: true } : {}),
+            })),
+            guideText: guideText.includes('脚本直出') ? guideText : `${guideText}\n\n${UNIT_SCRIPT_AUTHORING_SPEC}`,
+          }
+        }
+
+        const meta = getAssistantManualMeta(topic)
+        const items = topic === 'index'
+          ? ASSISTANT_MANUAL_CATALOG.filter((m) => m.topic !== 'index').map((m) => ({
+            id: m.id,
+            key: m.topic,
+            name: m.title,
+            type: m.topic,
+            summary: m.summary,
+          }))
+          : [
+            { id: meta.id, key: meta.topic, name: meta.title, type: meta.topic, summary: meta.summary },
+            ...benchmarks.map((b) => ({
+              id: b.id,
+              key: b.key,
+              name: b.title,
+              type: b.nodeKind,
+              summary: `[本库标杆·${b.scenario}] ${b.summary}`,
+            })),
+          ]
+        const relatedTools = topic !== 'index'
+          ? Array.from(new Set(getToolsForManualTopic(topic).map((it) => it.tool)))
+          : undefined
         return {
           ok: true,
           kind,
+          topic,
+          ...(relatedTools != null ? { relatedTools } : {}),
           ...(preferredScenarioName !== undefined ? { scenario: preferredScenarioName } : {}),
           total: items.length,
           shown: items.length,
           items,
-          benchmarks: benchmarks.map((b) => ({
-            nodeKind: b.nodeKind,
-            scenario: b.scenario,
-            id: b.id,
-            key: b.key,
-            title: b.title,
-            summary: b.summary,
-            ...(b.truncated === true ? { truncated: true } : {}),
-          })),
-          guideText: guideText.includes('脚本直出') ? guideText : `${guideText}\n\n${UNIT_SCRIPT_AUTHORING_SPEC}`,
+          ...(needsBenchmarks
+            ? {
+              benchmarks: benchmarks.map((b) => ({
+                nodeKind: b.nodeKind,
+                scenario: b.scenario,
+                id: b.id,
+                key: b.key,
+                title: b.title,
+                summary: b.summary,
+                ...(b.truncated === true ? { truncated: true } : {}),
+              })),
+            }
+            : {}),
+          guideText,
         }
       }
 
@@ -1667,7 +1757,15 @@ export function buildLibraryQueryTool(deps: HostToolsDeps): ToolDefinition {
 export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_library_action',
-    description: '对方案工作台全局资产库执行受控操作：create_node（新建单个节点，支持四形态（form / fixed / script / generated），多场景共享节点库或 0 场景时可省略 scenario）、batch_create_nodes（单次原子批量新建 1–200 个四形态（form / fixed / script / generated）混合节点，无需先建空白场景，直接入共享节点库并打场景标签）、update_node（修改单个节点，支持编辑表单 form、提示词、固定正文、直出脚本 scriptText、模式切换与验收标准）、test_node_script（只读内存干跑试运行节点库直出脚本，支持可选 sampleDialog 样本项目，返回预览、日志与报错行号；编写或修改直出脚本时须先调 test_node_script 干跑通过 ok=true 再落盘）、batch_update_nodes（单次批量修改 1–200 个已有节点，生成单张审批卡）、create_scenario（新建全局场景包；新建完整场景推荐先批量建节点入共享节点库，再调 create_scenario 传完整 slots/deps 一步建成品场景，预览阶段即完成槽位/别名归一化与无环校验；省略 slots 时建空白场景）、update_scenario_framework（编辑已有场景目录层级树、节点绑定与 DAG 依赖，slot.key 支持传 key、节点 id 或精确标题，task 槽位可省略 id 或填短别名供 deps 引用并自动归一化为真实节点 id，自动做完整覆盖与防成环校验）、update_scenario_deps（增量配置/清空场景中指定节的 DAG 依赖）、create_cover / update_cover / import_cover / create_format（新建全局合稿格式，可基于 duplicateFrom 复制并附 formatPatch 定制页面/正文/标题/表格/image.pageRules）/ update_format（按 formatId 修改已有全局格式任意模块，含 image.pageRules 独立成页规则增改清空）/ set_default_format（按 formatId 切换全局默认合稿格式）/ create_deliverable_template / update_deliverable_template / open_manager。\n【配置前先对齐标杆】首次按参考文档配置新场景或批量建/改节点前，先调用 1 次 solution_library_query(kind="node_guide") 查看四形态黄金示范、脚本直出沙箱规范与本库标杆，严格对齐示例的颗粒度与结构；禁止输出空泛万能套话。\n【四形态科学分工（禁止一股脑全配成生成类）】\n- 表单类节点（nodeKind="form"，exposeVars: true）：用于项目基础信息、单位概况、核心经济指标、设备/人员台账等结构化采集，放前置环节（框架槽位 doc=false）共享为 {{key}} 全局变量，供下游封面、固定模板与生成章节复用；支持 text/textarea/number/select/multiselect/month/date/table（动态表格含 columns[]）；\n- 固定模板节点（nodeKind="fixed"）：用于申报表、承诺函、固定结构汇总表、半固定半 AI 分析表等，正文须为标准章节 Markdown（严禁写入封面/配套材料专用的【段落|...】指令），用 {{变量}}、{{变量|【待确认】}}、{{变量#br=10,18}} 与局部 {{ai:槽位名|写作指引|deps=节点ID}} 精准填充（表内自动转义换行与 | 不撑散表格）；编排前请先用 solution_library_query(kind="nodes") 查真实 templateVars；\n- 脚本直出节点（nodeKind="script" / mode="script"，传 scriptText）：用于跨表摘录汇总、台账转正文、确定性 .md/.xlsx 输出，运行时本地零消耗直出走 node:vm 受控沙箱，写码/改码前须先查上游文件结构并调用 test_node_script 干跑确认 ok=true 再保存；\n- 生成类节点（nodeKind="generated"）：用于深度论证、架构设计、实施方案、风险分析等需要 AI 系统撰写的章节。\n【反空泛高质量编写规范（按章分批精写，每批建议 10–25 节）】\n1. 先精读再配置：配节点前必须按章调用 solution_read_attachment(sectionQuery="第X章") 精读参考文档对应章节的真实内容、子结构、表格列与篇幅（并先调 1 次 node_guide 对齐标杆），严禁仅看目录就对几十个节点批量复制 1 行万能套话；\n2. 节点提示词标准 5 栏格式：二级标题（##）必须严格使用 ## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】，每个 ## 【...】 必须独占一行、正文另起一行，禁止使用已废弃的 ## 【产出内容】（细分小节用 ###）；\n3. ## 【表达逻辑】必须写清本节专属的论证顺序、必须覆盖的核心要素与子主题（来自参考文档结构，不含具体历史项目事实数据）；\n4. ## 【格式要求】系统会自动以工作台 6 条排版协议为基线注入，不要编造「采用规范公文文体、层次分明…」等通用废话，只需在需要特定表格/清单时补充本节专属表名与列名（如「必须包含《指标对比表》，列为：指标|现状|目标」）；\n5. ## 【内容长短】给出基于参考文档的具体字数/段落区间（如「800–1200 字，3–4 段」）；\n6. acceptance（AI 审查）为每个生成类节点配置 2–5 条具体可核查标准（如必含要素、表格列名、口径一致性），严禁留空；\n7. 批量新建建议按章每批 10–25 节以保证质量（单次上限 200）；优化已有场景时，先用 solution_library_query(kind="nodes", scenario="...", boundOnly=true, includeSummary=true) 一次摸清全貌 → 用 ids[] 批量读取需细看的节点详情 → 优先使用 formPatch（增量增删改表单字段）、patches（局部精确替换提示词/固定模板/直出脚本）与 acceptanceAdd/acceptanceRemove 精简载荷，将全套节点修改（batch_update_nodes，支持含 scriptText 在内的全部四形态）与框架调整（update_scenario_framework）在同一轮内汇总提交，交由用户「全部确认执行」一次落盘（同轮互不重叠的多批操作均安全保留不会互相覆盖）。\n严禁任何删除操作与 cmd/output/card 等高危脚本/路径字段修改；除只读 open_manager 与 test_node_script 外，所有写操作实行跨轮两阶段硬授权：先预览获取 confirmToken 并结束本轮，待用户下一轮明确同意后携带同一 confirmToken 与 confirmed=true 落盘。',
+    description: [
+      '全局资产库受控操作（17 动作，严禁删除及改 cmd/output/card）：',
+      '【节点 node】create_node（单建四形态 form/fixed/script/generated）、batch_create_nodes（原子批建 1–200 节入共享库并打标签，建议按章 10–25 节精写）、update_node（单改，优先 formPatch/patches/acceptanceAdd）、batch_update_nodes（1–200 节单卡批改）。',
+      '【脚本 script】test_node_script（只读内存干跑节点库直出脚本，支持 sampleDialog；写/改脚本须先干跑 ok=true 再保存）。',
+      '【场景 scenario】create_scenario（先批建节点再传 slots/deps 一步建成品，省 slots 建空壳）、update_scenario_framework（编辑章树/绑定/DAG 依赖，防成环）、update_scenario_deps（增量改依赖）。',
+      '【交付 publishing】create_cover / update_cover / import_cover；create_format / update_format / set_default_format；create_deliverable_template / update_deliverable_template。',
+      '【导航 index】open_manager（只读）。首配场景/批改节点前先查 solution_library_query(kind="node_guide", topic="node"|"scenario")。除只读 open_manager/test_node_script 外须跨轮 confirmToken+confirmed=true。',
+      formatToolManualPointer('solution_library_action', { fullQueryCall: true }),
+    ].join('\n'),
     parameters: {
       action: {
         type: 'string',
@@ -1691,55 +1789,55 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           'update_deliverable_template',
           'open_manager',
         ],
-        description: '资产库动作类型（不包含任何删除动作）',
+        description: '资产库动作（无删除动作）',
       },
       manager: {
         type: 'string',
         enum: ['scenarios', 'nodes', 'covers', 'formats', 'deliverables'],
-        description: '可选：open_manager 时的目标管理页',
+        description: '可选（open_manager）：目标管理页',
       },
-      scenario: { type: 'string', description: '可选：节点库操作或打开节点管理时的场景名称' },
-      nodeId: { type: 'string', description: '可选：update_node / test_node_script 时的目标节点 id、key 或精确标题' },
+      scenario: { type: 'string', description: '可选：目标场景名（共享库/0 场景可省略）' },
+      nodeId: { type: 'string', description: '可选（update_node/test_node_script）：节点 id/key/标题' },
       nodeKind: {
         type: 'string',
         enum: ['generated', 'fixed', 'script', 'form'],
-        description: '可选：create_node / batch_create_nodes / update_node 的节点形态（form 表单类 / fixed 固定模板 / script 脚本直出 / generated 生成类）；传入 form 对象时自动推断为 form',
+        description: '可选：节点形态（传 form 自动推断为 form）',
       },
       mode: {
         type: 'string',
         enum: ['generated', 'fixed', 'script'],
-        description: '可选：create_node / batch_create_nodes / update_node 时的节点执行模式（generated 生成类 / fixed 固定模板 / script 脚本直出）',
+        description: '可选：节点执行模式',
       },
-      scriptText: { type: 'string', description: '可选：create_node / update_node / test_node_script 时的直出脚本源码（JavaScript，上限 200KB）' },
-      sampleDialog: { type: 'string', description: '可选：test_node_script 时指定的测试样本项目目录路径或唯一项目名称（省略时用场景示例变量做空依赖干跑）' },
+      scriptText: { type: 'string', description: '可选：直出 JS 脚本源码（<=200KB）' },
+      sampleDialog: { type: 'string', description: '可选（test_node_script）：样本项目路径或名' },
       form: nodeFormParamSchema,
       formPatch: nodeFormPatchParamSchema,
       patches: nodeTextPatchesParamSchema,
-      coverId: { type: 'string', description: '可选：update_cover 时的目标封面 ID 或名称' },
-      formatId: { type: 'string', description: '可选：update_format / set_default_format 时的目标全局格式 ID 或精确名称' },
-      duplicateFrom: { type: 'string', description: '可选：create_format 时的基线格式 ID 或精确名称（省略时基于当前全局默认格式新建）' },
+      coverId: { type: 'string', description: '可选（update_cover）：封面 ID/名称' },
+      formatId: { type: 'string', description: '可选（update_format/set_default_format）：格式 ID/名称' },
+      duplicateFrom: { type: 'string', description: '可选（create_format）：基线格式 ID/名称（默认全局默认）' },
       formatPatch: formatPatchParamSchema,
-      templateId: { type: 'string', description: '可选：update_deliverable_template 时的目标配套材料模板 ID 或精确名称' },
-      deliverableKind: { type: 'string', enum: ['doc', 'ppt'], description: '可选：create_deliverable_template 时的模板类型（doc=Word 文档模板 / ppt=PPT 汇报模板，默认 doc）' },
-      themeId: { type: 'string', description: '可选：create_deliverable_template / update_deliverable_template 为 PPT 模板时的主题 ID' },
-      aspect: { type: 'string', enum: ['16:9', '16:10', '4:3'], description: '可选：create_deliverable_template / update_deliverable_template 为 PPT 模板时的画面比例（默认 16:9）' },
-      file: { type: 'string', description: '可选：import_cover 时的白名单上传 .docx 附件文件名或相对路径' },
-      title: { type: 'string', description: '可选：节点标题 / 封面名称 / 合稿格式名称 / 配套材料模板名称' },
-      name: { type: 'string', description: '可选：create_format / update_format 时格式名称的别名（与 title 等价）' },
-      prompt: { type: 'string', description: '可选：节点写作提示词或配套材料模板简介。生成类节点二级标题（##）必须严格使用标准 5 栏：## 【表达逻辑】、## 【格式要求】、## 【内容长短】、## 【下游关键信息整理】、## 【其他要求】，每个 ## 【...】 必须独占一行、正文另起一行，不要写已废弃的 ## 【产出内容】；## 【表达逻辑】须写清本节专属论证顺序与必含要素（避免空泛套话）；## 【格式要求】系统自动保底工作台 6 条排版协议，无需写通用公文废话，仅按需补充专属表名与列名；## 【内容长短】给具体字数/段落区间' },
-      deps: { type: 'array', items: { type: 'string' }, description: '可选：节点参考依赖说明列表' },
-      tags: { type: 'array', items: { type: 'string' }, description: '可选：create_node / update_node 的自定义标签列表' },
-      skills: { type: 'array', items: { type: 'string' }, description: '可选：create_node / update_node 的技能白名单列表' },
-      acceptance: { type: 'array', items: { type: 'string' }, description: '可选：create_node / update_node 的 AI 审查验收标准条目列表（生成类节点强烈建议配 2–5 条具体可核查标准，勿留空）' },
-      acceptanceAdd: { type: 'array', items: { type: 'string' }, description: '可选：update_node 增量追加的 AI 审查验收标准条目（自动去重保序，不可与全量 acceptance 同传）' },
-      acceptanceRemove: { type: 'array', items: { type: 'string' }, description: '可选：update_node 增量移除的 AI 审查验收标准条目（精确匹配已存在条目，不可与全量 acceptance 同传）' },
-      content: { type: 'string', description: '可选：封面 Markdown / 配套材料模板正文 / 固定节点正文。固定模板正文须为标准章节 Markdown（严禁写入封面/配套材料专用的【段落|...】指令），支持 {{变量}}、{{变量|【待确认】}}、{{变量#br=10,18}} 与独立行/表格单元格内 {{ai:槽位名|写作指引|deps=节点ID}}（表内自动将换行转 <br>、| 转 \\| 不撑散表格）；封面与配套材料正文同样支持 {{变量#br=...}} 与表内 {{ai:...}} 安全填充。' },
-      allowLargeShrink: { type: 'boolean', description: '可选：修改已有节点提示词/正文、封面 Markdown 或配套材料模板正文时，新内容低于原内容 30% 的防误删放行开关（默认 false）' },
-      cleanOutputIdPrefix: { type: 'boolean', description: '可选：update_node 时设为 true，仅由服务端安全去除该节点主产物文件名自带的自身 <id>_ 随机 ID 前缀并自动去重，不接受自定义路径（表单节点不受影响）' },
-      group: { type: 'string', description: '可选：create_node 的节点分组目录名（如「第1章-概述」），缺省落入「00-自定义节点」或「00-自定义表单」' },
+      templateId: { type: 'string', description: '可选（update_deliverable_template）：模板 ID/名称' },
+      deliverableKind: { type: 'string', enum: ['doc', 'ppt'], description: '可选（create_deliverable_template）：doc（默认）或 ppt' },
+      themeId: { type: 'string', description: '可选（PPT 模板）：主题 ID' },
+      aspect: { type: 'string', enum: ['16:9', '16:10', '4:3'], description: '可选（PPT 模板）：画面比例（默认 16:9）' },
+      file: { type: 'string', description: '可选（import_cover）：白名单 .docx 附件路径' },
+      title: { type: 'string', description: '可选：节点/封面/格式/模板名称' },
+      name: { type: 'string', description: '可选：格式名称别名（同 title）' },
+      prompt: { type: 'string', description: '可选：节点写作提示词或模板简介；生成类须用标准 5 栏：## 【表达逻辑】/## 【格式要求】/## 【内容长短】/## 【下游关键信息整理】/## 【其他要求】' },
+      deps: { type: 'array', items: { type: 'string' }, description: '可选：节点参考依赖说明' },
+      tags: { type: 'array', items: { type: 'string' }, description: '可选：自定义标签' },
+      skills: { type: 'array', items: { type: 'string' }, description: '可选：技能白名单' },
+      acceptance: { type: 'array', items: { type: 'string' }, description: '可选：AI 审查标准（生成类建议 2–5 条）' },
+      acceptanceAdd: { type: 'array', items: { type: 'string' }, description: '可选（update_node）：增量追加审查标准（与 acceptance 互斥）' },
+      acceptanceRemove: { type: 'array', items: { type: 'string' }, description: '可选（update_node）：增量移除审查标准（与 acceptance 互斥）' },
+      content: { type: 'string', description: '可选：封面/配套模板/固定节点正文（固定节点用标准 MD，禁【段落|...】）' },
+      allowLargeShrink: { type: 'boolean', description: '可选：正文缩至原长 <30%（锐减 >70%）防呆放行（默认 false）' },
+      cleanOutputIdPrefix: { type: 'boolean', description: '可选（update_node）：true 由服务端安全去主产物随机 <id>_ 前缀' },
+      group: { type: 'string', description: '可选（create_node）：分组目录名' },
       nodes: {
         type: 'array',
-        description: '可选：batch_create_nodes 时的待建节点数组（单次上限 200，建议先调 node_guide 对齐标杆再按章分批 10–25 节精写），支持混合四形态（form / fixed / script / generated）——示范骨架：① form：{title, nodeKind:"form", form:{title, exposeVars:true, fields:[{key:"project.name",label:"项目名称",type:"text",required:true},{key:"project.items",label:"清单",type:"table",columns:[...]}]}}；② fixed：{title, nodeKind:"fixed", content:"| 项 | 值 |\\n|---|---|\\n| 名称 | {{project.name}} |\\n| 摘要 | {{ai:摘要|≤80字|deps=u-1}} |"}；③ script：{title, nodeKind:"script", scriptText:"async function main(ctx){ ... }"}；④ generated：{title, nodeKind:"generated", prompt:"## 【表达逻辑】\\n一、… 二、…\\n## 【格式要求】\\n必含《XX表》(列：A|B|C)\\n## 【内容长短】\\n900–1300字", acceptance:["标准1","标准2","标准3"]}',
+        description: '可选（batch_create_nodes）：1–200 个四形态混合节点数组（建议按章 10–25 节精写，骨架示例见 node 分册）',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -1748,7 +1846,7 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
             group: { type: 'string' },
             nodeKind: { type: 'string', enum: ['generated', 'fixed', 'script', 'form'] },
             mode: { type: 'string', enum: ['generated', 'fixed', 'script'] },
-            form: nodeFormParamSchema,
+            form: nodeFormParamCompactSchema,
             prompt: { type: 'string' },
             content: { type: 'string' },
             scriptText: { type: 'string' },
@@ -1760,7 +1858,7 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
       },
       updates: {
         type: 'array',
-        description: '可选：batch_update_nodes 时的待修改节点数组（1–200 项，批量精修多个节点时务必合并为单次调用，优先用 formPatch / patches / acceptanceAdd 精简载荷），每项含 nodeId（必填，支持 id/key/精确标题）及待改字段——示范：① 局部修补提示词/模板/脚本：{nodeId, patches:[{find:"旧片段", replace:"新片段"}], acceptanceAdd:["新增审查标准"]}；② 增量改表单：{nodeId, formPatch:{addFields:[...], updateFields:[...], removeFieldKeys:[...]}}；③ 改直出脚本：{nodeId, mode:"script", scriptText:"..."}；④ 整篇精修：{nodeId, prompt:"...", acceptance:[...]}；⑤ 存量主产物安全去随机 ID 前缀：{nodeId, cleanOutputIdPrefix:true}',
+        description: '可选（batch_update_nodes）：1–200 个待改节点数组，每项必填 nodeId，优先用 patches/formPatch/acceptanceAdd 精简载荷',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -1771,9 +1869,9 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
             prompt: { type: 'string' },
             content: { type: 'string' },
             scriptText: { type: 'string' },
-            patches: nodeTextPatchesParamSchema,
-            form: nodeFormParamSchema,
-            formPatch: nodeFormPatchParamSchema,
+            patches: nodeTextPatchesParamCompactSchema,
+            form: nodeFormParamCompactSchema,
+            formPatch: nodeFormPatchParamCompactSchema,
             tags: { type: 'array', items: { type: 'string' } },
             skills: { type: 'array', items: { type: 'string' } },
             acceptance: { type: 'array', items: { type: 'string' } },
@@ -1784,12 +1882,12 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           },
         },
       },
-      description: { type: 'string', description: '可选：create_scenario / update_scenario_framework 的场景描述，或 create_format / update_format 的合稿格式简介' },
-      docFormatId: { type: 'string', description: '可选：create_scenario / update_scenario_framework 绑定的默认合稿格式 ID' },
-      framework: { type: 'string', description: '可选：update_scenario_framework / update_scenario_deps 的框架名称（缺省为默认框架）' },
+      description: { type: 'string', description: '可选：场景或合稿格式简介' },
+      docFormatId: { type: 'string', description: '可选：场景默认合稿格式 ID' },
+      framework: { type: 'string', description: '可选：目标框架名（缺省默认框架）' },
       slots: {
         type: 'array',
-        description: '可选：create_scenario / update_scenario_framework 的框架槽位数组（章 module 与节 task，一次同步写齐章树、节绑定与 deps 依赖）。新建完整场景推荐先批量建节点入共享节点库，再调 create_scenario 传 slots 一步建成品。task 槽位的 key 支持传节点库 key、节点 id 或精确标题（同名时优先当前场景标签自动无歧义解析）；task 槽位可省略 id（自动使用绑定节点库 id），或填写简短别名（如 t1_1）供 deps 引用，系统自动将槽位 id 与 deps 归一化为真实节点 id',
+        description: '可选（create_scenario/update_scenario_framework）：章(module)与节(task)槽位及 deps；key 支持 key/id/标题，task 可省 id 或用短别名自动归一化并校验无环',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -1810,7 +1908,7 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
       },
       slotDeps: {
         type: 'array',
-        description: '可选：update_scenario_deps 的增量依赖更新数组，每项含 slotId（节 id 或节点库 key）与 deps（目标前置节 id 或 key 数组，空数组表示清空依赖）',
+        description: '可选（update_scenario_deps）：增量依赖数组 [{ slotId, deps }]（[] 清空）',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -1820,8 +1918,8 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
           },
         },
       },
-      confirmToken: { type: 'string', description: '两阶段硬授权令牌：必须原样传回上一次预览返回的 confirmToken 才能执行 confirmed=true 落盘' },
-      confirmed: { type: 'boolean', description: '确认标志：所有写操作均须先预览、获用户明确同意后携带 confirmToken 与 confirmed=true 落盘' },
+      confirmToken: { type: 'string', description: '跨轮确认令牌（原样回传上次预览返回值）' },
+      confirmed: { type: 'boolean', description: '确认标志：用户明确同意后传 true 落盘' },
     },
     output: {
       schema: {
@@ -1915,10 +2013,14 @@ export function buildLibraryActionTool(deps: HostToolsDeps): ToolDefinition {
       presentationMeta: (_args, value) => (value.uiAction != null ? { uiAction: value.uiAction } : null),
       render: (_args, value) => {
         if (!value.ok) {
-          const lines = [`资产库操作失败（${value.action}）：${value.error ?? '未知错误'}`]
+          const errText = value.error ?? '未知错误'
+          const lines = [`资产库操作失败（${value.action}）：${errText}`]
           if (value.scenarioCandidates != null && value.scenarioCandidates.length > 0) {
             lines.push('', '可选场景：')
             for (const s of value.scenarioCandidates) lines.push(`- ${s.name}`)
+          }
+          if (!errText.includes('node_guide')) {
+            lines.push(formatToolErrorManualHint('solution_library_action', value.action))
           }
           return textBlock(lines.join('\n'))
         }

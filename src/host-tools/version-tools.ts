@@ -42,6 +42,7 @@ import {
   versionsOverview,
 } from '../versions.js'
 import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { formatToolManualPointer } from './assistant-manuals.js'
 import {
   agentCwdOf,
   assertNotScopedSubagent,
@@ -194,57 +195,58 @@ export function buildVersionsTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_versions',
     description: [
-      '管理方案项目的单节与「文档封面」历史版本及合稿历史快照（无任何删除操作）：',
-      '1. 只读查询（免确认）：overview（全项目各节及文档封面版本总览与合稿快照概览）、list_unit_versions（列出指定节点或「文档封面」全部历史版本）、read_unit_version（读取指定历史版本正文，支持 maxChars）、list_merge_versions（列出全部历史合稿快照）、read_merge_version（读取指定合稿快照合并正文）、diff_merge_versions（对比两版合稿的节点组成差异）。',
-      '2. 受控写操作（须经跨轮二次确认）：restore_unit_version（将单节或「文档封面」回滚到历史版本并归档为新版本 outcome=restore，旧版不改动，封面回滚同步还原历史图片快照，表单节点同步还原真值与摘要）、update_version_note（为指定历史版本补写或清空备注）、restore_merge_version（受控回滚至指定合稿快照，支持可选 units 子集回滚）、rebuild_merge_version（按指定历史合稿快照重建导出 .docx）。',
+      '管理单节、「文档封面」历史版本与合稿历史快照（无删除动作）：',
+      '只读：overview / list_unit_versions / read_unit_version / list_merge_versions / read_merge_version / diff_merge_versions。',
+      '受控写（须跨轮 confirmToken 确认）：restore_unit_version（归档新版不毁旧版）/ update_version_note / restore_merge_version（支持 units 子集）/ rebuild_merge_version。',
+      formatToolManualPointer('solution_versions'),
     ].join('\n'),
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: [...ALL_ACTIONS],
-        description: '操作类型：overview / list_unit_versions / read_unit_version / list_merge_versions / read_merge_version / diff_merge_versions（只读），或 restore_unit_version / update_version_note / restore_merge_version / rebuild_merge_version（受控写操作）',
+        description: '操作类型（只读 overview/list_*/read_*/diff_*，其余受控写）',
       },
       project: {
         type: 'string',
-        description: '可选：目标方案项目名称或路径标识（在项目对话内可省略自动识别）',
+        description: '可选：项目名或路径（省时按会话目录匹配）',
       },
       unit: {
         type: 'string',
-        description: '节点标识（unitId、章节编号或标题；传「文档封面」/「封面」/「cover」/「__project_cover__」时操作项目文档封面历史版本）；用于 list_unit_versions / read_unit_version / restore_unit_version / update_version_note',
+        description: '节点 ID/编号/标题（传「文档封面」/「封面」/cover/__project_cover__ 操作封面版本）',
       },
       units: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选：仅用于 restore_merge_version，限定只回滚指定的若干节（支持 unitId / 章节编号 / 标题 / 章模块）；省略则回滚快照内全部变动节点',
+        description: '可选（restore_merge_version）：仅回滚指定节点/章子集',
       },
       version: {
         type: 'integer',
-        description: '目标版本号（正整数，从 1 开始）；用于 read_unit_version / read_merge_version / restore_unit_version / update_version_note / restore_merge_version / rebuild_merge_version',
+        description: '1 起目标版本号',
       },
       fromVersion: {
         type: 'integer',
-        description: '起始合稿版本号（正整数，从 1 开始）；用于 diff_merge_versions',
+        description: 'diff_merge_versions 起始版本号',
       },
       toVersion: {
         type: 'integer',
-        description: '目标合稿版本号（正整数，从 1 开始）；用于 diff_merge_versions',
+        description: 'diff_merge_versions 目标版本号',
       },
       note: {
         type: 'string',
-        description: '版本备注：restore_unit_version 可选自定义回滚说明；update_version_note 传非空串写入备注、传空串清空备注',
+        description: '版本备注（update_version_note 传 "" 清空）',
       },
       maxChars: {
         type: 'integer',
-        description: '读取正文最大字符数（用于 read_unit_version / read_merge_version，默认 16000，上限 40000）',
+        description: '可选（read_*）：最大字符数（默认 16000，上限 40000）',
       },
       confirmed: {
         type: 'boolean',
-        description: '确认标志：写操作须获用户明确同意后传 true；未传或 false 仅返回待确认审批卡',
+        description: '确认标志：用户同意后传 true；否则仅预览',
       },
       confirmToken: {
         type: 'string',
-        description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）',
+        description: '跨轮确认令牌（原样回传上次预览值）',
       },
     },
     output: {

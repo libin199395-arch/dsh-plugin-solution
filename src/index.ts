@@ -11,7 +11,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve as resolvePath } 
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import { mountRoutes } from './routes.js'
-import { DEFAULT_ASR_TIMEOUT_MS, inspectCanonicalMono16kWav, type HostSpeechToTextBridge } from './asr.js'
+import { DEFAULT_ASR_TIMEOUT_MS, inspectCanonicalMono16kWav, type HostDeepSeekAuthAsrAuthorization, type HostDeepSeekAuthAsrBridge, type HostSpeechToTextBridge } from './asr.js'
 import { readProjects, rememberProject } from './routes/dialogs.js'
 import { invalidateStateSnapshot } from './routes/state.js'
 import { createCloudSyncDaemon } from './cloudsync-daemon.js'
@@ -39,7 +39,7 @@ import {
 } from './host-isolation.js'
 import type { HostIsolationPolicyPatch } from './api.js'
 import { workspaceBridge } from './workspaces.js'
-import { buildDshUserMessage, cleanupLegacySharedAnchorState, disposeAnchors, isRunning, recordHostSessionEvent, recordHostToolResult, recordReadscopeDenial, type DriverDeps } from './driver.js'
+import { buildDshUserMessage, cleanupLegacySharedAnchorState, clearAllLiveAssistantStreams, disposeAnchors, disposeLiveSessions, isRunning, recordHostAssistantStream, recordHostSessionEvent, recordHostToolResult, recordReadscopeDenial, type DriverDeps } from './driver.js'
 import { buildXlsxBuffer } from './xlsxgen.js'
 import type { ExportPdfOpts } from './pdfexport.js'
 import { resolveBoardScenario, type Scenario } from './scenario.js'
@@ -181,6 +181,12 @@ type HostOfficeKitService = {
   convertTo?: (request: HostOfficeKitConvertRequest, signal?: AbortSignal) => Promise<HostOfficeKitConvertResult>
 }
 
+interface HostSpeechProviderSnapshotLike {
+  id?: unknown
+  languages?: unknown
+  preparation?: { phase?: unknown } | null
+}
+
 interface HostSpeechToTextService {
   resolve?: (input: { audio: Uint8Array; language?: string; providerId?: string }) => unknown
   transcribe?: (spec: unknown, signal: AbortSignal) => Promise<{
@@ -190,6 +196,10 @@ interface HostSpeechToTextService {
     language?: unknown
   } | null | undefined>
   listProviders?: () => unknown[]
+  snapshot?: () => {
+    providers?: readonly HostSpeechProviderSnapshotLike[]
+    selection?: { providerId?: unknown; language?: unknown }
+  }
 }
 
 function isNonEmptyFile(p: string): boolean {
@@ -461,29 +471,74 @@ export function createHostConvertPdf(
 }
 
 const HOST_STT_UNAVAILABLE_RE = /无可用\s*provider|no\s+.*provider|provider\s+is\s+no\s+longer\s+registered|not\s+registered|not\s+available|\bunavailable\b|未注册|不可用/i
+const HOST_STT_LANGUAGE_UNSUPPORTED_RE = /supports?\s+language/i
+const HOST_STT_RECORDABLE_PHASES = new Set(['ready', 'standby', 'waking'])
 
-function countProvidersFromList(raw: unknown): { known: boolean; count: number } {
-  if (raw == null) return { known: true, count: 0 }
-  if (Array.isArray(raw)) return { known: true, count: raw.length }
+function countProvidersFromList(raw: unknown): { known: boolean; count: number; items: unknown[] } {
+  if (raw == null) return { known: true, count: 0, items: [] }
+  if (Array.isArray(raw)) return { known: true, count: raw.length, items: raw }
   if (typeof (raw as { then?: unknown }).then === 'function') {
-    return { known: false, count: -1 }
-  }
-  if (typeof (raw as { size?: unknown }).size === 'number') {
-    return { known: true, count: (raw as { size: number }).size }
+    return { known: false, count: -1, items: [] }
   }
   if (typeof (raw as Iterable<unknown>)[Symbol.iterator] === 'function') {
-    let n = 0
-    for (const _item of raw as Iterable<unknown>) n += 1
-    return { known: true, count: n }
+    const items = [...(raw as Iterable<unknown>)]
+    return { known: true, count: items.length, items }
   }
-  return { known: false, count: -1 }
+  if (typeof (raw as { size?: unknown }).size === 'number') {
+    return { known: true, count: (raw as { size: number }).size, items: [] }
+  }
+  return { known: false, count: -1, items: [] }
 }
 
 /**
- * 构造宿主系统级免费语音识别桥接（DSHM Cordis `ctx.speechToText` 服务）：
- *  - `isAvailable()` 每次实时探测服务与已注册 provider 列表，绝不缓存旧引用；
- *  - `transcribe()` 先以 `inspectCanonicalMono16kWav` 严格校验并规整为 44 字节头 16kHz 单声道 PCM16 WAV，
- *    再严格按宿主契约先 `resolve()` 再 `transcribe(spec, signal)`，兼容不返回 `audioSeconds` 的 DSHM `hms-provider`。
+ * 针对 DSH 0.4.0-rc.2 `SpeechToText.resolve` 做语言提示协商：
+ *  - 若注册 provider 声明了 `languages: string[]`（0.4.0-rc.2 `deepseek-asr` / `sensevoice-local`），
+ *    依次按精确值（如 `zh-CN`）→ 主语种（`zh`）→ `auto` → 省略语言参数 协商，避免 `knownLanguage('zh-CN')` 抛错；
+ *  - 若 provider 未声明 `languages`（如鸿蒙 DSHM `hms-core-speech` 或旧版宿主），原样透传请求语言以保持 100% 兼容。
+ */
+function negotiateHostSpeechLanguage(
+  svc: HostSpeechToTextService,
+  requested: string,
+): { passLanguage: boolean; language?: string } {
+  const req = requested.trim() || 'zh-CN'
+  let providers: readonly HostSpeechProviderSnapshotLike[] = []
+  try {
+    if (typeof svc.snapshot === 'function') {
+      const snap = svc.snapshot()
+      if (Array.isArray(snap?.providers) && snap.providers.length > 0) {
+        providers = snap.providers
+      }
+    }
+  } catch { /* 退回 listProviders */ }
+  if (providers.length === 0 && typeof svc.listProviders === 'function') {
+    try {
+      const listed = countProvidersFromList(svc.listProviders())
+      providers = listed.items.filter((x): x is HostSpeechProviderSnapshotLike => x != null && typeof x === 'object')
+    } catch { /* 忽略 */ }
+  }
+
+  const known = new Set<string>()
+  for (const p of providers) {
+    if (!Array.isArray(p?.languages)) continue
+    for (const lang of p.languages) {
+      if (typeof lang === 'string' && lang.trim() !== '') known.add(lang.trim())
+    }
+  }
+  if (known.size === 0) {
+    return { passLanguage: true, language: req }
+  }
+  if (known.has(req)) return { passLanguage: true, language: req }
+  const base = req.split(/[-_]/)[0]?.toLowerCase() ?? ''
+  if (base !== '' && known.has(base)) return { passLanguage: true, language: base }
+  if (known.has('auto')) return { passLanguage: true, language: 'auto' }
+  return { passLanguage: false }
+}
+
+/**
+ * 构造宿主系统级免费语音识别桥接（兼容鸿蒙 DSHM 与桌面 0.4.0-rc.2 `ctx.speechToText`）：
+ *  - `isAvailable()` 每次实时探测服务、`listProviders` 与 0.4.0-rc.2 `snapshot().providers` 就绪阶段；
+ *  - `transcribe()` 先以 `inspectCanonicalMono16kWav` 规整为 44 字节头 16kHz 单声道 PCM16 WAV，
+ *    按 provider 声明语种做兼容协商后再 `resolve()` → `transcribe(spec, signal)`。
  */
 export function createHostSpeechToText(
   resolveSvc: (name: string) => unknown,
@@ -528,6 +583,25 @@ export function createHostSpeechToText(
         }
       }
     }
+    // DSH 0.4.0-rc.2：检查 snapshot().providers 就绪阶段（ready / standby / waking 方可直接录音转写）
+    if (typeof svc.snapshot === 'function') {
+      try {
+        const snap = svc.snapshot()
+        const providers = Array.isArray(snap?.providers) ? snap.providers : []
+        if (providers.length > 0) {
+          const anyRecordable = providers.some((p) => {
+            const phase = typeof p?.preparation?.phase === 'string' ? p.preparation.phase.trim() : ''
+            return phase === '' || HOST_STT_RECORDABLE_PHASES.has(phase)
+          })
+          if (!anyRecordable) {
+            const phases = providers
+              .map((p) => `${String(p?.id ?? 'unknown')}:${String(p?.preparation?.phase ?? 'unknown')}`)
+              .join(', ')
+            return { available: false, reason: `宿主语音识别引擎尚未就绪（${phases}）` }
+          }
+        }
+      } catch { /* snapshot 异常时不阻断旧版可用判定 */ }
+    }
     return { available: true, reason: 'ok' }
   }
 
@@ -555,14 +629,30 @@ export function createHostSpeechToText(
         else input.signal.addEventListener('abort', onOuterAbort, { once: true })
       }
       try {
+        const negotiated = negotiateHostSpeechLanguage(svc, input.language || 'zh-CN')
         let spec: unknown
         try {
-          spec = svc.resolve({ audio: checked.wav, language: input.language || 'zh-CN' })
-        } catch (e) {
-          const formatted = formatHostConvertError(e)
-          const msg = formatted.summary || '当前宿主暂无可用语音识别引擎'
-          log('hostSpeechToText resolve 不可用', { error: msg })
-          return { ok: false, unavailable: true, message: msg }
+          spec = svc.resolve(
+            negotiated.passLanguage && negotiated.language != null
+              ? { audio: checked.wav, language: negotiated.language }
+              : { audio: checked.wav },
+          )
+        } catch (firstErr) {
+          const firstFormatted = formatHostConvertError(firstErr)
+          if (negotiated.passLanguage && HOST_STT_LANGUAGE_UNSUPPORTED_RE.test(firstFormatted.summary)) {
+            try {
+              spec = svc.resolve({ audio: checked.wav })
+            } catch (retryErr) {
+              const formatted = formatHostConvertError(retryErr)
+              const msg = formatted.summary || '当前宿主暂无可用语音识别引擎'
+              log('hostSpeechToText resolve 不可用', { error: msg })
+              return { ok: false, unavailable: true, message: msg }
+            }
+          } else {
+            const msg = firstFormatted.summary || '当前宿主暂无可用语音识别引擎'
+            log('hostSpeechToText resolve 不可用', { error: msg })
+            return { ok: false, unavailable: true, message: msg }
+          }
         }
         const raw = await svc.transcribe(spec, ac.signal)
         if (timedOut) {
@@ -596,6 +686,146 @@ export function createHostSpeechToText(
       } finally {
         clearTimeout(timer)
         if (input.signal != null) input.signal.removeEventListener('abort', onOuterAbort)
+      }
+    },
+  }
+}
+
+/**
+ * DSH 0.4.0-rc.2 `ctx.deepseekAuth` 零密钥 ASR 鉴权桥接：
+ * 按 `account` → `api-key` 顺序向宿主请求 `/v1/tools/asr` 授权头，免手动复制 API Key。
+ */
+export function createHostDeepSeekAuthAsr(
+  resolveSvc: (name: string) => unknown,
+  log: (msg: string, data?: Record<string, unknown>) => void,
+): HostDeepSeekAuthAsrBridge {
+  type AuthCandidateLike = {
+    unresolved?: unknown
+    configured?: () => Promise<boolean>
+    resolve?: (signal?: AbortSignal) => Promise<HostDeepSeekAuthAsrAuthorization | undefined>
+  }
+  type DeepSeekAuthSvcLike = {
+    candidates?: (req: {
+      consumer: string
+      accepts: readonly ('account' | 'api-key')[]
+      billing?: 'account' | 'api-key' | 'auto'
+      destination: { path: string }
+    }) => readonly AuthCandidateLike[]
+  }
+
+  const getCandidates = (): readonly AuthCandidateLike[] => {
+    let svc: DeepSeekAuthSvcLike | undefined
+    try {
+      const raw = resolveSvc('deepseekAuth')
+      if (raw != null && typeof raw === 'object') svc = raw as DeepSeekAuthSvcLike
+    } catch { return [] }
+    if (svc == null || typeof svc.candidates !== 'function') return []
+    const out: AuthCandidateLike[] = []
+    for (const billing of ['account', 'api-key'] as const) {
+      try {
+        const list = svc.candidates({
+          consumer: name,
+          accepts: ['account', 'api-key'],
+          billing,
+          destination: { path: '/v1/tools/asr' },
+        })
+        if (Array.isArray(list)) out.push(...list)
+      } catch { /* 单个 billing 类型失败继续尝试下一个 */ }
+    }
+    return out
+  }
+
+  return {
+    isConfigured: async (): Promise<boolean> => {
+      for (const cand of getCandidates()) {
+        if (cand == null || 'unresolved' in cand && cand.unresolved !== undefined) continue
+        if (typeof cand.configured !== 'function') continue
+        try {
+          if (await cand.configured()) return true
+        } catch { /* 跳过不可用候选 */ }
+      }
+      return false
+    },
+    resolve: async (signal?: AbortSignal): Promise<HostDeepSeekAuthAsrAuthorization | null> => {
+      for (const cand of getCandidates()) {
+        if (cand == null || ('unresolved' in cand && cand.unresolved !== undefined)) continue
+        if (typeof cand.resolve !== 'function') continue
+        try {
+          const auth = await cand.resolve(signal)
+          if (auth != null && typeof auth.endpoint === 'string' && auth.endpoint.trim() !== '' && auth.headers != null) {
+            return auth
+          }
+        } catch (e) {
+          log('hostDeepSeekAuthAsr candidate resolve skipped', { error: formatHostConvertError(e).summary })
+        }
+      }
+      return null
+    },
+  }
+}
+
+/** DSH 0.4.0-rc.2 `ctx.sessionSearch` 跨会话冷盘预筛桥接（仅在索引完整且未截断时返回命中集合） */
+export function createHostSessionSearch(
+  resolveSvc: (name: string) => unknown,
+): {
+  filterMatchingSessionIds: (
+    query: string,
+    sessionIds: readonly string[],
+    timeoutMs?: number,
+  ) => Promise<Set<string> | null>
+} {
+  return {
+    filterMatchingSessionIds: async (query, sessionIds, timeoutMs = 1500) => {
+      const cleanQ = String(query ?? '').trim()
+      if (cleanQ === '' || sessionIds.length === 0) return null
+      let svc: {
+        capabilities?: () => { enabled?: unknown; indexedFields?: unknown; maxLimit?: unknown }
+        search?: (
+          q: { query: string; includeSessionIds: readonly string[]; fields: readonly string[]; limit: number },
+          opts?: { signal?: AbortSignal },
+        ) => Promise<{ items?: ReadonlyArray<{ sessionId?: unknown }>; hasMore?: unknown; complete?: unknown }>
+      } | undefined
+      try {
+        const raw = resolveSvc('sessionSearch')
+        if (raw != null && typeof raw === 'object') svc = raw as typeof svc
+      } catch { return null }
+      if (svc == null || typeof svc.capabilities !== 'function' || typeof svc.search !== 'function') return null
+      try {
+        const cap = svc.capabilities()
+        if (cap?.enabled !== true) return null
+        const fields = Array.isArray(cap.indexedFields) ? cap.indexedFields : []
+        if (!fields.includes('prompt') || !fields.includes('response')) return null
+        const maxLimit = typeof cap.maxLimit === 'number' && Number.isFinite(cap.maxLimit) ? cap.maxLimit : 0
+        if (maxLimit > 0 && sessionIds.length > maxLimit) return null
+
+        const ac = new AbortController()
+        const timer = setTimeout(() => ac.abort(), Math.max(200, Math.floor(timeoutMs)))
+        timer.unref?.()
+        try {
+          const res = await svc.search(
+            {
+              query: cleanQ,
+              includeSessionIds: sessionIds,
+              fields: ['title', 'prompt', 'response'],
+              limit: sessionIds.length,
+            },
+            { signal: ac.signal },
+          )
+          if (res?.complete !== true || res?.hasMore === true || !Array.isArray(res.items)) {
+            return null
+          }
+          const matched = new Set<string>()
+          for (const item of res.items) {
+            if (typeof item?.sessionId === 'string' && item.sessionId.trim() !== '') {
+              matched.add(item.sessionId.trim())
+            }
+          }
+          return matched
+        } finally {
+          clearTimeout(timer)
+        }
+      } catch {
+        return null
       }
     },
   }
@@ -686,9 +916,9 @@ export function createDraftPostExecuteHandler(
 }
 
 export interface PromptAssemblyLike {
-  sections: Array<{ name: string; text: string }>
-  contexts: Array<{ name: string; text: string }>
-  tools: unknown[]
+  sections: Array<{ name: string; text: string; order?: number; interpolate?: boolean }>
+  contexts: Array<{ name: string; text: string; interpolate?: boolean }>
+  tools?: unknown[]
   variables: Record<string, string | undefined>
   [key: string]: unknown
 }
@@ -722,7 +952,7 @@ export function createSharedPrefixAssembleHandler(
       if (existingIdx >= 0 && sections[existingIdx]?.text === binding.text) {
         return assembled
       }
-      const nextSection = { name: SHARED_PREFIX_SECTION_NAME, text: binding.text }
+      const nextSection = { name: SHARED_PREFIX_SECTION_NAME, order: 9500, interpolate: false, text: binding.text }
       const nextSections = existingIdx >= 0
         ? sections.map((s, idx) => (idx === existingIdx ? nextSection : s))
         : [...sections, nextSection]
@@ -853,6 +1083,11 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
   let injectedSpeechToText: unknown
   let injectedAgents: unknown
   let injectedAgentPresets: unknown
+  let injectedSessionData: unknown
+  let injectedDeepSeekAuth: unknown
+  let injectedOfficeKit: unknown
+  let injectedSessionSearch: unknown
+  let injectedAuxiliaryModel: unknown
   try {
     ctx.inject(['speechToText'], (sttSub) => {
       const found = tryGetSvc(sttSub, 'speechToText')
@@ -873,11 +1108,61 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       }
     })
   } catch { /* 旧宿主未提供 agentPresets 注入时静默降级 */ }
+  try {
+    ctx.inject(['sessionData'], (sdSub) => {
+      const found = tryGetSvc(sdSub, 'sessionData')
+      injectedSessionData = found
+      return () => {
+        if (injectedSessionData === found) injectedSessionData = undefined
+      }
+    })
+  } catch { /* 旧宿主未提供 sessionData 注入时静默降级 */ }
+  try {
+    ctx.inject(['deepseekAuth'], (daSub) => {
+      const found = tryGetSvc(daSub, 'deepseekAuth')
+      injectedDeepSeekAuth = found
+      return () => {
+        if (injectedDeepSeekAuth === found) injectedDeepSeekAuth = undefined
+      }
+    })
+  } catch { /* 旧宿主未提供 deepseekAuth 注入时静默降级 */ }
+  try {
+    ctx.inject(['officeKit'], (okSub) => {
+      const found = tryGetSvc(okSub, 'officeKit')
+      injectedOfficeKit = found
+      return () => {
+        if (injectedOfficeKit === found) injectedOfficeKit = undefined
+      }
+    })
+  } catch { /* 旧宿主未提供 officeKit 注入时静默降级 */ }
+  try {
+    ctx.inject(['sessionSearch'], (ssSub) => {
+      const found = tryGetSvc(ssSub, 'sessionSearch')
+      injectedSessionSearch = found
+      return () => {
+        if (injectedSessionSearch === found) injectedSessionSearch = undefined
+      }
+    })
+  } catch { /* 旧宿主未提供 sessionSearch 注入时静默降级 */ }
+  try {
+    ctx.inject(['auxiliaryModel'], (amSub) => {
+      const found = tryGetSvc(amSub, 'auxiliaryModel')
+      injectedAuxiliaryModel = found
+      return () => {
+        if (injectedAuxiliaryModel === found) injectedAuxiliaryModel = undefined
+      }
+    })
+  } catch { /* 旧宿主未提供 auxiliaryModel 注入时静默降级 */ }
 
   const resolve = (name: string): unknown => {
     if (name === 'speechToText' && injectedSpeechToText != null) return injectedSpeechToText
     if (name === 'agents' && injectedAgents != null) return injectedAgents
     if (name === 'agentPresets' && injectedAgentPresets != null) return injectedAgentPresets
+    if (name === 'sessionData' && injectedSessionData != null) return injectedSessionData
+    if (name === 'deepseekAuth' && injectedDeepSeekAuth != null) return injectedDeepSeekAuth
+    if (name === 'officeKit' && injectedOfficeKit != null) return injectedOfficeKit
+    if (name === 'sessionSearch' && injectedSessionSearch != null) return injectedSessionSearch
+    if (name === 'auxiliaryModel' && injectedAuxiliaryModel != null) return injectedAuxiliaryModel
     const direct = tryGetSvc(ctx, name)
     if (direct != null) return direct
     const root = (ctx as unknown as { root?: unknown }).root
@@ -891,7 +1176,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
   /**
    * 子代理取材范围闸门（2026-11-22）+ Prompt 188 / Prompt 196 / Prompt 197 / Prompt 404：
    *  - driver 派工时登记 childId → 允许的路径，在 read / glob / grep / write / edit / pwsh 及跨项目聊天工具上拦截；
-   *  - 默认仅在工作台 IM 助手 `setup(agentCtx)` 局部注册 16 个 `solution_*` 工具，宿主普通聊天与写手/审稿天生 0 个；
+   *  - 默认仅在工作台 IM 助手 `setup(agentCtx)` 局部注册 22 个 `solution_*` 工具，宿主普通聊天与写手/审稿天生 0 个；
    *  - 支持通过「插件配置 → 仅在工作台内提供工作台工具」开关热切换全局注册/注销。
    */
   let cloudDaemonRef: ReturnType<typeof createCloudSyncDaemon> | null = null
@@ -987,7 +1272,7 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
           if (toolName.trim() !== '') {
             recordObservedHostTools([{ name: toolName }])
           }
-          const isoReason = hostIsolationToolDenialOf({ sessionId: cid, agent: e.agent, toolName })
+          const isoReason = hostIsolationToolDenialOf({ sessionId: cid, agent: e.agent, toolName, args: e.arguments })
           if (isoReason != null) {
             log('host-isolation guard blocked', { sessionId: cid, tool: toolName, reason: isoReason })
             if (readScopeOf(cid) != null && cid !== '') {
@@ -1093,6 +1378,78 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
     })
   } catch { /* 旧宿主未暴露 sessions 服务时静默降级 */ }
 
+  // DSH 0.4.0-rc.2：订阅 `workspace/session-stop`（携带 `{ sessionIds }`），归档或永久删除时及时释放插件侧活体代理句柄
+  const mountedSessionStopBuses = new WeakSet<object>()
+  const handleWorkspaceSessionStop = async (req: unknown): Promise<void> => {
+    try {
+      if (req == null || typeof req !== 'object') return
+      const rec = req as { sessionIds?: unknown; sessionId?: unknown }
+      const ids: string[] = []
+      if (Array.isArray(rec.sessionIds)) {
+        for (const x of rec.sessionIds) {
+          if (typeof x === 'string' && x.trim() !== '') ids.push(x.trim())
+        }
+      } else if (typeof rec.sessionId === 'string' && rec.sessionId.trim() !== '') {
+        ids.push(rec.sessionId.trim())
+      }
+      if (ids.length === 0) return
+      const released = await disposeLiveSessions(ids)
+      if (released > 0) {
+        log('workspace/session-stop released live handles', { count: released, sessionIds: ids })
+      }
+    } catch { /* 静默降级，不阻断宿主删除/归档流程 */ }
+  }
+  const mountSessionStopBus = (targetBus: unknown): (() => void) | null => {
+    if (targetBus == null || typeof targetBus !== 'object') return null
+    if (mountedSessionStopBuses.has(targetBus)) return null
+    const subBus = targetBus as {
+      on?: (event: string, listener: (...args: unknown[]) => unknown) => (() => void) | void
+    }
+    if (typeof subBus.on !== 'function') return null
+    mountedSessionStopBuses.add(targetBus)
+    const off = subBus.on('workspace/session-stop', handleWorkspaceSessionStop)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      mountedSessionStopBuses.delete(targetBus)
+      if (typeof off === 'function') {
+        try { off() } catch { /* 卸载幂等 */ }
+      }
+    }
+  }
+  let injectedSessionStopMounted = false
+  let fallbackSessionStopOff: (() => void) | null = null
+  const disposeFallbackSessionStop = (): void => {
+    if (fallbackSessionStopOff == null) return
+    const fn = fallbackSessionStopOff
+    fallbackSessionStopOff = null
+    fn()
+  }
+  try {
+    ctx.inject(['workspaceRegistry'], (wsSub) => {
+      disposeFallbackSessionStop()
+      const offSub = mountSessionStopBus(wsSub)
+      if (offSub == null) return
+      injectedSessionStopMounted = true
+      const cleanup = (): void => {
+        injectedSessionStopMounted = false
+        offSub()
+      }
+      imEventOffs.push(cleanup)
+      return cleanup
+    })
+  } catch { /* 注入异常时走下方 ctx.on 兜底 */ }
+  if (!injectedSessionStopMounted) {
+    try {
+      const offFallback = mountSessionStopBus(ctx)
+      if (offFallback != null) {
+        fallbackSessionStopOff = offFallback
+        imEventOffs.push(disposeFallbackSessionStop)
+      }
+    } catch { /* 旧宿主无 on 时静默降级 */ }
+  }
+
   /**
    * Prompt 190 + Prompt 397 + Prompt 401：
    *  - 优先通过 `ctx.inject(['systemPrompt'], ...)` 与 `ctx.inject(['agents'], ...)` 在对应服务 Cordis 域内
@@ -1189,15 +1546,22 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       on?: (event: string, listener: (...args: unknown[]) => unknown) => (() => void) | void
     }
     if (typeof bus.on !== 'function') return null
-    const off = bus.on('agent/pre-step', hostIsolationPreStep)
+    const offPreStep = bus.on('agent/pre-step', hostIsolationPreStep)
+    // DSH 0.4.0-rc.2：订阅 agent/assistant-stream 恢复 V4 实时流式预览与 tok/s 测速
+    const offStream = bus.on('agent/assistant-stream', (payload: unknown) => {
+      try { recordHostAssistantStream(payload) } catch { /* 静默降级 */ }
+    })
     mountedPreStepBuses.add(targetBus)
     let released = false
     return () => {
       if (released) return
       released = true
       mountedPreStepBuses.delete(targetBus)
-      if (typeof off === 'function') {
-        try { off() } catch { /* 卸载幂等 */ }
+      if (typeof offPreStep === 'function') {
+        try { offPreStep() } catch { /* 卸载幂等 */ }
+      }
+      if (typeof offStream === 'function') {
+        try { offStream() } catch { /* 卸载幂等 */ }
       }
     }
   }
@@ -1336,6 +1700,8 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
     const hostConvertPdf = createHostConvertPdf(resolveFromSub, log)
     hostConvertPdfRef = hostConvertPdf
     const hostSpeechToText = createHostSpeechToText(resolveFromSub, log)
+    const hostDeepSeekAuthAsr = createHostDeepSeekAuthAsr(resolveFromSub, log)
+    const hostSessionSearch = createHostSessionSearch(resolveFromSub)
     log('hostSpeechToText initial probe', {
       available: hostSpeechToText.isAvailable(),
       diag: hostSpeechToText.diagnose?.() ?? '',
@@ -1398,13 +1764,6 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       dialogsRoot,
       projectRoot,
       cloudDaemon,
-      /**
-       * 直读会话原始 JSONL 事件（供 IM 消息中心读取历史消息与指标；可被单测注入替身）。
-       */
-      readSessionEvents: (sessionId: string) => {
-        const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
-        return readSessionLog(dshHome, sessionId)
-      },
       hostIsolationDefaultsOverride: cfg.hostIsolation,
       listToolsServiceMethods: () => inspectServicePublicMethods(resolveFromSub('tools')),
       listHostTools: async () => {
@@ -1508,6 +1867,8 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
       spawn: spawnCommand,
       hostConvertPdf,
       hostSpeechToText,
+      hostDeepSeekAuthAsr,
+      hostSessionSearch,
       log: (m) => log(m),
       /**
        * 逐节 token 消耗：直读子代理会话日志（~10ms 级），折出 provider 回报的 usage。
@@ -1557,5 +1918,6 @@ export function apply(ctx: HostCtx, raw: Partial<Config> = {}): () => void {
     try { cloudDaemon.stop() } catch { /* 卸载幂等 */ }
     clearAllPluginSessions()
     clearObservedHostTools()
+    clearAllLiveAssistantStreams()
   }
 }

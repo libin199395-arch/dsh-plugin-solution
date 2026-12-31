@@ -99,7 +99,9 @@ export interface ScriptedInput {
     slotTotal?: number
     slotKey?: string
     signal?: AbortSignal
-  }) => Promise<{ ok: boolean; text?: string; structured?: unknown; error?: string; childId?: string }>
+  }) => Promise<{ ok: boolean; text?: string; structured?: unknown; error?: string; childId?: string; abortedBySentinel?: boolean }>
+  /** AI 槽位单次空返回或瞬时报错后的自动重试退避毫秒数（默认 300ms，上限 1000ms） */
+  aiSlotRetryDelayMs?: number
   /** 协作中止检查（含 AI 槽位或脚本直出时检测） */
   isAborted?: () => boolean
   /** 可选外部中止信号（在 AI 槽位逐槽执行前后实时感知并透传至子代理） */
@@ -365,6 +367,36 @@ async function renderTemplateAndWrite(
   const errors: string[] = []
   const isAbortedNow = (): boolean => input.isAborted?.() === true || input.signal?.aborted === true
   const slotTotal = effectiveSlots.length
+  const retryDelayMs = typeof input.aiSlotRetryDelayMs === 'number' && Number.isFinite(input.aiSlotRetryDelayMs)
+    ? Math.min(1000, Math.max(0, Math.floor(input.aiSlotRetryDelayMs)))
+    : 300
+  const waitBeforeRetry = async (): Promise<boolean> => {
+    if (isAbortedNow()) return false
+    if (retryDelayMs <= 0) return !isAbortedNow()
+    return await new Promise<boolean>((resolveWait) => {
+      let settled = false
+      const finish = (ok: boolean): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        try { input.signal?.removeEventListener('abort', onAbortWait) } catch { /* 忽略 */ }
+        resolveWait(ok && !isAbortedNow())
+      }
+      const onAbortWait = (): void => { finish(false) }
+      const timer = setTimeout(() => { finish(true) }, retryDelayMs)
+      if (typeof (timer as { unref?: () => void }).unref === 'function') {
+        (timer as { unref: () => void }).unref()
+      }
+      if (input.signal != null) {
+        if (input.signal.aborted) {
+          finish(false)
+          return
+        }
+        input.signal.addEventListener('abort', onAbortWait, { once: true })
+      }
+    })
+  }
+  const AI_SLOT_RETRY_HINT = '\n\n（重试纠偏提醒：上一轮未获取到有效正文。请直接调用 structured_output({ "text": "<最终正文>" }) 提交非空正文，或直接输出纯净正文，严禁返回空内容、纯空白或无关字段。）'
 
   for (let i = 0; i < slotTotal; i += 1) {
     const slot = effectiveSlots[i]
@@ -376,34 +408,83 @@ async function renderTemplateAndWrite(
       input.onSlotProgress?.({ slotIndex, slotTotal, slotKey: slot.key })
     } catch { /* 进度回调异常不阻断槽位执行 */ }
     const built = buildFixedAiSlotPrompt(input, vars, varSummaryLines, slot)
-    try {
-      const res = await input.aiSlotRunner({
-        label: `tpl-${input.unit.id}-${slot.key}`,
-        prompt: built.prompt,
-        allowReadPaths: built.allowReadPaths,
-        readOnly: true,
-        outputSchema: AI_SLOT_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
-        slotIndex,
-        slotTotal,
-        slotKey: slot.key,
-        ...(input.signal != null ? { signal: input.signal } : {}),
-      })
-      if (isAbortedNow() || res.error === '已中止') {
-        return failed('snippet', ['已中止'], outputAbs)
+
+    const runSlotOnce = async (promptText: string): Promise<
+      | { kind: 'ok'; text: string }
+      | { kind: 'aborted' }
+      | { kind: 'sentinel'; reason: string }
+      | { kind: 'retryable'; reason: string }
+    > => {
+      try {
+        const res = await input.aiSlotRunner!({
+          label: `tpl-${input.unit.id}-${slot.key}`,
+          prompt: promptText,
+          allowReadPaths: built.allowReadPaths,
+          readOnly: true,
+          outputSchema: AI_SLOT_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
+          slotIndex,
+          slotTotal,
+          slotKey: slot.key,
+          ...(input.signal != null ? { signal: input.signal } : {}),
+        })
+        if (res.abortedBySentinel === true) {
+          return { kind: 'sentinel', reason: String(res.error ?? '').trim() || '触发异常熔断' }
+        }
+        if (isAbortedNow() || res.error === '已中止') {
+          return { kind: 'aborted' }
+        }
+        const cleaned = extractAiParagraphText(res)
+        if (res.ok && cleaned !== '') {
+          return { kind: 'ok', text: cleaned }
+        }
+        return { kind: 'retryable', reason: String(res.error ?? '').trim() || 'AI 未返回有效内容' }
+      } catch (e) {
+        if (isAbortedNow()) {
+          return { kind: 'aborted' }
+        }
+        return { kind: 'retryable', reason: errText(e) || '执行异常' }
       }
-      const cleaned = extractAiParagraphText(res)
-      if (res.ok && cleaned !== '') {
-        slotValues[slot.key] = cleaned
-        aiSlotsUsed.push(slot.key)
-      } else {
-        errors.push(`AI 槽位「${slot.key}」填充失败：${res.error || 'AI 未返回有效内容'}`)
-      }
-    } catch (e) {
-      if (isAbortedNow()) {
-        return failed('snippet', ['已中止'], outputAbs)
-      }
-      errors.push(`AI 槽位「${slot.key}」执行异常：${errText(e)}`)
     }
+
+    const first = await runSlotOnce(built.prompt)
+    if (first.kind === 'aborted') {
+      return failed('snippet', ['已中止'], outputAbs)
+    }
+    if (first.kind === 'sentinel') {
+      return failed('snippet', [`AI 槽位「${slot.key}」填充失败：${first.reason}`], outputAbs)
+    }
+    if (first.kind === 'ok') {
+      slotValues[slot.key] = first.text
+      aiSlotsUsed.push(slot.key)
+      continue
+    }
+
+    input.log?.('scripted ai-slot retry scheduled', {
+      id: input.unit.id,
+      slotKey: slot.key,
+      firstReason: first.reason,
+      retryDelayMs,
+    })
+    const canRetry = await waitBeforeRetry()
+    if (!canRetry) {
+      return failed('snippet', ['已中止'], outputAbs)
+    }
+    const retry = await runSlotOnce(built.prompt + AI_SLOT_RETRY_HINT)
+    if (retry.kind === 'aborted') {
+      return failed('snippet', ['已中止'], outputAbs)
+    }
+    if (retry.kind === 'sentinel') {
+      return failed('snippet', [`AI 槽位「${slot.key}」填充失败：${retry.reason}`], outputAbs)
+    }
+    if (retry.kind === 'ok') {
+      slotValues[slot.key] = retry.text
+      aiSlotsUsed.push(slot.key)
+      continue
+    }
+    const detail = retry.reason !== '' && retry.reason !== first.reason
+      ? `${retry.reason}（首次：${first.reason}）`
+      : (retry.reason || first.reason || 'AI 未返回有效内容')
+    errors.push(`AI 槽位「${slot.key}」填充失败（已重试 1 次）：${detail}`)
   }
 
   if (errors.length > 0) {

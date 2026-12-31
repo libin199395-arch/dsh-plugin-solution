@@ -18,6 +18,7 @@ import {
   hasAgentModelSelectApi,
   installScopedCleanSystemPrompt,
   markScopedBuiltinTools,
+  migrateScopedCleanSystemPromptSession,
   mountAgentPresetForSession,
   pluginSessionRoleOf,
   registerPluginSession,
@@ -717,7 +718,10 @@ function extractRequestErrorSummary(payload: unknown): string {
   if (typeof payload !== 'object') return ''
 
   const top = payload as Record<string, unknown>
-  const rawFailure = top.failure ?? top.error ?? top
+  const reasonObj = top.reason != null && typeof top.reason === 'object' && !Array.isArray(top.reason)
+    ? (top.reason as Record<string, unknown>)
+    : null
+  const rawFailure = reasonObj?.failure ?? top.failure ?? top.error ?? top
   if (typeof rawFailure === 'string') {
     return sanitizeImErrorText(rawFailure).replace(/\s+/g, ' ').trim().slice(0, 500)
   }
@@ -1015,7 +1019,21 @@ export async function sendImSessionMessage(
   const tryRestoreFromSeed = async (
     targetSid: string,
   ): Promise<{ agent: Record<string, unknown>; sid: string } | null> => {
-    if (targetSid === '' || seedsDir === '' || typeof agents.create !== 'function') return null
+    const sessionDataSvc = deps.resolve('sessionData') as {
+      create?: (
+        id: string,
+        meta: Record<string, unknown>,
+        options?: { seed?: unknown[]; signal?: AbortSignal },
+      ) => Promise<unknown>
+    } | undefined
+    const createFromDataFn = (agents as {
+      createFromData?: (data: unknown, options?: Record<string, unknown>) => Promise<unknown>
+    }).createFromData
+    const canUseSessionDataCreate = typeof sessionDataSvc?.create === 'function'
+      && typeof createFromDataFn === 'function'
+    if (targetSid === '' || seedsDir === '' || (!canUseSessionDataCreate && typeof agents.create !== 'function')) {
+      return null
+    }
     const loadedSeed = readImSessionSeed(seedsDir, opts.threadId, targetSid)
     if (loadedSeed == null || loadedSeed.events.length === 0) return null
     const hadRoleBeforeSeed = pluginSessionRoleOf(targetSid) != null
@@ -1025,26 +1043,72 @@ export async function sendImSessionMessage(
     const seedSidRef = { current: targetSid }
     const seedLlmTargetRef: ScopedAgentLlmTargetRef = { current: agentOptions }
     let seedLlmTargetMounted = false
+    const closeSeedDataQuietly = async (data: unknown): Promise<void> => {
+      if (data == null || typeof data !== 'object') return
+      const rec = data as {
+        close?: () => Promise<unknown> | unknown
+        dispose?: () => Promise<unknown> | unknown
+        [Symbol.asyncDispose]?: () => Promise<unknown> | unknown
+      }
+      try {
+        const asyncDisp = rec[Symbol.asyncDispose]
+        if (typeof rec.close === 'function') await rec.close()
+        else if (typeof rec.dispose === 'function') await rec.dispose()
+        else if (typeof asyncDisp === 'function') await asyncDisp.call(rec)
+      } catch { /* 清理失败不阻断降级 */ }
+    }
     try {
-      const handle = await agents.create({
-        sessionId: targetSid,
-        seed: loadedSeed.events,
-        meta: {
-          cwd: imSessionCwd,
-          agentPreset: deps.agentPreset,
-          origin: 'subagent',
-          delegationDepth: 1,
-          seedLength: loadedSeed.events.length,
-        },
-        agentOptions,
-        setup: buildImSetup(targetSid, (ctx) => { seedCapturedCtx = ctx }, seedSidRef, () => { seedLlmTargetMounted = true }),
-      })
+      const seedSetup = buildImSetup(
+        targetSid,
+        (ctx) => { seedCapturedCtx = ctx },
+        seedSidRef,
+        () => { seedLlmTargetMounted = true },
+      )
+      let handle: unknown
+      if (canUseSessionDataCreate) {
+        // DSH 0.4.0-rc.2：agents.create({ seed }) 拒绝非空 seed 且逻辑头拒绝未知键（如 seedLength），
+        // 必须改走 sessionData.create(id, meta, { seed }) → agents.createFromData(data, { agentOptions, setup })
+        const createdData = await sessionDataSvc!.create!(
+          targetSid,
+          {
+            cwd: imSessionCwd,
+            agentPreset: deps.agentPreset,
+            origin: 'subagent',
+            delegationDepth: 1,
+          },
+          { seed: loadedSeed.events },
+        )
+        try {
+          handle = await createFromDataFn!.call(agents, createdData, {
+            agentOptions,
+            setup: seedSetup,
+          })
+        } catch (createErr) {
+          await closeSeedDataQuietly(createdData)
+          throw createErr
+        }
+      } else {
+        handle = await agents.create!({
+          sessionId: targetSid,
+          seed: loadedSeed.events,
+          meta: {
+            cwd: imSessionCwd,
+            agentPreset: deps.agentPreset,
+            origin: 'subagent',
+            delegationDepth: 1,
+            seedLength: loadedSeed.events.length,
+          },
+          agentOptions,
+          setup: seedSetup,
+        })
+      }
       const extracted = agentOfHandle(handle)
       if (extracted != null) {
         const restoredAgent = extracted as Record<string, unknown>
         const actualSid = String(restoredAgent.id ?? targetSid).trim() || targetSid
         seedSidRef.current = actualSid
         if (actualSid !== targetSid) {
+          migrateScopedCleanSystemPromptSession(targetSid, actualSid)
           if (!hadRoleBeforeSeed && !imAgentHandles.has(targetSid)) {
             unregisterPluginSession(targetSid)
           } else {
@@ -1255,6 +1319,7 @@ export async function sendImSessionMessage(
             const actualSid = String(agent.id ?? resumeTargetId).trim() || resumeTargetId
             resumeSidRef.current = actualSid
             if (actualSid !== resumeTargetId) {
+              migrateScopedCleanSystemPromptSession(resumeTargetId, actualSid)
               if (!hadRoleBeforeResume && !imAgentHandles.has(resumeTargetId)) {
                 unregisterPluginSession(resumeTargetId)
               } else {
@@ -1389,6 +1454,7 @@ export async function sendImSessionMessage(
       sid = String(agent.id ?? proposedId)
       createSidRef.current = sid
       if (sid !== proposedId) {
+        migrateScopedCleanSystemPromptSession(proposedId, sid)
         if (!hadRoleBeforeCreate && !imAgentHandles.has(proposedId)) {
           unregisterPluginSession(proposedId)
         } else {
@@ -1911,6 +1977,7 @@ export async function sendImSessionMessage(
       let agentErrorMsg = ''
       let disposeAgentErrorListener: (() => void) | null = null
       let disposeRequestErrorListener: (() => void) | null = null
+      let disposeRequestFinishListener: (() => void) | null = null
       try {
         const agentCtx = (agent as { ctx?: { on?: (event: string, listener: (...args: unknown[]) => unknown) => unknown } }).ctx
         if (agentCtx != null && typeof agentCtx.on === 'function') {
@@ -1932,6 +1999,25 @@ export async function sendImSessionMessage(
             if (clean !== '') agentErrorMsg = clean
           })
           if (typeof rawDisposer === 'function') disposeAgentErrorListener = rawDisposer as () => void
+
+          // DSH 0.4.0-rc.2：agent/request-finish 取代已移除的 agent/request-error（保留下方旧事件监听兼容老宿主）
+          const rawReqFinishDisposer = agentCtx.on('agent/request-finish', async (...args: unknown[]) => {
+            const next = args.length > 0 && typeof args[args.length - 1] === 'function'
+              ? (args[args.length - 1] as () => Promise<unknown> | unknown)
+              : null
+            try {
+              const p = args[0] as { reason?: { kind?: unknown; failure?: unknown } } | undefined
+              const kind = typeof p?.reason?.kind === 'string' ? p.reason.kind : ''
+              if (kind === 'error' || kind === 'aborted') {
+                const summary = extractRequestErrorSummary(p?.reason?.failure ?? p)
+                if (summary !== '') lastRequestErrorMsg = summary
+              } else if (kind !== '') {
+                lastRequestErrorMsg = ''
+              }
+            } catch { /* 只读观察绝不干扰 DSH 原有重试链 */ }
+            return next != null ? await next() : undefined
+          })
+          if (typeof rawReqFinishDisposer === 'function') disposeRequestFinishListener = rawReqFinishDisposer as () => void
 
           const rawReqErrDisposer = agentCtx.on('agent/request-error', async (...args: unknown[]) => {
             const next = args.length > 0 && typeof args[args.length - 1] === 'function'
@@ -2043,6 +2129,10 @@ export async function sendImSessionMessage(
         if (disposeRequestErrorListener != null) {
           try { disposeRequestErrorListener() } catch { /* 静默忽略 */ }
           disposeRequestErrorListener = null
+        }
+        if (disposeRequestFinishListener != null) {
+          try { disposeRequestFinishListener() } catch { /* 静默忽略 */ }
+          disposeRequestFinishListener = null
         }
       }
       if (imAbortedSessions.has(sid)) {

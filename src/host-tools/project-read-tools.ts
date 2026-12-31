@@ -31,6 +31,7 @@ import {
   scriptIdOfCmd,
 } from '../scriptrunner.js'
 import { UNIT_SCRIPT_COMPACT_HINT } from './node-authoring-guide.js'
+import { formatToolManualPointer } from './assistant-manuals.js'
 import { load, readAllEvents } from '../store.js'
 import { agentCwdOf, allocateCharBudgets, assertNotScopedSubagent, castImageAttachmentRef, collectActiveNotesByUnit, collectModuleTasks, computeBoardStats, formatUnitCandidateLine, headingNumOf, hostAssetRootOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectMarkdownFormulaDetails, listRegisteredProjects, type NormalizedImageRef, parseQueryNumAndTitle, projectCandidateSchema, type ProjectProgressStats, readUnitOutputText, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, textBlock, uiActionSchema, type UnitCandidate, unitCandidateSchema } from './shared.js'
 import { buildConfirmTargetKey, checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
@@ -222,10 +223,10 @@ function collectProjectBoundOriginals(dataRoot: string, nodes: readonly Unit[]):
 export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_list_projects',
-    description: '列出方案工作台中已登记/历史打开过的方案项目摘要（项目名、路径标识、总节点数、已完成/进行中/待确认统计与最近更新时间），支持按关键字过滤。只读。',
+    description: `只读列出工作台已登记方案项目摘要（名称、路径、节点进度与更新时间），支持 keyword 过滤。${formatToolManualPointer('solution_list_projects')}`,
     parameters: {
-      keyword: { type: 'string', description: '可选：按项目名、场景名或目录名模糊过滤' },
-      limit: { type: 'integer', description: '可选：最多返回条数，默认 30，上限 100' },
+      keyword: { type: 'string', description: '可选：项目名/场景名/目录名模糊过滤' },
+      limit: { type: 'integer', description: '可选：返回上限（默认 30，上限 100）' },
     },
     output: {
       schema: {
@@ -321,14 +322,14 @@ export function buildListProjectsTool(deps: HostToolsDeps): ToolDefinition {
 export function buildProjectSnapshotTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_project_snapshot',
-    description: '读取指定或当前方案项目的精简全景快照：带章节编号的目录树进度、实时双池调度就绪摘要与未提交前置表单提醒、项目各节点已绑定的全局「文件管理（orig:<id>）」参考文件汇总、未确认/待补节点列表、项目信息表单字段值摘要、当前项目真实可用模板变量目录（templateVars），以及项目内 成果/、_源/ 等工作区文件清单（自动排除版本快照目录；传入 fileQuery 时会穿透扫描 _源/媒体/）。project 可省略（自动按当前会话所在项目目录匹配）；支持通过 query 按章节编号前缀（如 "4.4" / "4.4.5"）、章节/节点标题或 ID 精准过滤目录树，通过 fileQuery / fileLimit 按路径、文件名或扩展名（如 ".xlsx"、".svg"、"成果"、"_源/媒体"）筛选工作区文件清单。仅传 fileQuery（未传 query / includeAllOutline）时默认启用 filesOnly 精简返回。只读。',
+    description: `只读获取方案项目全景快照：章节编号目录进度、双池就绪与未提交表单提醒、已挂全局原件（orig:<id>）汇总、待确认/待补节点、表单值、可用模板变量（templateVars）及 成果/_源 文件清单。project 省略按会话目录匹配；支持 query 过滤目录树、fileQuery 筛选文件（仅传 fileQuery 默认 filesOnly）。${formatToolManualPointer('solution_project_snapshot')}`,
     parameters: {
-      project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称（支持模糊匹配）；省略时自动按当前会话所在项目目录匹配' },
-      query: { type: 'string', description: '可选：按章节编号前缀（如 "4.4" / "4.4.5"）、节点标题、ID 或所属父章节模糊过滤目录树，自动附带祖先链与命中章节的全部子孙节点' },
-      includeAllOutline: { type: 'boolean', description: '可选：总节点超过 500 时是否返回更多目录项（默认 false，仅先返回全部章节骨架以节省上下文）' },
-      fileQuery: { type: 'string', description: '可选：按路径、文件名或扩展名忽略大小写子串过滤项目文件清单（如 ".xlsx"、".svg"、"素材库"、"成果"、"_源/媒体"；会穿透扫描 _源/媒体/）' },
-      fileLimit: { type: 'integer', description: '可选：工作区文件清单最多返回条目数（范围 1–200，默认 40）' },
-      filesOnly: { type: 'boolean', description: '可选：仅返回项目基础进度与匹配的文件清单，省略目录树、表单摘要与模板变量以节省上下文；当仅传 fileQuery 而未传 query / includeAllOutline 时默认自动启用' },
+      project: { type: 'string', description: '可选：项目路径或名称（省时按会话目录匹配）' },
+      query: { type: 'string', description: '可选：按章节编号前缀/标题/ID 过滤目录树（含祖先与子孙）' },
+      includeAllOutline: { type: 'boolean', description: '可选：>500 节点时返回更多目录项（默认 false）' },
+      fileQuery: { type: 'string', description: '可选：按路径/文件名/扩展名筛选工作区文件（穿透 _源/媒体/）' },
+      fileLimit: { type: 'integer', description: '可选：文件清单上限（1–200，默认 40）' },
+      filesOnly: { type: 'boolean', description: '可选：仅返进度与文件清单（仅传 fileQuery 时默认开启）' },
     },
     output: {
       schema: {
@@ -1365,22 +1366,22 @@ function renderFormSpecLines(fs: FormSpecView, headingPrefix = '##'): string[] {
 export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_read_unit',
-    description: '读取指定或当前方案项目的节点正文或整章内容（同时支持 task 节点与 module 章节目录，支持 unitId、章节编号如 "4.4.5" / "4.4.5.1"、编号+标题如 "4.4.5 第三方接入服务" 及标题模糊匹配）。返回该节点的完整原始 Markdown 正文（原样包含所有 `<!-- orientation:... -->` / `<!-- fmt:... -->` / `<!-- 表格|... -->` 排版与公式注释，不做隐藏或剥离），已读取的节点无需再调用 `read` 复读磁盘文件。查多节或整章时请优先传章节编号/章节名，或使用 units 数组（最多 12 项）在一次工具调用中批量读取，不要逐节串行调用。project 省略时自动按当前会话所在项目目录匹配，共享 maxChars（默认 16000，上限 40000）防上下文溢出。只读。',
+    description: `只读读取方案节点正文或整章内容（支持 task/module、ID/章节号/标题模糊匹配，原样保留全部排版与公式注释，无需再读磁盘文件）。查多节/整章优先传章名或 units[]（最多 12 项）一次批量读取。project 省略按会话目录匹配，共享 maxChars（默认 16000，上限 40000）。${formatToolManualPointer('solution_read_unit')}`,
     parameters: {
-      project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
-      unit: { type: 'string', description: '可选（与 units 至少传一个）：单个目标节点/章节的 ID、章节编号（如 "4.4.5"）或标题' },
+      project: { type: 'string', description: '可选：项目路径或名称（省时按会话目录匹配）' },
+      unit: { type: 'string', description: '可选（与 units 至少其一）：单节/章 ID、编号或标题' },
       units: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选（与 unit 至少传一个）：批量读取多个节点或章节（最多 12 项，每项支持 ID / 章节编号 / 编号+标题 / 模糊标题），按总字数预算共享 maxChars',
+        description: '可选（与 unit 至少其一）：批量读最多 12 节/章，共享 maxChars',
       },
-      maxChars: { type: 'integer', description: '可选：正文总最大返回字符数，默认 16000，范围 200–40000' },
-      includeSpec: { type: 'boolean', description: '可选：是否附带节点规格（模式、前置依赖状态、产物路径、绑定技能、验收标准与提示词摘录）；默认 false，但目标为表单节点或尚无已生成正文时会自动开启' },
-      sheet: { type: 'string', description: '可选（仅单节读取 .xlsx 产物时生效）：按工作表名模糊匹配或 1 起序号筛选单张工作表' },
-      rowStart: { type: 'integer', description: '可选（仅单节读取 .xlsx 产物时生效）：1 起 Excel 行号，读取大表指定行区间' },
-      maxRows: { type: 'integer', description: '可选（仅单节读取 .xlsx 产物时生效）：单表最大返回行数，默认 150，范围 10–500' },
-      tailRows: { type: 'integer', description: '可选（仅单节读取 .xlsx 产物时生效）：直读每张匹配工作表的首行表头与末尾 N 个非空行，便于查看总计/合计行与公式' },
-      search: { type: 'string', description: '可选（仅单节读取 .xlsx 产物时生效）：跨该 .xlsx 全部工作表按关键词搜索单元格文本与公式并带行号坐标返回' },
+      maxChars: { type: 'integer', description: '可选：总最大字符数（默认 16000，200–40000）' },
+      includeSpec: { type: 'boolean', description: '可选：附带节点规格（模式/依赖/技能/验收/提示词；表单或空正文默认开）' },
+      sheet: { type: 'string', description: '可选（单节 .xlsx）：表名模糊匹配或 1 起序号' },
+      rowStart: { type: 'integer', description: '可选（单节 .xlsx）：1 起起始行号' },
+      maxRows: { type: 'integer', description: '可选（单节 .xlsx）：单表最大行数（默认 150，10–500）' },
+      tailRows: { type: 'integer', description: '可选（单节 .xlsx）：直读表头+末尾 N 非空行' },
+      search: { type: 'string', description: '可选（单节 .xlsx）：全表搜索文本与公式' },
     },
     output: {
       schema: {
@@ -2063,18 +2064,18 @@ export function buildReadUnitTool(deps: HostToolsDeps): ToolDefinition {
 export function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_add_unit_note',
-    description: '仅用于向指定或当前项目节点追加补充说明/备忘（支持同时关联全局「文件管理」的 orig:<id> 参考文件，并兼容已有文件名）；若用户要求直接修改、替换或删改章节正文，请改用 solution_edit_unit。project 省略时自动按当前会话所在项目目录匹配。在 IM 对话中受跨轮 confirmToken 二次确认门控：首次调用返回待确认预览与 confirmToken，须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘。严禁且不会修改节点正文或确认状态。',
+    description: `向指定或当前项目节点追加补充说明/备忘（支持关联 orig:<id> 参考文件，绝不改正文或确认态；改正文请用 solution_edit_unit）。须跨轮 confirmToken 二次确认。${formatToolManualPointer('solution_add_unit_note')}`,
     parameters: {
-      project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
-      unit: { type: 'string', required: true, description: '目标节点 unitId 或节点标题（支持模糊匹配）' },
-      note: { type: 'string', required: true, description: '要追加写入该节点的补充说明或讨论结论（1–4000 字）' },
+      project: { type: 'string', description: '可选：项目路径或名称（省时按会话目录匹配）' },
+      unit: { type: 'string', required: true, description: '目标节点 unitId 或标题' },
+      note: { type: 'string', required: true, description: '追加补充说明（1–4000 字）' },
       files: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选：同时关联的全局「文件管理」文件引用（orig:<id>）或已有文件名列表',
+        description: '可选：关联全局原件（orig:<id>）或已有文件名列表',
       },
-      confirmed: { type: 'boolean', description: '确认标志：IM 对话中须在用户下一轮明确同意后传 true；首次调用省略或传 false 时返回待确认预览' },
-      confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）' },
+      confirmed: { type: 'boolean', description: '确认标志：用户同意后传 true；否则仅预览' },
+      confirmToken: { type: 'string', description: '跨轮确认令牌（原样回传上次预览值）' },
     },
     output: {
       schema: {
@@ -2227,14 +2228,14 @@ export function buildAddUnitNoteTool(deps: HostToolsDeps): ToolDefinition {
 export function buildCheckTableFormulasTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_check_table_formulas',
-    description: '对传入的 Markdown 带公式表格或指定项目节点正文执行纯 TS 公式重算与验算，检查 #REF! / #DIV/0! / #CYCLE! / #NUM! / #ERROR! 错误并返回精确数值汇总。公式元数据注释须紧贴 Markdown 表格表头上一行，标准 JSON 语法示例：<!-- 表格|公式={"C4":{"f":"=SUM(C2:C3)"}} -->（列号为 A/B/C…，1-based 行号对应表头为第 1 行、数据首行为第 2 行）。重算回写自动保留单元格属性标记（【底纹=#RRGGBB】/【框线=...】/【对齐=...】/【合并左】/【合并上】等）。只读。',
+    description: `只读纯 TS 重算并验算 Markdown 带公式表格或节点正文，检查 #REF!/#DIV/0!/#CYCLE!/#NUM!/#ERROR!。公式注释紧贴表头上一行，标准 JSON 示例：<!-- 表格|公式={"C4":{"f":"=SUM(C2:C3)"}} -->（列号 A/B/C…，表头为第 1 行、数据首行为第 2 行），保留单元格属性标记。${formatToolManualPointer('solution_check_table_formulas')}`,
     parameters: {
       markdown: {
         type: 'string',
-        description: '可选：直接传入待验算的 Markdown 文本。公式元数据注释须紧贴 Markdown 表格表头上一行，标准 JSON 语法示例：<!-- 表格|公式={"C4":{"f":"=SUM(C2:C3)"}} -->（列号 A/B/C…，1-based 行号中表头为第 1 行、数据首行为第 2 行，可与其它表格属性用 | 分隔）',
+        description: '可选：待验算 Markdown；公式注释须紧贴 Markdown 表格表头上一行，标准 JSON 示例：<!-- 表格|公式={"C4":{"f":"=SUM(C2:C3)"}} -->（表头第 1 行、数据首行第 2 行）',
       },
-      project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称（省略时自动按当前会话所在项目目录匹配，与 unit 搭配读取节点正文）' },
-      unit: { type: 'string', description: '可选：目标节点 unitId 或节点标题（用于读取指定或当前项目节点正文）' },
+      project: { type: 'string', description: '可选：项目路径或名称（省时按会话目录匹配）' },
+      unit: { type: 'string', description: '可选：节点 unitId 或标题' },
     },
     output: {
       schema: {

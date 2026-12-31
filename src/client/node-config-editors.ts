@@ -50,13 +50,17 @@ export function useInstalledSkills(active: boolean): { skills: InstalledSkill[];
 
 let cachedModelsCatalog: AvailableModelsResponse | null = null
 let cachedModelsAt = 0
-const MODELS_CACHE_TTL_MS = 30_000
+let modelsCacheEpoch = 0
+let inflightModelsPromise: Promise<AvailableModelsResponse & { error?: string }> | null = null
+const MODELS_CACHE_TTL_MS = 180_000
 export const SW_AI_MODELS_UPDATED_EVENT = 'sw-ai-models-updated'
 
 /** 清空可用模型目录缓存，并通知已打开的工作台助手 / 节点配置刷新最新默认模型 */
 export function invalidateAvailableModelsCache(broadcast = true): void {
   cachedModelsCatalog = null
   cachedModelsAt = 0
+  modelsCacheEpoch += 1
+  inflightModelsPromise = null
   if (broadcast && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     try {
       window.dispatchEvent(new CustomEvent(SW_AI_MODELS_UPDATED_EVENT))
@@ -64,7 +68,25 @@ export function invalidateAvailableModelsCache(broadcast = true): void {
   }
 }
 
-/** 拉取 DSH 可用供应商、模型及各模型支持的推理等级清单（带轻量模块级缓存，支持全局配置热更新） */
+function fetchAvailableModelsSingleFlight(): Promise<AvailableModelsResponse & { error?: string }> {
+  if (inflightModelsPromise != null) return inflightModelsPromise
+  const reqEpoch = modelsCacheEpoch
+  const p = apiGet<AvailableModelsResponse & { error?: string }>(API + '/models')
+    .then((j) => {
+      if (j != null && j.ok === true && reqEpoch === modelsCacheEpoch) {
+        cachedModelsCatalog = j
+        cachedModelsAt = Date.now()
+      }
+      return j
+    })
+    .finally(() => {
+      if (inflightModelsPromise === p) inflightModelsPromise = null
+    })
+  inflightModelsPromise = p
+  return p
+}
+
+/** 拉取 DSH 可用供应商、模型及各模型支持的推理等级清单（带 3 分钟模块级缓存与单飞去重，支持全局配置热更新） */
 export function useAvailableModels(active: boolean): {
   catalog: AvailableModelsResponse | null
   loading: boolean
@@ -80,6 +102,8 @@ export function useAvailableModels(active: boolean): {
     const onUpdated = (): void => {
       cachedModelsCatalog = null
       cachedModelsAt = 0
+      modelsCacheEpoch += 1
+      inflightModelsPromise = null
       setRefreshTick((n) => n + 1)
     }
     window.addEventListener(SW_AI_MODELS_UPDATED_EVENT, onUpdated)
@@ -94,15 +118,13 @@ export function useAvailableModels(active: boolean): {
     }
     let alive = true
     setLoading(true)
-    apiGet<AvailableModelsResponse & { error?: string }>(API + '/models')
+    fetchAvailableModelsSingleFlight()
       .then((j) => {
         if (!alive) return
         if (j == null || j.ok !== true) {
           setError(String(j?.error ?? '读取可用模型清单失败'))
           return
         }
-        cachedModelsCatalog = j
-        cachedModelsAt = Date.now()
         setError('')
         setCatalog(j)
       })

@@ -21,6 +21,19 @@ export {
 
 /* ---------------- 1. 工具动作自然中文映射 ---------------- */
 
+const STRUCTURED_OUTPUT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'structured_output',
+  'structured_output_writer',
+  'structured_output_reviewer',
+  'structured_output_text',
+])
+
+/** 判定工具名是否为结构化交卷工具（含裸名与三角色独占工具名，忽略大小写与前后空白） */
+export function isStructuredOutputToolName(toolName: string): boolean {
+  const key = String(toolName ?? '').trim().toLowerCase()
+  return key !== '' && STRUCTURED_OUTPUT_TOOL_NAMES.has(key)
+}
+
 const TOOL_PHASE_MAP: Readonly<Record<string, string>> = {
   read: '正在查阅资料',
   read_file: '正在查阅资料',
@@ -41,6 +54,9 @@ const TOOL_PHASE_MAP: Readonly<Record<string, string>> = {
   shell: '正在执行脚本',
   skill: '正在加载技能',
   structured_output: '正在整理结果',
+  structured_output_writer: '正在整理结果',
+  structured_output_reviewer: '正在整理结果',
+  structured_output_text: '正在整理结果',
   todo_write: '正在梳理步骤',
   subagent: '正在协同处理',
   subagent_fork: '正在协同处理',
@@ -136,6 +152,8 @@ export interface ToolAnomalyInput {
   projectDir?: string
   /** 连续 readscope 拦截次数 */
   readscopeDenials?: number
+  /** 连续角色工具隔离拦截次数 */
+  hostIsolationDenials?: number
   /** 同类工具连续报错次数 */
   consecutiveToolErrors?: number
   /** 节点期望模型 / 请求头实际模型 */
@@ -155,6 +173,7 @@ const SANDBOX_DENIED_RE = /\bFS_SANDBOX_DENIED\b|\bSANDBOX_ESCALATION_REJECTED\b
 const SHELL_TOOL_NAMES = new Set(['bash', 'shell', 'pwsh', 'powershell'])
 const SHELL_CWD_DENIED_RE = /cwd\s*不在授权工作区|不在授权工作区|工具不可用/i
 const READSCOPE_DENIAL_RE = /读范围外|写范围外|只读审稿模式禁止|技能不在本节白名单|必须给\s*path|只许搜本节与上游范围内的目录|readscope/i
+const HOST_ISOLATION_DENIAL_RE = /方案工作台隔离策略|不属于当前角色|仅开放当前角色最小工具白名单|未获授权/
 const RATE_LIMIT_RE = /\bRATE_LIMIT\b|\bhttp\s*429\b|status(?:\s*code)?[:=\s]*429|error\s*429|too many requests|rate\s*limit|请求过于频繁|触发限流/i
 const NETWORK_ERR_RE = /\bECONNRESET\b|\bETIMEDOUT\b|\bENOTFOUND\b|\bECONNREFUSED\b|socket hang up|fetch failed|network error|connection reset|网络断连|网络超时/i
 const WEB_TOOL_NAMES = new Set(['web_fetch', 'web_search', 'fetch'])
@@ -215,6 +234,12 @@ export function isReadscopeDenialText(text: string): boolean {
   return s !== '' && READSCOPE_DENIAL_RE.test(s)
 }
 
+/** 判断工具报错文本是否属于本插件角色工具白名单隔离（host-isolation）拦截 */
+export function isHostIsolationDenialText(text: string): boolean {
+  const s = String(text ?? '')
+  return s !== '' && HOST_ISOLATION_DENIAL_RE.test(s)
+}
+
 /** 单轮连续运行空转提醒步数阈值（放宽至 35 步，避免带绘图/表格技能的 26–30 步健康任务被误判） */
 export const STEP_SPIN_THRESHOLD = 35
 
@@ -233,8 +258,8 @@ export function inspectToolResultAnomaly(input: ToolAnomalyInput): DiagAlert | n
   const combined = errorCode !== '' ? `${errorCode}\n${resultText}` : resultText
   const step = typeof input.step === 'number' && Number.isFinite(input.step) ? Math.floor(input.step) : undefined
 
-  // 受控子代理通过 structured_output 正常交卷完成，不再对收尾步触发异常告警（尤其是 STEP_SPIN_LIMIT）
-  if (toolName.toLowerCase() === 'structured_output' && !hasError) {
+  // 受控子代理通过结构化交卷工具正常交卷完成，不再对收尾步触发异常告警（尤其是 STEP_SPIN_LIMIT）
+  if (isStructuredOutputToolName(toolName) && !hasError) {
     return null
   }
 
@@ -295,6 +320,24 @@ export function inspectToolResultAnomaly(input: ToolAnomalyInput): DiagAlert | n
   }
 
   // 2) [取材闸门/配置] —— 告警
+  const isoDenials = typeof input.hostIsolationDenials === 'number' && Number.isFinite(input.hostIsolationDenials)
+    ? Math.floor(input.hostIsolationDenials)
+    : 0
+  if (isoDenials >= 2) {
+    return {
+      category: 'scope_config',
+      label: '[取材闸门/配置]',
+      severity: 'warning',
+      shouldAbort: false,
+      code: 'ROLE_TOOL_ISOLATION_DENIAL',
+      summary: `角色工具隔离连续拦截 ${isoDenials} 次${toolName !== '' ? `（${toolName}）` : ''}：当前模型渠道可能未正确传递本角色可用工具定义，请检查模型配置或更换原生直连模型`,
+      detail: resultText.slice(0, 500),
+      at,
+      ...(toolName !== '' ? { toolName } : {}),
+      ...(step != null ? { step } : {}),
+    }
+  }
+
   const denials = typeof input.readscopeDenials === 'number' && Number.isFinite(input.readscopeDenials)
     ? Math.floor(input.readscopeDenials)
     : 0
@@ -498,9 +541,11 @@ export function formatDesensitizedDiagSummary(
 
   const advice = diag.category === 'sandbox'
     ? '建议操作：点击「清理并重跑」重置本节运行态；若持续复现，请检查工作区目录权限或沙箱配置。'
-    : diag.category === 'scope_config'
-      ? '建议操作：核对本节关联附件、上游依赖及模型/推理等级配置后重试。'
-      : '建议操作：稍候重试或发送纠偏指令引导模型收敛。'
+    : diag.code === 'ROLE_TOOL_ISOLATION_DENIAL'
+      ? '建议操作：当前模型渠道可能未正确传递本角色可用工具定义，请检查模型配置或更换原生直连模型后重试。'
+      : diag.category === 'scope_config'
+        ? '建议操作：核对本节关联附件、上游依赖及模型/推理等级配置后重试。'
+        : '建议操作：稍候重试或发送纠偏指令引导模型收敛。'
 
   const lines: string[] = [
     `### 哨兵诊断报告 ${diag.label}`,
@@ -854,6 +899,8 @@ export interface SessionMetrics {
   cost?: number
   cacheHitPct: number
   tokPerSec: number
+  /** 最近一次有效生成步的真实流式吐字速度（tok/s，仅 >0 时输出） */
+  lastTokPerSec?: number
   model?: string
   reasoningEffort?: string
 }
@@ -1380,24 +1427,96 @@ function extractUiActionsFromToolResult(
   return mergeUniqueUiActions(undefined, out)
 }
 
-function estimateStreamDurationMs(ev: Record<string, unknown>, stepStartTime: number, evTime: number): number {
-  const data = ev.data as { stream?: unknown[] } | undefined
-  if (Array.isArray(data?.stream) && data.stream.length >= 2) {
-    let minT = Infinity
-    let maxT = -Infinity
-    for (const item of data.stream) {
-      if (item == null || typeof item !== 'object') continue
-      const t = (item as { time?: unknown; time0?: unknown }).time ?? (item as { time0?: unknown }).time0
-      if (typeof t === 'number' && Number.isFinite(t)) {
-        if (t < minT) minT = t
-        if (t > maxT) maxT = t
-      }
-    }
-    if (Number.isFinite(minT) && Number.isFinite(maxT) && maxT > minT) {
-      return maxT - minT
+const PACKED_CHUNK_ROW_TYPES = new Set(['text-chunks', 'reasoning-chunks', 'tool-call-chunks'])
+const DELTA_CHUNK_SUBTYPES = new Set(['reasoning-delta', 'text-delta', 'tool-call-delta'])
+
+function sumNonNegFiniteNumbers(raw: unknown): { sum: number; count: number } {
+  if (!Array.isArray(raw)) return { sum: 0, count: 0 }
+  let sum = 0
+  let count = 0
+  for (const d of raw) {
+    if (typeof d === 'number' && Number.isFinite(d) && d >= 0) {
+      sum += d
+      count += 1
     }
   }
-  if (stepStartTime > 0 && evTime > stepStartTime) {
+  return { sum, count }
+}
+
+/**
+ * 提取单条顶层流式分片事件（未封包 `assistant/chunk` 或落盘封包 `*-chunks` 行）的起止时间跨度。
+ */
+function extractChunkEventSpan(
+  type: string,
+  ev: Record<string, unknown>,
+  data: Record<string, unknown>,
+  evTime: number,
+): { start: number; end: number; count: number } | null {
+  if (type === 'assistant/chunk') {
+    const chunk = (data.chunk != null && typeof data.chunk === 'object' ? data.chunk : null) as Record<string, unknown> | null
+    const chunkType = typeof chunk?.type === 'string'
+      ? chunk.type
+      : (typeof data.type === 'string' ? data.type : '')
+    if (chunk == null && !DELTA_CHUNK_SUBTYPES.has(chunkType)) return null
+    if (evTime > 0) return { start: evTime, end: evTime, count: 1 }
+    return null
+  }
+  if (PACKED_CHUNK_ROW_TYPES.has(type)) {
+    const rawTime0 = ev.time0
+    const time0 = typeof rawTime0 === 'number' && Number.isFinite(rawTime0) && rawTime0 > 0
+      ? rawTime0
+      : evTime
+    if (time0 <= 0) return null
+    const { sum: dtSum, count: validDtCount } = sumNonNegFiniteNumbers(data.dt)
+    return { start: time0, end: time0 + dtSum, count: 1 + validDtCount }
+  }
+  return null
+}
+
+function estimateLegacyStreamArrayDurationMs(ev: Record<string, unknown>): number {
+  const data = ev.data as { stream?: unknown[] } | undefined
+  if (!Array.isArray(data?.stream) || data.stream.length === 0) return 0
+  let minT = Infinity
+  let maxT = -Infinity
+  for (const item of data.stream) {
+    if (item == null || typeof item !== 'object') continue
+    const rec = item as { time?: unknown; time0?: unknown; data?: { dt?: unknown } }
+    const t0 = typeof rec.time === 'number' && Number.isFinite(rec.time) && rec.time > 0
+      ? rec.time
+      : (typeof rec.time0 === 'number' && Number.isFinite(rec.time0) && rec.time0 > 0 ? rec.time0 : 0)
+    if (t0 <= 0) continue
+    const { sum: dtSum } = sumNonNegFiniteNumbers(rec.data?.dt)
+    const tEnd = t0 + dtSum
+    if (t0 < minT) minT = t0
+    if (tEnd > maxT) maxT = tEnd
+  }
+  if (Number.isFinite(minT) && Number.isFinite(maxT) && maxT > minT) {
+    return maxT - minT
+  }
+  return 0
+}
+
+function estimateStreamDurationMs(
+  ev: Record<string, unknown>,
+  stepStartTime: number,
+  evTime: number,
+  stepFirstChunkTime = 0,
+  stepLastChunkTime = 0,
+  stepChunkCount = 0,
+): number {
+  // 1) 真实流式首尾分片差（绕开持久化 assistant/message.time 打在流式开始时刻的问题，同时扣除 TTFT / Prefill）
+  if (stepFirstChunkTime > 0 && stepLastChunkTime > stepFirstChunkTime) {
+    return stepLastChunkTime - stepFirstChunkTime
+  }
+  // 2) 单分片且 assistant/message 时间戳明确晚于首片
+  if (stepFirstChunkTime > 0 && stepChunkCount === 1 && evTime > stepFirstChunkTime) {
+    return evTime - stepFirstChunkTime
+  }
+  // 3) 兼容历史 ev.data.stream 分片数组（含 dt[] 之和）
+  const legacyStreamDur = estimateLegacyStreamArrayDurationMs(ev)
+  if (legacyStreamDur > 0) return legacyStreamDur
+  // 4) 完全无任何分片事件时（非流式或存量单测固件）安全回退至 evTime - stepStartTime
+  if (stepFirstChunkTime === 0 && stepStartTime > 0 && evTime > stepStartTime) {
     return evTime - stepStartTime
   }
   return 0
@@ -1432,6 +1551,11 @@ export function extractChatMessagesFromEvents(
   let costSum = 0
   let totalGenMs = 0
   let totalGenOut = 0
+  let validGenSteps = 0
+  let lastStepTokPerSec = 0
+  let stepFirstChunkTime = 0
+  let stepLastChunkTime = 0
+  let stepChunkCount = 0
   let lastProvider = ''
   let lastModel = ''
   let lastReasoningEffort = ''
@@ -1440,6 +1564,7 @@ export function extractChatMessagesFromEvents(
   let currentTurn = 0
   let currentStep = 0
   let readscopeDenials = 0
+  let hostIsolationDenials = 0
   let consecutiveToolErrors = 0
   let lastErrorTool = ''
   let detectedAlert: DiagAlert | null = null
@@ -1496,8 +1621,13 @@ export function extractChatMessagesFromEvents(
         turnToolSteps = 0
         sawStepStartInTurn = false
         readscopeDenials = 0
+        hostIsolationDenials = 0
         consecutiveToolErrors = 0
         lastErrorTool = ''
+        stepFirstChunkTime = 0
+        stepLastChunkTime = 0
+        stepChunkCount = 0
+        lastStepStartTime = 0
         clearNonAbortAlert()
         continue
       }
@@ -1508,6 +1638,9 @@ export function extractChatMessagesFromEvents(
         steps += 1
         turnSteps += 1
         sawStepStartInTurn = true
+        stepFirstChunkTime = 0
+        stepLastChunkTime = 0
+        stepChunkCount = 0
         lastStepStartTime = evTime
         const t = numVal(data.turn)
         if (t > turns) turns = t
@@ -1519,6 +1652,32 @@ export function extractChatMessagesFromEvents(
             toolCounts,
             at: evTime || undefined,
           }))
+        }
+        continue
+      }
+
+      if (type === 'step/end' || type === 'turn/end') {
+        stepFirstChunkTime = 0
+        stepLastChunkTime = 0
+        stepChunkCount = 0
+        lastStepStartTime = 0
+        continue
+      }
+
+      if (type === 'llm/retry-started' || type === 'llm/retry') {
+        stepFirstChunkTime = 0
+        stepLastChunkTime = 0
+        stepChunkCount = 0
+        if (evTime > 0) lastStepStartTime = evTime
+        continue
+      }
+
+      if (type === 'assistant/chunk' || PACKED_CHUNK_ROW_TYPES.has(type)) {
+        const span = extractChunkEventSpan(type, ev, data, evTime)
+        if (span != null) {
+          if (stepFirstChunkTime === 0 || span.start < stepFirstChunkTime) stepFirstChunkTime = span.start
+          if (span.end > stepLastChunkTime) stepLastChunkTime = span.end
+          stepChunkCount += span.count
         }
         continue
       }
@@ -1711,10 +1870,13 @@ export function extractChatMessagesFromEvents(
             tracked.brief = cleanBrief.length <= 160 ? cleanBrief : cleanBrief.slice(0, 159) + '…'
           }
         }
-        if (isError && isReadscopeDenialText(resultText)) {
+        if (isError && isHostIsolationDenialText(resultText)) {
+          hostIsolationDenials += 1
+        } else if (isError && isReadscopeDenialText(resultText)) {
           readscopeDenials += 1
         } else if (!isError) {
           readscopeDenials = 0
+          hostIsolationDenials = 0
         }
         if (isError) {
           if (toolName !== '' && toolName === lastErrorTool) consecutiveToolErrors += 1
@@ -1732,8 +1894,8 @@ export function extractChatMessagesFromEvents(
             pendingUiActions = mergeUniqueUiActions(pendingUiActions, extractedActions)
           }
         }
-        // 受控子代理通过 structured_output 正常交卷完成时，自动清除瞬时 info 级告警（含 STEP_SPIN_LIMIT / 已恢复的连续工具报错），不再补打空转告警
-        if (toolName.toLowerCase() === 'structured_output' && !isError && errorCode === '') {
+        // 受控子代理通过结构化交卷工具正常交卷完成时，自动清除瞬时 info 级告警（含 STEP_SPIN_LIMIT / 已恢复的连续工具报错），不再补打空转告警
+        if (isStructuredOutputToolName(toolName) && !isError && errorCode === '') {
           clearTransientInfoAlert()
           continue
         }
@@ -1750,6 +1912,7 @@ export function extractChatMessagesFromEvents(
           cwd,
           projectDir: opts?.projectDir,
           readscopeDenials,
+          hostIsolationDenials,
           consecutiveToolErrors,
           recentTools: allRecentTools,
           toolCounts,
@@ -1795,12 +1958,27 @@ export function extractChatMessagesFromEvents(
             { provider: effStepProvider, model: stepModel },
             evTime > 0 ? evTime : undefined,
           ).cost
-          const durMs = estimateStreamDurationMs(ev, lastStepStartTime, evTime)
+          const durMs = estimateStreamDurationMs(
+            ev,
+            lastStepStartTime,
+            evTime,
+            stepFirstChunkTime,
+            stepLastChunkTime,
+            stepChunkCount,
+          )
           if (out > 0 && durMs >= 50) {
             totalGenOut += out
             totalGenMs += durMs
+            validGenSteps += 1
+            if (durMs >= 200 || validGenSteps === 1) {
+              lastStepTokPerSec = Math.round((out * 1000) / durMs)
+            }
           }
         }
+        stepFirstChunkTime = 0
+        stepLastChunkTime = 0
+        stepChunkCount = 0
+        lastStepStartTime = 0
         const { text, thinking: rawThinking } = extractContentParts(msgObj.content ?? data.text)
         const thinking = rawThinking !== ''
           ? truncateDetailText(desensitizePaths(rawThinking, opts?.projectDir).trim(), MAX_THINKING_CHARS)
@@ -1907,6 +2085,7 @@ export function extractChatMessagesFromEvents(
       ...(cost > 0 ? { cost } : {}),
       cacheHitPct,
       tokPerSec,
+      ...(lastStepTokPerSec > 0 ? { lastTokPerSec: lastStepTokPerSec } : {}),
       ...(lastModel !== '' ? { model: lastModel } : {}),
       ...(lastReasoningEffort !== '' ? { reasoningEffort: lastReasoningEffort } : {}),
     },

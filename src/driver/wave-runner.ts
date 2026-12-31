@@ -2,6 +2,7 @@
  * DAG 波次并发调度与审稿执行器（schedule 层）：自动波次推进主循环、待派队列排空、独立只读审稿生命周期与受控子代理执行。
  */
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { randomUUID, createHash } from 'node:crypto'
 import { projectKey } from '../artifact.js'
@@ -28,10 +29,11 @@ import { existingMaterials, resolveMaterials } from '../materials.js'
 import { archiveVersion, ensureFirstVersion } from '../versions.js'
 import { deleteImHistorySnapshot, persistSessionHistorySnapshot, projectImHistoryDir } from '../imhistory.js'
 import { deleteImSessionSeed, persistImSessionSeed, projectImSeedsDir } from '../imseeds.js'
-import { desensitizePaths, formatLivePhase } from '../session-diag.js'
+import { readSessionLog } from '../sessionlog.js'
+import { desensitizePaths, extractTurnEndFromEvents, formatLivePhase } from '../session-diag.js'
 import { abortControllers, activeChildMeta, activeWaves, addReviewSession, attachFor, autoRunning, bumpLiveStamp, clearUnitAlert, clearUnitTransientAlert, concurrencyOf, type DisposeActivationStatus, disposeActivationWithStatus, type DriverDeps, emitImEvent, ensureAnchor, getLiveSessionEvents, getUnitAlert, isAutoRunning, isRunning, liveProgressByChild, notesCacheOf, OUT_SCHEMA, pendingUnitQueue, promptOf, pushEvidence, registerController, registerLiveChild, releaseReserved, removeReviewSession, reserving, resolveAgentOptionsOf, type ReviewAudit, reviewSet, unitNotes, type UnitResult, unregisterController, unregisterLiveChild, type WaveResult, writingCountOf } from './runtime-state.js'
 import { type Activation, allDispatchIds, awaitDispatched, blockBeforeDispatch, canUnblockForDispatch, claimUnit, driverWithRunOptions, interruptChildSafe, isOwnedByCurrentRun, judge, materializeSettledUnitImages, type MaterializeSettledImagesResult, packetText, planForBoard, readPromptTemplate, recalcArtifactFormulasIfNeeded, restorePrev, restorePrevMedia, settleScripted, slotsOf, stashPrev, stashPrevMedia, supportsSharedPrefix, TIMEOUT_PREFIX, unitTimeoutMsOf, withTimeout } from './judge-packet.js'
-import { cancelDirectAgent, shouldUseDirectAgent, startDirectAgentActivation } from './direct-agent.js'
+import { cancelDirectAgent, type DirectAgentActivationOptions, extractAssistantTextFromEvents, extractStructuredJsonFromText, shouldUseDirectAgent, startDirectAgentActivation } from './direct-agent.js'
 
 export { isOwnedByCurrentRun }
 
@@ -130,6 +132,11 @@ export async function disposeChildFailClosed(opts: {
   }
   const abortedScopeSnapshot = cid !== '' ? readScopeOf(cid) : null
   const status = await disposeActivationWithStatus(opts.act, opts.timeoutMs ?? 5000, opts.onTimeout)
+  // 节点结算/超时放行后立即注销运行态登记（避免已结束项目滞留在 globalLiveRunSummary 与悬浮球运行灯达 10 分钟）；
+  // readScope(aborted) / pluginSession 安全围栏仍按 Fail-Closed 延迟回收
+  if (cid !== '') {
+    unregisterLiveChild(cid)
+  }
   const runCleanup = (deferred: boolean): void => {
     if (cid !== '') {
       const curScope = readScopeOf(cid)
@@ -138,7 +145,6 @@ export async function disposeChildFailClosed(opts: {
         clearReadScope(cid)
         unregisterPluginSession(cid)
         clearSharedPrefixForChild(cid)
-        unregisterLiveChild(cid)
       }
     }
     try { opts.onCleanup?.() } catch { /* 忽略额外清理异常 */ }
@@ -614,6 +620,14 @@ async function startReview(
         const r = await withTimeout(act.result, Math.min(deps.maxUnitMs, 180000))
         const rec = r as unknown as { structured?: unknown; error?: unknown }
         structured = rec.structured ?? null
+        // DSH 0.4.0-rc.2：subagent 废弃 outputSchema 时 structured 可能为空，回退从返回文本中解析 JSON 裁决
+        if (structured == null) {
+          const fallbackText = extractSubagentText(r)
+          if (fallbackText != null && fallbackText.trim() !== '') {
+            const parsed = extractStructuredJsonFromText(fallbackText)
+            if (parsed !== undefined) structured = parsed
+          }
+        }
         if (structured == null && typeof rec.error === 'string' && rec.error.trim() !== '') {
           turnError = rec.error.trim()
         }
@@ -1405,6 +1419,124 @@ async function executeAiSlotScriptedUnit(ctx: {
   return scriptedRes
 }
 
+function sha1FileSafe(absPath: string): string | null {
+  try {
+    return createHash('sha1').update(readFileSync(absPath)).digest('hex')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 写手交卷 `taskId` 归属强校验（Prompt 726）：
+ * 若提交了非本节 `expectedTaskId`（或显式传入 `taskId` 字段但为空串），一律拒绝并引导自纠，防止跨节点串台误验收。
+ */
+export function validateWriterTaskIdArg(
+  expectedTaskId: string,
+  rawArgs: unknown,
+  targetAbs: string,
+): { ok: true } | { ok: false; error: string } {
+  const expected = String(expectedTaskId ?? '').trim()
+  if (expected === '' || rawArgs == null || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+    return { ok: true }
+  }
+  const rec = rawArgs as Record<string, unknown>
+  const hasTaskIdField = Object.prototype.hasOwnProperty.call(rec, 'taskId')
+  const submitted = typeof rec.taskId === 'string' ? rec.taskId.trim() : ''
+  if ((submitted !== '' && submitted !== expected) || (hasTaskIdField && submitted === '')) {
+    return {
+      ok: false,
+      error: '交卷 taskId 不匹配：当前会话任务为 "' + expected + '"（目标产物：' + targetAbs + '），但提交的 taskId 为 "' + (submitted || '（空）') + '"（疑似跨节点串台）。请确认仅写入本节目标产物后，以 structured_output_writer({ "taskId": "' + expected + '", "summary": "一句话" }) 重新交卷。',
+    }
+  }
+  return { ok: true }
+}
+
+/** 构造直连写手产物落盘闸门与空手完结同会话续催钩子（单波模式与滑动窗口模式共用） */
+function buildWriterDeliveryHooks(ctx: {
+  project: string
+  u: Unit
+  board: Board
+  scenario: ReturnType<NonNullable<DriverDeps['resolveScenario']>>
+  prevBackupPath: string | null
+  startT0: number
+  unitTimeoutMs: number
+  getChildId: () => string
+  isRunAborted: () => boolean
+}): Pick<DirectAgentActivationOptions, 'validateStructuredOutput' | 'onTurnCompletedWithoutDeliverable'> {
+  const { project, u, board, scenario, prevBackupPath, startT0, unitTimeoutMs, getChildId, isRunAborted } = ctx
+  const relOut = String(u.output ?? '').replace(/\\/g, '/')
+  const targetAbs = outputAbs(project, u.output) || join(project, relOut)
+
+  return {
+    validateStructuredOutput: (rawArgs: unknown) => {
+      const taskIdCheck = validateWriterTaskIdArg(String(u.id), rawArgs, targetAbs)
+      if (!taskIdCheck.ok) return taskIdCheck
+      const v = judge(project, u, { board, scenario })
+      if (!v.ok) {
+        return {
+          ok: false,
+          error: '目标产物尚未落盘或为空（' + v.reasons.join('；') + '），暂不能交卷。请先调用 write 工具将本节完整正文写入 ' + targetAbs + '，确认写入成功后再调用 structured_output_writer({ "taskId": "' + u.id + '", "summary": "一句话" }) 结束任务。',
+        }
+      }
+      if (prevBackupPath != null && prevBackupPath !== '' && existsSync(prevBackupPath) && existsSync(targetAbs)) {
+        try {
+          const curStat = statSync(targetAbs)
+          const prevStat = statSync(prevBackupPath)
+          if (curStat.mtimeMs < startT0 - 50 && curStat.size === prevStat.size) {
+            const curSha = sha1FileSafe(targetAbs)
+            const prevSha = sha1FileSafe(prevBackupPath)
+            if (curSha != null && prevSha != null && curSha === prevSha) {
+              return {
+                ok: false,
+                error: '本轮尚未向目标文件写入新内容，请调用 write 写入本轮新正文到 ' + targetAbs + ' 后再调用 structured_output_writer({ "taskId": "' + u.id + '", "summary": "一句话" }) 交卷。',
+              }
+            }
+          }
+        } catch { /* 状态读取失败不阻断既有校验 */ }
+      }
+      return { ok: true }
+    },
+    onTurnCompletedWithoutDeliverable: () => {
+      if (isRunAborted() || isAbortRequested(project) || isUnitAbortRequested(project, u.id)) {
+        return null
+      }
+      const cid = getChildId().trim()
+      if (cid !== '' && activeChildMeta.get(cid)?.abortedBySentinel === true) {
+        return null
+      }
+      const remainingMs = unitTimeoutMs - (Date.now() - startT0)
+      if (remainingMs < 25_000) {
+        return null
+      }
+      const v = judge(project, u, { board, scenario })
+      if (v.ok) return null
+      const missingPaths: string[] = []
+      const seen = new Set<string>()
+      const addPath = (abs: string): void => {
+        const clean = abs.trim()
+        if (clean === '' || seen.has(clean)) return
+        seen.add(clean)
+        missingPaths.push(clean)
+      }
+      for (const reason of v.reasons) {
+        const m = /^(?:产物不存在|产物为空|无法读取):\s*(.+)$/.exec(reason.trim())
+        if (m != null && m[1].trim() !== '') {
+          addPath(join(project, m[1].trim().replace(/\\/g, '/')))
+        }
+      }
+      if (missingPaths.length === 0 && targetAbs !== '') {
+        addPath(targetAbs)
+      }
+      return [
+        `本轮回复已结束，但目标产物尚未落盘或校验未通过（${v.reasons.join('；')}）。`,
+        `请立即调用 write 工具将完整正文写入：${missingPaths.join('、')}（若刚才已在回复中写出正文可直接将其落盘，无需重新思考分析；严禁只在回复中输出正文）。`,
+        `确认写入成功后，再调用 structured_output_writer({ "taskId": "${u.id}", "summary": "一句话" }) 结束任务。`,
+      ].join('\n')
+    },
+  }
+}
+
 /** 统一写手任务结算器：单波模式与滑动窗口模式共用同一套归属栅栏、版本归档、图片入库、会话快照与初审触发。 */
 async function settleWriterJob(ctx: {
   job: DispatchedJob
@@ -1425,12 +1557,16 @@ async function settleWriterJob(ctx: {
   const { job, project, board, runId, deps, scenario, unitTimeoutMs, anchorAgent, sub, notesOf, prevBackup, prevMediaBackup, settledJobs } = ctx
   let stopReason = 'timeout'
   let lastWords = ''
+  let waitError = ''
   // 剩余额度按**派工（spawn）时刻**算，不是"轮到 await 的这一刻"（2026-11-12 修 Bug B）。
   const wait = await awaitDispatched(job.act.result, job.t0, unitTimeoutMs)
   if (wait.ok) {
     stopReason = wait.r.stopReason
     try {
-      const rRec = wait.r as unknown as { output?: Array<{ type?: string; text?: string }>; text?: unknown }
+      const rRec = wait.r as unknown as { output?: Array<{ type?: string; text?: string }>; text?: unknown; error?: unknown }
+      if (typeof rRec.error === 'string' && rRec.error.trim() !== '') {
+        waitError = desensitizePaths(rRec.error, project).replace(/\s+/g, ' ').trim().slice(0, 300)
+      }
       const blocks = rRec.output ?? []
       const fromBlocks = blocks.filter((b) => b.type === 'text' && typeof b.text === 'string').map((b) => String(b.text)).join(' ')
       const rawText = fromBlocks !== '' ? fromBlocks : (typeof rRec.text === 'string' ? rRec.text : '')
@@ -1628,7 +1764,12 @@ async function settleWriterJob(ctx: {
       const prevBytes = prevPath != null && existsSync(prevPath) ? statSync(prevPath).size : undefined
       node.lastReject = {
         at: new Date().toISOString(), by: 'solution:driver', level: 'accept',
-        reasons: [...v.reasons, 'stopReason=' + stopReason, lastWords === '' ? '' : '子代理最后说：' + lastWords].filter((x) => x !== ''),
+        reasons: [
+          ...(waitError !== '' ? [waitError] : []),
+          ...v.reasons,
+          'stopReason=' + stopReason,
+          lastWords === '' ? '' : '子代理最后说：' + lastWords,
+        ].filter((x) => x !== ''),
         prevOutput: prevPath ?? undefined,
         prevBytes,
       }
@@ -1648,11 +1789,14 @@ async function settleWriterJob(ctx: {
       elapsedMs,
     }
   }
+  const reportedReasons = isUserAborted
+    ? ['已中止']
+    : (!v.ok && !isSentinelAborted && waitError !== '' ? [waitError, ...v.reasons] : v.reasons)
   const unitRes: UnitResult = {
     id: job.u.id,
     ok: v.ok,
     status: v.ok ? 'done' : (isUserAborted ? 'planned' : 'blocked'),
-    reasons: isUserAborted ? ['已中止'] : v.reasons,
+    reasons: reportedReasons,
     bytes: v.bytes,
     elapsedMs,
   }
@@ -1661,7 +1805,7 @@ async function settleWriterJob(ctx: {
     id: job.u.id,
     ok: v.ok,
     bytes: v.bytes,
-    reasons: isUserAborted ? ['已中止'] : v.reasons,
+    reasons: reportedReasons,
     runId,
     ...(isSentinelAborted ? { sentinelAborted: true } : {}),
     ...(materializedImages != null && materializedImages.missing.length > 0
@@ -2046,6 +2190,17 @@ async function runSlidingWindowWave(opts: {
     let act: Activation | null = null
     let lastErr: unknown = null
     if (direct) {
+      const deliveryHooks = buildWriterDeliveryHooks({
+        project,
+        u,
+        board: boardSnap,
+        scenario,
+        prevBackupPath: prevBackup.get(u.id) ?? null,
+        startT0,
+        unitTimeoutMs,
+        getChildId: () => startedPendingSid,
+        isRunAborted: () => abortedByUser,
+      })
       try {
         act = await withStartTimeout(
           startDirectAgentActivation({
@@ -2059,6 +2214,7 @@ async function runSlidingWindowWave(opts: {
             prompt,
             outputSchema: OUT_SCHEMA,
             signal: ac.signal,
+            ...deliveryHooks,
             onBeforeStart: (sid) => {
               startedPendingSid = sid
               setReadScope(sid, writeScope)
@@ -3071,7 +3227,19 @@ async function wave(
       let act: Activation | null = null
       let lastErr: unknown = null
       let startedPendingSid = ''
+      const startT0 = Date.now()
       if (direct) {
+        const deliveryHooks = buildWriterDeliveryHooks({
+          project,
+          u,
+          board,
+          scenario,
+          prevBackupPath: prevBackup.get(u.id) ?? null,
+          startT0,
+          unitTimeoutMs,
+          getChildId: () => startedPendingSid,
+          isRunAborted: () => abortedByUser,
+        })
         try {
           act = await withStartTimeout(
             startDirectAgentActivation({
@@ -3085,6 +3253,7 @@ async function wave(
               prompt,
               outputSchema: OUT_SCHEMA,
               signal: ac.signal,
+              ...deliveryHooks,
               onBeforeStart: (sid) => {
                 startedPendingSid = sid
                 setReadScope(sid, writeScope)
@@ -3520,6 +3689,26 @@ export async function runScopedSubagent(
     opts.signal.addEventListener('abort', onExternalAbort, { once: true })
   }
 
+  let memScopedEvents: readonly unknown[] | null = null
+  let disposed = false
+  const disposeOnce = async (): Promise<void> => {
+    if (disposed) return
+    disposed = true
+    if (opts.liveTrack != null && childId !== '') {
+      try { memScopedEvents = getLiveSessionEvents(childId, deps) } catch { memScopedEvents = null }
+    }
+    if (act == null && pendingStartSid !== '') {
+      clearReadScope(pendingStartSid)
+      unregisterPluginSession(pendingStartSid)
+    }
+    await disposeChildFailClosed({
+      act,
+      childId,
+      timeoutMs: deps.disposeTimeoutMs ?? 5000,
+      onTimeout: () => { deps.log('act.dispose timeout', { label: opts.label, childId, phase: 'scoped' }) },
+    })
+  }
+
   try {
     act = direct
       ? await withStartTimeout(
@@ -3610,7 +3799,7 @@ export async function runScopedSubagent(
       sentinelAborted = true
     }
     const rec = raw != null && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
-    const structured = rec.structured ?? undefined
+    let structured: unknown = rec.structured ?? undefined
     const stopReason = typeof rec.stopReason === 'string' ? rec.stopReason : ''
     const rawError = typeof rec.error === 'string' ? rec.error.trim() : ''
     if (externalAborted || isSignalAborted() || sentinelAborted) {
@@ -3621,7 +3810,56 @@ export async function runScopedSubagent(
       deps.log('scoped subagent failed', { label: opts.label, stopReason, error: errMsg })
       return { ok: false, error: errMsg, ...(childId !== '' ? { childId } : {}) }
     }
-    const text = extractSubagentText(raw)
+    if (structured == null && rawError !== '') {
+      deps.log('scoped subagent structured validation failed', { label: opts.label, stopReason, error: rawError })
+      return { ok: false, error: rawError, ...(childId !== '' ? { childId } : {}) }
+    }
+    let text = extractSubagentText(raw)
+    if (
+      text == null
+      && structured == null
+      && childId !== ''
+      && !externalAborted
+      && !isSignalAborted()
+      && !sentinelAborted
+      && stopReason !== 'error'
+      && stopReason !== 'aborted'
+    ) {
+      await disposeOnce()
+      const explicitDshHome = typeof deps.dshHome === 'string' ? deps.dshHome.trim() : ''
+      if (explicitDshHome !== '' || deps.directAgent === true) {
+        const effectiveDshHome = explicitDshHome !== ''
+          ? explicitDshHome
+          : ((process.env.DSH_HOME ?? '').trim() || join(homedir(), '.dsh'))
+        const diskEvents = readSessionLog(effectiveDshHome, childId)
+        const rescuedText = extractAssistantTextFromEvents(diskEvents)
+        if (rescuedText !== '') {
+          text = rescuedText
+          if (opts.outputSchema != null) {
+            const parsedStructured = extractStructuredJsonFromText(rescuedText)
+            if (parsedStructured !== undefined) {
+              structured = parsedStructured
+            }
+          }
+          deps.log('scoped subagent text rescued from disk log', {
+            label: opts.label,
+            childId,
+            chars: rescuedText.length,
+          })
+          return { ok: true, structured, text: rescuedText, childId }
+        }
+        const diskTurnEnd = extractTurnEndFromEvents(diskEvents)
+        if (diskTurnEnd.stopReason === 'error' && diskTurnEnd.errorMessage !== '') {
+          const errMsg = desensitizePaths(diskTurnEnd.errorMessage, project)
+          deps.log('scoped subagent disk turn/end error surfaced', {
+            label: opts.label,
+            childId,
+            error: errMsg,
+          })
+          return { ok: false, error: errMsg, childId }
+        }
+      }
+    }
     if (text == null && structured == null) {
       deps.log('scoped subagent returned no text', { label: opts.label, keys: Object.keys(rec) })
     }
@@ -3639,20 +3877,7 @@ export async function runScopedSubagent(
     }
   } finally {
     try { opts.signal?.removeEventListener('abort', onExternalAbort) } catch { /* 忽略 */ }
-    let memScopedEvents: readonly unknown[] | null = null
-    if (opts.liveTrack != null && childId !== '') {
-      try { memScopedEvents = getLiveSessionEvents(childId, deps) } catch { memScopedEvents = null }
-    }
-    if (act == null && pendingStartSid !== '') {
-      clearReadScope(pendingStartSid)
-      unregisterPluginSession(pendingStartSid)
-    }
-    await disposeChildFailClosed({
-      act,
-      childId,
-      timeoutMs: deps.disposeTimeoutMs ?? 5000,
-      onTimeout: () => { deps.log('act.dispose timeout', { label: opts.label, childId, phase: 'scoped' }) },
-    })
+    await disposeOnce()
     if (opts.liveTrack != null && childId !== '') {
       try {
         persistSessionHistorySnapshot(projectImHistoryDir(project), {

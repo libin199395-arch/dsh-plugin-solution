@@ -337,6 +337,171 @@ function toDialogEntry(
   }
 }
 
+export type DialogBoardSummaryResult =
+  | {
+    ok: true
+    name: string
+    total: number
+    done: number
+    blocked: number
+    exists: true
+  }
+  | {
+    ok: false
+    name: string
+    total: 0
+    done: 0
+    blocked: 0
+    exists: boolean
+    error: string
+  }
+
+function putDialogEntryCache(key: string, cached: CachedDialogEntry): void {
+  if (dialogEntryCache.has(key)) {
+    dialogEntryCache.delete(key)
+  } else if (dialogEntryCache.size >= MAX_DIALOG_ENTRY_CACHE) {
+    const oldest = dialogEntryCache.keys().next().value
+    if (oldest !== undefined) dialogEntryCache.delete(oldest)
+  }
+  dialogEntryCache.set(key, cached)
+}
+
+function statWorkspaceFileMeta(dir: string): { wsMtimeMs: number; wsSize: number } {
+  try {
+    const ws = statSync(workspaceLinkFile(dir))
+    return { wsMtimeMs: ws.mtimeMs, wsSize: ws.size }
+  } catch {
+    return { wsMtimeMs: 0, wsSize: 0 }
+  }
+}
+
+function buildCachedEntryFromBoard(
+  dir: string,
+  boardStat: { mtimeMs: number; size: number; mtime: Date },
+  wsMeta: { wsMtimeMs: number; wsSize: number },
+  raw: {
+    plan?: { name?: string; category?: unknown; starred?: unknown; starredAt?: unknown }
+    nodes?: unknown[]
+    scenario?: { id?: string; name?: string; dir?: string }
+  },
+): CachedDialogEntry {
+  const rawNodes = Array.isArray(raw.nodes)
+    ? (raw.nodes as Array<Pick<Unit, 'id' | 'parent' | 'deliverable'> & { type?: string; status?: string }>)
+    : []
+  const mainNodes = rawNodes.filter((n) => !isDeliverableNode(rawNodes, n))
+  const taskNodes = mainNodes.filter((x) => x.type === 'task' && x.status !== 'canceled')
+  const category = normalizeProjectCategory(raw.plan?.category)
+  const starred = raw.plan?.starred === true
+  const starredAt = typeof raw.plan?.starredAt === 'string' && raw.plan.starredAt.trim() !== ''
+    ? raw.plan.starredAt.trim()
+    : undefined
+  return {
+    boardMtimeMs: boardStat.mtimeMs,
+    boardSize: boardStat.size,
+    wsMtimeMs: wsMeta.wsMtimeMs,
+    wsSize: wsMeta.wsSize,
+    rawName: typeof raw.plan?.name === 'string' ? raw.plan.name : null,
+    scenario: typeof raw.scenario?.name === 'string' ? raw.scenario.name : '',
+    scenarioId: typeof raw.scenario?.id === 'string' ? raw.scenario.id : '',
+    scenarioDir: typeof raw.scenario?.dir === 'string' ? raw.scenario.dir : '',
+    category,
+    starred,
+    ...(starredAt != null ? { starredAt } : {}),
+    nodes: mainNodes.length,
+    tasks: taskNodes.length,
+    done: taskNodes.filter((x) => x.status === 'done').length,
+    blocked: taskNodes.filter((x) => x.status === 'blocked').length,
+    updatedAt: boardStat.mtime.toISOString(),
+    storedWs: wsMeta.wsMtimeMs > 0 ? readStoredWorkspaceLink(dir) : null,
+  }
+}
+
+/**
+ * 只读轻量板子摘要（供 `GET /unit/summary` 与 `GET /dialogs` 共享 `dialogEntryCache` 指纹缓存）：
+ *  - v2 板直接按 `(boardMtimeMs, boardSize)` 缓存读取，免去重复 `load(dir)` 的 migrate + lint 开销；
+ *  - legacy v1 板或结构异常回退 `load(dir)`；目录/板子缺失或 JSON 损坏返回结构化错误与 `exists`。
+ */
+export function readDialogBoardSummary(dir: string): DialogBoardSummaryResult {
+  const fallbackName = dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? dir
+  const f = boardFile(dir)
+  const key = dirKey(dir)
+  let boardStat: { mtimeMs: number; size: number; mtime: Date }
+  try {
+    const s = statSync(f)
+    boardStat = { mtimeMs: s.mtimeMs, size: s.size, mtime: s.mtime }
+  } catch (e) {
+    dialogEntryCache.delete(key)
+    return {
+      ok: false,
+      name: fallbackName,
+      total: 0,
+      done: 0,
+      blocked: 0,
+      exists: existsSync(f),
+      error: e instanceof Error ? e.message : String(e),
+    }
+  }
+
+  const hit = dialogEntryCache.get(key)
+  if (hit != null && hit.boardMtimeMs === boardStat.mtimeMs && hit.boardSize === boardStat.size) {
+    dialogEntryCache.delete(key)
+    dialogEntryCache.set(key, hit)
+    return {
+      ok: true,
+      name: hit.rawName != null && hit.rawName !== '' ? hit.rawName : fallbackName,
+      total: hit.tasks,
+      done: hit.done,
+      blocked: hit.blocked,
+      exists: true,
+    }
+  }
+
+  try {
+    const raw = JSON.parse(readFileSync(f, 'utf8')) as {
+      formatVersion?: unknown
+      plan?: { name?: string; category?: unknown; starred?: unknown; starredAt?: unknown }
+      nodes?: unknown[]
+      scenario?: { id?: string; name?: string; dir?: string }
+    }
+    const wsMeta = statWorkspaceFileMeta(dir)
+    const isStandardV2 = raw != null
+      && typeof raw === 'object'
+      && !Array.isArray(raw)
+      && raw.formatVersion === 2
+      && raw.plan != null
+      && typeof raw.plan === 'object'
+      && !Array.isArray(raw.plan)
+      && Array.isArray(raw.nodes)
+    let cached: CachedDialogEntry
+    if (isStandardV2) {
+      cached = buildCachedEntryFromBoard(dir, boardStat, wsMeta, raw)
+    } else {
+      const b: Board = load(dir).board
+      cached = buildCachedEntryFromBoard(dir, boardStat, wsMeta, b)
+    }
+    putDialogEntryCache(key, cached)
+    return {
+      ok: true,
+      name: cached.rawName != null && cached.rawName !== '' ? cached.rawName : fallbackName,
+      total: cached.tasks,
+      done: cached.done,
+      blocked: cached.blocked,
+      exists: true,
+    }
+  } catch (e) {
+    dialogEntryCache.delete(key)
+    return {
+      ok: false,
+      name: fallbackName,
+      total: 0,
+      done: 0,
+      blocked: 0,
+      exists: existsSync(f),
+      error: e instanceof Error ? e.message : String(e),
+    }
+  }
+}
+
 export function dialogEntryOf(dir: string, fallbackName: string, workspaces?: WorkspaceBridge): DialogEntry | null {
   const f = boardFile(dir)
   const key = dirKey(dir)
@@ -348,22 +513,15 @@ export function dialogEntryOf(dir: string, fallbackName: string, workspaces?: Wo
     dialogEntryCache.delete(key)
     return null
   }
-  let wsMtimeMs = 0
-  let wsSize = 0
-  const wsFile = workspaceLinkFile(dir)
-  try {
-    const ws = statSync(wsFile)
-    wsMtimeMs = ws.mtimeMs
-    wsSize = ws.size
-  } catch { /* 无 workspace.json 时保持 0:0 */ }
+  const wsMeta = statWorkspaceFileMeta(dir)
 
   const hit = dialogEntryCache.get(key)
   if (
     hit != null
     && hit.boardMtimeMs === boardStat.mtimeMs
     && hit.boardSize === boardStat.size
-    && hit.wsMtimeMs === wsMtimeMs
-    && hit.wsSize === wsSize
+    && hit.wsMtimeMs === wsMeta.wsMtimeMs
+    && hit.wsSize === wsMeta.wsSize
   ) {
     dialogEntryCache.delete(key)
     dialogEntryCache.set(key, hit)
@@ -376,38 +534,8 @@ export function dialogEntryOf(dir: string, fallbackName: string, workspaces?: Wo
       nodes?: unknown[]
       scenario?: { id?: string; name?: string; dir?: string }
     }
-    const rawNodes = Array.isArray(b.nodes) ? (b.nodes as Array<Pick<Unit, 'id' | 'parent' | 'deliverable'> & { type?: string; status?: string }>) : []
-    const mainNodes = rawNodes.filter((n) => !isDeliverableNode(rawNodes, n))
-    const taskNodes = mainNodes.filter((x) => x.type === 'task' && x.status !== 'canceled')
-    const category = normalizeProjectCategory(b.plan?.category)
-    const starred = b.plan?.starred === true
-    const starredAt = typeof b.plan?.starredAt === 'string' && b.plan.starredAt.trim() !== '' ? b.plan.starredAt.trim() : undefined
-    const cached: CachedDialogEntry = {
-      boardMtimeMs: boardStat.mtimeMs,
-      boardSize: boardStat.size,
-      wsMtimeMs,
-      wsSize,
-      rawName: b.plan?.name ?? null,
-      scenario: b.scenario?.name ?? '',
-      scenarioId: b.scenario?.id ?? '',
-      scenarioDir: b.scenario?.dir ?? '',
-      category,
-      starred,
-      ...(starredAt != null ? { starredAt } : {}),
-      nodes: mainNodes.length,
-      tasks: taskNodes.length,
-      done: taskNodes.filter((x) => x.status === 'done').length,
-      blocked: taskNodes.filter((x) => x.status === 'blocked').length,
-      updatedAt: boardStat.mtime.toISOString(),
-      storedWs: wsMtimeMs > 0 ? readStoredWorkspaceLink(dir) : null,
-    }
-    if (dialogEntryCache.has(key)) {
-      dialogEntryCache.delete(key)
-    } else if (dialogEntryCache.size >= MAX_DIALOG_ENTRY_CACHE) {
-      const oldest = dialogEntryCache.keys().next().value
-      if (oldest !== undefined) dialogEntryCache.delete(oldest)
-    }
-    dialogEntryCache.set(key, cached)
+    const cached = buildCachedEntryFromBoard(dir, boardStat, wsMeta, b)
+    putDialogEntryCache(key, cached)
     return toDialogEntry(dir, fallbackName, cached, workspaces)
   } catch {
     dialogEntryCache.delete(key)

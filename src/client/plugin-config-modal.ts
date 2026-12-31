@@ -493,7 +493,7 @@ export function PluginConfigModal(props: PluginConfigModalProps): unknown {
             h('div', { className: 'sw-pcfg-switch-row' },
               h('div', { className: 'sw-pcfg-switch-info' },
                 h('div', { className: 'sw-pcfg-switch-title' }, '仅在工作台内提供工作台工具'),
-                h('div', { className: 'sw-pcfg-switch-desc' }, '开启后，DSH 普通对话窗口不会加载 16 个方案工作台专属工具'),
+                h('div', { className: 'sw-pcfg-switch-desc' }, '开启后，DSH 普通对话窗口不会加载 22 个方案工作台专属工具'),
               ),
               renderToggle({
                 checked: policy.hideSolutionToolsInHostChat,

@@ -72,6 +72,12 @@ export const IM_CSS = `
 .sw-im-seg button.on{background:#fff;color:#0f172a;font-weight:600;box-shadow:0 1px 2px rgba(15,23,42,.08)}
 .sw-im-seg-cnt{font-size:12px;color:var(--sw-ink2,#475569);font-variant-numeric:tabular-nums}
 .sw-im-seg-cnt.is-alert{color:#dc2626;font-weight:600}
+.sw-im-seg-cnt.is-warn{color:#b45309;font-weight:600}
+.sw-im-alert-strip{margin:0 10px 6px;padding:5px 8px 5px 10px;border-radius:8px;border:1px solid rgba(217,119,6,.28);background:#fffbeb;display:flex;align-items:center;justify-content:space-between;gap:8px;flex:none;min-width:0}
+.sw-im-alert-strip-txt{flex:1;min-width:0;font-size:12px;font-weight:500;line-height:1.4;color:#92400e;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sw-im-alert-strip-btn{flex:none;height:22px;padding:0 8px;border:1px solid rgba(217,119,6,.36);border-radius:6px;background:#ffffff;color:#b45309;font:inherit;font-size:12px;font-weight:500;line-height:1;cursor:pointer;white-space:nowrap;transition:background .12s ease,border-color .12s ease,color .12s ease}
+.sw-im-alert-strip-btn:hover:not(:disabled){background:#fef3c7;border-color:rgba(217,119,6,.55);color:#92400e}
+.sw-im-alert-strip-btn:disabled{opacity:.55;cursor:default}
 
 /* 左侧列表项（6px 状态点 + 标题/时间 + 单行摘要，选中柔和浅灰底） */
 .sw-im-list{flex:1;min-height:0;overflow-y:auto;padding:2px 6px 10px;display:flex;flex-direction:column;gap:2px}
@@ -157,8 +163,8 @@ export const IM_CSS = `
 
 /* 纯净消息流（无顶部横条、无中插横幅） */
 .sw-im-stream{flex:1;min-height:0;overflow-y:auto;padding:16px 20px 10px;display:flex;flex-direction:column;gap:14px}
-.sw-im-stream-empty{margin:auto 0;padding:24px 12px;text-align:center;color:var(--sw-mut,#64748b);font-size:13px;line-height:1.7}
-.sw-im-earlier-bar{display:flex;align-items:center;justify-content:center;gap:8px;padding:2px 0 4px}
+.sw-im-stream-empty{margin:auto 0;padding:24px 12px;text-align:center;color:var(--sw-mut,#64748b);font-size:13px;line-height:1.7;flex-shrink:0}
+.sw-im-earlier-bar{display:flex;align-items:center;justify-content:center;gap:8px;padding:2px 0 4px;flex-shrink:0}
 .sw-im-earlier-btn,.sw-im-earlier-all{display:inline-flex;align-items:center;padding:5px 12px;border:1px solid #e2e8f0;border-radius:999px;background:#f8fafc;color:var(--sw-ink2,#475569);font:inherit;font-size:12px;line-height:1.4;cursor:pointer;transition:background .12s ease,border-color .12s ease,color .12s ease}
 .sw-im-earlier-btn:hover,.sw-im-earlier-all:hover{background:#f1f5f9;border-color:#cbd5e1;color:#0f172a}
 /* Prompt 196：日常会话空白页按阶段动态引导胶囊（极简白底灰框圆角，产出首条消息后自动隐藏） */
@@ -166,7 +172,7 @@ export const IM_CSS = `
 .sw-im-starter{display:inline-flex;align-items:center;padding:6px 12px;border:1px solid #e2e8f0;border-radius:999px;background:#fff;color:#334155;font:inherit;font-size:12.5px;line-height:1.45;cursor:pointer;text-align:left;transition:background .12s ease,border-color .12s ease,color .12s ease}
 .sw-im-starter:hover:not(:disabled){background:#f8fafc;border-color:#cbd5e1;color:#0f172a}
 .sw-im-starter:disabled{opacity:.55;cursor:default}
-.sw-im-msg{display:flex;flex-direction:column;max-width:100%;min-width:0}
+.sw-im-msg{display:flex;flex-direction:column;max-width:100%;min-width:0;flex-shrink:0}
 .sw-im-msg.is-user{align-items:flex-end}
 .sw-im-msg.is-ai{align-items:flex-start}
 .sw-im-ububble{max-width:78%;background:rgba(15,23,42,.045);border:none;color:#0f172a;border-radius:14px;padding:9px 13px;font-size:13.5px;line-height:1.65;white-space:pre-wrap;word-break:break-word}
@@ -204,7 +210,7 @@ export const IM_CSS = `
 .sw-im-aibody .sw-md p{margin:0 0 8px}
 .sw-im-aibody .sw-md p:last-child{margin-bottom:0}
 /* Prompt 187：极简单行可折叠告警条（默认折叠，仅 critical 标红） */
-.sw-im-alertbar{width:100%;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc;overflow:hidden;font-size:12px;color:#334155}
+.sw-im-alertbar{width:100%;border:1px solid #e2e8f0;border-radius:10px;background:#f8fafc;overflow:hidden;font-size:12px;color:#334155;flex-shrink:0}
 .sw-im-alertbar.is-crit{border-color:#fecaca;background:#fef2f2}
 .sw-im-alertbar.is-warn{border-color:#fde68a;background:#fffbeb}
 .sw-im-alert-hd{display:flex;align-items:center;gap:7px;min-height:32px;padding:5px 10px}
@@ -219,26 +225,30 @@ export const IM_CSS = `
 .sw-im-alert-btn:hover{background:rgba(15,23,42,.06);color:#0f172a}
 .sw-im-alert-btn.is-danger{color:#dc2626;font-weight:500}
 .sw-im-alert-btn.is-danger:hover{background:#fee2e2;color:#b91c1c}
-.sw-im-alert-body{padding:8px 12px 10px;border-top:1px solid rgba(15,23,42,.08);background:#fff}
+.sw-im-alert-body{padding:8px 12px 10px;border-top:1px solid rgba(15,23,42,.08);background:#fff;min-width:0;overflow-x:auto}
+.sw-im-alert-body .sw-md-code{max-height:240px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 /* Prompt 193 / Prompt 563：执行过程无框柔底可折叠条（默认折叠，hover 微亮） */
-.sw-im-proc{width:100%;border:1px solid transparent;border-radius:10px;background:rgba(15,23,42,.035);overflow:hidden;font-size:12px;color:var(--sw-ink2,#475569);margin-bottom:6px;transition:background .12s ease}
+.sw-im-proc{width:100%;border:1px solid transparent;border-radius:10px;background:rgba(15,23,42,.035);overflow:hidden;font-size:12px;color:var(--sw-ink2,#475569);margin-bottom:6px;flex-shrink:0;transition:background .12s ease}
 .sw-im-proc-hd{width:100%;border:none;background:transparent;display:flex;align-items:center;gap:7px;min-height:32px;padding:6px 10px;cursor:pointer;text-align:left;font:inherit;font-size:12px;color:var(--sw-ink2,#475569);transition:background .12s ease,color .12s ease}
 .sw-im-proc-hd:hover{background:rgba(15,23,42,.04);color:#0f172a}
 .sw-im-proc-dot{width:6px;height:6px;border-radius:999px;flex:none;background:#64748b}
 .sw-im-proc-dot.is-err{background:#dc2626}
+.sw-im-proc-dot.is-run{background:#2563eb;animation:sw-im-pulse 1.4s ease-in-out infinite}
+.sw-im-proc-dot.is-run.is-err{background:#dc2626}
 .sw-im-proc-sum{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.45;font-weight:500}
 .sw-im-proc-tog{flex:none;font-size:12px;color:var(--sw-ink2,#475569);white-space:nowrap}
 .sw-im-proc-body{padding:8px 12px 10px;border-top:1px solid var(--sw-hairline);background:transparent;display:flex;flex-direction:column;gap:8px}
 .sw-im-proc-step{display:flex;flex-direction:column;gap:4px}
 .sw-im-proc-tools{display:flex;flex-wrap:wrap;gap:6px}
-.sw-im-proc-tool{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;border:1px solid transparent;background:rgba(15,23,42,.045);font-size:12px;line-height:1.45;color:#334155}
+.sw-im-proc-tool{display:inline-flex;align-items:center;gap:4px;max-width:100%;min-width:0;padding:2px 8px;border-radius:999px;border:1px solid transparent;background:rgba(15,23,42,.045);font-size:12px;line-height:1.45;color:#334155}
 .sw-im-proc-tool.is-err{border-color:#fecaca;background:#fef2f2;color:#b91c1c}
 .sw-im-proc-mark{font-weight:600;color:#15803d}
 .sw-im-proc-tool.is-err .sw-im-proc-mark{color:#dc2626}
-.sw-im-proc-brief{color:var(--sw-mut,#64748b);font-size:12px;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sw-im-proc-brief{color:var(--sw-mut,#64748b);font-size:12px;max-width:320px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sw-im-proc-txt{font-size:12.5px;line-height:1.55;color:var(--sw-ink2,#475569);white-space:pre-wrap;word-break:break-word;padding-left:2px}
+.sw-im-proc-livefoot{display:flex;align-items:center;gap:6px;padding-top:4px;border-top:1px dashed var(--sw-hairline);font-size:12px;line-height:1.45;color:var(--sw-ink2,#475569)}
 /* Prompt 405：思考过程折叠块与工具入参/返回原地展开详情卡 */
-.sw-im-think{width:100%;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;margin-bottom:4px;overflow:hidden;box-sizing:border-box}
+.sw-im-think{width:100%;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;margin-bottom:4px;overflow:hidden;box-sizing:border-box;flex-shrink:0}
 .sw-im-think-sum{list-style:none;display:flex;align-items:center;gap:6px;padding:5px 9px;cursor:pointer;font-size:12px;font-weight:500;color:var(--sw-ink2,#475569);user-select:none;transition:background .12s ease,color .12s ease}
 .sw-im-think-sum::-webkit-details-marker{display:none}
 .sw-im-think-sum:hover{background:#f1f5f9;color:#0f172a}
@@ -303,9 +313,19 @@ export const IM_CSS = `
 .sw-im-ai-act.is-danger{color:#dc2626}
 .sw-im-ai-act.is-danger:hover{color:#b91c1c}
 .sw-im-ai-model{color:var(--sw-mut,#64748b);font-size:12px;line-height:1.4;user-select:text;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
-.sw-im-thinking{display:inline-flex;align-items:center;gap:7px;padding:4px 2px;font-size:12.5px;color:var(--sw-ink2,#475569);line-height:1.5}
+.sw-im-thinking{display:inline-flex;align-items:center;gap:7px;padding:4px 2px;font-size:12.5px;color:var(--sw-ink2,#475569);line-height:1.5;flex-shrink:0;max-width:100%;min-width:0}
+.sw-im-thinking.is-clickable{width:100%;display:flex;align-items:center;gap:7px;min-height:32px;padding:6px 10px;border:1px solid transparent;border-radius:10px;background:rgba(15,23,42,.035);font:inherit;font-size:12.5px;color:var(--sw-ink2,#475569);cursor:pointer;text-align:left;transition:background .12s ease,color .12s ease,border-color .12s ease}
+.sw-im-thinking.is-clickable:hover{background:rgba(15,23,42,.06);color:#0f172a}
+.sw-im-thinking.is-clickable.is-inline{background:transparent;border-color:transparent;padding:4px 6px;min-height:28px;border-radius:8px}
+.sw-im-thinking.is-clickable.is-inline:hover{background:rgba(15,23,42,.045);color:#0f172a}
+.sw-im-thinking-txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sw-im-thinking-tog{flex:none;margin-left:auto;font-size:12px;color:var(--sw-ink2,#475569);white-space:nowrap}
+.sw-im-thinking.is-clickable:hover .sw-im-thinking-tog{color:#0f172a}
+.sw-im-thinking-card{width:100%;border:1px solid transparent;border-radius:10px;background:rgba(15,23,42,.035);overflow:hidden;flex-shrink:0;min-width:0;transition:background .12s ease}
+.sw-im-thinking-card>.sw-im-thinking.is-clickable{background:transparent;border:none;border-radius:0}
+.sw-im-thinking-card>.sw-im-thinking.is-clickable:hover{background:rgba(15,23,42,.04);color:#0f172a}
 .sw-im-thinking-dot{width:6px;height:6px;border-radius:999px;background:#2563eb;flex:none;animation:sw-im-pulse 1.4s ease-in-out infinite}
-.sw-im-err{padding:10px 12px;border-radius:10px;border:1px solid #fecaca;background:#fef2f2;color:#991b1b;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word}
+.sw-im-err{padding:10px 12px;border-radius:10px;border:1px solid #fecaca;background:#fef2f2;color:#991b1b;font-size:12.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word;flex-shrink:0}
 .sw-im-err.is-model-card{display:flex;flex-direction:column;gap:6px;white-space:normal}
 .sw-im-err-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .sw-im-err-hd-l{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
@@ -490,7 +510,7 @@ export const IM_CSS = `
 .sw-im-opt-btn{display:inline-flex;align-items:center;height:24px;padding:0 9px;border:1px solid #cbd5e1;border-radius:999px;background:#fff;color:#334155;font:inherit;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background .12s ease,border-color .12s ease,color .12s ease}
 .sw-im-opt-btn:hover:not(:disabled){background:#f1f5f9;border-color:#94a3b8;color:#0f172a}
 .sw-im-opt-btn:disabled{opacity:.55;cursor:not-allowed}
-.sw-im-sys-receipt{width:100%;min-height:22px;line-height:22px;display:flex;align-items:center;justify-content:center;gap:6px;padding:0 8px;font-size:12px;color:var(--sw-mut,#64748b);user-select:none;box-sizing:border-box}
+.sw-im-sys-receipt{width:100%;min-height:22px;line-height:22px;display:flex;align-items:center;justify-content:center;gap:6px;padding:0 8px;font-size:12px;color:var(--sw-mut,#64748b);user-select:none;box-sizing:border-box;flex-shrink:0}
 .sw-im-sys-receipt.is-search-active{color:#b45309;font-weight:600}
 .sw-im-row-follow{height:28px;padding:0 10px;background:rgba(37,99,235,.08);border:1px solid transparent;color:#1d4ed8;font-size:12px;font-weight:500}
 .sw-im-row-follow:hover:not(:disabled){background:rgba(37,99,235,.14);border-color:transparent;color:#1e40af}

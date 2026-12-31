@@ -618,7 +618,7 @@ function buildReadImageTool(cwdAbs: string, agentCtx: unknown, sessionId?: strin
 
   return {
     name: 'read_image',
-    description: '检查并读取图片元信息（PNG/JPEG/GIF/WEBP 尺寸与字节大小，SVG 尺寸与可读文本摘要；宿主支持附件服务时附带原图块）。',
+    description: '检查并读取图片元信息（PNG/JPEG/GIF/WEBP 尺寸与字节大小，SVG 尺寸与可读文本摘要；运行环境支持附件服务时附带原图块）。',
     parameters: parameters as unknown as Record<string, unknown>,
     isConcurrencySafe: () => true,
     output: {
@@ -852,12 +852,15 @@ function buildGrepTool(cwdAbs: string, sessionId?: string): ToolDefinition {
     type: 'object',
     properties: {
       pattern: { type: 'string', description: '待搜索的关键字或正则表达式' },
-      path: { type: 'string', description: '可选：搜索目录或单个文件，默认当前工作目录' },
+      path: {
+        type: 'string',
+        description: '必填：要搜索的目录或单个文件路径（仅允许传本节 .work/<unitId>、本节产物、素材清单或上游依赖路径，禁止搜索整个项目或无关父目录）',
+      },
       glob: { type: 'string', description: '可选：按文件名或相对路径过滤（如 "*.md"）' },
       caseSensitive: { type: 'boolean', description: '可选：是否区分大小写，默认 false' },
       limit: { type: 'integer', description: '可选：最多返回命中行数，默认 60，上限 200' },
     },
-    required: ['pattern'],
+    required: ['pattern', 'path'],
   }
   const outputSchema: ObjectJsonSchema = {
     type: 'object',

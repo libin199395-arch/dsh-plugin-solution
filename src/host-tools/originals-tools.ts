@@ -32,6 +32,7 @@ import {
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { appendEvent, load, save, withLock } from '../store.js'
 import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { formatToolManualPointer } from './assistant-manuals.js'
 import {
   importMaterialsToGlobalOriginals,
   resolveAttachTargetUnits,
@@ -290,127 +291,128 @@ export function buildOriginalsTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_originals',
     description: [
-      '管理全局「文件管理（全局原件库）」与项目历史导出成品归档（严禁删除任何原件或已归档成品）：',
-      '1. 只读查询（免确认）：list（按关键词/标签/文件类型检索文件管理列表）、read（按 ID 或精确文件名读取原件完整元信息，includeText=true 时自动用纯 TS 解析器提取 .md/.txt/.csv/.docx/.xlsx/.pdf 正文摘录）、list_exports（查询当前/指定项目或全部已登记项目的历史导出成品清单）。',
-      '2. 受控写操作（须经跨轮 confirmToken 二次确认）：import_upload（将白名单聊天上传附件按 SHA-1 去重入库至全局文件管理，支持可选 tags/note 及 project+units/chapter 一步绑定 orig:<id> 至对应节点）、update_meta（更新原件标题、备注与标签）、manage_tags（重命名或合并文件管理标签）、to_knowledge（将指定原件一键提取转入全局知识库）、set_unit_refs（为当前项目指定节点挂载或更新 orig:<id> 参考文件引用）、archive_export（将项目成品目录内的导出成稿安全归档入文件管理）。',
+      '管理全局「文件管理（原件库，orig:<id>）」与项目导出成品归档（无删除动作）：',
+      '只读：list / read（自动提取文档正文摘录）/ list_exports（查项目导出成品）。',
+      '受控写（须跨轮 confirmToken 确认）：import_upload（SHA-1 去重入库，可选 units/chapter 一步绑 orig:<id>）/ update_meta / manage_tags(rename|merge) / to_knowledge / set_unit_refs / archive_export。',
+      formatToolManualPointer('solution_originals'),
     ].join('\n'),
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: [...ALL_ACTIONS],
-        description: '操作类型：list / read / list_exports（只读），或 import_upload / update_meta / manage_tags / to_knowledge / set_unit_refs / archive_export（受控写操作）',
+        description: '操作类型（只读 list/read/list_exports，其余受控写）',
       },
       project: {
         type: 'string',
-        description: '可选：目标方案项目名称或路径标识（在项目对话内可省略自动识别；用于 import_upload 绑定 / set_unit_refs / archive_export 及 list_exports 筛选）',
+        description: '可选：项目名或路径（省时按会话目录匹配）',
       },
       files: {
         type: 'array',
         items: { type: 'string' },
-        description: '白名单聊天上传文件名数组（用于 import_upload，按 SHA-1 去重入库全局文件管理）',
+        description: 'import_upload 白名单上传文件名数组',
       },
       units: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选：import_upload 时一步将 orig:<id> 绑定至指定项目节点（节点 ID、章节编号或标题数组）',
+        description: '可选（import_upload）：一步绑 orig:<id> 至节点 ID/编号/标题',
       },
       chapter: {
         type: 'string',
-        description: '可选：import_upload 时一步将 orig:<id> 绑定至指定章（模块 ID、章节编号或标题）下全部非取消任务节点',
+        description: '可选（import_upload）：一步绑 orig:<id> 至指定章下全部任务节',
       },
       allProjects: {
         type: 'boolean',
-        description: '可选：仅用于 list_exports，传 true 时查看全部已登记项目的导出成品（忽略当前项目自动筛选）',
+        description: '可选（list_exports）：true 查看全部已登记项目成品',
       },
       originalId: {
         type: 'string',
-        description: '原件条目 ID 或精确文件名/标题（用于 read / update_meta / to_knowledge）',
+        description: '原件 ID 或精确名（read/update_meta/to_knowledge）',
       },
       originalIds: {
         type: 'array',
         items: { type: 'string' },
-        description: '原件条目 ID 或精确文件名数组（用于 set_unit_refs；传空数组 [] 可清空原件引用）',
+        description: '原件 ID/名数组（set_unit_refs，[] 清空）',
       },
       includeText: {
         type: 'boolean',
-        description: '可选：read 时是否提取文档正文文本摘录（默认 true，支持 .md/.txt/.csv/.docx/.xlsx/.pdf）',
+        description: '可选（read）：提取正文摘录（默认 true）',
       },
       keyword: {
         type: 'string',
-        description: '可选：关键词筛选（用于 list / list_exports）',
+        description: '可选（list/list_exports）：关键词筛选',
       },
       tag: {
         type: 'string',
-        description: '可选：按单个标签精确筛选（用于 list）',
+        description: '可选（list）：单标签精确筛选',
       },
       kind: {
         type: 'string',
         enum: ['all', 'pdf', 'doc', 'sheet', 'slide', 'image', 'vector', 'text', 'other'],
-        description: '可选：按文件大类筛选（用于 list / list_exports）',
+        description: '可选（list/list_exports）：文件大类筛选',
       },
       category: {
         type: 'string',
         enum: ['all', 'assemble', 'deliverable'],
-        description: '可选：按成品来源分类筛选（用于 list_exports：assemble=方案合稿，deliverable=配套材料）',
+        description: '可选（list_exports）：assemble 合稿 / deliverable 配套',
       },
       title: {
         type: 'string',
-        description: '可选：原件显示标题或转知识库后的标题（用于 update_meta / to_knowledge / archive_export）',
+        description: '可选（update_meta/to_knowledge/archive_export）：显示标题',
       },
       note: {
         type: 'string',
-        description: '可选：原件备注说明（用于 import_upload / update_meta / archive_export）',
+        description: '可选（import_upload/update_meta/archive_export）：备注',
       },
       tags: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选：标签数组（用于 import_upload / update_meta / to_knowledge / archive_export）',
+        description: '可选：标签数组',
       },
       summary: {
         type: 'string',
-        description: '可选：to_knowledge 转入知识库后的条目摘要',
+        description: '可选（to_knowledge）：转知识库摘要',
       },
       tagOp: {
         type: 'string',
         enum: ['rename', 'merge'],
-        description: '标签维护类型（仅用于 manage_tags，支持 rename 重命名或 merge 合并，默认 rename）',
+        description: 'manage_tags 类型（默认 rename）',
       },
       fromTag: {
         type: 'string',
-        description: '原标签名（用于 manage_tags）',
+        description: 'manage_tags 原标签',
       },
       toTag: {
         type: 'string',
-        description: '目标标签名（用于 manage_tags）',
+        description: 'manage_tags 目标标签',
       },
       unit: {
         type: 'string',
-        description: '目标节点标识（unitId、章节编号或标题；用于 set_unit_refs）',
+        description: '目标节点 ID/编号/标题（set_unit_refs）',
       },
       exportPath: {
         type: 'string',
-        description: '项目导出成品相对路径（如 成果/示例方案.docx 或 成果/配套材料/汇报.pptx；仅用于 archive_export，严格限制在项目成果目录内）',
+        description: 'archive_export 成果相对路径（限项目 成果/ 内）',
       },
       offset: {
         type: 'integer',
-        description: '可选：分页偏移量（list / list_exports 为条数偏移，read 为正文字符偏移，默认 0）',
+        description: '可选：分页/字符偏移（默认 0）',
       },
       limit: {
         type: 'integer',
-        description: '可选：list / list_exports 单页返回条数（默认 30，上限 100）',
+        description: '可选（list/list_exports）：返回条数（默认 30，上限 100）',
       },
       maxChars: {
         type: 'integer',
-        description: '可选：read 正文提取最大字符数（默认 16000，上限 40000）',
+        description: '可选（read）：正文最大字符数（默认 16000，上限 40000）',
       },
       confirmed: {
         type: 'boolean',
-        description: '确认标志：写操作须获用户明确同意后传 true；未传或 false 仅返回待确认审批卡',
+        description: '确认标志：用户同意后传 true；否则仅预览',
       },
       confirmToken: {
         type: 'string',
-        description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）',
+        description: '跨轮确认令牌（原样回传上次预览值）',
       },
     },
     output: {

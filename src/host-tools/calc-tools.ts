@@ -19,6 +19,7 @@ import {
   type Token,
 } from '../formula.js'
 import { assertNotScopedSubagent, textBlock } from './shared.js'
+import { formatToolManualPointer } from './assistant-manuals.js'
 
 export const CALC_MAX_PERIODS = 60
 export const CALC_MAX_EXPRESSIONS = 80
@@ -1262,9 +1263,9 @@ const calcExprItemSchema = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    name: { type: 'string', required: true, description: '结果变量名（可供后续表达式引用）' },
-    expr: { type: 'string', required: true, description: '纯算术/财务表达式（如 "SUM(cashflows)"、"IRR(net_cf)"、"NPV(0.05, inflows) + initial"）' },
-    decimals: { type: 'integer', description: '可选：结果四舍五入保留小数位数' },
+    name: { type: 'string', required: true, description: '结果变量名' },
+    expr: { type: 'string', required: true, description: '算术/财务表达式' },
+    decimals: { type: 'integer', description: '可选：保留小数位数' },
   },
 } as const
 
@@ -1272,11 +1273,11 @@ const calcSeriesRowSchema = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    name: { type: 'string', required: true, description: '行名称/序列变量名（可在同行之后的行及 summary 中引用）' },
-    expr: { type: 'string', required: true, description: '单期表达式（可引用标量 vars、当期 inputs/已算行、上期值 PREV(rowName, 0) 与 1-based 期序号 T）' },
-    decimals: { type: 'integer', description: '可选：每期结果保留小数位数' },
-    includeTotal: { type: 'boolean', description: '可选：是否计算合计列（默认 true）' },
-    totalMode: { type: 'string', enum: ['sum', 'last', 'none'], description: '可选：汇总方式（sum=各期求和，last=取期末值，none=不汇总）' },
+    name: { type: 'string', required: true, description: '序列行名' },
+    expr: { type: 'string', required: true, description: '单期公式（支持 vars/inputs/PREV/T）' },
+    decimals: { type: 'integer', description: '可选：小数位' },
+    includeTotal: { type: 'boolean', description: '可选：含合计列（默认 true）' },
+    totalMode: { type: 'string', enum: ['sum', 'last', 'none'], description: '可选：sum/last/none' },
   },
 } as const
 
@@ -1284,56 +1285,56 @@ const calcSeriesRowSchema = {
 export function buildEvalCalcTool(): ToolDefinition {
   return defineTool({
     name: 'solution_eval_calc',
-    description: '纯内存只读数学/财务测算与目标反推（Goal Seek）工具，免二次确认、零磁盘与网络访问。适用于投资估算汇总、多期现金流量表推演与按目标 IRR/NPV 反推参数（如反推收入缩放系数 k 使 IRR=5.3%），一次调用直接返回精确数值与可直接粘贴的 Markdown 表格，避免多轮手工试算。支持 3 种模式：1）expressions：按顺序求值批量参数化算式（支持四则/幂/百分比/比较运算符、数组字面量 [v1, v2, ...] 与 IF/AND/OR/NOT/SUM/AVERAGE/MIN/MAX/COUNT/ROUND/ROUNDUP/ROUNDDOWN/ABS/SQRT/POW/EXP/LN/LOG/NPV/IRR/PAYBACK/PMT/CONCAT/SLICE/AT/FIRST/LAST）；2）series：1–60 期多期财务序列推演（行公式支持 T、PREV(行名, 0)、PREV(行名, k, 0)、LAG(行名, k, 0)，summary 支持对整列序列执行 SUM/IRR/NPV/PAYBACK），自动输出紧凑 Markdown 表格预览；3）goal_seek：在 [min, max] 区间自动采样定位变号区间并二分收敛求解 variable 使 targetExpr = targetValue，同时返回精确解下的完整多期序列与汇总指标。示例：IRR(CONCAT(initial, net))、PAYBACK(CONCAT(-12690, net))、IRR([-1000, 400, 400, 400])、PREV(end_bal, 1, 0)。',
+    description: `纯内存只读数学/财务测算与目标反推（Goal Seek），免确认、零磁盘网络访问。支持 3 模式：1）expressions：顺序求值参数化算式（支持四则/幂/百分比/比较、数组 [v1,...] 与 IF/AND/OR/NOT/SUM/AVERAGE/MIN/MAX/COUNT/ROUND/ROUNDUP/ROUNDDOWN/ABS/SQRT/POW/EXP/LN/LOG/NPV/IRR/PAYBACK/PMT/CONCAT/SLICE/AT/FIRST/LAST）；2）series：1–60 期多期序列推演（支持 T、PREV(行名,0)、PREV(行名,k,0)、LAG(行名,k,0)，summary 对整列算 SUM/IRR/NPV/PAYBACK）并输出 Markdown 表；3）goal_seek：在 [min,max] 自动采样二分求解 variable 使 targetExpr=targetValue 并回代全序列。示例：IRR(CONCAT(initial,net))、PAYBACK(CONCAT(-12690,net))、PREV(end_bal,1,0)。${formatToolManualPointer('solution_eval_calc')}`,
     parameters: {
       mode: {
         type: 'string',
         required: true,
         enum: ['expressions', 'series', 'goal_seek'],
-        description: '计算模式：expressions（批量算式）、series（多期序列推演）、goal_seek（目标反推求解）',
+        description: '模式：expressions / series / goal_seek',
       },
       vars: {
         type: 'object',
         additionalProperties: true,
-        description: '可选：输入标量或数组变量映射（如 { taxRate: 0.06, initial: -1000, cashflows: [-1000, 300, 400, 500] }）',
+        description: '可选：标量/数组变量映射',
       },
       expressions: {
         type: 'array',
         items: calcExprItemSchema,
-        description: 'expressions 模式必填（goal_seek 无多期序列时可选）：按顺序求值的表达式列表（最多 80 条）',
+        description: 'expressions 必填（<=80 条）：顺序算式',
       },
       periods: {
         type: 'integer',
-        description: 'series 模式必填（goal_seek 多期测算时必填）：总期数（1–60 的整数）',
+        description: 'series/多期 goal_seek 必填：总期数（1–60）',
       },
       inputs: {
         type: 'object',
         additionalProperties: true,
-        description: '可选：多期已知输入序列映射（每条数组长度须等于 periods）',
+        description: '可选：多期输入序列（各长=periods）',
       },
       rows: {
         type: 'array',
         items: calcSeriesRowSchema,
-        description: 'series 模式必填（goal_seek 多期测算时必填）：按期逐行推演的财务序列定义',
+        description: 'series/多期 goal_seek 必填：逐期行定义',
       },
       summary: {
         type: 'array',
         items: calcExprItemSchema,
-        description: '可选：多期序列完成后的汇总指标公式（可引用整列序列执行 SUM/AVERAGE/LAST/FIRST/MIN/MAX/NPV/IRR/PAYBACK 等）',
+        description: '可选：多期汇总指标公式',
       },
       goalSeek: {
         type: 'object',
         additionalProperties: false,
-        description: 'goal_seek 模式必填：目标反推求解配置',
+        description: 'goal_seek 必填：求解配置',
         properties: {
-          variable: { type: 'string', required: true, description: '待反推的标量变量名（如 "k"）' },
-          targetExpr: { type: 'string', required: true, description: '目标表达式（如 "IRR(net_cf)" 或已定义 summary 指标名）' },
-          targetValue: { type: 'number', required: true, description: '目标数值（如 0.053 表示 5.3%）' },
-          min: { type: 'number', required: true, description: '搜索下界（须满足 min < max）' },
+          variable: { type: 'string', required: true, description: '待求变量名' },
+          targetExpr: { type: 'string', required: true, description: '目标表达式或 summary 指标名' },
+          targetValue: { type: 'number', required: true, description: '目标数值' },
+          min: { type: 'number', required: true, description: '搜索下界（<max）' },
           max: { type: 'number', required: true, description: '搜索上界' },
-          tolerance: { type: 'number', description: '可选：收敛误差容限（默认 1e-6）' },
-          maxIter: { type: 'integer', description: '可选：最大二分迭代次数（默认 80，上限 120）' },
-          decimals: { type: 'integer', description: '可选：求解结果小数位数（传入后按该位数回代重算全部序列保证口径自洽）' },
+          tolerance: { type: 'number', description: '可选：容限（默认 1e-6）' },
+          maxIter: { type: 'integer', description: '可选：最大迭代（默认 80，上限 120）' },
+          decimals: { type: 'integer', description: '可选：解小数位并回代重算' },
         },
       },
     },

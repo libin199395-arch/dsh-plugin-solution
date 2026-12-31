@@ -35,6 +35,7 @@ import {
   textBlock,
   type UnitOutputReadResult,
 } from './shared.js'
+import { formatToolManualPointer } from './assistant-manuals.js'
 
 const BINARY_SKIP_EXTS = new Set([
   '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico',
@@ -556,19 +557,19 @@ export function listProjectWorkspaceFiles(
 export function buildSearchUnitsTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_search_units',
-    description: '在指定或当前方案项目的全部正文节点（含固定模板与前置表单字段/表格）中按单个或多个关键词进行全文检索，按章节大纲顺序返回命中节点、命中次数与上下文摘录。用于全项目排查日期、金额、人名、术语或参数一致性，避免逐节盲读或反复解析原始上传附件。只读。',
+    description: `只读在项目全部正文节点（含固定模板与前置表单）按单/多关键词全文检索，按大纲顺序返回命中节点与摘录，用于全书口径一致性排查。${formatToolManualPointer('solution_search_units')}`,
     parameters: {
-      project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
-      query: { type: 'string', description: '可选（与 queries 至少传一个）：单个检索关键词' },
+      project: { type: 'string', description: '可选：项目路径或名称（省时按会话目录匹配）' },
+      query: { type: 'string', description: '可选（与 queries 至少其一）：单关键词' },
       queries: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选（与 query 至少传一个）：多个检索关键词数组（最多 8 个，满足任一即命中）',
+        description: '可选（与 query 至少其一）：最多 8 个关键词（任一命中）',
       },
-      caseSensitive: { type: 'boolean', description: '可选：是否区分大小写（默认 false）' },
-      includeForms: { type: 'boolean', description: '可选：是否同时检索表单节点字段值与动态表格（默认 true）' },
-      maxMatches: { type: 'integer', description: '可选：最多返回命中节点数，默认 30，范围 1–80' },
-      contextChars: { type: 'integer', description: '可选：每条摘录在命中词前后的上下文字符数，默认 60，范围 20–200' },
+      caseSensitive: { type: 'boolean', description: '可选：区分大小写（默认 false）' },
+      includeForms: { type: 'boolean', description: '可选：含表单字段与表格（默认 true）' },
+      maxMatches: { type: 'integer', description: '可选：命中节点上限（默认 30，1–80）' },
+      contextChars: { type: 'integer', description: '可选：前后上下文字符数（默认 60，20–200）' },
     },
     output: {
       schema: {

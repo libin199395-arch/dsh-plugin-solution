@@ -1061,9 +1061,13 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
   const hasTools = (m: ImMessageView): boolean => Array.isArray(m.tools) && m.tools.length > 0
 
   let i = 0
+  let userOrdinal = 0
+  let runOrdinalAfterUser = 0
   while (i < messages.length) {
     const cur = messages[i]
     if (cur.role !== 'assistant') {
+      userOrdinal += 1
+      runOrdinalAfterUser = 0
       out.push({ kind: 'user', msg: cur })
       i += 1
       continue
@@ -1165,9 +1169,12 @@ export function groupImMessagesForRender(messages: readonly ImMessageView[], isR
     const summaryBase = hasParallelCalls
       ? `执行过程 · 共 ${stepCount} 步（${toolCallCount} 次工具调用）`
       : `执行过程 · 共 ${stepCount} 步`
+    if (processSteps.length > 0) {
+      runOrdinalAfterUser += 1
+    }
     const process: ImProcessGroupView | undefined = processSteps.length > 0
       ? {
-        key: 'proc:' + run[0].id,
+        key: `proc:u${userOrdinal}:r${runOrdinalAfterUser}`,
         stepCount,
         toolCallCount,
         summaryText: labelPreview !== ''

@@ -24,6 +24,7 @@ import {
 import { invalidateStateSnapshot } from '../routes/state.js'
 import { load } from '../store.js'
 import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { formatToolManualPointer } from './assistant-manuals.js'
 import {
   agentCwdOf,
   assertNotScopedSubagent,
@@ -150,13 +151,13 @@ const targetInputParamSchema = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    unit: { type: 'string', description: '关联节点标识（支持 unitId / 章节编号 / 标题；与 unitId 二选一）' },
-    unitId: { type: 'string', description: '关联节点 ID（与 unit 二选一）' },
-    selected: { type: 'boolean', description: '是否勾选执行修订（默认 true）' },
+    unit: { type: 'string', description: '节点 ID/编号/标题（与 unitId 二选一）' },
+    unitId: { type: 'string', description: '节点 ID（与 unit 二选一）' },
+    selected: { type: 'boolean', description: '是否勾选修订（默认 true）' },
     source: {
       type: 'string',
       enum: ['chapter_ref', 'ai', 'keyword_hit', 'manual'],
-      description: '可选：命中来源标记（默认沿用原值或 manual）',
+      description: '可选：命中来源',
     },
   },
 } as const
@@ -248,86 +249,87 @@ export function buildRevisionsTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_revisions',
     description: [
-      '管理方案项目的合稿审阅批注与多轮评审意见修订闭环（严禁任何删除操作）：',
-      '1. 只读查询（免确认）：list_comments（查询全项目或指定节点的审阅批注列表）、list_rounds（列出全部意见修订轮次、拆解状态与闭环进度）、read_round（读取指定轮次完整意见台账，支持 status 过滤与 maxChars 预算控制）。',
-      '2. 受控写操作（须经跨轮二次确认）：add_comment（向「在线批注」轮次写入单条批注并挂载节点）、update_item（更新单条意见的拍板口径 decision、文案 text、闭环状态 status 或按 DAG 拓扑排序的关联节点 targets，严禁删除）、import_round（导入白名单评审文档 file 或粘贴意见文本 pastedText 创建轮次并启动 AI 拆解）、diagnose_item（对单条意见触发 AI 现状诊断并写回建议口径）、apply_item（校验拍板口径与关联节点后按 DAG 拓扑顺序发起定向最小改动修订）。',
+      '管理项目合稿审阅批注与多轮评审意见修订闭环（无删除动作）：',
+      '只读：list_comments / list_rounds / read_round。',
+      '受控写（须跨轮 confirmToken 确认）：add_comment / update_item（改 decision/text/status/targets）/ import_round（白名单 file 或 pastedText 拆解）/ diagnose_item / apply_item（按 DAG 拓扑顺序定向修订）。',
+      formatToolManualPointer('solution_revisions'),
     ].join('\n'),
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: [...ALL_ACTIONS],
-        description: '操作类型：list_comments / list_rounds / read_round（只读），或 add_comment / update_item / import_round / diagnose_item / apply_item（受控写操作，无删除动作）',
+        description: '操作类型（只读 list_comments/list_rounds/read_round，其余受控写）',
       },
       project: {
         type: 'string',
-        description: '可选：目标方案项目名称或路径标识（在项目对话内可省略自动识别）',
+        description: '可选：项目名或路径（省时按会话目录匹配）',
       },
       unit: {
         type: 'string',
-        description: '可选：节点标识（unitId / 章节编号 / 标题）；用于 list_comments 过滤或 add_comment 绑定目标节点',
+        description: '可选（list_comments/add_comment）：节点 ID/编号/标题',
       },
       roundId: {
         type: 'string',
-        description: '意见修订轮次 ID；用于 read_round / update_item / diagnose_item / apply_item',
+        description: '轮次 ID（read_round/update_item/diagnose_item/apply_item）',
       },
       itemId: {
         type: 'string',
-        description: '单条意见 ID；用于 update_item / diagnose_item / apply_item',
+        description: '意见 ID（update_item/diagnose_item/apply_item）',
       },
       status: {
         type: 'string',
         enum: [...VALID_STATUSES],
-        description: '意见状态（open / revising / reviewing / closed）；用于 read_round 过滤或 update_item 更新闭环状态',
+        description: '意见状态（open/revising/reviewing/closed）',
       },
       comment: {
         type: 'string',
-        description: '批注/评审意见内容（add_comment 必填）',
+        description: '批注内容（add_comment 必填）',
       },
       quote: {
         type: 'string',
-        description: '可选：批注引用的原文片段（用于 add_comment）',
+        description: '可选（add_comment）：引用原文片段',
       },
       author: {
         type: 'string',
-        description: '可选：批注人署名（用于 add_comment）',
+        description: '可选（add_comment）：署名',
       },
       decision: {
         type: 'string',
-        description: '可选：修订口径拍板指令（用于 update_item，传空串可清空）',
+        description: '可选（update_item）：拍板口径（"" 清空）',
       },
       text: {
         type: 'string',
-        description: '可选：更新意见正文内容（用于 update_item）',
+        description: '可选（update_item）：更新意见正文',
       },
       targets: {
         type: 'array',
         items: targetInputParamSchema,
-        description: '可选：更新该条意见关联的波及章节列表（用于 update_item，自动按 DAG 拓扑排序）',
+        description: '可选（update_item）：波及章节列表（自动按 DAG 排序）',
       },
       file: {
         type: 'string',
-        description: '可选：白名单已上传评审文档文件名或路径（用于 import_round，与 pastedText 二选一）',
+        description: '可选（import_round，与 pastedText 二选一）：白名单评审文档路径',
       },
       pastedText: {
         type: 'string',
-        description: '可选：直接粘贴的评审意见文本（用于 import_round，与 file 二选一）',
+        description: '可选（import_round，与 file 二选一）：粘贴意见文本',
       },
       roundName: {
         type: 'string',
-        description: '可选：自定义轮次名称（用于 import_round）',
+        description: '可选（import_round）：轮次名',
       },
       maxChars: {
         type: 'integer',
-        description: '可选：read_round 字符预算上限（默认 20000，上限 40000）',
+        description: '可选（read_round）：最大字符数（默认 20000，上限 40000）',
       },
       confirmed: {
         type: 'boolean',
-        description: '确认标志：写操作须获用户明确同意后传 true；未传或 false 仅返回待确认审批卡',
+        description: '确认标志：用户同意后传 true；否则仅预览',
       },
       confirmToken: {
         type: 'string',
-        description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）',
+        description: '跨轮确认令牌（原样回传上次预览值）',
       },
     },
     output: {

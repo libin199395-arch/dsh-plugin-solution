@@ -88,9 +88,9 @@ export const projectCoverEditItemSchema = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    target: { type: 'string', required: true, description: '要精确替换的原封面片段（须唯一命中，或显式传 replaceAll=true）' },
-    replacement: { type: 'string', required: true, description: '替换后的新片段' },
-    replaceAll: { type: 'boolean', description: '可选：是否替换全部命中处（默认 false，要求唯一命中 1 次）' },
+    target: { type: 'string', required: true, description: '原封面精确片段' },
+    replacement: { type: 'string', required: true, description: '替换新片段' },
+    replaceAll: { type: 'boolean', description: '替换全部命中（默认 false）' },
   },
 } as const
 

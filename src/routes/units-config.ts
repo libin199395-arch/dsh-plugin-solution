@@ -484,6 +484,44 @@ export async function setProjectUnitInstruction(
   })
 }
 
+interface HostProviderLite { id?: unknown; name?: unknown }
+interface HostModelLite { id?: unknown; name?: unknown; description?: unknown; contextWindow?: unknown }
+interface HostModelInfoLite {
+  id?: unknown
+  name?: unknown
+  description?: unknown
+  contextWindow?: unknown
+  context?: { contextWindow?: unknown } | null
+  reasoning?: {
+    efforts?: unknown[]
+    defaultEffort?: unknown
+  } | null
+}
+interface HostLlmLite {
+  listProviders?: () => Promise<HostProviderLite[]> | HostProviderLite[]
+  listModels?: (providerId: string) => Promise<HostModelLite[]> | HostModelLite[]
+  resolveModelInfo?: (providerId: string, modelId: string) => Promise<HostModelInfoLite | null | undefined> | HostModelInfoLite | null | undefined
+}
+
+interface CachedHostModelsCatalog {
+  providers: Array<{ id: string; name: string }>
+  models: AvailableModelView[]
+  partial: boolean
+}
+
+interface HostModelsCacheBucket {
+  at: number
+  ttlMs: number
+  hasValue: boolean
+  catalog: CachedHostModelsCatalog | null
+  defaultInfoCache: Map<string, { at: number; info: HostModelInfoLite | null }>
+  inflight: Promise<CachedHostModelsCatalog | null> | null
+}
+
+const MODELS_HOST_CACHE_TTL_MS = 60_000
+const MODELS_HOST_PARTIAL_TTL_MS = 10_000
+const hostModelsCacheByLlm = new WeakMap<object, HostModelsCacheBucket>()
+
 export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
   const { deps } = ctx
   return [
@@ -680,7 +718,8 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
      */
     {
       match: (method, sub) => method === 'GET' && sub === '/models',
-      run: async (_req, res) => {
+      run: async (_req, res, u) => {
+        const forceRefresh = u.searchParams.get('refresh') === '1' || u.searchParams.get('force') === '1'
         const aiModelsResp = buildGlobalAiModelConfigResponse({
           llmProvider: deps.driver.llmProvider,
           model: deps.driver.model,
@@ -715,25 +754,6 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
             : [],
           roleDefaults,
         })
-
-        interface HostProviderLite { id?: unknown; name?: unknown }
-        interface HostModelLite { id?: unknown; name?: unknown; description?: unknown; contextWindow?: unknown }
-        interface HostModelInfoLite {
-          id?: unknown
-          name?: unknown
-          description?: unknown
-          contextWindow?: unknown
-          context?: { contextWindow?: unknown } | null
-          reasoning?: {
-            efforts?: unknown[]
-            defaultEffort?: unknown
-          } | null
-        }
-        interface HostLlmLite {
-          listProviders?: () => Promise<HostProviderLite[]> | HostProviderLite[]
-          listModels?: (providerId: string) => Promise<HostModelLite[]> | HostModelLite[]
-          resolveModelInfo?: (providerId: string, modelId: string) => Promise<HostModelInfoLite | null | undefined> | HostModelInfoLite | null | undefined
-        }
 
         const withTimeout2s = <T>(work: () => Promise<T> | T): Promise<T> => new Promise<T>((resolveP, rejectP) => {
           let settled = false
@@ -813,69 +833,160 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
           const llm = typeof deps.driver.resolve === 'function'
             ? (deps.driver.resolve('llm') as HostLlmLite | undefined)
             : undefined
-          if (llm == null || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') {
+          if (llm == null || typeof llm !== 'object' || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') {
             return sendJson(res, 200, buildFallback())
           }
 
-          const rawProviders = await withTimeout2s(() => llm.listProviders!())
-          if (!Array.isArray(rawProviders) || rawProviders.length === 0) {
-            return sendJson(res, 200, buildFallback())
+          let bucket = hostModelsCacheByLlm.get(llm)
+          if (bucket == null) {
+            bucket = {
+              at: 0,
+              ttlMs: 0,
+              hasValue: false,
+              catalog: null,
+              defaultInfoCache: new Map(),
+              inflight: null,
+            }
+            hostModelsCacheByLlm.set(llm, bucket)
           }
 
-          const providers: Array<{ id: string; name: string }> = []
-          const seenProv = new Set<string>()
-          for (const rp of rawProviders) {
-            const id = typeof rp?.id === 'string' ? rp.id.trim() : ''
-            if (id === '' || seenProv.has(id)) continue
-            seenProv.add(id)
-            const name = typeof rp?.name === 'string' && rp.name.trim() !== '' ? rp.name.trim() : id
-            providers.push({ id, name })
-          }
-          if (providers.length === 0) return sendJson(res, 200, buildFallback())
+          const fetchHostCatalog = async (): Promise<CachedHostModelsCatalog | null> => {
+            try {
+              const rawProviders = await withTimeout2s(() => llm.listProviders!())
+              if (!Array.isArray(rawProviders) || rawProviders.length === 0) {
+                bucket.catalog = null
+                bucket.hasValue = true
+                bucket.at = Date.now()
+                bucket.ttlMs = MODELS_HOST_PARTIAL_TTL_MS
+                return null
+              }
 
-          const modelLists = await Promise.allSettled(
-            providers.map(async (p) => {
-              const list = await withTimeout2s(() => llm.listModels!(p.id))
-              return { provider: p, list: Array.isArray(list) ? list : [] }
-            }),
-          )
+              const providers: Array<{ id: string; name: string }> = []
+              const seenProv = new Set<string>()
+              for (const rp of rawProviders) {
+                const id = typeof rp?.id === 'string' ? rp.id.trim() : ''
+                if (id === '' || seenProv.has(id)) continue
+                seenProv.add(id)
+                const name = typeof rp?.name === 'string' && rp.name.trim() !== '' ? rp.name.trim() : id
+                providers.push({ id, name })
+              }
+              if (providers.length === 0) {
+                bucket.catalog = null
+                bucket.hasValue = true
+                bucket.at = Date.now()
+                bucket.ttlMs = MODELS_HOST_PARTIAL_TTL_MS
+                return null
+              }
 
-          const pairs: Array<{ provider: { id: string; name: string }; raw: HostModelLite; id: string }> = []
-          const seenModel = new Set<string>()
-          for (const settled of modelLists) {
-            if (settled.status !== 'fulfilled') continue
-            const { provider, list } = settled.value
-            for (const rm of list) {
-              const mid = typeof rm?.id === 'string' ? rm.id.trim() : ''
-              if (mid === '') continue
-              const key = provider.id + '\0' + mid
-              if (seenModel.has(key)) continue
-              seenModel.add(key)
-              pairs.push({ provider, raw: rm, id: mid })
+              const modelLists = await Promise.allSettled(
+                providers.map(async (p) => {
+                  const list = await withTimeout2s(() => llm.listModels!(p.id))
+                  return { provider: p, list: Array.isArray(list) ? list : [] }
+                }),
+              )
+
+              let hadPartialFailure = false
+              const pairs: Array<{ provider: { id: string; name: string }; raw: HostModelLite; id: string }> = []
+              const seenModel = new Set<string>()
+              for (const settled of modelLists) {
+                if (settled.status !== 'fulfilled') {
+                  hadPartialFailure = true
+                  continue
+                }
+                const { provider, list } = settled.value
+                for (const rm of list) {
+                  const mid = typeof rm?.id === 'string' ? rm.id.trim() : ''
+                  if (mid === '') continue
+                  const key = provider.id + '\0' + mid
+                  if (seenModel.has(key)) continue
+                  seenModel.add(key)
+                  pairs.push({ provider, raw: rm, id: mid })
+                }
+              }
+
+              if (pairs.length === 0) {
+                bucket.catalog = null
+                bucket.hasValue = true
+                bucket.at = Date.now()
+                bucket.ttlMs = MODELS_HOST_PARTIAL_TTL_MS
+                return null
+              }
+
+              const hasResolve = typeof llm.resolveModelInfo === 'function'
+              const infoResults = hasResolve
+                ? await Promise.allSettled(
+                  pairs.map((pair) => withTimeout2s(() => llm.resolveModelInfo!(pair.provider.id, pair.id))),
+                )
+                : pairs.map(() => ({ status: 'rejected' as const, reason: null }))
+              if (hasResolve && infoResults.some((r) => r.status === 'rejected')) {
+                hadPartialFailure = true
+              }
+
+              const models: AvailableModelView[] = pairs.map((pair, idx) => {
+                const r = infoResults[idx]
+                const resolved = hasResolve && r != null && r.status === 'fulfilled' && r.value != null && typeof r.value === 'object'
+                return parseInfoToModel(
+                  pair.provider.id,
+                  pair.provider.name,
+                  pair.id,
+                  pair.raw,
+                  resolved ? (r.value as HostModelInfoLite) : null,
+                  resolved,
+                )
+              })
+
+              const result: CachedHostModelsCatalog = {
+                providers,
+                models,
+                partial: hadPartialFailure,
+              }
+              bucket.catalog = result
+              bucket.hasValue = true
+              bucket.at = Date.now()
+              bucket.ttlMs = hadPartialFailure ? MODELS_HOST_PARTIAL_TTL_MS : MODELS_HOST_CACHE_TTL_MS
+              return result
+            } catch {
+              bucket.catalog = null
+              bucket.hasValue = true
+              bucket.at = Date.now()
+              bucket.ttlMs = MODELS_HOST_PARTIAL_TTL_MS
+              return null
             }
           }
 
-          if (pairs.length === 0) return sendJson(res, 200, buildFallback())
+          let hostCatalog: CachedHostModelsCatalog | null
+          if (forceRefresh) {
+            bucket.defaultInfoCache.clear()
+            const p = fetchHostCatalog()
+            bucket.inflight = p
+            try {
+              hostCatalog = await p
+            } finally {
+              if (bucket.inflight === p) bucket.inflight = null
+            }
+          } else if (bucket.hasValue && Date.now() - bucket.at < bucket.ttlMs) {
+            hostCatalog = bucket.catalog
+          } else if (bucket.inflight != null) {
+            hostCatalog = await bucket.inflight
+          } else {
+            const p = fetchHostCatalog()
+            bucket.inflight = p
+            try {
+              hostCatalog = await p
+            } finally {
+              if (bucket.inflight === p) bucket.inflight = null
+            }
+          }
 
+          if (hostCatalog == null || hostCatalog.providers.length === 0 || hostCatalog.models.length === 0) {
+            return sendJson(res, 200, buildFallback())
+          }
+
+          // 克隆缓存目录再叠加实时计算的默认模型与分角色配置，严禁污染缓存数组
+          const providers = hostCatalog.providers.map((p) => ({ ...p }))
+          const seenProv = new Set(providers.map((p) => p.id))
+          const models = hostCatalog.models.map((m) => ({ ...m }))
           const hasResolve = typeof llm.resolveModelInfo === 'function'
-          const infoResults = hasResolve
-            ? await Promise.allSettled(
-              pairs.map((pair) => withTimeout2s(() => llm.resolveModelInfo!(pair.provider.id, pair.id))),
-            )
-            : pairs.map(() => ({ status: 'rejected' as const, reason: null }))
-
-          const models: AvailableModelView[] = pairs.map((pair, idx) => {
-            const r = infoResults[idx]
-            const resolved = hasResolve && r != null && r.status === 'fulfilled' && r.value != null && typeof r.value === 'object'
-            return parseInfoToModel(
-              pair.provider.id,
-              pair.provider.name,
-              pair.id,
-              pair.raw,
-              resolved ? (r.value as HostModelInfoLite) : null,
-              resolved,
-            )
-          })
 
           // 若插件默认 (defaultProvider, defaultModel) 不在清单中，尝试补齐或追加兜底条目
           if (defaultModel !== '') {
@@ -890,10 +1001,17 @@ export function createUnitsConfigHandlers(ctx: UnitsConfigCtx): RouteHandler[] {
               }
               let resolvedDef: HostModelInfoLite | null = null
               if (hasResolve && defaultProvider !== '') {
-                try {
-                  const info = await withTimeout2s(() => llm.resolveModelInfo!(defaultProvider, defaultModel))
-                  if (info != null && typeof info === 'object') resolvedDef = info
-                } catch { /* ignore */ }
+                const defKey = defaultProvider + '\0' + defaultModel
+                const cachedDef = bucket.defaultInfoCache.get(defKey)
+                if (!forceRefresh && cachedDef != null && Date.now() - cachedDef.at < MODELS_HOST_CACHE_TTL_MS) {
+                  resolvedDef = cachedDef.info
+                } else {
+                  try {
+                    const info = await withTimeout2s(() => llm.resolveModelInfo!(defaultProvider, defaultModel))
+                    if (info != null && typeof info === 'object') resolvedDef = info
+                  } catch { /* ignore */ }
+                  bucket.defaultInfoCache.set(defKey, { at: Date.now(), info: resolvedDef })
+                }
               }
               if (resolvedDef != null) {
                 models.push(parseInfoToModel(defaultProvider, provName, defaultModel, null, resolvedDef, true))

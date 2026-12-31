@@ -107,6 +107,8 @@ async function transcribeMemoAudio(
 ): Promise<TranscribeMemoAudioOutcome> {
   const creds = resolveAsrCredentials(deps.stateDir, process.env, assetRoot)
   const hostStt = deps.hostSpeechToText
+  let hostSttErrorMsg = ''
+  let hostSttUnavailable = false
   if (hostStt?.isAvailable() === true && inspectCanonicalMono16kWav(audioBuf).ok === true) {
     let hostRes: Awaited<ReturnType<typeof hostStt.transcribe>>
     try {
@@ -123,38 +125,79 @@ async function transcribeMemoAudio(
         reportedDurationMs: hostRes.durationMs,
       }
     }
-    if (creds.apiKey === '') {
-      if (hostRes.unavailable === true) {
+    if (hostRes.unavailable === true) {
+      hostSttUnavailable = true
+    } else {
+      hostSttErrorMsg = hostRes.message || '系统语音识别失败'
+    }
+    if (creds.apiKey === '' && deps.hostDeepSeekAuthAsr == null) {
+      if (hostSttUnavailable) {
         return { ok: false, needConfig: true }
       }
-      return { ok: false, error: hostRes.message || '系统语音识别失败' }
+      return { ok: false, error: hostSttErrorMsg }
     }
   }
 
-  if (creds.apiKey === '') {
-    return { ok: false, needConfig: true }
+  if (creds.apiKey !== '') {
+    try {
+      const asr = await transcribeWithDeepSeekAsr({
+        audio: audioBuf,
+        apiKey: creds.apiKey,
+        endpoint: creds.endpoint,
+        fetchImpl: deps.asrFetch,
+      })
+      const durationMs = asr.durationMs != null && asr.durationMs > 0
+        ? asr.durationMs
+        : Math.max(500, Math.round((fallbackDurationSec ?? 1) * 1000))
+      return {
+        ok: true,
+        engine: 'deepseek-asr',
+        text: asr.text,
+        durationMs,
+        ...(asr.durationMs != null ? { reportedDurationMs: asr.durationMs } : {}),
+      }
+    } catch (asrErr) {
+      return { ok: false, error: errText(asrErr) }
+    }
   }
 
-  try {
-    const asr = await transcribeWithDeepSeekAsr({
-      audio: audioBuf,
-      apiKey: creds.apiKey,
-      endpoint: creds.endpoint,
-      fetchImpl: deps.asrFetch,
-    })
-    const durationMs = asr.durationMs != null && asr.durationMs > 0
-      ? asr.durationMs
-      : Math.max(500, Math.round((fallbackDurationSec ?? 1) * 1000))
-    return {
-      ok: true,
-      engine: 'deepseek-asr',
-      text: asr.text,
-      durationMs,
-      ...(asr.durationMs != null ? { reportedDurationMs: asr.durationMs } : {}),
-    }
-  } catch (asrErr) {
-    return { ok: false, error: errText(asrErr) }
+  // DSH 0.4.0-rc.2：未手动配置 API Key 时，尝试复用宿主 `ctx.deepseekAuth` 登录账号/托管凭据发起零密钥转写
+  if (deps.hostDeepSeekAuthAsr != null) {
+    try {
+      const auth = await deps.hostDeepSeekAuthAsr.resolve()
+      if (auth != null) {
+        try {
+          const asr = await transcribeWithDeepSeekAsr({
+            audio: audioBuf,
+            endpoint: auth.endpoint,
+            authHeaders: auth.headers,
+            signal: auth.revoked,
+            fetchImpl: deps.asrFetch,
+          })
+          const durationMs = asr.durationMs != null && asr.durationMs > 0
+            ? asr.durationMs
+            : Math.max(500, Math.round((fallbackDurationSec ?? 1) * 1000))
+          return {
+            ok: true,
+            engine: 'deepseek-asr',
+            text: asr.text,
+            durationMs,
+            ...(asr.durationMs != null ? { reportedDurationMs: asr.durationMs } : {}),
+          }
+        } catch (authAsrErr) {
+          if ((authAsrErr as { status?: unknown })?.status === 401 && typeof auth.reject === 'function') {
+            try { await auth.reject() } catch { /* 失效通知异常静默忽略 */ }
+          }
+          return { ok: false, error: errText(authAsrErr) }
+        }
+      }
+    } catch { /* 宿主凭据探测失败时静默回退至原有错误/配置引导 */ }
   }
+
+  if (hostSttErrorMsg !== '') {
+    return { ok: false, error: hostSttErrorMsg }
+  }
+  return { ok: false, needConfig: true }
 }
 
 const AUDIO_MIME_BY_EXT: Record<string, string> = {
@@ -229,11 +272,16 @@ export function createMemosHandlers(deps: RouteDeps): RouteHandler[] {
           const hostSttDiag = hostSttAvailable
             ? 'ok'
             : (deps.hostSpeechToText?.diagnose?.() ?? '宿主未注入 speechToText 桥接')
+          let hostAccountAsrAvailable = false
+          if (deps.hostDeepSeekAuthAsr != null) {
+            try { hostAccountAsrAvailable = await deps.hostDeepSeekAuthAsr.isConfigured() } catch { hostAccountAsrAvailable = false }
+          }
           sendJson(res, 200, {
             ok: true,
             ...status,
             hostSttAvailable,
             hostSttDiag,
+            ...(hostAccountAsrAvailable ? { hostAccountAsrAvailable: true } : {}),
           })
         } catch (e) {
           sendErr(res, 500, '读取语音转写配置失败：' + errText(e))

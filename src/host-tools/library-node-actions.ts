@@ -94,75 +94,104 @@ export const nodeFormFieldParamSchema = {
 } as const
 
 /** 表单字段/结构入参 Schema（供 create_node / update_node / batch_create_nodes / batch_update_nodes 共用） */
+const nodeFormParamProperties = {
+  title: { type: 'string', required: true },
+  intro: { type: 'string' },
+  materials: { type: 'string' },
+  exposeVars: { type: 'boolean' },
+  role: { type: 'string', enum: ['project-info'] },
+  fields: {
+    type: 'array',
+    required: true,
+    items: nodeFormFieldParamSchema,
+  },
+} as const
+
 export const nodeFormParamSchema = {
   type: 'object',
   additionalProperties: false,
-  description: '表单类节点结构定义：含 title（表单标题）、intro（填写说明，可选）、materials（材料提示，可选）、exposeVars（是否共享为全局变量 {{key}}，建议前置表单设 true）、role（可选，仅主信息表设 "project-info"）、fields（非空字段数组，支持 text/textarea/number/select/multiselect/month/date/table；table 必须带 columns）',
-  properties: {
-    title: { type: 'string', required: true },
-    intro: { type: 'string' },
-    materials: { type: 'string' },
-    exposeVars: { type: 'boolean' },
-    role: { type: 'string', enum: ['project-info'] },
-    fields: {
-      type: 'array',
-      required: true,
-      items: nodeFormFieldParamSchema,
-    },
-  },
+  description: '表单结构：title、intro、materials、exposeVars（前置建议 true）、role("project-info")、fields（非空，table 须带 columns）',
+  properties: nodeFormParamProperties,
+} as const
+
+/** 嵌套数组项复用变体（结构 100% 一致，仅去重长描述） */
+export const nodeFormParamCompactSchema = {
+  type: 'object',
+  additionalProperties: false,
+  description: '同顶层 form',
+  properties: nodeFormParamProperties,
 } as const
 
 /** 表单节点增量补丁 Schema（供 update_node / batch_update_nodes 共用，避免修改少量字段时全量重写） */
+const nodeFormPatchParamProperties = {
+  title: { type: 'string' },
+  intro: { type: 'string' },
+  materials: { type: 'string' },
+  exposeVars: { type: 'boolean' },
+  addFields: { type: 'array', items: nodeFormFieldParamSchema },
+  updateFields: {
+    type: 'array',
+    items: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        key: { type: 'string', required: true },
+        label: { type: 'string' },
+        type: { type: 'string', enum: ['text', 'number', 'date', 'month', 'select', 'multiselect', 'textarea', 'table'] },
+        required: { type: 'boolean' },
+        unit: { type: 'string' },
+        options: { type: 'array', items: { type: 'string' } },
+        columns: nodeFormFieldParamSchema.properties.columns,
+        hint: { type: 'string' },
+        group: { type: 'string' },
+        wide: { type: 'boolean' },
+        pattern: { type: 'string' },
+        default: { type: 'string' },
+        system: { type: 'boolean' },
+        showIf: nodeFormFieldParamSchema.properties.showIf,
+      },
+    },
+  },
+  removeFieldKeys: { type: 'array', items: { type: 'string' } },
+} as const
+
 export const nodeFormPatchParamSchema = {
   type: 'object',
   additionalProperties: false,
-  description: '表单节点增量补丁（不可与全量 form 同传，仅限表单节点）：仅传需要变更的 title / intro / materials / exposeVars，以及 removeFieldKeys（删除指定字段键）、updateFields（按 key 原位更新已有字段）、addFields（追加新标量字段或动态表格），未提及的既有字段完整保留',
-  properties: {
-    title: { type: 'string' },
-    intro: { type: 'string' },
-    materials: { type: 'string' },
-    exposeVars: { type: 'boolean' },
-    addFields: { type: 'array', items: nodeFormFieldParamSchema },
-    updateFields: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          key: { type: 'string', required: true },
-          label: { type: 'string' },
-          type: { type: 'string', enum: ['text', 'number', 'date', 'month', 'select', 'multiselect', 'textarea', 'table'] },
-          required: { type: 'boolean' },
-          unit: { type: 'string' },
-          options: { type: 'array', items: { type: 'string' } },
-          columns: nodeFormFieldParamSchema.properties.columns,
-          hint: { type: 'string' },
-          group: { type: 'string' },
-          wide: { type: 'boolean' },
-          pattern: { type: 'string' },
-          default: { type: 'string' },
-          system: { type: 'boolean' },
-          showIf: nodeFormFieldParamSchema.properties.showIf,
-        },
-      },
-    },
-    removeFieldKeys: { type: 'array', items: { type: 'string' } },
-  },
+  description: '表单增量补丁（与 form 互斥）：改 title/intro/materials/exposeVars 或按 key 增删改字段，其余保留',
+  properties: nodeFormPatchParamProperties,
+} as const
+
+/** 嵌套数组项复用变体（结构 100% 一致，仅去重长描述） */
+export const nodeFormPatchParamCompactSchema = {
+  type: 'object',
+  additionalProperties: false,
+  description: '同顶层 formPatch',
+  properties: nodeFormPatchParamProperties,
 } as const
 
 /** 节点文本局部精确补丁 Schema（供 update_node / batch_update_nodes 共用，最多 30 条） */
+const nodeTextPatchItemSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    find: { type: 'string', required: true },
+    replace: { type: 'string', required: true },
+    replaceAll: { type: 'boolean' },
+  },
+} as const
+
 export const nodeTextPatchesParamSchema = {
   type: 'array',
-  description: '节点正文局部精确替换补丁（1–30 条，不可与全量 prompt / content / scriptText 同传）：按目标节点形态作用于提示词（generated）、固定模板（fixed）或直出脚本（script），默认要求唯一命中防误改，重复片段可显式传 replaceAll: true',
-  items: {
-    type: 'object',
-    additionalProperties: false,
-    properties: {
-      find: { type: 'string', required: true },
-      replace: { type: 'string', required: true },
-      replaceAll: { type: 'boolean' },
-    },
-  },
+  description: '节点正文局部精确替换（1–30 条，与全量 prompt/content/scriptText 互斥），默认要求唯一命中',
+  items: nodeTextPatchItemSchema,
+} as const
+
+/** 嵌套数组项复用变体（结构 100% 一致，仅去重长描述） */
+export const nodeTextPatchesParamCompactSchema = {
+  type: 'array',
+  description: '同顶层 patches',
+  items: nodeTextPatchItemSchema,
 } as const
 
 /** 只读详情 detail.form 输出 Schema */
@@ -799,6 +828,7 @@ export async function handleLibraryNodeAction(
       tplVarCount: number
       tplAiSlotCount: number
       tplMissingVars: number
+      tplWarnings: string[]
       tags?: string[]
       skills?: string[]
       acceptance?: string[]
@@ -864,6 +894,7 @@ export async function handleLibraryNodeAction(
       let tplVarCount = 0
       let tplAiSlotCount = 0
       let tplMissingVars = 0
+      let tplWarnings: string[] = []
       let auditWarnings: string[] = []
       let isGenericBoilerplate = false
       let missingAcceptance = false
@@ -906,6 +937,7 @@ export async function handleLibraryNodeAction(
             tplVarCount = precheck.usedVars.length
             tplAiSlotCount = precheck.aiSlotCount
             tplMissingVars = precheck.missingVars.length
+            tplWarnings = precheck.warnings
           }
         }
       } else {
@@ -936,6 +968,7 @@ export async function handleLibraryNodeAction(
         tplVarCount,
         tplAiSlotCount,
         tplMissingVars,
+        tplWarnings,
         ...(itemTags.ok && itemTags.value !== undefined ? { tags: itemTags.value } : {}),
         ...(itemSkills.ok && itemSkills.value !== undefined ? { skills: itemSkills.value } : {}),
         ...(itemAcc.ok && itemAcc.value !== undefined ? { acceptance: itemAcc.value } : {}),
@@ -952,6 +985,7 @@ export async function handleLibraryNodeAction(
     const genNodes = validated.filter((v) => v.nodeKind === 'generated')
     const missingAccNodes = genNodes.filter((v) => v.missingAcceptance)
     const genericNodes = genNodes.filter((v) => v.isGenericBoilerplate)
+    const fixedWarnNodes = validated.filter((v) => v.nodeKind === 'fixed' && v.tplWarnings.length > 0)
     const qualityWarnings: string[] = []
     if (missingAccNodes.length > 0) {
       const sample = missingAccNodes.slice(0, 5).map((v) => v.title).join('、')
@@ -960,6 +994,12 @@ export async function handleLibraryNodeAction(
     if (genericNodes.length > 0) {
       const sample = genericNodes.slice(0, 5).map((v) => v.title).join('、')
       qualityWarnings.push(`有 ${genericNodes.length}/${genNodes.length} 个生成类节点【表达逻辑】偏短或疑似空泛套话：${sample}${genericNodes.length > 5 ? ' 等' : ''}，建议精读参考文档章节后补充具体要素与结构`)
+    }
+    for (const fv of fixedWarnNodes.slice(0, 5)) {
+      qualityWarnings.push(`固定模板「${fv.title}」：${fv.tplWarnings.join('；')}`)
+    }
+    if (fixedWarnNodes.length > 5) {
+      qualityWarnings.push(`另有 ${fixedWarnNodes.length - 5} 个固定模板存在 AI 槽位优化提示`)
     }
 
     const batchPayload = {
@@ -1002,6 +1042,7 @@ export async function handleLibraryNodeAction(
       const qaParts: string[] = []
       if (missingAccNodes.length > 0) qaParts.push(`${missingAccNodes.length} 节缺AI审查`)
       if (genericNodes.length > 0) qaParts.push(`${genericNodes.length} 节疑似空泛`)
+      if (fixedWarnNodes.length > 0) qaParts.push(`${fixedWarnNodes.length} 节固定模板AI槽位可优化`)
       const qaNote = qaParts.length > 0 ? `；⚠ 质量体检：${qaParts.join('、')}` : ''
       const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
       const previewText = `${bypassPrefix}将修改${scopeTitle}（${impactNote}）：批量新建 ${sampleTitles}${moreText}${kindNote}${qaNote}`
@@ -1021,7 +1062,8 @@ export async function handleLibraryNodeAction(
         }
         if (v.nodeKind === 'fixed') {
           if (v.tplSummary != null) {
-            return `${prefix} [固定模板·${v.tplVarCount}变量·${v.tplAiSlotCount} AI槽位${v.tplMissingVars > 0 ? `·待填${v.tplMissingVars}` : ''}]`
+            const warnPart = v.tplWarnings.length > 0 ? `｜⚠ ${v.tplWarnings.join('；')}` : ''
+            return `${prefix} [固定模板·${v.tplVarCount}变量·${v.tplAiSlotCount} AI槽位${v.tplMissingVars > 0 ? `·待填${v.tplMissingVars}` : ''}${warnPart}]`
           }
           return `${prefix} [固定模板]`
         }
@@ -1153,6 +1195,7 @@ export async function handleLibraryNodeAction(
         tplSummaryText = precheck.summaryText
         tplVarCount = precheck.usedVars.length
         tplAiSlotCount = precheck.aiSlotCount
+        if (precheck.warnings.length > 0) qualityWarnings = [...precheck.warnings]
       }
     } else {
       prompt = normalizeNodePromptMarkdown(rawPrompt, { ensureDefaultFormat: true })
@@ -1336,6 +1379,7 @@ export async function handleLibraryNodeAction(
       cleanOutputIdPrefix?: boolean
       plannedOutput?: string
       tplSummary?: string
+      tplWarnings: string[]
       willChange: string[]
       auditWarnings: string[]
       isGenericBoilerplate: boolean
@@ -1550,6 +1594,7 @@ export async function handleLibraryNodeAction(
       }
 
       let tplSummary: string | undefined
+      let tplWarnings: string[] = []
       if (nextContent !== undefined) {
         if (currentDetail.templateText.trim() !== '') {
           const shrinkErr = checkLargeShrink(
@@ -1571,6 +1616,7 @@ export async function handleLibraryNodeAction(
             itemFailed = true
           } else {
             tplSummary = precheck.summaryText
+            tplWarnings = precheck.warnings
           }
         }
       }
@@ -1663,6 +1709,7 @@ export async function handleLibraryNodeAction(
         ...(cleanOutputIdPrefix ? { cleanOutputIdPrefix: true } : {}),
         ...(plannedOutput !== undefined ? { plannedOutput } : {}),
         ...(tplSummary !== undefined ? { tplSummary } : {}),
+        tplWarnings,
         willChange,
         auditWarnings,
         isGenericBoilerplate,
@@ -1689,6 +1736,7 @@ export async function handleLibraryNodeAction(
     const genAudited = validated.filter((v) => v.isGeneratedAfter && (v.nextPrompt !== undefined || v.nextAcceptance !== undefined))
     const missingAccNodes = genAudited.filter((v) => v.missingAcceptance)
     const genericNodes = genAudited.filter((v) => v.isGenericBoilerplate)
+    const fixedWarnNodes = validated.filter((v) => v.tplWarnings.length > 0)
     const qualityWarnings: string[] = []
     if (missingAccNodes.length > 0) {
       const sample = missingAccNodes.slice(0, 5).map((v) => v.hit.title).join('、')
@@ -1697,6 +1745,12 @@ export async function handleLibraryNodeAction(
     if (genericNodes.length > 0) {
       const sample = genericNodes.slice(0, 5).map((v) => v.hit.title).join('、')
       qualityWarnings.push(`有 ${genericNodes.length} 个生成类节点【表达逻辑】偏短或疑似空泛套话：${sample}${genericNodes.length > 5 ? ' 等' : ''}`)
+    }
+    for (const fv of fixedWarnNodes.slice(0, 5)) {
+      qualityWarnings.push(`固定模板「${fv.hit.title}」：${fv.tplWarnings.join('；')}`)
+    }
+    if (fixedWarnNodes.length > 5) {
+      qualityWarnings.push(`另有 ${fixedWarnNodes.length - 5} 个固定模板存在 AI 槽位优化提示`)
     }
 
     const batchUpdPayload = {
@@ -1730,6 +1784,7 @@ export async function handleLibraryNodeAction(
       const qaParts: string[] = []
       if (missingAccNodes.length > 0) qaParts.push(`${missingAccNodes.length} 节缺AI审查`)
       if (genericNodes.length > 0) qaParts.push(`${genericNodes.length} 节疑似空泛`)
+      if (fixedWarnNodes.length > 0) qaParts.push(`${fixedWarnNodes.length} 节固定模板AI槽位可优化`)
       const qaNote = qaParts.length > 0 ? `；⚠ 质量体检：${qaParts.join('、')}` : ''
       const bypassPrefix = guard.blockedBypass ? '【已拦截未授权直接落盘】' : ''
       const previewText = `${bypassPrefix}将修改${scopeTitle}（${impactNote}）：批量修改 ${sampleNames}${moreText}${qaNote}`
@@ -1746,6 +1801,7 @@ export async function handleLibraryNodeAction(
         const flags: string[] = []
         if (v.missingAcceptance) flags.push('缺AI审查')
         if (v.isGenericBoilerplate) flags.push('逻辑偏空泛')
+        if (v.tplWarnings.length > 0) flags.push(v.tplWarnings.join('；'))
         const deltaStr = parts.length > 0 ? `（${parts.join('，')}）` : ''
         const warnStr = flags.length > 0 ? `｜⚠ ${flags.join('/')}` : ''
         return `${idx + 1}. ${v.hit.title}（${v.hit.id}）：${v.willChange.join('、')}${deltaStr}${warnStr}`
@@ -1964,6 +2020,7 @@ export async function handleLibraryNodeAction(
   }
 
   let tplSummaryText: string | undefined
+  let tplWarnings: string[] = []
   if (nextContent !== undefined) {
     if (currentDetail.templateText.trim() !== '') {
       const shrinkErr = checkLargeShrink(currentDetail.templateText, nextContent, allowLargeShrink, '固定模板正文')
@@ -1975,6 +2032,7 @@ export async function handleLibraryNodeAction(
         return { ok: false, action, error: `固定模板语法错误：${precheck.error}` }
       }
       tplSummaryText = precheck.summaryText
+      tplWarnings = precheck.warnings
     }
   }
 
@@ -2017,6 +2075,9 @@ export async function handleLibraryNodeAction(
       nextAcceptance ?? currentDetail.def.acceptance,
     )
     qualityWarnings = audit.warnings
+  }
+  if (tplWarnings.length > 0) {
+    qualityWarnings = [...qualityWarnings, ...tplWarnings]
   }
 
   const willChange = [

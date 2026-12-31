@@ -160,6 +160,25 @@ export type SwThemeMode = 'light' | 'dark'
 export type SwThemePref = 'auto' | 'light' | 'dark'
 export const SW_THEME_STORAGE_KEY = 'sw-theme-mode'
 export const SW_THEME_CHANGE_EVENT = 'sw-theme-change'
+export const SW_HOST_THEME_SYNC_EVENT = 'sw-host-theme-sync'
+
+/** DSH 0.4.0-rc.2 `ctx.theme` 服务实时同步的宿主明暗态（`null` 表示未注入或使用 DOM 探测） */
+export function setHostThemeSchemeFromService(scheme: SwThemeMode | null): void {
+  const next: SwThemeMode | null = scheme === 'dark' || scheme === 'light' ? scheme : null
+  const g = globalThis as { __swHostThemeScheme?: SwThemeMode | null }
+  if (g.__swHostThemeScheme === next) return
+  g.__swHostThemeScheme = next
+  try {
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(SW_HOST_THEME_SYNC_EVENT, { detail: next }))
+    }
+  } catch { /* 忽略非浏览器环境异常 */ }
+}
+
+export function getHostThemeSchemeFromService(): SwThemeMode | null {
+  const v = (globalThis as { __swHostThemeScheme?: unknown }).__swHostThemeScheme
+  return v === 'dark' || v === 'light' ? v : null
+}
 
 function parseCssColorLuminance(raw: string | null | undefined): number | null {
   if (typeof raw !== 'string') return null
@@ -191,6 +210,12 @@ function readHostThemeSignal(el: {
   getAttribute?: (name: string) => string | null
 } | null | undefined): SwThemeMode | null {
   if (el == null) return null
+  // DSH 0.4.0-rc.2 `ThemePresenter`：暗色在 body 上写入空属性 `data-ds-dark-theme=""`，亮色移除该属性
+  if (el.getAttribute?.('data-ds-dark-theme') != null) return 'dark'
+  // DSH 0.4.0-rc.2 `ThemePresenter`：在 documentElement 上写入 `data-ds-theme-source="light"|"dark"|"system"`
+  const dsSource = el.getAttribute?.('data-ds-theme-source')?.trim().toLowerCase()
+  if (dsSource === 'dark') return 'dark'
+  if (dsSource === 'light') return 'light'
   for (const attr of ['data-theme', 'data-color-scheme', 'data-mode']) {
     const v = el.getAttribute?.(attr)?.trim().toLowerCase()
     if (v != null && v !== '') {
@@ -218,9 +243,13 @@ export interface HostThemeDetectEnv {
   } | null
 }
 
-/** 只读探测 DSH 宿主当前亮/暗外观（绝不修改宿主 DOM） */
+/** 只读探测 DSH 宿主当前亮/暗外观（优先使用 0.4.0-rc.2 `ctx.theme`，再查 DOM 属性/样式，绝不修改宿主 DOM） */
 export function detectHostDarkTheme(env?: HostThemeDetectEnv): boolean {
   try {
+    if (env === undefined) {
+      const fromSvc = getHostThemeSchemeFromService()
+      if (fromSvc != null) return fromSvc === 'dark'
+    }
     const doc = env?.doc !== undefined ? env.doc : (typeof document !== 'undefined' ? document : null)
     const win = env?.win !== undefined ? env.win : (typeof window !== 'undefined' ? window : null)
     const rootSig = readHostThemeSignal(doc?.documentElement)
@@ -482,6 +511,12 @@ function applyWorkbenchLiveSnapshot(next: WorkbenchLiveStatusSnapshot): void {
     return
   }
   workbenchLiveState = next
+  ;(globalThis as { __swLiveStatus?: WorkbenchLiveStatusSnapshot }).__swLiveStatus = next
+  try {
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('sw-workbench-live-sync', { detail: next }))
+    }
+  } catch { /* 忽略非浏览器环境异常 */ }
   for (const fn of workbenchLiveListeners) {
     try { fn(next) } catch { /* 忽略单个订阅方异常 */ }
   }
@@ -606,6 +641,30 @@ export function IconSolution(props: { size?: number; active?: boolean }): unknow
       'aria-hidden': 'true',
     }),
   )
+}
+
+/**
+ * DSH 0.4.0-rc.2 `sidebar.panellist.trailing` 导航行尾部非交互状态计数：
+ *  - 仅在侧栏展开态（`wide === true`）且存在运行中节点或待审批操作时渲染紧凑数字徽标；
+ *  - 折叠窄轨（`wide === false`）直接返回 `null`（由上方 `IconSolution` 微灯指示，避免双点叠加）；
+ *  - 严格不含任何交互控件，且标记 `aria-hidden="true"` 遵循宿主可访问性契约。
+ */
+export function SidebarPanelTrailing(props: { wide?: boolean; active?: boolean }): unknown {
+  const [live, setLive] = useState<WorkbenchLiveStatusSnapshot>(() => workbenchLiveState)
+  useEffect(() => {
+    setLive(workbenchLiveState)
+    return subscribeWorkbenchLiveStatus(setLive)
+  }, [])
+  if (props?.wide !== true) return null
+  const hasApproval = live.pendingApprovals > 0
+  const runCount = Math.max(live.runningUnits, live.runningProjects)
+  if (!hasApproval && runCount === 0) return null
+  const count = hasApproval ? live.pendingApprovals : runCount
+  const text = count > 99 ? '99+' : String(count)
+  return h('span', {
+    className: 'sw-nav-trail ' + (hasApproval ? 'is-approval' : 'is-run'),
+    'aria-hidden': 'true',
+  }, text)
 }
 
 /* ---------------- 全项目节点内容搜索（仅当前版本） ---------------- */

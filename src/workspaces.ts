@@ -17,17 +17,27 @@ import type { WorkspaceSummary } from './api.js'
 /** Prompt 186：收拢全部项目父锚点的唯一统一工作区名称 */
 export const UNIFIED_WORKSPACE_TITLE = '方案工作台'
 
-/** 宿主 registry 的最小形状（只声明这里用到的成员） */
+/** 宿主 registry 的最小形状（兼容旧版 `Workspace.path` 与 0.4.0-rc.2 `environments.mainDirectory(defaultEnvironmentId)`） */
 interface RegistryWorkspace {
   readonly id: unknown
-  readonly path: string
+  readonly path?: string
+  readonly defaultEnvironmentId?: unknown
   readonly title: string
   readonly sessionIds?: unknown
+  attachSession?: (sessionId: string) => Promise<unknown> | unknown
+}
+
+interface RegistryEnvironmentStore {
+  mainDirectory?: (id: unknown) => string
+  get?: (id: unknown) => {
+    readonly resources?: ReadonlyArray<{ readonly kind?: string; readonly path?: string }>
+  } | undefined
 }
 
 interface Registry {
   list(): RegistryWorkspace[]
   create(path: string, title?: string): Promise<RegistryWorkspace>
+  readonly environments?: RegistryEnvironmentStore
 }
 
 /** 运行期安全探测宿主 workspaceRegistry 公开会话挂接方法名（按优先级顺序） */
@@ -54,7 +64,33 @@ export interface WorkspaceBridge {
 /** 宿主没装配工作区服务（例如 headless/sdk profile）时抛这个，routes 转 503 而不是 500 */
 export class WorkspaceUnavailableError extends Error {}
 
-const summaryOf = (w: RegistryWorkspace): WorkspaceSummary => ({ id: String(w.id), path: w.path, title: w.title })
+function resolveWorkspacePath(reg: Registry, w: RegistryWorkspace): string {
+  if (typeof w.path === 'string' && w.path.trim() !== '') return w.path
+  const envId = w.defaultEnvironmentId
+  const envs = reg.environments
+  if (envId != null && envs != null) {
+    if (typeof envs.mainDirectory === 'function') {
+      try {
+        const dir = envs.mainDirectory(envId)
+        if (typeof dir === 'string' && dir.trim() !== '') return dir
+      } catch { /* 环境记录缺失时静默降级 */ }
+    }
+    if (typeof envs.get === 'function') {
+      try {
+        const env = envs.get(envId)
+        const firstDir = env?.resources?.find((r) => r?.kind === 'dir' && typeof r.path === 'string' && r.path.trim() !== '')
+        if (firstDir?.path != null) return firstDir.path
+      } catch { /* 静默降级 */ }
+    }
+  }
+  return ''
+}
+
+const summaryOf = (reg: Registry, w: RegistryWorkspace): WorkspaceSummary => ({
+  id: String(w.id),
+  path: resolveWorkspacePath(reg, w),
+  title: w.title,
+})
 
 function hasSessionId(sessionIds: unknown, sessionId: string): boolean {
   if (Array.isArray(sessionIds)) {
@@ -107,11 +143,20 @@ export function workspaceBridge(resolve: (name: string) => unknown): WorkspaceBr
     return r
   }
   return {
-    list: () => registry().list().map(summaryOf),
-    create: async (path: string, title?: string) => summaryOf(
-      title !== undefined ? await registry().create(path, title) : await registry().create(path),
-    ),
-    get: (id: string) => registry().list().map(summaryOf).find((w) => w.id === id),
+    list: () => {
+      const reg = registry()
+      return reg.list().map((w) => summaryOf(reg, w))
+    },
+    create: async (path: string, title?: string) => {
+      const reg = registry()
+      const created = title !== undefined ? await reg.create(path, title) : await reg.create(path)
+      return summaryOf(reg, created)
+    },
+    get: (id: string) => {
+      const reg = registry()
+      const found = reg.list().find((w) => String(w.id) === id)
+      return found != null ? summaryOf(reg, found) : undefined
+    },
     attachSession: async (workspaceId: string, sessionId: string): Promise<boolean> => {
       const wsId = String(workspaceId ?? '').trim()
       const sid = String(sessionId ?? '').trim()
@@ -120,6 +165,13 @@ export function workspaceBridge(resolve: (name: string) => unknown): WorkspaceBr
         const reg = registry()
         const existing = reg.list().find((w) => String(w.id) === wsId)
         if (existing != null && hasSessionId(existing.sessionIds, sid)) return true
+        // DSH 0.4.0-rc.2：`attachSession(sessionId)` 挂载在 Workspace 实体上
+        if (existing != null && typeof existing.attachSession === 'function') {
+          try {
+            const res = await existing.attachSession(sid)
+            if (res !== false) return true
+          } catch { /* 实体方法拒绝或异常时继续尝试旧版 registry 兜底 */ }
+        }
         const rec = reg as unknown as Record<string, unknown>
         for (const methodName of WORKSPACE_ATTACH_METHODS) {
           const fn = rec[methodName]

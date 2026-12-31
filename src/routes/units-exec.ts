@@ -7,6 +7,7 @@
  */
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { renameSyncRetry, writeFileSyncRetry } from '../fsretry.js'
 import {
@@ -16,7 +17,7 @@ import {
 import { isGenerateType, resolveNodeType } from '../nodetype.js'
 import { blocksDownstream, fromUnit } from '../statemachine.js'
 import {
-  appendEvent, boardFile, listRunIds, load, readAllEvents, readRun, readSessions, save,
+  appendEvent, listRunIds, load, readAllEvents, readRun, readSessions, save,
   tailRuns, withLock,
 } from '../store.js'
 import {
@@ -43,16 +44,17 @@ import {
   emptyUsage, emptyUsageCache, parseUsageCache, unitOfLabel, usageFileOf,
   type UsageCache, type UsageEntry,
 } from '../usage.js'
+import { withSessionLogLookupBatchAsync } from '../sessionlog.js'
 import { projectKey } from '../artifact.js'
 import { buildEventLogs, buildUnitLogs, summarize, type RawEvent } from '../timeline.js'
 import { inflight, isAbortRequested, requestPause } from '../control.js'
 import {
-  dirKey, loopback, projectOf, readBody,
+  loopback, projectOf, readBody,
   recordSubagentBillingAsync, sameOrigin, sendErr, sendJson, targetOf,
   type RouteDeps, type RouteHandler, type RunState,
 } from './shared.js'
 import { invalidateStateSnapshot } from './state.js'
-import { listDialogs } from './dialogs.js'
+import { invalidateDialogsCache, listDialogs, readDialogBoardSummary } from './dialogs.js'
 
 export interface UnitsExecCtx {
   deps: RouteDeps
@@ -329,21 +331,9 @@ export async function reviewProjectUnit(
   return { ok: true, id: cleanId }
 }
 
-interface CachedUnitSummaryEntry {
-  mtimeMs: number
-  size: number
-  name: string
-  total: number
-  done: number
-  blocked: number
-}
-
-const MAX_UNIT_SUMMARY_CACHE = 256
-const unitSummaryCache = new Map<string, CachedUnitSummaryEntry>()
-
-/** 仅单测使用：清空 `/unit/summary` 增量缓存 */
+/** 仅单测使用：清空 `/unit/summary` 与 `/dialogs` 共享增量缓存 */
 export function clearUnitSummaryCacheForTest(): void {
-  unitSummaryCache.clear()
+  invalidateDialogsCache()
 }
 
 export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
@@ -352,8 +342,9 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
     /**
      * 多项目概览（页签条用，R15）：一次问多个 dialog 的「在跑 / 完成数」。
      *
-     * 按 plan.board.json 的 (mtimeMs, size) 做有界增量缓存（256 项），未变更时跳过 load/migrate/lint，
-     * 页签条 5 秒一轮也不会拖慢宿主。?dialog=<绝对路径> 可重复；单个项目坏掉只在该项里带 error。
+     * 与 `GET /dialogs` 共享 `dialogEntryCache` 的 `(boardMtimeMs, boardSize)` 轻量缓存，
+     * 首页冷启动与页签条 5 秒轮询均跳过重型 `load(dir)`（migrate + lint）；
+     * ?dialog=<绝对路径> 可重复；单个项目坏掉只在该项里带 error。
      */
     {
       match: (method, sub) => method === 'GET' && sub === '/unit/summary',
@@ -361,74 +352,31 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         if (!loopback(req)) return sendErr(res, 403, '只接受本机请求')
         if (!sameOrigin(req)) return sendErr(res, 403, '跨站请求被拒绝')
         const dirs = u.searchParams.getAll('dialog').filter((d) => d !== '' && isAbsolute(d))
-        const baseName = (dir: string): string => dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? dir
         const items = dirs.map((dir) => {
-          const cacheKey = dirKey(dir)
-          const bf = boardFile(dir)
-          try {
-            let st: { mtimeMs: number; size: number } | null = null
-            try {
-              const s = statSync(bf)
-              st = { mtimeMs: s.mtimeMs, size: s.size }
-            } catch {
-              unitSummaryCache.delete(cacheKey)
-            }
-            if (st != null) {
-              const hit = unitSummaryCache.get(cacheKey)
-              if (hit != null && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-                unitSummaryCache.delete(cacheKey)
-                unitSummaryCache.set(cacheKey, hit)
-                const live = projectLiveRunStatus(dir)
-                return {
-                  dir,
-                  name: hit.name,
-                  running: live.running,
-                  doing: live.doing,
-                  total: hit.total,
-                  done: hit.done,
-                  blocked: hit.blocked,
-                  exists: true,
-                }
-              }
-            }
-            const b: Board = load(dir).board
-            // 与首页 dialogEntryOf() 及工作台大纲树统一口径：只统计主方案有效任务节点（排除配套材料与已取消节点）
-            const tasks = b.nodes.filter((n) => n.type === 'task' && n.status !== 'canceled' && !isDeliverableNode(b.nodes, n))
-            const entry: CachedUnitSummaryEntry = {
-              mtimeMs: st?.mtimeMs ?? 0,
-              size: st?.size ?? 0,
-              name: b.plan.name !== '' ? b.plan.name : baseName(dir),
-              total: tasks.length,
-              done: tasks.filter((n) => n.status === 'done').length,
-              blocked: tasks.filter((n) => n.status === 'blocked').length,
-            }
-            if (st != null) {
-              if (unitSummaryCache.has(cacheKey)) {
-                unitSummaryCache.delete(cacheKey)
-              } else if (unitSummaryCache.size >= MAX_UNIT_SUMMARY_CACHE) {
-                const oldest = unitSummaryCache.keys().next().value
-                if (oldest !== undefined) unitSummaryCache.delete(oldest)
-              }
-              unitSummaryCache.set(cacheKey, entry)
-            }
-            const live = projectLiveRunStatus(dir)
+          const summary = readDialogBoardSummary(dir)
+          if (!summary.ok) {
             return {
               dir,
-              name: entry.name,
-              running: live.running,
-              doing: live.doing,
-              total: entry.total,
-              done: entry.done,
-              blocked: entry.blocked,
-              exists: true,
+              name: summary.name,
+              running: false,
+              doing: 0,
+              total: 0,
+              done: 0,
+              blocked: 0,
+              exists: summary.exists,
+              error: summary.error,
             }
-          } catch (e) {
-            unitSummaryCache.delete(cacheKey)
-            return {
-              dir, name: baseName(dir), running: false, doing: 0, total: 0, done: 0, blocked: 0,
-              exists: existsSync(bf),
-              error: e instanceof Error ? e.message : String(e),
-            }
+          }
+          const live = projectLiveRunStatus(dir)
+          return {
+            dir,
+            name: summary.name,
+            running: live.running,
+            doing: live.doing,
+            total: summary.total,
+            done: summary.done,
+            blocked: summary.blocked,
+            exists: true,
           }
         })
         return sendJson(res, 200, { ok: true, items })
@@ -464,8 +412,11 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
         }
         const b: Board = loaded.board
         const file = usageFileOf(project)
-        // F-21：usage.json 读写包进 withLock(file)，落盘走临时文件原子 rename
-        const payload = await withLock(file, async () => {
+        const dshHome = (typeof deps.dshHome === 'string' ? deps.dshHome.trim() : '')
+          || process.env.DSH_HOME
+          || join(homedir(), '.dsh')
+        // F-21：usage.json 读写包进 withLock(file)，并通过异步会话日志批量查找窗口避免缺失会话反复全盘扫描
+        const payload = await withLock(file, async () => withSessionLogLookupBatchAsync(dshHome, async () => {
           let cache: UsageCache = emptyUsageCache()
           try { if (existsSync(file)) cache = parseUsageCache(readFileSync(file, 'utf8')) } catch { /* 缓存坏了当空，不影响主流程 */ }
           const read = deps.usage?.read
@@ -659,7 +610,7 @@ export function createUnitsExecHandlers(ctx: UnitsExecCtx): RouteHandler[] {
           const fetches = Object.values(units).reduce((s, e) => s + e.fetches, 0)
           const toolCost = Object.values(units).reduce((s, e) => s + e.toolCost, 0)
           return { ok: true, units, pending, total, cost, searches, fetches, toolCost }
-        })
+        }))
         return sendJson(res, 200, payload)
       },
     },

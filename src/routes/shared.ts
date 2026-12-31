@@ -27,7 +27,7 @@ import type { FetchFn } from '../cloudsync.js'
 import type { CloudSyncDaemon } from '../cloudsync-daemon.js'
 import type { UsageEntry } from '../usage.js'
 import { appendBillingRecord, type BillingCategory } from '../billing.js'
-import type { HostSpeechToTextBridge } from '../asr.js'
+import type { HostDeepSeekAuthAsrBridge, HostSpeechToTextBridge } from '../asr.js'
 import type { WorkspaceBridge } from '../workspaces.js'
 
 export const ROUTE_PREFIX = '/_dsh/dsh-plugin-solution'
@@ -285,8 +285,18 @@ export interface RouteDeps {
   spawn: SpawnFn
   /** 宿主内置文档转换器桥接（DSHM 的 document_convert 工具 / officeKit 服务） */
   hostConvertPdf?: ExportPdfOpts['hostConvert']
-  /** 宿主系统级免费语音识别桥接（DSHM 的 ctx.speechToText 服务） */
+  /** 宿主系统级免费语音识别桥接（DSHM / 0.4.0-rc.2 的 ctx.speechToText 服务） */
   hostSpeechToText?: HostSpeechToTextBridge
+  /** DSH 0.4.0-rc.2 `ctx.deepseekAuth` 零密钥语音转写鉴权桥接 */
+  hostDeepSeekAuthAsr?: HostDeepSeekAuthAsrBridge
+  /** DSH 0.4.0-rc.2 `ctx.sessionSearch` FTS5 跨会话预筛选加速桥接 */
+  hostSessionSearch?: {
+    filterMatchingSessionIds: (
+      query: string,
+      sessionIds: readonly string[],
+      timeoutMs?: number,
+    ) => Promise<Set<string> | null>
+  }
   /** 平台覆写（可选，默认 process.platform，供单测模拟 HarmonyOS / Linux 移动端） */
   platform?: NodeJS.Platform
   log: (msg: string) => void

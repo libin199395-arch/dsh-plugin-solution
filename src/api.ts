@@ -1794,11 +1794,11 @@ export type HostIsolationConfigurableRole = 'im' | 'writer' | 'reviewer' | 'text
 /** 插件双向沙箱隔离与宿主工具权限策略 */
 export interface HostIsolationPolicy {
   version: 1
-  /** 宿主外部普通聊天窗口是否反向隐藏全部 16 个 solution_* 工具（默认 true） */
+  /** 宿主外部普通聊天窗口是否反向隐藏全部 22 个 solution_* 工具（默认 true） */
   hideSolutionToolsInHostChat: boolean
   /** 插件内部会话是否剥离宿主全局 AGENTS.md 与 skill-catalog（默认 true） */
   stripHostGlobalInstructions: boolean
-  /** 分角色允许进入插件的宿主工具白名单（不含 solution_*；im 角色始终自动拥有 16 个 solution_*） */
+  /** 分角色允许进入插件的宿主工具白名单（不含 solution_*；im 角色始终自动拥有 22 个 solution_*） */
   allowedHostTools: Record<HostIsolationConfigurableRole, string[]>
 }
 

@@ -16,6 +16,7 @@ import { appendEvent, load, save, withLock } from '../store.js'
 import { archiveVersion, ensureFirstVersion, listVersions } from '../versions.js'
 import { agentCwdOf, assertNotScopedSubagent, formatUnitCandidateLine, hasPathTraversalToken, type HostToolsDeps, isStrictlyWithinDir, projectCandidateSchema, resolveNodeOrModuleInBoard, resolveRegisteredProject, textBlock, uiActionSchema, unitCandidateSchema } from './shared.js'
 import { buildConfirmTargetKey, checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { formatToolManualPointer } from './assistant-manuals.js'
 
 interface InstalledSkillEntry {
   name: string
@@ -121,13 +122,13 @@ export function buildReadSkillTool(deps: HostToolsDeps): ToolDefinition {
 
   return defineTool({
     name: 'solution_read_skill',
-    description: '列出或读取工作台已安装的技能规范（兼容工作台私有 skills 与 ~/.dsh/skills 宿主技能）。在绘制/修改 SVG 矢量图、编写专业章节或执行特定规范任务前，应先调用本工具查阅对应技能的 SKILL.md 及附带参考/模板文件，严格按技能规范执行。省略 name 时列出全部可用技能；传入 name 读取该技能完整 SKILL.md 与附带文件清单；同时传入 name 与 file 读取技能目录内的具体参考/模板文件。',
+    description: `只读列出或读取工作台已安装技能规范（兼容私有与全局技能）。省略 name 列出全部；传 name 读 SKILL.md 与附带文件清单；传 name+file 读具体参考文件。${formatToolManualPointer('solution_read_skill')}`,
     parameters: {
-      name: { type: 'string', description: '可选：技能名称（省略时列出全部可用技能）' },
-      query: { type: 'string', description: '可选：列出技能时的关键词过滤（如 "svg" / "拓扑" / "架构"）' },
-      file: { type: 'string', description: '可选：技能目录内的附带文件相对路径（如 "references/style.md"），仅在传入 name 时有效' },
-      offset: { type: 'integer', description: '可选：读取长文件时的字符偏移，默认 0' },
-      maxChars: { type: 'integer', description: '可选：单次最大返回字符数，默认 24000，上限 60000' },
+      name: { type: 'string', description: '可选：技能名称（省略列出全部）' },
+      query: { type: 'string', description: '可选：列技能时的关键词过滤' },
+      file: { type: 'string', description: '可选（配合 name）：技能内附带文件相对路径' },
+      offset: { type: 'integer', description: '可选：字符偏移（默认 0）' },
+      maxChars: { type: 'integer', description: '可选：最大字符数（默认 24000，上限 60000）' },
     },
     output: {
       schema: {
@@ -482,28 +483,28 @@ export function buildEditSvgTool(deps: HostToolsDeps): ToolDefinition {
     type: 'object',
     additionalProperties: false,
     properties: {
-      oldText: { type: 'string', required: true, description: '待替换的原始 SVG 片段（须精确匹配）' },
-      newText: { type: 'string', required: true, description: '替换后的新 SVG 片段' },
-      replaceAll: { type: 'boolean', description: '可选：默认 false（要求唯一命中）；为 true 时替换全部命中' },
+      oldText: { type: 'string', required: true, description: '待替换原始 SVG 片段' },
+      newText: { type: 'string', required: true, description: '新 SVG 片段' },
+      replaceAll: { type: 'boolean', description: '替换全部命中（默认 false）' },
     },
   } as const
 
   return defineTool({
     name: 'solution_edit_svg',
-    description: '安全读取、局部 patch 修改或整图创建/替换方案项目中的 .svg 矢量图（支持独立图节点与章节正文内嵌的 _源/图/*.svg、_源/媒体/*.svg）。技能查阅指引：从零原创设计架构图、网络拓扑图、泳道业务流程图前，应先调用 solution_read_skill 查阅对应绘图技能规范；基于已有位图附件做 1:1 版式矢量化复刻并微调文字，或对既有 .svg 做局部文字 patch 时，直接按原图尺寸/配色还原或直接 patch 即可，无需预先读取完整绘图技能长文。若需新建 .svg 并替换章节正文或 PPT 中的旧位图引用，可在同一轮连续调用 solution_edit_svg 与 solution_edit_unit（及 edit_ppt），系统支持在单张聚合审批清单中按序一键确认落盘。mode="read" 读取完整 SVG 源码；mode="patch" 对已有 SVG 做精准局部替换；mode="replace" 整图新建或覆盖 SVG。在 IM 对话中，patch/replace 强制跨轮 confirmToken 二次确认：首次调用省略 confirmed 仅校验并返回预览、confirmToken 与前端确认按钮，等待用户同意后再落盘。若关联项目板节点，落盘自动备份基线版本、归档新版本、取消已确认并触发工作台实时刷新与云同步。',
+    description: `读取（read）、局部修改（patch）或整图创建/替换（replace）项目 .svg 矢量图（支持图节点与 _源/图/*.svg、_源/媒体/*.svg）。原创绘架构/拓扑/流程图前先调 solution_read_skill 查规范；基于位图做 1:1 版式矢量化复刻或局部文字 patch 时无需预先读取完整绘图技能长文。新建 .svg 并替换正文/PPT 引用可在同一轮连续调用 solution_edit_svg 与 solution_edit_unit（及 edit_ppt）聚合审批。patch/replace 须跨轮 confirmToken 二次确认，落盘自动版本留痕。${formatToolManualPointer('solution_edit_svg')}`,
     parameters: {
-      project: { type: 'string', description: '可选：目标方案项目名称或路径标识（省略时按当前会话目录自动匹配）' },
-      unit: { type: 'string', description: '可选（与 file 二选一或合用）：目标图节点或引用该 SVG 的章节节点 unitId / 章节号 / 标题' },
-      file: { type: 'string', description: '可选（与 unit 二选一或合用）：项目内 _源/... 或 素材库/... 相对路径（仅限 .svg，如 "_源/图/网络拓扑图.svg"）' },
-      mode: { type: 'string', required: true, enum: ['read', 'patch', 'replace'], description: '必填：read=读取 SVG 源码；patch=局部精准替换；replace=整图新建或覆盖' },
-      edits: { type: 'array', items: svgPatchEditSchema, description: 'mode="patch" 时必填：局部替换数组（1–100 条）' },
-      content: { type: 'string', description: 'mode="replace" 时必填：完整合法的 <svg ...>...</svg> 源码' },
-      offset: { type: 'integer', description: 'mode="read" 时可选：字符偏移，默认 0' },
-      maxChars: { type: 'integer', description: 'mode="read" 时可选：单次最大返回字符数，默认 24000，上限 60000' },
-      dryRun: { type: 'boolean', description: '可选：默认 false；为 true 时仅校验并返回变更摘要，绝不落盘' },
-      note: { type: 'string', description: '可选：版本历史备注，默认 "AI 修订 SVG"' },
-      confirmed: { type: 'boolean', description: '确认标志：IM 对话中须在用户下一轮明确同意后传 true' },
-      confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）' },
+      project: { type: 'string', description: '可选：项目名或路径（省时按会话目录匹配）' },
+      unit: { type: 'string', description: '可选（与 file 至少其一）：目标图节点或引用节 ID/编号/标题' },
+      file: { type: 'string', description: '可选（与 unit 至少其一）：项目内 .svg 相对路径（如 _源/图/架构.svg）' },
+      mode: { type: 'string', required: true, enum: ['read', 'patch', 'replace'], description: '模式：read 读源码 / patch 局部替换 / replace 整图新建或覆盖' },
+      edits: { type: 'array', items: svgPatchEditSchema, description: 'mode="patch" 必填：1–100 条局部替换' },
+      content: { type: 'string', description: 'mode="replace" 必填：完整合法 <svg> 源码' },
+      offset: { type: 'integer', description: 'mode="read" 可选：字符偏移（默认 0）' },
+      maxChars: { type: 'integer', description: 'mode="read" 可选：最大字符数（默认 24000，上限 60000）' },
+      dryRun: { type: 'boolean', description: '可选：true 仅预演不落盘（默认 false）' },
+      note: { type: 'string', description: '可选：版本备注（默认 "AI 修订 SVG"）' },
+      confirmed: { type: 'boolean', description: '确认标志：用户同意后传 true' },
+      confirmToken: { type: 'string', description: '跨轮确认令牌（原样回传上次预览值）' },
     },
     output: {
       schema: {

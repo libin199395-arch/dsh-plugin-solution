@@ -51,7 +51,8 @@ import {
   type SyncProgressEvent,
   type SyncProgressPhase,
 } from '../cloudsync.js'
-import { rememberProject } from './dialogs.js'
+import { invalidateDialogsCache, rememberProject } from './dialogs.js'
+import { invalidateScenariosCache } from './scenarios.js'
 import {
   assetRootOf,
   isUncPath,
@@ -833,6 +834,8 @@ export function createCloudSyncHandlers(deps: RouteDeps): RouteHandler[] {
           )
           if (!result.ok) return sendConflict(res, result)
           invalidateOverviewCache()
+          invalidateDialogsCache()
+          invalidateScenariosCache()
           daemon?.onManualSyncResult({ scope: 'assets', action: 'pull' })
           return sendJson(res, 200, result)
         } catch (e) {

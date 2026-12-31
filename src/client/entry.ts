@@ -97,6 +97,7 @@ function dialogsSignatureOf(list: readonly DialogView[]): string {
 export function Entry(props: {
   onOpen: (dir: string, name: string, opts?: OpenProjectOpts) => void
   toast: (s: string) => void
+  onDialogsLoaded?: (dialogs: DialogView[]) => void
   openManagerReq?: EntryOpenManagerReq | null
   onConsumeOpenManagerReq?: (seq: number) => void
   refreshSeq?: number
@@ -284,19 +285,23 @@ export function Entry(props: {
   /** 拉场景 + 项目列表；返回这次读到的场景数组（新建场景后要按 dir 选中它） */
   const load = async (): Promise<ScenarioView[]> => {
     setLoading(true)
+    // 非首屏关键辅接口与主列表并行发起、各自独立回填，绝不阻塞首页项目卡片首屏渲染
+    void loadWorkspaces()
+    try { void Promise.resolve(todoCtrl.loadTodos()).catch(() => { /* 忽略 */ }) } catch { /* 忽略 */ }
+    try { void Promise.resolve(memoCtrl.loadMemos()).catch(() => { /* 忽略 */ }) } catch { /* 忽略 */ }
     try {
-      const [js, jd, rb] = await Promise.all([
+      void fetch(API + '/build')
+        .then(async (rb) => {
+          const jb = await bodyOf<{ ok?: boolean; build?: RState['build'] }>(rb)
+          if (rb.ok && jb.ok === true && jb.build != null) setBuild(jb.build)
+        })
+        .catch(() => { /* 忽略：版本号不是关键路径 */ })
+    } catch { /* 忽略 */ }
+    try {
+      const [js, jd] = await Promise.all([
         apiGet<ScenarioListResponse & { error?: string; errors?: Array<{ dir: string; error: string }> }>(API + '/scenarios'),
         apiGet<DialogListResponse & { error?: string }>(API + '/dialogs'),
-        fetch(API + '/build'),
       ])
-      // v0.26.0：工作区列表拿不到不影响建项目（旧服务端没有这条路由）
-      await Promise.all([loadWorkspaces(), todoCtrl.loadTodos(), memoCtrl.loadMemos()])
-      // /build 失败不影响入口屏（老服务端没有这条路由 → 只是不显示版本号，不弹错）
-      try {
-        const jb = await bodyOf<{ ok?: boolean; build?: RState['build'] }>(rb)
-        if (rb.ok && jb.ok === true && jb.build != null) setBuild(jb.build)
-      } catch { /* 忽略：版本号不是关键路径 */ }
       if (js.ok !== true) { setLoadErr(js.error ?? '请求失败'); return [] }
       const scns = Array.isArray(js.scenarios) ? js.scenarios : []
       setScenarios(scns)
@@ -304,7 +309,11 @@ export function Entry(props: {
       setSel((k) => (scns.length === 0 ? 0 : Math.min(k, scns.length - 1)))
       freshnessSeqRef.current += 1
       dialogsFreshSeqRef.current = freshnessSeqRef.current
-      setDialogs(jd.ok === true && Array.isArray(jd.dialogs) ? jd.dialogs : [])
+      const nextDialogs = jd.ok === true && Array.isArray(jd.dialogs) ? jd.dialogs : []
+      setDialogs(nextDialogs)
+      if (jd.ok === true && Array.isArray(jd.dialogs)) {
+        props.onDialogsLoaded?.(nextDialogs)
+      }
       setLoadErr('')
       return scns
     } catch (e) {
@@ -321,6 +330,7 @@ export function Entry(props: {
       const jd = await apiGet<DialogListResponse & { error?: string }>(API + '/dialogs')
       if (!dialogsPollAliveRef.current || jd.ok !== true || !Array.isArray(jd.dialogs)) return
       const nextList = jd.dialogs
+      props.onDialogsLoaded?.(nextList)
       const nextSig = dialogsSignatureOf(nextList)
       freshnessSeqRef.current += 1
       dialogsFreshSeqRef.current = freshnessSeqRef.current

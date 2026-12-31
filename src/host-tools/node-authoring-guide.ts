@@ -4,13 +4,29 @@
  */
 import { existsSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import { extractAiSlotsWithContext } from '../aislot.js'
 import { projectKey } from '../artifact.js'
 import { parseUnitForm, type UnitForm } from '../formschema.js'
 import { readScenarioNodeDetail } from '../libraryedit.js'
 import { loadNodeLibrary, type NodeDef } from '../nodes.js'
 import { parseScenario } from '../scenario.js'
 import { auditNodePromptQuality } from '../template.js'
+import {
+  ASSISTANT_MANUAL_CONTENT_TEXT,
+  ASSISTANT_MANUAL_INDEX_TEXT,
+  ASSISTANT_MANUAL_NODE_CORE_TEXT,
+  ASSISTANT_MANUAL_PROJECT_TEXT,
+  ASSISTANT_MANUAL_PUBLISHING_TEXT,
+  ASSISTANT_MANUAL_SCENARIO_TEXT,
+  ASSISTANT_MANUAL_TOPIC_POINTER_LINE,
+  buildScriptManualText,
+  formatManualTopicToolsBlock,
+  normalizeAssistantManualTopic,
+  type AssistantManualTopic,
+} from './assistant-manuals.js'
 import { scenarioLibraryPaths } from './shared.js'
+
+export type { AssistantManualTopic } from './assistant-manuals.js'
 
 export interface BuiltinFormExample {
   nodeKind: 'form'
@@ -62,6 +78,7 @@ export const UNIT_SCRIPT_AUTHORING_SPEC = [
   '  - `ctx.vars: Readonly<Record<string, string>>` — 项目表单与上下文变量（如 `ctx.vars["project.name"]`）。',
   '  - `ctx.unit: Readonly<{ id, title, output, products: readonly string[] }>` — 当前节点元信息与已声明附加产物列表。',
   '  - `ctx.deps: ReadonlyArray<{ id, title, main: FileRef | null, products: FileRef[], files: FileRef[] }>` — 按 `unit.deps` 顺序组装的前置依赖（同时含主产物与全部附加产物/图件）；`ctx.findDep(idOrTitleKeyword)` 快捷查找。',
+  '  - `ctx.externalDeps: ReadonlyArray<{ projectId, projectName, unitId, unitTitle, available, main: FileRef | null, products: FileRef[], files: FileRef[], formAnswer? }>` — 跨项目只读软依赖（配置了 `externalDeps` 时按序注入，未就绪不阻塞）。',
   '  - `ctx.materials: ReadonlyArray<FileRef>` — 本节挂载的只读参考材料。',
   '  - `FileRef`: `{ rel, name, ext, exists, bytes, readText(encoding?), readBytes(), readJson() }`。',
   '  - `ctx.kit`（纯 TS 文档与表格工具集）：',
@@ -80,7 +97,7 @@ export const UNIT_SCRIPT_AUTHORING_SPEC = [
 
 /** 精简版 ctx 签名速查（供 solution_read_unit / node_detail 附带提示） */
 export const UNIT_SCRIPT_COMPACT_HINT =
-  '沙箱 ctx：ctx.vars / ctx.unit / ctx.deps[{id,title,main,products,files}] / ctx.findDep(kw) / ctx.materials / FileRef{rel,name,ext,exists,bytes,readText,readBytes,readJson} / ctx.kit{parseXlsxBuffer,renderXlsxToMarkdown,editXlsxBuffer,buildXlsxBuffer,parseDocxToMarkdown,parsePdfBuffer,parseMarkdownTables,renderMarkdownTable,recalcMarkdownTables} / ctx.log / ctx.writeOutput / ctx.writeProduct(已声明路径)。禁 require/import/fs/process；改码请先调 test_unit_script 或 test_node_script 干跑通过再保存。'
+  '沙箱 ctx：ctx.vars / ctx.unit / ctx.deps[{id,title,main,products,files}] / ctx.findDep(kw) / ctx.externalDeps / ctx.materials / FileRef{rel,name,ext,exists,bytes,readText,readBytes,readJson} / ctx.kit{parseXlsxBuffer,renderXlsxToMarkdown,editXlsxBuffer,buildXlsxBuffer,parseDocxToMarkdown,parsePdfBuffer,parseMarkdownTables,renderMarkdownTable,recalcMarkdownTables} / ctx.log / ctx.writeOutput / ctx.writeProduct(已声明路径)。禁 require/import/fs/process；改码请先调 test_unit_script 或 test_node_script 干跑通过再保存。'
 
 /**
  * 内置三形态脱敏黄金示范（不含任何真实项目、客户、地名或个人路径）：
@@ -412,16 +429,25 @@ export async function sampleLibraryBenchmarkNodes(
         continue
       }
       if (tplText === '') continue
-      const hasVar = /\{\{[^{}\r\n]+\}\}/.test(tplText)
-      const hasAi = /\{\{ai:[^}\r\n]+\}\}/.test(tplText)
+      const hasPlainVar = /\{\{\s*(?!ai\s*:)([^{}\r\n]+)\}\}/i.test(tplText)
+      const aiSlots = extractAiSlotsWithContext(tplText)
+      const aiCount = aiSlots.length
+      const hasVar = hasPlainVar || aiCount > 0
       const hasTable = /^\|.+\|$/m.test(tplText)
+      const hasFormula = /<!--\s*表格\s*[|｜][^>]*(?:公式|formulas?)\s*[=:]/i.test(tplText)
       if (!hasVar && !hasTable) continue
       const clipped = clipText(tplText, MAX_FIXED_CONTENT_CHARS)
+      // 去除 hasAi +100 偏置：纯变量/表格模板（aiCount=0）与克制型（1–2 个 AI 槽位）平等评分；
+      // 单节 >= 4 个 AI 槽位扣分，避免碎片化低效模板被抽作标杆范本。
+      const varScore = hasPlainVar ? 80 : 20
+      const formulaBonus = hasFormula ? 30 : 0
+      const aiPenalty = aiCount >= 4 ? -60 - (aiCount - 4) * 10 : (aiCount === 3 ? -15 : 0)
       const score = prefBonus
-        + (hasVar ? 80 : 0)
+        + varScore
         + (hasTable ? 80 : 0)
-        + (hasAi ? 100 : 0)
-        + Math.min(tplText.length, 800) / 10
+        + formulaBonus
+        + aiPenalty
+        + Math.min(tplText.length, 800) / 20
       fixedCandidates.push({
         score,
         sample: {
@@ -430,7 +456,7 @@ export async function sampleLibraryBenchmarkNodes(
           id: def.id,
           key: def.key,
           title: def.title,
-          summary: `固定模板（${tplText.length} 字${hasVar ? '，含变量' : ''}${hasAi ? '，含AI槽位' : ''}${hasTable ? '，含表格' : ''}）`,
+          summary: `固定模板（${tplText.length} 字${hasPlainVar ? '，含变量' : ''}${aiCount > 0 ? `，含${aiCount}个AI槽位` : ''}${hasTable ? '，含表格' : ''}${hasFormula ? '，含公式' : ''}）`,
           content: clipped.text,
           truncated: clipped.truncated,
         },
@@ -539,17 +565,107 @@ function renderBenchmarkBlock(b: BenchmarkNodeSample, bodyLimit: number): string
   return lines.join('\n')
 }
 
+function appendBenchmarksWithBudget(
+  baseText: string,
+  benchmarks: readonly BenchmarkNodeSample[],
+  maxChars: number,
+  emptyTail: string,
+  benchHeaderTitle: string,
+): string {
+  if (benchmarks.length === 0) {
+    const combined = baseText + emptyTail
+    return combined.length <= maxChars ? combined : clipText(combined, maxChars).text
+  }
+
+  const benchHeader = `\n\n${benchHeaderTitle}\n`
+  const budgetForBench = maxChars - baseText.length - benchHeader.length
+  if (budgetForBench < 200) {
+    return clipText(baseText, maxChars).text
+  }
+
+  const benchBlocks: string[] = []
+  let usedChars = 0
+  for (let i = 0; i < benchmarks.length; i += 1) {
+    const b = benchmarks[i]
+    const leftCount = benchmarks.length - i
+    const sepLen = benchBlocks.length > 0 ? 2 : 0
+    const leftBudget = budgetForBench - usedChars - sepLen
+    if (leftBudget < 140 && benchBlocks.length > 0) break
+    const sliceBudget = Math.floor(leftBudget / leftCount)
+    const bodyCap = Math.max(120, sliceBudget - 150)
+    const cap = b.nodeKind === 'fixed'
+      ? Math.min(MAX_FIXED_CONTENT_CHARS, bodyCap)
+      : Math.min(MAX_GENERATED_PROMPT_CHARS, bodyCap)
+    let block = renderBenchmarkBlock(b, cap)
+    if (block.length > leftBudget && benchBlocks.length > 0) {
+      if (leftBudget >= 140) {
+        block = clipText(block, leftBudget).text
+        benchBlocks.push(block)
+        usedChars += block.length + sepLen
+      }
+      break
+    }
+    benchBlocks.push(block)
+    usedChars += block.length + sepLen
+  }
+
+  const finalText = baseText + benchHeader + benchBlocks.join('\n\n')
+  return finalText.length <= maxChars ? finalText : clipText(finalText, maxChars).text
+}
+
 /**
- * 组装「三形态选型速查 + 内置脱敏黄金示范 + 本库动态抽样标杆」的紧凑 Markdown 指引文本，
+ * 组装工作台助手说明书文本（支持总目录 `index`、6 大按需功能域分册与默认 `all` 综合兼容模式），
  * 总长度受 maxChars（默认 6000 字符）严格控制，避免上下文膨胀。
  */
 export function formatNodeAuthoringGuideText(opts: {
   scenario?: string
+  topic?: AssistantManualTopic
   benchmarks: readonly BenchmarkNodeSample[]
   maxChars?: number
 }): string {
-  const maxChars = Math.max(2500, Math.min(14000, Math.floor(opts.maxChars ?? MAX_GUIDE_DEFAULT_CHARS)))
+  const topic = normalizeAssistantManualTopic(opts.topic)
+  const defaultCap = (topic === 'node' || topic === 'script') ? 8000 : MAX_GUIDE_DEFAULT_CHARS
+  const maxChars = Math.max(1000, Math.min(14000, Math.floor(opts.maxChars ?? defaultCap)))
   const ex = BUILTIN_NODE_AUTHORING_EXAMPLES
+
+  if (topic === 'index') {
+    return ASSISTANT_MANUAL_INDEX_TEXT.length <= maxChars
+      ? ASSISTANT_MANUAL_INDEX_TEXT
+      : clipText(ASSISTANT_MANUAL_INDEX_TEXT, maxChars).text
+  }
+  if (topic === 'scenario') {
+    const full = `${ASSISTANT_MANUAL_SCENARIO_TEXT}\n\n${formatManualTopicToolsBlock('scenario')}`
+    return full.length <= maxChars ? full : clipText(full, maxChars).text
+  }
+  if (topic === 'project') {
+    const full = `${ASSISTANT_MANUAL_PROJECT_TEXT}\n\n${formatManualTopicToolsBlock('project')}`
+    return full.length <= maxChars ? full : clipText(full, maxChars).text
+  }
+  if (topic === 'content') {
+    const full = `${ASSISTANT_MANUAL_CONTENT_TEXT}\n\n${formatManualTopicToolsBlock('content')}`
+    return full.length <= maxChars ? full : clipText(full, maxChars).text
+  }
+  if (topic === 'publishing') {
+    const full = `${ASSISTANT_MANUAL_PUBLISHING_TEXT}\n\n${formatManualTopicToolsBlock('publishing')}`
+    return full.length <= maxChars ? full : clipText(full, maxChars).text
+  }
+  if (topic === 'script') {
+    const scriptExamplesMd = [
+      `### 脚本示范一（\`nodeKind="script"\`｜${ex.script[0].title}）`,
+      `> ${ex.script[0].note}`,
+      '```javascript',
+      ex.script[0].scriptText,
+      '```',
+      '',
+      `### 脚本示范二（\`nodeKind="script"\`｜${ex.script[1].title}）`,
+      `> ${ex.script[1].note}`,
+      '```javascript',
+      ex.script[1].scriptText,
+      '```',
+    ].join('\n')
+    const full = `${buildScriptManualText(UNIT_SCRIPT_AUTHORING_SPEC, scriptExamplesMd)}\n\n${formatManualTopicToolsBlock('script')}`
+    return full.length <= maxChars ? full : clipText(full, maxChars).text
+  }
 
   const formFieldsCompact = ex.form.form.fields.map((f) => ({
     key: f.key,
@@ -562,23 +678,79 @@ export function formatNodeAuthoringGuideText(opts: {
     ...(f.group ? { group: f.group } : {}),
   }))
 
+  if (topic === 'node') {
+    const coreWithScenario = opts.scenario
+      ? ASSISTANT_MANUAL_NODE_CORE_TEXT.replace(
+        '# 分册 1 · 节点配置与四形态说明书',
+        `# 分册 1 · 节点配置与四形态说明书（优先场景：${opts.scenario}）`,
+      )
+      : ASSISTANT_MANUAL_NODE_CORE_TEXT
+    const nodeBase = [
+      coreWithScenario,
+      '',
+      '## 六、其他三形态与克制版固定模板黄金示范',
+      '',
+      `### 1. 前置表单类示范（\`nodeKind="form"\`｜${ex.form.title}）`,
+      `> ${ex.form.note}`,
+      '```json',
+      JSON.stringify({
+        title: ex.form.title,
+        group: ex.form.group,
+        nodeKind: 'form',
+        form: {
+          title: ex.form.form.title,
+          intro: ex.form.form.intro,
+          exposeVars: ex.form.form.exposeVars,
+          role: ex.form.form.role,
+          fields: formFieldsCompact,
+        },
+      }, null, 2),
+      '```',
+      '',
+      `### 2. 克制版固定模板示范（\`nodeKind="fixed"\`｜仅 2 个语义块 AI 槽位｜${ex.fixed.title}）`,
+      `> ${ex.fixed.note}`,
+      '```markdown',
+      ex.fixed.content,
+      '```',
+      '',
+      `### 3. 高质量生成类示范（\`nodeKind="generated"\`｜${ex.generated.title}）`,
+      `> ${ex.generated.note}`,
+      '```markdown',
+      ex.generated.prompt,
+      '```',
+      '- `acceptance`（AI 审查标准，严禁留空）：',
+      ...ex.generated.acceptance.map((a) => `  - ${a}`),
+      '',
+      formatManualTopicToolsBlock('node'),
+    ].join('\n')
+    return appendBenchmarksWithBudget(
+      nodeBase,
+      opts.benchmarks,
+      maxChars,
+      '\n\n## 七、本机节点库实景标杆\n当前节点库暂无满足高质量条件的标杆节点，请直接严格对齐以上内置示范的颗粒度与结构。',
+      `## 七、本机节点库实景标杆（动态抽样 ${opts.benchmarks.length} 例，对齐风格参考）`,
+    )
+  }
+
   const builtinLines: string[] = [
-    `# 三形态节点配置黄金示范与本库标杆${opts.scenario ? `（优先场景：${opts.scenario}）` : ''}`,
+    `# 四形态节点配置黄金示范与本库标杆${opts.scenario ? `（优先场景：${opts.scenario}）` : ''}`,
+    '',
+    ASSISTANT_MANUAL_TOPIC_POINTER_LINE,
     '',
     '## 零、配置总体原则：去项目特征（范例除外）',
     '- 场景目录树、节点标题、表单字段定义与提示词骨架均为**跨项目复用**资产，**不得夹带特定参考项目的个性特征**（如具体项目/单位/地域名称，或仅属该个案的具体建设内容与专属子系统）。',
     '- 参考文档中的具体建设内容应抽象为通用章节骨架或前置表单采集项；仅在提示词中明确标注为「范例：」（写法参考范例）时才可保留范例片段，且须提醒写手忽略范例中的历史事实数据；仅当用户明确要求建立某专项固定场景时，才保留对应专有节点。',
     '- 顶层前置环节模块（`doc: false`）标题统一命名为「前置环节」，不加 `00-` 或 `--` 前缀。',
     '',
-    '## 一、三形态科学选型速查（禁止全配成生成类）',
+    '## 一、四形态科学选型速查（禁止全配成生成类）',
     '| 形态 (`nodeKind`) | 适用章节 | 关键配置要点 |',
     '| --- | --- | --- |',
     '| `form`（表单类） | 项目基础信息、单位概况、经济指标、设备/人员台账 | 放前置环节（框架槽位 `doc=false`），设 `exposeVars: true` 共享 `{{key}}` 全局变量，支持 `table` 动态列 |',
-    '| `fixed`（固定模板） | 申报表、承诺函、固定汇总表、半固定半 AI 分析表 | 标准章节 Markdown（禁用封面`【段落|...】`），组合 `{{变量}}` + 表内/独立行 `{{ai:槽位|指引|deps=...}}` |',
-    '| `script`（脚本直出） | 跨表汇总、数据筛选、台账转正文、确定性 .md/.xlsx 生成 | 运行时本地零消耗直出、AI 零介入；受控 `node:vm` 沙箱执行 JS，读 `ctx.deps`/`ctx.materials`/`ctx.vars` 用 `ctx.kit` 直出主产物与已声明附加产物 |',
+    '| `fixed`（固定模板） | 申报表、承诺函、固定汇总表、半固定半 AI 分析表 | 标准 Markdown（禁`【段落|...】`），优先纯 `{{变量}}`+公式；`{{ai:...}}` 仅用于少量语义块（禁单数字，建议≤2–3个） |',
+    '| `script`（脚本直出） | 跨表汇总、数据筛选、台账转正文、确定性 .md/.xlsx 生成 | 运行时本地零消耗直出、AI 零介入；受控 `node:vm` 沙箱执行 JS，读 `ctx.deps`/`ctx.externalDeps`/`ctx.materials`/`ctx.vars` 用 `ctx.kit` 直出主产物与已声明附加产物 |',
     '| `generated`（生成类） | 深度论证、架构设计、实施方案、风险与保障 | 按章精读参考文档后写具体 5 栏提示词（`## 【格式要求】`只需写本节专属表名/列名，6 条排版协议自动保底）+ 2–5 条具体 `acceptance` |',
     '',
-    '## 二、内置三形态黄金示范（可直接参照结构编写）',
+    '## 二、内置四形态黄金示范（可直接参照结构编写）',
     '',
     `### 1. 前置表单类示范（\`nodeKind="form"\`｜${ex.form.title}）`,
     `> ${ex.form.note}`,
@@ -598,7 +770,7 @@ export function formatNodeAuthoringGuideText(opts: {
     '```',
     '',
     `### 2. 固定模板类示范（\`nodeKind="fixed"\`｜${ex.fixed.title}）`,
-    `> ${ex.fixed.note}`,
+    `> ${ex.fixed.note}（若无须语义概括块，优先采用纯 \`{{变量}}\` + Markdown 表格公式零 AI 槽位写法，完整示范见 \`topic="node"\`。）`,
     '```markdown',
     ex.fixed.content,
     '```',
@@ -627,37 +799,11 @@ export function formatNodeAuthoringGuideText(opts: {
   ]
 
   const builtinText = builtinLines.join('\n')
-  if (opts.benchmarks.length === 0) {
-    const emptyTail = '\n\n## 三、本机节点库实景标杆\n当前节点库暂无满足高质量条件的标杆节点，请直接严格对齐以上内置三形态黄金示范的颗粒度与结构。'
-    const combined = builtinText + emptyTail
-    return combined.length <= maxChars ? combined : clipText(combined, maxChars).text
-  }
-
-  const benchHeader = `\n\n## 三、本机节点库实景标杆（动态抽样 ${opts.benchmarks.length} 例，对齐风格参考）\n`
-  const budgetForBench = maxChars - builtinText.length - benchHeader.length
-  if (budgetForBench < 200) {
-    return clipText(builtinText, maxChars).text
-  }
-
-  const perItemBudget = Math.max(280, Math.floor(budgetForBench / opts.benchmarks.length) - 120)
-  const benchBlocks: string[] = []
-  let usedChars = 0
-  for (const b of opts.benchmarks) {
-    const cap = b.nodeKind === 'fixed'
-      ? Math.min(MAX_FIXED_CONTENT_CHARS, perItemBudget)
-      : Math.min(MAX_GENERATED_PROMPT_CHARS, perItemBudget)
-    const block = renderBenchmarkBlock(b, cap)
-    if (usedChars + block.length + 2 > budgetForBench && benchBlocks.length > 0) {
-      const remaining = budgetForBench - usedChars - 40
-      if (remaining >= 220) {
-        benchBlocks.push(clipText(block, remaining).text)
-      }
-      break
-    }
-    benchBlocks.push(block)
-    usedChars += block.length + 2
-  }
-
-  const finalText = builtinText + benchHeader + benchBlocks.join('\n\n')
-  return finalText.length <= maxChars ? finalText : clipText(finalText, maxChars).text
+  return appendBenchmarksWithBudget(
+    builtinText,
+    opts.benchmarks,
+    maxChars,
+    '\n\n## 三、本机节点库实景标杆\n当前节点库暂无满足高质量条件的标杆节点，请直接严格对齐以上内置四形态黄金示范的颗粒度与结构。',
+    `## 三、本机节点库实景标杆（动态抽样 ${opts.benchmarks.length} 例，对齐风格参考）`,
+  )
 }

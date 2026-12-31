@@ -43,8 +43,18 @@ import { createBillingHandlers } from './routes/billing.js'
 import { createHostIsolationHandlers } from './routes/host-isolation.js'
 import { createAiModelsHandlers } from './routes/ai-models.js'
 
+/** DSH 0.4.0-rc.2 WebServer 传入的对端身份作用域最小形状（旧宿主缺省不传） */
+export interface WebServerPeerScope {
+  readonly principal?: { readonly kind?: string }
+}
+
 interface WebServer {
-  register(route: { kind: 'exact' | 'prefix'; path: string; handler: (req: Req, res: Res) => void | Promise<void> }): () => void
+  register(route: {
+    kind: 'exact' | 'prefix'
+    path: string
+    auth?: 'anonymous' | 'required' | 'deny'
+    handler: (req: Req, res: Res, peer?: WebServerPeerScope) => void | Promise<void>
+  }): () => void
 }
 
 /** 不触发后端自动推送的只读/控制/自排除 POST 路由 */
@@ -238,9 +248,17 @@ export function mountRoutes(ws: WebServer, deps: RouteDeps): () => void {
   const off = ws.register({
     kind: 'prefix',
     path: ROUTE_PREFIX,
-    handler: async (req, res) => {
+    auth: 'required',
+    handler: async (req, res, peer) => {
       try {
-        if (!loopback(req)) return sendErr(res, 403, '仅限本机访问')
+        // DSH 0.4.0-rc.2：宿主已通过 WebServer 认证并注入 PeerScope（带 principal 字段）时，以 owner 主体为准（拦截非 owner 访客/远端受限对端）；
+        // 旧宿主、未注入 PeerScope 或中间件式 next 回调时保留原有本机 loopback 门禁。
+        const hasPeerScope = peer != null && typeof peer === 'object' && 'principal' in peer
+        if (hasPeerScope) {
+          if (peer.principal?.kind !== 'owner') return sendErr(res, 403, '仅限所有者访问')
+        } else if (!loopback(req)) {
+          return sendErr(res, 403, '仅限本机访问')
+        }
         const u = new URL(req.url ?? '/', 'http://localhost')
         const sub = u.pathname.slice(ROUTE_PREFIX.length) || '/'
 

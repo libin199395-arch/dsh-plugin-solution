@@ -32,6 +32,7 @@ import {
   type UpdateHomeTodoPatch,
 } from '../todos.js'
 import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { formatToolManualPointer } from './assistant-manuals.js'
 import {
   assertNotScopedSubagent,
   hostAssetRootOf,
@@ -88,10 +89,10 @@ const todoBatchItemParamSchema = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    text: { type: 'string', required: true, description: '待办文案（1–500 字）' },
-    dueDate: { type: 'string', description: '可选：截止日期（YYYY-MM-DD）' },
-    dueTime: { type: 'string', description: '可选：提醒时刻（HH:mm，须同时提供 dueDate）' },
-    pinned: { type: 'boolean', description: '可选：是否置顶' },
+    text: { type: 'string', required: true, description: '文案（1–500 字）' },
+    dueDate: { type: 'string', description: '可选：YYYY-MM-DD' },
+    dueTime: { type: 'string', description: '可选：HH:mm（配合 dueDate）' },
+    pinned: { type: 'boolean', description: '可选：置顶' },
   },
 } as const
 
@@ -159,76 +160,76 @@ function notifyAssetsWrite(deps: HostToolsDeps): void {
 export function buildPersonalNotesTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_personal_notes',
-    description: '读写首页三栏的「待办事项」与「备忘便签」（实时同步首页与云端资产库；仅提供查询与非破坏性增改/状态切换，不提供任何删除动作）：list_todos（查询待办，支持 status=open/done/all、keyword、limit）、list_memos（查询便签，支持 keyword、limit）、add_todo（新增单条或批量最多 30 条待办，一次审批落盘）、toggle_todo（按 id 或未完成待办精确标题切换完成状态）、update_todo（按 id 修改待办文案/截止日期/时刻）、add_memo（新增备忘便签，支持标题/配色/置顶）、update_memo（按 id 修改已有便签）。除只读 list_todos 与 list_memos 外，所有写操作均须跨轮二次确认（先不传 confirmed 展示审批卡，由用户点「确认执行」或下轮携 confirmToken 与 confirmed=true 落盘）。',
+    description: `读写首页「待办事项」与「备忘便签」（无删除动作）：只读 list_todos / list_memos；受控写（须跨轮 confirmToken 确认）add_todo（单条或 items[] 最多 30 条）/ toggle_todo / update_todo / add_memo / update_memo。${formatToolManualPointer('solution_personal_notes')}`,
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: [...ALLOWED_ACTIONS],
-        description: '操作类型：list_todos / list_memos（只读）或 add_todo / toggle_todo / update_todo / add_memo / update_memo（受控写操作，无删除动作）',
+        description: '操作类型（只读 list_todos/list_memos，其余受控写）',
       },
       status: {
         type: 'string',
         enum: ['all', 'open', 'done'],
-        description: '可选：list_todos 过滤状态（默认 open 仅看未完成）',
+        description: '可选（list_todos）：状态筛选（默认 open）',
       },
       keyword: {
         type: 'string',
-        description: '可选：list_todos / list_memos 关键字模糊过滤',
+        description: '可选（list_*）：关键词模糊过滤',
       },
       limit: {
         type: 'integer',
-        description: '可选：列表最大返回条数（list_todos 默认 40，list_memos 默认 30，上限 100）',
+        description: '可选：返回上限（待办默认 40 / 便签 30，上限 100）',
       },
       id: {
         type: 'string',
-        description: '可选：toggle_todo / update_todo / update_memo 的目标条目 ID',
+        description: '可选（toggle_todo/update_todo/update_memo）：条目 ID',
       },
       text: {
         type: 'string',
-        description: '可选：add_todo / update_todo 的待办文案，或 toggle_todo 按未完成待办精确标题匹配',
+        description: '可选（add_todo/update_todo 文案，或 toggle_todo 标题匹配）',
       },
       items: {
         type: 'array',
         items: todoBatchItemParamSchema,
-        description: '可选：add_todo 批量新增待办数组（单次最多 30 条，合并为 1 张审批卡）',
+        description: '可选（add_todo）：批量新增待办（<=30 条单卡提交）',
       },
       dueDate: {
         type: 'string',
-        description: '可选：add_todo / update_todo 的截止日期（YYYY-MM-DD；update_todo 传空串可清除）',
+        description: '可选（*_todo）：截止日期 YYYY-MM-DD（"" 清除）',
       },
       dueTime: {
         type: 'string',
-        description: '可选：add_todo / update_todo 的提醒时刻（HH:mm，须配合 dueDate 使用）',
+        description: '可选（*_todo）：提醒时刻 HH:mm（配合 dueDate）',
       },
       done: {
         type: 'boolean',
-        description: '可选：toggle_todo 目标完成状态（省略则在当前状态上取反）',
+        description: '可选（toggle_todo）：目标完成态（省则取反）',
       },
       title: {
         type: 'string',
-        description: '可选：add_memo / update_memo 的便签标题（最多 120 字）',
+        description: '可选（*_memo）：便签标题（<=120 字）',
       },
       content: {
         type: 'string',
-        description: '可选：add_memo（必填）或 update_memo 的便签正文（最多 4000 字）',
+        description: '可选（add_memo 必填/update_memo）：正文（<=4000 字）',
       },
       color: {
         type: 'string',
         enum: [...MEMO_COLORS],
-        description: '可选：add_memo / update_memo 的便签配色（butter / mint / sky / peach / paper）',
+        description: '可选（*_memo）：配色（butter/mint/sky/peach/paper）',
       },
       pinned: {
         type: 'boolean',
-        description: '可选：是否置顶（add_todo / update_todo / add_memo / update_memo）',
+        description: '可选：是否置顶',
       },
       confirmed: {
         type: 'boolean',
-        description: '确认标志：写操作须获用户明确同意后传 true；未传或 false 仅返回待确认审批卡',
+        description: '确认标志：用户同意后传 true；否则仅预览',
       },
       confirmToken: {
         type: 'string',
-        description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）',
+        description: '跨轮确认令牌（原样回传上次预览值）',
       },
     },
     output: {

@@ -91,7 +91,7 @@ export const TOOL_SOURCE_LABELS: Readonly<Record<PluginConfigToolSource, string>
 
 /** 各 AI 角色页签定位说明文案 */
 export const ROLE_TAB_DESCRIPTIONS: Readonly<Record<HostIsolationConfigurableRole, string>> = {
-  im: '工作台助手默认内置全部 16 个方案工作台专属工具，下方仅配置额外允许调用的外部工具。',
+  im: '工作台助手默认内置全部 22 个方案工作台专属工具，下方仅配置额外允许调用的外部工具（默认已开放 web_search / web_fetch 联网检索）。',
   writer: '仅用于章节正文生成与节点对话修订，受本节素材与产物路径边界约束。',
   reviewer: '只读审查章节内容与素材一致性，建议仅开放只读与检索工具。',
   text_only: '用于润色等纯文本辅助任务，默认无需开放任何外部工具。',

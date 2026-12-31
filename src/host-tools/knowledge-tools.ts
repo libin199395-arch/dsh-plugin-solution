@@ -41,6 +41,7 @@ import { invalidateStateSnapshot } from '../routes/state.js'
 import { isDeliverableNode } from '../schema.js'
 import { load } from '../store.js'
 import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { formatToolManualPointer } from './assistant-manuals.js'
 import {
   agentCwdOf,
   assertNotScopedSubagent,
@@ -407,131 +408,132 @@ export function buildKnowledgeTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_knowledge',
     description: [
-      '管理全局知识库与当前方案项目的知识基线/章/节引用（严禁删除任何知识条目）：',
-      '1. 只读查询（免确认）：list（按关键词/标签检索全局知识库条目与标签汇总）、read（按 ID 或精确标题读取单条知识完整正文，支持 maxChars 分页）、project_status（查看当前项目默认知识基线、章/节引用与上游更新状态）、diff（对比项目快照与最新知识库条目的行级差异）。',
-      '2. 受控写操作（须经跨轮 confirmToken 二次确认）：save（新建或更新全局知识库条目）、manage_tags（重命名或合并知识库标签，仅支持 rename/merge）、import_file（从白名单附件解析入库，支持 .docx/.doc/.pdf/.xlsx/.md/.txt/.csv）、deposit_unit（将项目节点正文一键沉淀入全局知识库）、set_project_baseline（设置或清空项目默认知识基线）、set_unit_refs（为指定节点挂载/更新知识引用）、set_chapter_refs（为指定章批量挂载/更新知识引用）、sync_ref（将最新知识版本同步到项目快照）、replace_unit（将知识正文定向替换写入项目正文节点并自动留痕版本与重算公式）、rewrite_with_knowledge（基于知识条目与项目背景执行改写）。',
+      '管理全局知识库与项目知识基线/章/节引用（无删除动作）：',
+      '只读：list / read / project_status / diff。',
+      '受控写（须跨轮 confirmToken 确认）：save / manage_tags(rename|merge) / import_file / deposit_unit / set_project_baseline / set_unit_refs / set_chapter_refs / sync_ref / replace_unit / rewrite_with_knowledge。',
+      formatToolManualPointer('solution_knowledge'),
     ].join('\n'),
     parameters: {
       action: {
         type: 'string',
         required: true,
         enum: [...ALL_ACTIONS],
-        description: '操作类型：list / read / project_status / diff（只读），或 save / manage_tags / import_file / deposit_unit / set_project_baseline / set_unit_refs / set_chapter_refs / sync_ref / replace_unit / rewrite_with_knowledge（受控写操作）',
+        description: '操作类型（只读 list/read/project_status/diff，其余受控写）',
       },
       project: {
         type: 'string',
-        description: '可选：目标方案项目名称或路径标识（在项目对话内可省略自动识别；用于项目相关操作及附件定位）',
+        description: '可选：项目名或路径（省时按会话目录匹配）',
       },
       knowledgeId: {
         type: 'string',
-        description: '知识条目 ID 或精确标题（用于 read / save 更新 / diff / sync_ref / replace_unit / rewrite_with_knowledge；save 省略表示新建）',
+        description: '知识 ID 或精确标题（save 省略表示新建）',
       },
       knowledgeIds: {
         type: 'array',
         items: { type: 'string' },
-        description: '知识条目 ID 或精确标题数组（用于 set_project_baseline / set_unit_refs / set_chapter_refs；传空数组 [] 可清空绑定）',
+        description: '知识 ID/标题数组（set_project_baseline/set_unit_refs/set_chapter_refs，[] 清空）',
       },
       keyword: {
         type: 'string',
-        description: '可选：检索关键词（用于 list，支持标题/标签/摘要/全文检索）',
+        description: '可选（list）：检索关键词',
       },
       tag: {
         type: 'string',
-        description: '可选：按单个标签精确筛选（用于 list）',
+        description: '可选（list）：单标签精确筛选',
       },
       tags: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选：知识条目标签数组（用于 save / import_file / deposit_unit）',
+        description: '可选（save/import_file/deposit_unit）：标签数组',
       },
       tagOp: {
         type: 'string',
         enum: ['rename', 'merge'],
-        description: '标签维护类型（仅用于 manage_tags，支持 rename 重命名或 merge 合并，默认 rename）',
+        description: 'manage_tags 类型（默认 rename）',
       },
       fromTag: {
         type: 'string',
-        description: '原标签名（用于 manage_tags）',
+        description: 'manage_tags 原标签',
       },
       toTag: {
         type: 'string',
-        description: '目标标签名（用于 manage_tags）',
+        description: 'manage_tags 目标标签',
       },
       title: {
         type: 'string',
-        description: '知识条目标题（用于 save 新建必填，更新/import_file/deposit_unit 可选）',
+        description: '知识标题（save 新建必填）',
       },
       content: {
         type: 'string',
-        description: '知识条目 Markdown 正文（用于 save 新建必填，更新可选）',
+        description: '知识 MD 正文（save 新建必填）',
       },
       summary: {
         type: 'string',
-        description: '可选：知识条目摘要（用于 save / import_file / deposit_unit）',
+        description: '可选：知识摘要',
       },
       file: {
         type: 'string',
-        description: '白名单附件文件名或相对路径（仅用于 import_file，支持 .docx/.doc/.pdf/.xlsx/.md/.txt/.csv）',
+        description: 'import_file 白名单附件路径（.docx/.doc/.pdf/.xlsx/.md/.txt/.csv）',
       },
       archiveToOriginals: {
         type: 'boolean',
-        description: '可选：import_file 时是否默认自动同步原件至全局「文件管理」并按 sha1 自动去重复用（默认 true）',
+        description: '可选（import_file）：同步归档至全局文件管理（默认 true）',
       },
       unit: {
         type: 'string',
-        description: '节点标识（unitId、章节编号或标题；用于 deposit_unit / set_unit_refs / replace_unit，及 diff / sync_ref / rewrite_with_knowledge 可选范围）',
+        description: '节点 ID/编号/标题（deposit_unit/set_unit_refs/replace_unit/diff/sync_ref/rewrite_with_knowledge）',
       },
       chapter: {
         type: 'string',
-        description: '章（module）标识（章 ID、章节编号或标题；用于 set_chapter_refs）',
+        description: '章 ID/编号/标题（set_chapter_refs）',
       },
       targetKbId: {
         type: 'string',
-        description: '可选：deposit_unit 时若需覆盖更新已有知识条目，可传入目标知识条目 ID',
+        description: '可选（deposit_unit）：覆盖更新目标知识 ID',
       },
       stripPending: {
         type: 'boolean',
-        description: '可选：deposit_unit 时是否剥离【待确认】标注（默认 true）',
+        description: '可选（deposit_unit）：剥离【待确认】（默认 true）',
       },
       text: {
         type: 'string',
-        description: '可选：replace_unit 时自定义写入正文（如改写后的 Markdown）；省略则直接写入知识条目完整正文',
+        description: '可选（replace_unit）：自定义写入正文（省则用知识全文）',
       },
       sectionTitle: {
         type: 'string',
-        description: '可选：replace_unit 时记录到版本备注中的片段标题说明',
+        description: '可选（replace_unit）：版本备注片段标题',
       },
       adaptHeadingLevel: {
         type: 'boolean',
-        description: '可选：replace_unit 时是否按目标章节层级自动重排知识库内部标题并清理旧来源编号（默认 true）',
+        description: '可选（replace_unit）：自动重排标题层级（默认 true）',
       },
       snippet: {
         type: 'string',
-        description: '可选：rewrite_with_knowledge 时待改写的知识库片段（省略则取该知识条目全文，上限 16000 字）',
+        description: '可选（rewrite_with_knowledge）：待改写片段（<=16000 字）',
       },
       instruction: {
         type: 'string',
-        description: '可选：rewrite_with_knowledge 时的具体改写要求（上限 1000 字）',
+        description: '可选（rewrite_with_knowledge）：改写要求（<=1000 字）',
       },
       offset: {
         type: 'integer',
-        description: '可选：分页偏移量（list 为条数偏移，read 为字符偏移，默认 0）',
+        description: '可选：分页/字符偏移（默认 0）',
       },
       limit: {
         type: 'integer',
-        description: '可选：list 单页返回条数（默认 30，上限 100）',
+        description: '可选（list）：返回条数（默认 30，上限 100）',
       },
       maxChars: {
         type: 'integer',
-        description: '可选：read / diff 返回正文最大字符数（默认 16000，上限 40000）',
+        description: '可选（read/diff）：最大字符数（默认 16000，上限 40000）',
       },
       confirmed: {
         type: 'boolean',
-        description: '确认标志：写操作须获用户明确同意后传 true；未传或 false 仅返回待确认审批卡',
+        description: '确认标志：用户同意后传 true；否则仅预览',
       },
       confirmToken: {
         type: 'string',
-        description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）',
+        description: '跨轮确认令牌（原样回传上次预览值）',
       },
     },
     output: {

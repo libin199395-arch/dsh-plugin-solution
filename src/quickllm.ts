@@ -56,6 +56,7 @@ export type QuickLlmResult =
 
 type HostLlmService = {
   resolveModelInfo?: (provider: string, model: string, signal?: AbortSignal) => Promise<unknown> | unknown
+  listModels?: () => Promise<unknown> | unknown
   prepareCall?: (
     config: Record<string, unknown>,
     signal?: AbortSignal,
@@ -63,6 +64,66 @@ type HostLlmService = {
     config: Record<string, unknown>
     stream: (options: Record<string, unknown>) => AsyncIterable<unknown>
   }>
+}
+
+/**
+ * DSH 0.4.0-rc.2 兜底路由解析：
+ * 仅在插件未配置模型或主路由 `prepareCall` 失败时，只读探测宿主 `auxiliaryModel.previewAutomatic`
+ * 或 `agentDefaultModel`，绝不覆盖用户已生效的模型配置。
+ */
+async function resolveHostAuxiliaryFallbackRoute(
+  deps: Pick<DriverDeps, 'resolve'>,
+  llm: HostLlmService,
+): Promise<{ provider: string; model: string } | null> {
+  try {
+    const aux = deps.resolve('auxiliaryModel') as {
+      previewAutomatic?: (catalog: ReadonlyMap<string, readonly { id: string }[] | null>) => unknown
+    } | undefined
+    if (aux != null && typeof aux.previewAutomatic === 'function' && typeof llm.listModels === 'function') {
+      const listed = await llm.listModels()
+      const catalog = new Map<string, Array<{ id: string }>>()
+      if (Array.isArray(listed)) {
+        for (const item of listed) {
+          if (item == null || typeof item !== 'object') continue
+          const rec = item as { provider?: unknown; id?: unknown; model?: unknown }
+          const p = typeof rec.provider === 'string' ? rec.provider.trim() : ''
+          const id = typeof rec.id === 'string' ? rec.id.trim() : (typeof rec.model === 'string' ? rec.model.trim() : '')
+          if (p === '' || id === '') continue
+          const arr = catalog.get(p) ?? []
+          arr.push({ id })
+          catalog.set(p, arr)
+        }
+      }
+      if (catalog.size > 0) {
+        const picked = aux.previewAutomatic(catalog)
+        if (picked != null && typeof picked === 'object') {
+          const pr = (picked as { provider?: unknown; model?: unknown })
+          const p = typeof pr.provider === 'string' ? pr.provider.trim() : ''
+          const m = typeof pr.model === 'string' ? pr.model.trim() : ''
+          if (p !== '' && m !== '') return { provider: p, model: m }
+        }
+      }
+    }
+  } catch { /* 静默降级 */ }
+
+  try {
+    const defSvc = deps.resolve('agentDefaultModel') as {
+      get?: () => unknown
+      provider?: unknown
+      model?: unknown
+    } | undefined
+    if (defSvc != null && typeof defSvc === 'object') {
+      const raw = typeof defSvc.get === 'function' ? defSvc.get() : defSvc
+      if (raw != null && typeof raw === 'object') {
+        const rec = raw as { provider?: unknown; model?: unknown }
+        const p = typeof rec.provider === 'string' ? rec.provider.trim() : ''
+        const m = typeof rec.model === 'string' ? rec.model.trim() : ''
+        if (p !== '' && m !== '') return { provider: p, model: m }
+      }
+    }
+  } catch { /* 静默降级 */ }
+
+  return null
 }
 
 /** 低延迟推理档位优先级：优先极速/低思考档，绝不传模型不支持的值 */
@@ -145,8 +206,15 @@ export async function runQuickLlmText(
     model: opts.model,
     reasoningEffort: opts.reasoningEffort,
   })
-  const provider = resolvedModel.provider
-  const model = resolvedModel.model
+  let provider = resolvedModel.provider
+  let model = resolvedModel.model
+  if (provider === '' || model === '') {
+    const auxRoute = await resolveHostAuxiliaryFallbackRoute(deps, llm)
+    if (auxRoute != null) {
+      provider = auxRoute.provider
+      model = auxRoute.model
+    }
+  }
   if (provider === '' || model === '') {
     return {
       ok: false,
@@ -169,7 +237,7 @@ export async function runQuickLlmText(
 
   try {
     const requestedEffort = resolvedModel.explicitReasoningEffort ?? opts.reasoningEffort
-    const effort = await resolveFastReasoningEffort(llm, provider, model, requestedEffort, ac.signal)
+    let effort = await resolveFastReasoningEffort(llm, provider, model, requestedEffort, ac.signal)
     if (ac.signal.aborted) {
       return {
         ok: false,
@@ -179,15 +247,28 @@ export async function runQuickLlmText(
       }
     }
 
-    const callConfig: Record<string, unknown> = {
-      provider,
-      model,
+    const buildCallConfig = (p: string, m: string, eff: string | undefined): Record<string, unknown> => ({
+      provider: p,
+      model: m,
       ...(typeof opts.maxTokens === 'number' && Number.isFinite(opts.maxTokens) && opts.maxTokens > 0
         ? { maxTokens: Math.floor(opts.maxTokens) }
         : {}),
-      ...(effort != null ? { reasoningEffort: effort } : {}),
+      ...(eff != null ? { reasoningEffort: eff } : {}),
+    })
+    let prepared: Awaited<ReturnType<NonNullable<HostLlmService['prepareCall']>>>
+    try {
+      prepared = await llm.prepareCall(buildCallConfig(provider, model, effort), ac.signal)
+    } catch (primaryErr) {
+      if (ac.signal.aborted) throw primaryErr
+      const auxRoute = await resolveHostAuxiliaryFallbackRoute(deps, llm)
+      if (auxRoute == null || (auxRoute.provider === provider && auxRoute.model === model)) {
+        throw primaryErr
+      }
+      provider = auxRoute.provider
+      model = auxRoute.model
+      effort = await resolveFastReasoningEffort(llm, provider, model, undefined, ac.signal)
+      prepared = await llm.prepareCall(buildCallConfig(provider, model, effort), ac.signal)
     }
-    const prepared = await llm.prepareCall(callConfig, ac.signal)
     if (prepared == null || typeof prepared.stream !== 'function') {
       return {
         ok: false,

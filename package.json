@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-plugin-solution",
-  "version": "0.63.58",
+  "version": "0.63.59",
   "description": "方案工作台：结构化方案编排、所见即所得 Word 排版预览、批注修订闭环与本地优先 .docx/.pdf 出稿",
   "keywords": [
     "dsh-plugin",
@@ -17,13 +17,20 @@
   },
   "type": "module",
   "main": "./lib/index.js",
+  "icon": "./assets/icon.png",
+  "engines": {
+    "dsh": ">=0.3.0-0 <1.0.0"
+  },
   "files": [
     "lib",
+    "locale",
+    "assets/icon.png",
     "cordis.patch.yml",
     "LICENSE",
     "README.md"
   ],
   "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.0-0 <4.1.0 || >=4.1.0-0 <4.2.0 || >=4.2.0-0 <4.3.0 || >=4.3.0-0 <5",
     "@deepseek-ai/dsh-client-ui-slots": ">=0.0.1-0 <0.1.0 || >=0.1.0-0 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-0 <1.0.0 || >=1.0.0-0 <2",
     "@deepseek-ai/dsh-tools": ">=0.0.1-0 <0.1.0 || >=0.1.0-0 <0.2.0 || >=0.2.0-0 <0.3.0 || >=0.3.0-0 <1.0.0 || >=1.0.0-0 <2",
     "cordis": ">=4.0.0-0 <4.1.0 || >=4.1.0-0 <4.2.0 || >=4.2.0-0 <4.3.0 || >=4.3.0-0 <5"
@@ -34,7 +41,7 @@
     },
     "client": {
       "inject": [
-        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-renderer",
         "@deepseek-ai/dsh-client-ui-slots"
       ],
       "platform": "web"
@@ -47,8 +54,10 @@
     "./client": {
       "default": "./lib/client.js"
     },
-    "./package.json": "./package.json",
-    "./cordis.patch.yml": "./cordis.patch.yml"
+    "./icon": "./assets/icon.png",
+    "./locale/*.json": "./locale/*.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && tsdown"

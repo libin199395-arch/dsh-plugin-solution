@@ -42,12 +42,21 @@ export const HOST_ISOLATION_ROLES: readonly HostIsolationConfigurableRole[] = [
  */
 export const TRANSITIONAL_SUBAGENT_OUTPUT_TOOLS: ReadonlySet<string> = new Set([
   'structured_output',
+  'structured_output_writer',
+  'structured_output_reviewer',
+  'structured_output_text',
   'submit_result',
   'report_result',
   'return_result',
   'submit_structured_output',
   'subagent_result',
 ])
+
+const ROLE_SCOPED_STRUCTURED_OUTPUT_TOOLS: Readonly<Record<string, 'writer' | 'reviewer' | 'text_only'>> = {
+  structured_output_writer: 'writer',
+  structured_output_reviewer: 'reviewer',
+  structured_output_text: 'text_only',
+}
 
 /** 合法工具名字符集（去空白小写后匹配） */
 const VALID_TOOL_NAME_RE = /^[a-z0-9][a-z0-9_.:/-]{0,127}$/
@@ -782,6 +791,7 @@ export function resetHostIsolationDiagnostics(): void {
 /* ---------------- 进程内会话角色注册表与零竞态解析 ---------------- */
 
 const pluginSessionRoles = new Map<string, PluginSessionRole>()
+const directRoleStructuredSessions = new Set<string>()
 
 export function registerPluginSession(sessionId: string, role: PluginSessionRole): void {
   const id = String(sessionId ?? '').trim()
@@ -789,20 +799,39 @@ export function registerPluginSession(sessionId: string, role: PluginSessionRole
   pluginSessionRoles.set(id, role)
 }
 
+export function markDirectRoleStructuredSession(sessionId: string): void {
+  const id = String(sessionId ?? '').trim()
+  if (id === '') return
+  directRoleStructuredSessions.add(id)
+}
+
+export function isDirectRoleStructuredSession(sessionId: string | undefined | null): boolean {
+  const id = String(sessionId ?? '').trim()
+  return id !== '' && directRoleStructuredSessions.has(id)
+}
+
 export function unregisterPluginSession(sessionId: string): void {
   const id = String(sessionId ?? '').trim()
   if (id === '') return
   pluginSessionRoles.delete(id)
+  directRoleStructuredSessions.delete(id)
   scopedBuiltinToolsBySession.delete(id)
   liveScopedRestrictSessions.delete(id)
   scopedLlmTargetBySession.delete(id)
+  disposeScopedCleanSystemPrompt(undefined, id)
 }
 
 export function clearAllPluginSessions(): void {
   pluginSessionRoles.clear()
+  directRoleStructuredSessions.clear()
   scopedBuiltinToolsBySession.clear()
   liveScopedRestrictSessions.clear()
   scopedLlmTargetBySession.clear()
+  const entries = [...cleanPromptDisposersBySession.values()]
+  cleanPromptDisposersBySession.clear()
+  for (const entry of entries) {
+    try { entry.dispose() } catch { /* 清理幂等 */ }
+  }
 }
 
 export function pluginSessionRoleOf(sessionId: string | undefined | null): PluginSessionRole | null {
@@ -897,8 +926,160 @@ export function isToolAllowedForRole(
     return eff.allowedHostTools.im.includes(name)
   }
   if (isSolutionHostTool(name)) return false
+  const requiredRole = ROLE_SCOPED_STRUCTURED_OUTPUT_TOOLS[name]
+  if (requiredRole !== undefined) return role === requiredRole
   if (TRANSITIONAL_SUBAGENT_OUTPUT_TOOLS.has(name)) return true
   return eff.allowedHostTools[role].includes(name)
+}
+
+function roleStructuredToolNameFor(role: PluginSessionRole): string | null {
+  if (role === 'writer') return 'structured_output_writer'
+  if (role === 'reviewer') return 'structured_output_reviewer'
+  if (role === 'text_only') return 'structured_output_text'
+  return null
+}
+
+function isDirectRoleStructuredForContext(
+  sessionId: string | undefined | null,
+  agentLike?: unknown,
+): boolean {
+  const sid = String(sessionId ?? '').trim() || extractAgentId(agentLike)
+  return sid !== '' && directRoleStructuredSessions.has(sid)
+}
+
+function isToolAllowedForSession(
+  role: PluginSessionRole,
+  toolName: string,
+  policy: HostIsolationPolicy,
+  sessionId?: string | null,
+  agentLike?: unknown,
+): boolean {
+  const name = String(toolName ?? '').trim().toLowerCase()
+  if (name === '') return false
+  if (name === 'structured_output' && isDirectRoleStructuredForContext(sessionId, agentLike)) {
+    return false
+  }
+  return isToolAllowedForRole(role, name, policy)
+}
+
+const LOOPBACK_WEB_FETCH_DENIAL_MESSAGE = '方案工作台安全策略：禁止通过 web_fetch 访问本机回环地址（localhost / 127.0.0.1 / ::1 / 0.0.0.0），仅允许抓取外部网页资料。'
+
+const FETCH_URL_ARG_KEYS = ['url', 'uri', 'href', 'target', 'urls', 'requests'] as const
+const FETCH_URL_ITEM_KEYS = ['url', 'uri', 'href', 'target'] as const
+
+function isWebFetchToolName(lowerToolName: string): boolean {
+  return lowerToolName === 'web_fetch'
+    || lowerToolName.endsWith(':web_fetch')
+    || lowerToolName.endsWith('/web_fetch')
+}
+
+/**
+ * 纯函数检测 `web_fetch` 目标 URL 是否指向本机回环或未指定地址
+ * （`localhost`、`*.localhost`、`127.0.0.0/8`、`0.0.0.0`、`::1`、`::` 及 IPv4 映射回环地址）；
+ * 完全放行公网网址、局域网内网地址（如 `10.x` / `192.168.x` / `172.16.x`）及无法解析的非 URL 文本。
+ */
+export function isLoopbackFetchUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl ?? '').trim()
+  if (trimmed === '') return false
+
+  let candidate = trimmed
+  if (candidate.startsWith('//')) {
+    candidate = 'http:' + candidate
+  } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    if (/^(?:(?:[a-z0-9-]+\.)*localhost\.?|127(?:\.\d{1,3}){1,3}|0\.0\.0\.0|\[[^\]]+\])(?=$|[:/?#])/i.test(candidate)) {
+      candidate = 'http://' + candidate
+    }
+  }
+
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    return false
+  }
+
+  const rawHost = parsed.hostname.trim().toLowerCase()
+  if (rawHost === '') return false
+  const unwrapped = rawHost.startsWith('[') && rawHost.endsWith(']')
+    ? rawHost.slice(1, -1)
+    : rawHost
+  const host = unwrapped.replace(/\.+$/, '')
+  if (host === '') return false
+
+  if (host === 'localhost' || host.endsWith('.localhost')) return true
+  if (host === '0.0.0.0') return true
+  if (/^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(host)) return true
+  if (host === '::1' || host === '0:0:0:0:0:0:0:1' || host === '::' || host === '0:0:0:0:0:0:0:0') {
+    return true
+  }
+  if (/^::ffff:127\./.test(host) || /^(?:0:){5}ffff:127\./.test(host)) return true
+  if (/^(?:::ffff:|(?:0:){5}ffff:)7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(host)) return true
+  if (/^(?:::ffff:|(?:0:){5}ffff:)(?:0\.0\.0\.0|0:0)$/.test(host)) return true
+  return false
+}
+
+function collectFetchUrlCandidate(val: unknown, out: Set<string>, depth: number): void {
+  if (val == null || depth > 3) return
+  if (typeof val === 'string') {
+    const trimmed = val.trim()
+    if (trimmed === '') return
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        const parsed = JSON.parse(trimmed)
+        if (parsed != null && typeof parsed === 'object') {
+          collectFetchUrlCandidate(parsed, out, depth + 1)
+          return
+        }
+      } catch { /* 非 JSON 文本按原始 URL 候选继续校验 */ }
+    }
+    out.add(trimmed)
+    return
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      if (typeof item === 'string') {
+        const s = item.trim()
+        if (s !== '') out.add(s)
+      } else if (item != null && typeof item === 'object') {
+        const rec = item as Record<string, unknown>
+        for (const k of FETCH_URL_ITEM_KEYS) {
+          if (typeof rec[k] === 'string') {
+            const s = rec[k].trim()
+            if (s !== '') out.add(s)
+          }
+        }
+      }
+    }
+    return
+  }
+  if (typeof val === 'object') {
+    const rec = val as Record<string, unknown>
+    for (const k of FETCH_URL_ARG_KEYS) {
+      const sub = rec[k]
+      if (sub === undefined) continue
+      if (typeof sub === 'string') {
+        const s = sub.trim()
+        if (s !== '') out.add(s)
+      } else if (Array.isArray(sub)) {
+        collectFetchUrlCandidate(sub, out, depth + 1)
+      } else if (sub != null && typeof sub === 'object') {
+        const subRec = sub as Record<string, unknown>
+        for (const ik of FETCH_URL_ITEM_KEYS) {
+          if (typeof subRec[ik] === 'string') {
+            const s = subRec[ik].trim()
+            if (s !== '') out.add(s)
+          }
+        }
+      }
+    }
+  }
+}
+
+function extractFetchUrlsFromArgs(args: unknown): string[] {
+  if (args == null) return []
+  const urls = new Set<string>()
+  collectFetchUrlCandidate(args, urls, 0)
+  return [...urls]
 }
 
 /**
@@ -908,6 +1089,7 @@ export function hostIsolationToolDenialOf(params: {
   sessionId?: string | null
   agent?: unknown
   toolName: string
+  args?: unknown
   policy?: HostIsolationPolicy
 }): string | undefined {
   const rawName = String(params.toolName ?? '').trim()
@@ -921,7 +1103,25 @@ export function hostIsolationToolDenialOf(params: {
   const role = resolvePluginSessionRole(params.sessionId, params.agent)
 
   if (role != null) {
-    if (isToolAllowedForRole(role, lower, eff)) return undefined
+    if (isToolAllowedForSession(role, lower, eff, params.sessionId, params.agent)) {
+      if (isWebFetchToolName(lower)) {
+        for (const candidateUrl of extractFetchUrlsFromArgs(params.args)) {
+          if (isLoopbackFetchUrl(candidateUrl)) {
+            return LOOPBACK_WEB_FETCH_DENIAL_MESSAGE
+          }
+        }
+      }
+      return undefined
+    }
+    const expectedStructuredTool = roleStructuredToolNameFor(role)
+    if (expectedStructuredTool != null) {
+      if (lower === 'structured_output' && isDirectRoleStructuredForContext(params.sessionId, params.agent)) {
+        return `方案工作台隔离策略：本会话已禁用通用交卷工具「structured_output」，请改用本角色专属交卷工具 ${expectedStructuredTool} 提交结构化结果`
+      }
+      if (ROLE_SCOPED_STRUCTURED_OUTPUT_TOOLS[lower] !== undefined) {
+        return `方案工作台隔离策略：工具「${rawName}」不属于当前角色，请改用本角色专属交卷工具 ${expectedStructuredTool} 提交结构化结果`
+      }
+    }
     if (role === 'anchor') {
       return `方案工作台隔离策略：调度锚点会话仅用于子代理编排，禁止调用工具「${rawName}」`
     }
@@ -960,9 +1160,9 @@ export interface PreStepDecisionLike {
 }
 
 export interface IsolationPromptAssemblyLike {
-  sections: Array<{ name: string; text: string }>
-  contexts: Array<{ name: string; text: string }>
-  tools: unknown[]
+  sections: Array<{ name: string; text: string; order?: number; interpolate?: boolean }>
+  contexts: Array<{ name: string; text: string; interpolate?: boolean }>
+  tools?: unknown[]
   variables: Record<string, string | undefined>
   [key: string]: unknown
 }
@@ -1058,7 +1258,7 @@ export function createHostIsolationAssembleHandler(
         const preFiltered = assembly.tools.filter((tool) => {
           const entry = extractToolEntry(tool)
           const name = entry?.name ?? ''
-          if (preRole != null) return isToolAllowedForRole(preRole, name, prePolicy)
+          if (preRole != null) return isToolAllowedForSession(preRole, name, prePolicy, cid, agentLike)
           return !isSolutionHostTool(name)
         })
         if (preFiltered.length !== assembly.tools.length) {
@@ -1069,7 +1269,19 @@ export function createHostIsolationAssembleHandler(
 
     const assembled = await next()
     try {
-      if (assembled == null || typeof assembled !== 'object' || !Array.isArray(assembled.tools)) {
+      if (assembled == null || typeof assembled !== 'object') {
+        return assembled
+      }
+      if (!Array.isArray(assembled.tools)) {
+        // DSH 0.4.0-rc.2：PromptPresentation 不再携带 tools 数组；对受控会话从 agent.ctx.tools 刷新诊断快照
+        const role = resolvePluginSessionRole(cid, agentLike)
+        if (role != null) {
+          const agentOwnCtx = (agentLike as { ctx?: unknown } | undefined)?.ctx
+          const toolsSvc = safeGetScopedService(agentOwnCtx, 'tools')
+          if (toolsSvc != null) {
+            recordLastAssembleTools(collectToolsFromService(toolsSvc, safeScopeKeyOf(agentOwnCtx)))
+          }
+        }
         return assembled
       }
       recordObservedHostTools(filterObservableHostTools(assembled.tools, ignoredBuiltins))
@@ -1085,7 +1297,7 @@ export function createHostIsolationAssembleHandler(
         const entry = extractToolEntry(tool)
         const name = entry?.name ?? ''
         if (role != null) {
-          return isToolAllowedForRole(role, name, policy)
+          return isToolAllowedForSession(role, name, policy, cid, agentLike)
         }
         return !isSolutionHostTool(name)
       })
@@ -1190,7 +1402,15 @@ const scopedBuiltinToolsByCtx = new WeakMap<object, Set<string>>()
 const scopedBuiltinToolsBySession = new Map<string, Set<string>>()
 const attachedScopedIsolationCtxs = new WeakSet<object>()
 const scopedRestrictDisposers = new WeakMap<object, () => void>()
+interface CleanPromptSessionEntry {
+  ctx: object
+  dispose: () => void
+  sessionIdRef: { current: string }
+}
+
 const cleanPromptInstalledCtxs = new WeakSet<object>()
+const cleanPromptDisposersByCtx = new WeakMap<object, () => void>()
+const cleanPromptDisposersBySession = new Map<string, CleanPromptSessionEntry>()
 
 interface LiveScopedRestrictEntry {
   agentCtx: object
@@ -1224,7 +1444,7 @@ onHostIsolationPolicyChange(() => {
 export const SCOPED_CLEAN_PROMPT_SECTION_NAME = 'solution:scoped-persona'
 
 const SCOPED_CLEAN_PROMPT_BASE_BY_ROLE: Readonly<Record<'writer' | 'reviewer' | 'text_only', string>> = {
-  writer: '你是方案工作台专职章节写手。严格依据任务包要求与允许范围内的素材和上游产物完成本节写作，仅使用当前可用工具读取资料并落盘指定产物，完成后提交结构化回执。',
+  writer: '你是方案工作台专职章节写手。严格依据任务包要求与允许范围内的素材和上游产物完成本节写作，仅使用当前可用工具读取资料并落盘指定产物。当本节要求涉及公开权威外部信息（如地方统计公报、财政预算决算、现行政策法规、公开行业标准等）且本地素材未提供、当前可用工具包含 web_search / web_fetch 时，可主动检索公开权威网页核实并注明数据来源与年份；须遵守止损与安全纪律：最多检索 2–3 轮，遇不可直读的 PDF/反爬或仍无权威公开口径即止损并据实标注【待确认】，严禁编造数据，严禁用命令行（pwsh/curl/Invoke-WebRequest）强行下载外部 PDF 或网页图片。必须严格遵守两步交付纪律：（1）先调用 write 工具将本节完整正文写入【产物】清单指定的目标文件（由「提交路径」与「文件名称」拼接而成，若清单含附加产物或图产物也须逐一落盘），严禁只在对话回复中输出正文而不落盘；（2）确认 write 写入成功后，再调用 structured_output_writer({ "taskId": "<本节ID>", "summary": "一句话" }) 提交回执结束任务。未落盘前调用 structured_output_writer 会被拒绝。',
   reviewer: '你是方案工作台只读 AI 审查员。严格依据任务包清单与允许范围内的产物和素材进行客观核验，严禁修改任何文件，完成后提交结构化审查结论。',
   text_only: '你是方案工作台纯文本处理助手。仅依据用户输入中已提供的文本、变量与上下文完成改写、润色、结构化提炼或模板槽位填写，严禁尝试读取工作区文件或调用外部工具，直接返回符合要求的结果。',
 }
@@ -1255,6 +1475,7 @@ export function installScopedCleanSystemPrompt(
   if (cleanPromptInstalledCtxs.has(agentCtx)) return true
 
   const cleanSessionId = String(sessionId ?? '').trim()
+  const boundSessionIdRef = { current: cleanSessionId }
   const baseText = SCOPED_CLEAN_PROMPT_BASE_BY_ROLE[role]
   try {
     const sysPrompt = safeGetScopedService<{
@@ -1262,26 +1483,83 @@ export function installScopedCleanSystemPrompt(
         name: string
         order: number
         complete?: boolean
+        interpolate?: boolean
         text: string | ((context: unknown) => string)
       }) => unknown
+      suppressRuntimeContext?: () => unknown
     }>(agentCtx, 'systemPrompt')
     if (sysPrompt == null || typeof sysPrompt.section !== 'function') return false
 
-    sysPrompt.section({
+    let disposed = false
+    const rawDisposer = sysPrompt.section({
       name: SCOPED_CLEAN_PROMPT_SECTION_NAME,
       order: 0,
       complete: true,
+      interpolate: false,
       text: (context: unknown): string => {
-        if (role !== 'writer') return baseText
+        if (disposed) return ''
         const extractedCid = extractScopeChildId(context)
-        const cid = extractedCid !== '' ? extractedCid : cleanSessionId
+        const contextRec = context != null && typeof context === 'object'
+          ? (context as { agent?: unknown; scope?: unknown })
+          : {}
+        const agentLike = contextRec.agent
+          ?? (contextRec.scope != null && typeof contextRec.scope === 'object' ? contextRec.scope : undefined)
+        const activeSessionId = boundSessionIdRef.current
+        if (extractedCid !== '') {
+          const ctxRole = resolvePluginSessionRole(extractedCid, agentLike)
+          if (ctxRole != null && ctxRole !== role) return ''
+          if (ctxRole == null && activeSessionId !== '' && extractedCid !== activeSessionId) return ''
+        }
+        if (role !== 'writer') return baseText
+        const cid = extractedCid !== '' ? extractedCid : activeSessionId
         if (cid === '') return baseText
         const binding = getSharedPrefixForChild(cid)
         if (binding == null || binding.text === '') return baseText
         return baseText + '\n\n' + sanitizePromptTemplateBraces(binding.text)
       },
     })
+
+    // DSH 0.4.0-rc.2：纯文本辅助会话原生抑制可选运行时上下文快照，进一步节省输入 token
+    let suppressCtxDisposer: unknown
+    if (role === 'text_only' && typeof sysPrompt.suppressRuntimeContext === 'function') {
+      try {
+        suppressCtxDisposer = sysPrompt.suppressRuntimeContext()
+      } catch { /* 旧宿主或受限上下文静默降级 */ }
+    }
+
+    const runDispose = (): void => {
+      if (disposed) return
+      disposed = true
+      cleanPromptInstalledCtxs.delete(agentCtx)
+      if (cleanPromptDisposersByCtx.get(agentCtx) === runDispose) {
+        cleanPromptDisposersByCtx.delete(agentCtx)
+      }
+      const curSid = boundSessionIdRef.current
+      if (curSid !== '' && cleanPromptDisposersBySession.get(curSid)?.dispose === runDispose) {
+        cleanPromptDisposersBySession.delete(curSid)
+      }
+      if (typeof suppressCtxDisposer === 'function') {
+        try { (suppressCtxDisposer as () => void)() } catch { /* 释放幂等 */ }
+      }
+      if (typeof rawDisposer === 'function') {
+        try { (rawDisposer as () => void)() } catch { /* 释放幂等 */ }
+      }
+    }
+
     cleanPromptInstalledCtxs.add(agentCtx)
+    cleanPromptDisposersByCtx.set(agentCtx, runDispose)
+    if (cleanSessionId !== '') {
+      const prev = cleanPromptDisposersBySession.get(cleanSessionId)
+      if (prev != null && prev.ctx !== agentCtx) {
+        try { prev.dispose() } catch { /* 清理旧绑定幂等 */ }
+      }
+      cleanPromptDisposersBySession.set(cleanSessionId, {
+        ctx: agentCtx,
+        dispose: runDispose,
+        sessionIdRef: boundSessionIdRef,
+      })
+    }
+
     recordCleanPromptInstalled()
     log?.('host-isolation installed scoped clean system prompt', {
       sessionId: cleanSessionId,
@@ -1296,6 +1574,52 @@ export function installScopedCleanSystemPrompt(
     })
     return false
   }
+}
+
+/**
+ * 幂等释放指定 `agentCtx` 或 `sessionId` 对应的直连角色净化系统提示词 section disposer；
+ * 未登记或已释放时静默跳过，防止底层 `systemPrompt` 实例跨会话复用时残留串台。
+ */
+export function disposeScopedCleanSystemPrompt(
+  agentCtx?: unknown,
+  sessionId?: string | null,
+): void {
+  const disposers = new Set<() => void>()
+  if (agentCtx != null && typeof agentCtx === 'object') {
+    const byCtx = cleanPromptDisposersByCtx.get(agentCtx)
+    if (byCtx != null) disposers.add(byCtx)
+    cleanPromptInstalledCtxs.delete(agentCtx)
+  }
+  const sid = String(sessionId ?? '').trim()
+  if (sid !== '') {
+    const bySid = cleanPromptDisposersBySession.get(sid)
+    if (bySid != null) disposers.add(bySid.dispose)
+  }
+  for (const fn of disposers) {
+    try { fn() } catch { /* 释放幂等 */ }
+  }
+}
+
+/**
+ * 兼容 `agents.create` / `agents.resume` 返回实际会话 ID 与预分配 ID 不一致的场景，
+ * 原子迁移净化系统提示词 disposer 登记键与回调绑定会话 ID，避免漂移后误判或漏释放。
+ */
+export function migrateScopedCleanSystemPromptSession(
+  oldSessionId: string,
+  nextSessionId: string,
+): void {
+  const prevId = String(oldSessionId ?? '').trim()
+  const nextId = String(nextSessionId ?? '').trim()
+  if (prevId === '' || nextId === '' || prevId === nextId) return
+  const entry = cleanPromptDisposersBySession.get(prevId)
+  if (entry == null) return
+  cleanPromptDisposersBySession.delete(prevId)
+  const existingNext = cleanPromptDisposersBySession.get(nextId)
+  if (existingNext != null && existingNext.ctx !== entry.ctx) {
+    try { existingNext.dispose() } catch { /* 清理旧绑定幂等 */ }
+  }
+  entry.sessionIdRef.current = nextId
+  cleanPromptDisposersBySession.set(nextId, entry)
 }
 
 /** 标记由本插件 `installMissingBuiltinFsTools` 在指定 `agentCtx` / `sessionId` 补齐的内置文件工具名，避免误记为外部工具 */
@@ -1387,7 +1711,7 @@ function applySharedPrefixToAssembly(
   if (existingIdx >= 0 && sections[existingIdx]?.text === binding.text) {
     return assembled
   }
-  const nextSection = { name: SHARED_PREFIX_SECTION_NAME, text: binding.text }
+  const nextSection = { name: SHARED_PREFIX_SECTION_NAME, order: 9500, interpolate: false, text: binding.text }
   const nextSections = existingIdx >= 0
     ? sections.map((s, idx) => (idx === existingIdx ? nextSection : s))
     : [...sections, nextSection]
@@ -1484,6 +1808,13 @@ export function applyScopedToolRestriction(
       if (lower === '' || seenLower.has(lower)) continue
       seenLower.add(lower)
       if (ignored != null && ignored.has(lower)) continue
+      const requiredRole = ROLE_SCOPED_STRUCTURED_OUTPUT_TOOLS[lower]
+      if (requiredRole !== undefined) {
+        if (requiredRole !== role) {
+          disallowedInherited.push(item.name)
+        }
+        continue
+      }
       if (TRANSITIONAL_SUBAGENT_OUTPUT_TOOLS.has(lower)) continue
       // 严守 @deepseek-ai/dsh-tools 契约：不可把保留传输名 'run_code' 传入 restrict
       if (lower === 'run_code') continue
@@ -1829,7 +2160,7 @@ export function attachScopedHostIsolation(
           const preFiltered = assembly.tools.filter((tool) => {
             const entry = extractToolEntry(tool)
             const name = entry?.name ?? ''
-            return isToolAllowedForRole(effectiveRole, name, policy)
+            return isToolAllowedForSession(effectiveRole, name, policy, cid, agentLike)
           })
           if (preFiltered.length !== assembly.tools.length) {
             assembly.tools = preFiltered
@@ -1841,14 +2172,21 @@ export function attachScopedHostIsolation(
       try {
         if (assembled == null || typeof assembled !== 'object') return assembled
         const withPrefix = applySharedPrefixToAssembly(assembled, cid, log)
-        if (!Array.isArray(withPrefix.tools)) return withPrefix
+        if (!Array.isArray(withPrefix.tools)) {
+          // DSH 0.4.0-rc.2：PromptPresentation 无 tools 数组，从当前作用域 tools 服务刷新诊断视图
+          const toolsSvc = safeGetScopedService(agentCtx, 'tools')
+          if (toolsSvc != null) {
+            recordLastAssembleTools(collectToolsFromService(toolsSvc, safeScopeKeyOf(agentCtx)))
+          }
+          return withPrefix
+        }
 
         recordObservedHostTools(filterObservableHostTools(withPrefix.tools, ignoredBuiltins))
 
         const filtered = withPrefix.tools.filter((tool) => {
           const entry = extractToolEntry(tool)
           const name = entry?.name ?? ''
-          return isToolAllowedForRole(effectiveRole, name, policy)
+          return isToolAllowedForSession(effectiveRole, name, policy, cid, agentLike)
         })
         recordLastAssembleTools(filtered)
         if (filtered.length === withPrefix.tools.length) return withPrefix

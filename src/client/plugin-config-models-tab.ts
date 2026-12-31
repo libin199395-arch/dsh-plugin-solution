@@ -125,9 +125,10 @@ export function usePluginConfigAiModels(toast: (msg: string) => void): PluginCon
     else setLoading(true)
     setErr('')
     try {
+      const modelsUrl = silent ? (API + '/models?refresh=1') : (API + '/models')
       const [cfgRes, modelsRes] = await Promise.all([
         apiGet<AiModelsApiResponse>(API + '/ai-models'),
-        apiGet<ModelsCatalogApiResponse>(API + '/models'),
+        apiGet<ModelsCatalogApiResponse>(modelsUrl),
       ])
       if (!mountedRef.current) return
       if (cfgRes == null || cfgRes.ok !== true || cfgRes.config == null || cfgRes.effective == null || cfgRes.startupDefault == null) {
@@ -137,6 +138,7 @@ export function usePluginConfigAiModels(toast: (msg: string) => void): PluginCon
       }
       if (modelsRes != null && modelsRes.ok === true && Array.isArray(modelsRes.models)) {
         setCatalog(modelsRes as AvailableModelsResponse)
+        if (silent) invalidateAvailableModelsCache(false)
       } else if (cfgRes?.ok === true && silent) {
         setErr(sanitizeUiError(modelsRes?.error, '读取 DSH 可用模型列表失败'))
       }

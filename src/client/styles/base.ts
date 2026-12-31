@@ -150,6 +150,9 @@ export const BASE_CSS = `
 .sw-nav-ico-dot{position:absolute;top:-2px;right:-2px;width:7px;height:7px;border-radius:999px;pointer-events:none;box-sizing:border-box;border:1.5px solid var(--sw-pane-side,#ffffff)}
 .sw-nav-ico-dot.is-run{background:#22c55e;box-shadow:0 0 0 2.5px rgba(34,197,94,.28);animation:sw-pulse 1.5s ease-in-out infinite}
 .sw-nav-ico-dot.is-approval{background:#f59e0b;box-shadow:0 0 0 2.5px rgba(245,158,11,.34);animation:sw-pulse 1.15s ease-in-out infinite}
+.sw-nav-trail{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;font-size:11px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums;pointer-events:none;box-sizing:border-box;flex:none}
+.sw-nav-trail.is-run{background:rgba(34,197,94,.16);color:#15803d}
+.sw-nav-trail.is-approval{background:rgba(245,158,11,.18);color:#b45309}
 @keyframes sw-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
 .sw-spin{display:inline-block;width:13px;height:13px;border:2px solid rgba(29,78,216,.24);border-top-color:#1d4ed8;border-radius:50%;animation:sw-spin .75s linear infinite;flex:none}
 .sw-btn.pri .sw-spin{border-color:rgba(255,255,255,.35);border-top-color:#fff}

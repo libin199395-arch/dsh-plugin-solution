@@ -71,6 +71,21 @@ export interface HostSpeechToTextBridge {
   }) => Promise<HostSpeechToTextResult>
 }
 
+/** DSH 0.4.0-rc.2 `ctx.deepseekAuth` 零密钥 ASR 鉴权结果 */
+export interface HostDeepSeekAuthAsrAuthorization {
+  kind: 'account' | 'api-key'
+  endpoint: string
+  headers: Readonly<Record<string, string>>
+  reject?: () => Promise<void>
+  revoked?: AbortSignal
+}
+
+/** DSH 0.4.0-rc.2 `ctx.deepseekAuth` 零密钥语音转写桥接 */
+export interface HostDeepSeekAuthAsrBridge {
+  isConfigured: () => Promise<boolean>
+  resolve: (signal?: AbortSignal) => Promise<HostDeepSeekAuthAsrAuthorization | null>
+}
+
 /** 仅本机 ASR 配置文件路径：`<stateDir>/asr-config.json` */
 export function asrConfigFile(stateDir: string): string {
   return join(stateDir, 'asr-config.json')
@@ -562,16 +577,20 @@ export function mapDeepSeekAsrHttpError(status: number, detail = ''): string {
 
 export interface TranscribeDeepSeekAsrOpts {
   audio: Buffer | Uint8Array
-  apiKey: string
+  apiKey?: string
+  /** DSH 0.4.0-rc.2 `ctx.deepseekAuth` 签发的请求头（传入时免手动配置 apiKey） */
+  authHeaders?: Readonly<Record<string, string>>
   endpoint?: string
   timeoutMs?: number
+  signal?: AbortSignal
   fetchImpl?: AsrFetchFn
 }
 
 /** 调用 DeepSeek 官方 ASR 接口（multipart/form-data，字段名 `file`）将语音转写为文字 */
 export async function transcribeWithDeepSeekAsr(opts: TranscribeDeepSeekAsrOpts): Promise<DeepSeekAsrResult> {
+  const hasAuthHeaders = opts.authHeaders != null && Object.keys(opts.authHeaders).length > 0
   const apiKey = cleanAsrApiKey(opts.apiKey)
-  if (apiKey === '') {
+  if (!hasAuthHeaders && apiKey === '') {
     throw new Error('尚未配置 DeepSeek API Key')
   }
   const endpoint = opts.endpoint != null && opts.endpoint.trim() !== ''
@@ -593,25 +612,39 @@ export async function transcribeWithDeepSeekAsr(opts: TranscribeDeepSeekAsrOpts)
   form.append('file', blob, fmt.fileName)
 
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs)
+  const onOuterAbort = (): void => { controller.abort() }
+  if (opts.signal != null) {
+    if (opts.signal.aborted) controller.abort()
+    else opts.signal.addEventListener('abort', onOuterAbort, { once: true })
+  }
+  const headers: Record<string, string> = hasAuthHeaders
+    ? { ...opts.authHeaders }
+    : { Authorization: `Bearer ${apiKey}` }
   let res: Response
   try {
     res = await fetchFn(endpoint, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-      },
+      headers,
       body: form,
       signal: controller.signal,
     })
   } catch (e) {
     const err = e as { name?: string; message?: string }
+    if (timedOut) {
+      throw new Error('语音转写请求超时，请检查网络后重试')
+    }
+    if (opts.signal?.aborted) {
+      throw new Error('语音转写凭据已失效或请求已取消，请重试')
+    }
     if (err?.name === 'AbortError' || controller.signal.aborted) {
       throw new Error('语音转写请求超时，请检查网络后重试')
     }
     throw new Error('连接语音转写服务失败：' + (err?.message || String(e)))
   } finally {
     clearTimeout(timer)
+    if (opts.signal != null) opts.signal.removeEventListener('abort', onOuterAbort)
   }
 
   if (!res.ok) {
@@ -627,7 +660,9 @@ export async function transcribeWithDeepSeekAsr(opts: TranscribeDeepSeekAsrOpts)
         detail = txt.trim()
       }
     } catch { /* ignore */ }
-    throw new Error(mapDeepSeekAsrHttpError(res.status, detail))
+    const httpErr = new Error(mapDeepSeekAsrHttpError(res.status, detail)) as Error & { status?: number }
+    httpErr.status = res.status
+    throw httpErr
   }
 
   let data: { request_id?: unknown; text?: unknown; duration_ms?: unknown }

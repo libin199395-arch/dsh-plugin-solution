@@ -33,7 +33,9 @@ import { writeFileSyncRetry } from '../fsretry.js'
 import {
   abortImSession,
   abortUnit,
+  bumpLiveStamp,
   clearImSessionError,
+  clearProjectNonAbortAlerts,
   clearSessionAlert,
   clearUnitAlert,
   disposeImSessionHandle,
@@ -41,6 +43,7 @@ import {
   getImPendingMessages,
   getImSessionError,
   getImSessionErrorMeta,
+  getLiveAssistantStreamState,
   getLiveProgress,
   getLiveSessionEvents,
   getProjectAnomalyCount,
@@ -124,7 +127,7 @@ import {
   type SessionMetrics,
 } from '../session-diag.js'
 import { readSessionLog } from '../sessionlog.js'
-import { boardFile, load, readAllEvents, withLock, type Event } from '../store.js'
+import { boardFile, load, withLock, type Event } from '../store.js'
 import {
   SAFE_OPEN_EXTS,
   assetRootOf,
@@ -307,6 +310,23 @@ function resolveLivePhaseText(
   return lpText
 }
 
+function resolveLiveStreamForSession(
+  liveEvs: readonly unknown[],
+  sessionId: string,
+  opts?: { projectDir?: string },
+): LiveStreamState | null {
+  const fromEvents = liveEvs.length > 0 ? extractLiveStreamStateFromEvents(liveEvs, opts) : null
+  const fromStream = getLiveAssistantStreamState(sessionId, opts)
+  if (fromStream == null) return fromEvents
+  if (fromEvents == null) return fromStream
+  return {
+    ...fromEvents,
+    ...(fromStream.livePhaseText != null && fromStream.livePhaseText !== '' ? { livePhaseText: fromStream.livePhaseText } : {}),
+    ...(fromStream.streamingText != null && fromStream.streamingText !== '' ? { streamingText: fromStream.streamingText } : {}),
+    ...(fromStream.streamingThinking != null && fromStream.streamingThinking !== '' ? { streamingThinking: fromStream.streamingThinking } : {}),
+  }
+}
+
 function withStreamingPreviewMessage(
   messages: ChatMessageItem[],
   liveStream: LiveStreamState | null,
@@ -416,6 +436,9 @@ export function mergeMetrics(base: SessionMetrics, live: LiveProgressEntry | nul
     : ((base.contextTokens ?? 0) > 0 ? base.contextTokens! : 0)
   const costRaw = Math.max(base.cost ?? 0, live.cost ?? 0)
   const cost = costRaw > 0 ? Math.round(costRaw * 10000) / 10000 : 0
+  const lastTokPerSec = (live.lastTokPerSec ?? 0) > 0
+    ? live.lastTokPerSec!
+    : ((base.lastTokPerSec ?? 0) > 0 ? base.lastTokPerSec! : 0)
   return {
     turns: Math.max(base.turns, live.turns ?? 0),
     steps: Math.max(base.steps, live.step, live.toolCalls ?? 0),
@@ -428,6 +451,7 @@ export function mergeMetrics(base: SessionMetrics, live: LiveProgressEntry | nul
     ...(cost > 0 ? { cost } : {}),
     cacheHitPct,
     tokPerSec: live.tokPerSec > 0 ? live.tokPerSec : base.tokPerSec,
+    ...(lastTokPerSec > 0 ? { lastTokPerSec } : {}),
     ...(live.model != null && live.model !== '' ? { model: live.model } : (base.model != null ? { model: base.model } : {})),
     ...(live.reasoningEffort != null && live.reasoningEffort !== ''
       ? { reasoningEffort: live.reasoningEffort }
@@ -479,11 +503,15 @@ export function mergeMetricsWithSnapshot(
   const cacheWriteTokens = Math.max(merged.cacheWriteTokens ?? 0, snapMetrics.cacheWriteTokens ?? 0)
   const costRaw = Math.max(merged.cost ?? 0, snapMetrics.cost ?? 0)
   const cost = costRaw > 0 ? Math.round(costRaw * 10000) / 10000 : 0
+  const lastTokPerSec = (merged.lastTokPerSec ?? 0) > 0
+    ? merged.lastTokPerSec!
+    : ((snapMetrics.lastTokPerSec ?? 0) > 0 ? snapMetrics.lastTokPerSec! : 0)
   return {
     ...merged,
     ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
     ...(contextTokens > 0 ? { contextTokens } : {}),
     ...(cost > 0 ? { cost } : {}),
+    ...(lastTokPerSec > 0 ? { lastTokPerSec } : {}),
   }
 }
 
@@ -770,24 +798,60 @@ function tryKbContentInDir(
   return { abs: realAbs, root: realRootDir, bytes: st.size }
 }
 
-/**
- * 项目作用域内解析「【知识库】」只读附件（Prompt 298）：
- * - 统一使用无冒号安全相对 `ref` 格式 `_kb/<kbId>`；
- * - 优先命中当前项目已绑定知识条目（baseline / chapterRefs / unitRefs / 节点 inputs），按需结合全局知识库索引精确匹配标题；
- * - 优先定位 `<dataRoot>/knowledge/items/<kbId>/content.md`，离线或缺失时回退 `<project>/_源/知识快照/<kbId>/content.md`；
- * - 严格执行 `withinDir` + `statSync().isFile()` + `realpathSync` 边界校验。
- */
-function resolveProjectKnowledgeAttachment(opts: {
-  scopeProject: string
-  rawName: string
-  kbIdFromRef: string | null
-  kbTitleFromName: string
-  dataRoot?: string
-}): ResolvedImAttachment | null {
-  const { scopeProject, kbIdFromRef, kbTitleFromName } = opts
-  if (kbIdFromRef == null && kbTitleFromName === '') return null
+interface ImKbResolveMemo {
+  effDataRoot: string
+  globalParent: string
+  snapParent: string
+  boundTitleById: Map<string, string>
+  kbIndexItems: ReturnType<typeof readKnowledgeIndex>['items']
+  indexById: Map<string, ReturnType<typeof readKnowledgeIndex>['items'][number]>
+  globalHitById: Map<string, { abs: string; root: string; bytes: number } | null>
+  snapHitById: Map<string, { abs: string; root: string; bytes: number } | null>
+  snapTitleById: Map<string, string>
+}
 
-  const effDataRoot = resolveKnowledgeDataRootForProject(scopeProject, opts.dataRoot)
+interface ImLibRootMemo {
+  libRoot: string
+  realLibRoot: string
+  subdirs: string[] | null
+}
+
+/** 单次请求级附件解析只读上下文：在 enrichMessageAttachments 循环内共享，消除重复 load(project) 与重复扫目录 */
+export interface ImAttachmentResolveContext {
+  scopeProject: string
+  isHome: boolean
+  stateDir: string
+  dataRoot?: string
+  homeRootLoaded: boolean
+  homeRoot: { root: string; realRoot: string } | null
+  boardExists?: boolean
+  libRootLoaded: boolean
+  libRootInfo: ImLibRootMemo | null
+  kbInfo?: ImKbResolveMemo
+  resolvedCache: Map<string, ResolvedImAttachment | null>
+}
+
+function createImAttachmentResolveContext(opts: {
+  project: string
+  stateDir?: string
+  dataRoot?: string
+}): ImAttachmentResolveContext {
+  const { scopeProject, isHome } = resolveEffectiveScope(opts.project)
+  return {
+    scopeProject,
+    isHome,
+    stateDir: String(opts.stateDir ?? '').trim(),
+    dataRoot: opts.dataRoot,
+    homeRootLoaded: false,
+    homeRoot: null,
+    libRootLoaded: false,
+    libRootInfo: null,
+    resolvedCache: new Map(),
+  }
+}
+
+function buildImKbResolveMemo(scopeProject: string, dataRoot?: string): ImKbResolveMemo {
+  const effDataRoot = resolveKnowledgeDataRootForProject(scopeProject, dataRoot)
   const boundTitleById = new Map<string, string>()
   const addBound = (id: string, title: string): void => {
     if (!isSafeKnowledgeId(id)) return
@@ -821,6 +885,62 @@ function resolveProjectKnowledgeAttachment(opts: {
 
   const kbIndexItems = effDataRoot !== '' ? readKnowledgeIndex(effDataRoot).items : []
   const indexById = new Map(kbIndexItems.map((it) => [it.id, it]))
+  return {
+    effDataRoot,
+    globalParent: effDataRoot !== '' ? resolvePath(effDataRoot, 'knowledge', 'items') : '',
+    snapParent: resolvePath(scopeProject, '_源', '知识快照'),
+    boundTitleById,
+    kbIndexItems,
+    indexById,
+    globalHitById: new Map(),
+    snapHitById: new Map(),
+    snapTitleById: new Map(),
+  }
+}
+
+/**
+ * 项目作用域内解析「【知识库】」只读附件（Prompt 298）：
+ * - 统一使用无冒号安全相对 `ref` 格式 `_kb/<kbId>`；
+ * - 优先命中当前项目已绑定知识条目（baseline / chapterRefs / unitRefs / 节点 inputs），按需结合全局知识库索引精确匹配标题；
+ * - 优先定位 `<dataRoot>/knowledge/items/<kbId>/content.md`，离线或缺失时回退 `<project>/_源/知识快照/<kbId>/content.md`；
+ * - 严格执行 `withinDir` + `statSync().isFile()` + `realpathSync` 边界校验。
+ */
+function resolveProjectKnowledgeAttachment(opts: {
+  scopeProject: string
+  rawName: string
+  kbIdFromRef: string | null
+  kbTitleFromName: string
+  dataRoot?: string
+  memoCtx?: ImAttachmentResolveContext
+}): ResolvedImAttachment | null {
+  const { scopeProject, kbIdFromRef, kbTitleFromName, memoCtx } = opts
+  if (kbIdFromRef == null && kbTitleFromName === '') return null
+
+  const kbInfo = memoCtx != null
+    ? (memoCtx.kbInfo ??= buildImKbResolveMemo(scopeProject, opts.dataRoot))
+    : buildImKbResolveMemo(scopeProject, opts.dataRoot)
+  const { effDataRoot, globalParent, snapParent, boundTitleById, kbIndexItems, indexById } = kbInfo
+
+  const getSnapHit = (id: string): { abs: string; root: string; bytes: number } | null => {
+    if (kbInfo.snapHitById.has(id)) return kbInfo.snapHitById.get(id) ?? null
+    const hit = tryKbContentInDir(projectKnowledgeSnapshotDir(scopeProject, id), snapParent)
+    kbInfo.snapHitById.set(id, hit)
+    return hit
+  }
+  const getSnapTitle = (id: string, realRoot: string): string => {
+    const cached = kbInfo.snapTitleById.get(id)
+    if (cached !== undefined) return cached
+    const title = readKbSnapshotMetaTitle(realRoot)
+    kbInfo.snapTitleById.set(id, title)
+    return title
+  }
+  const getGlobalHit = (id: string): { abs: string; root: string; bytes: number } | null => {
+    if (effDataRoot === '') return null
+    if (kbInfo.globalHitById.has(id)) return kbInfo.globalHitById.get(id) ?? null
+    const hit = tryKbContentInDir(knowledgeItemDir(effDataRoot, id), globalParent)
+    kbInfo.globalHitById.set(id, hit)
+    return hit
+  }
 
   let kbId = ''
   if (kbIdFromRef != null) {
@@ -846,10 +966,9 @@ function resolveProjectKnowledgeAttachment(opts: {
     }
     // 3) 离线项目：检查已绑定条目的离线快照 meta.json 标题
     if (kbId === '') {
-      const snapParent = resolvePath(scopeProject, '_源', '知识快照')
       for (const id of boundTitleById.keys()) {
-        const hit = tryKbContentInDir(projectKnowledgeSnapshotDir(scopeProject, id), snapParent)
-        if (hit != null && readKbSnapshotMetaTitle(hit.root) === kbTitleFromName) {
+        const hit = getSnapHit(id)
+        if (hit != null && getSnapTitle(id, hit.root) === kbTitleFromName) {
           kbId = id
           break
         }
@@ -864,9 +983,7 @@ function resolveProjectKnowledgeAttachment(opts: {
 
   if (kbId === '' || !isSafeKnowledgeId(kbId)) return null
 
-  const globalHit = effDataRoot !== ''
-    ? tryKbContentInDir(knowledgeItemDir(effDataRoot, kbId), resolvePath(effDataRoot, 'knowledge', 'items'))
-    : null
+  const globalHit = getGlobalHit(kbId)
   if (globalHit != null) {
     const resolvedTitle = indexById.get(kbId)?.title
       || boundTitleById.get(kbId)
@@ -882,12 +999,9 @@ function resolveProjectKnowledgeAttachment(opts: {
     }
   }
 
-  const snapHit = tryKbContentInDir(
-    projectKnowledgeSnapshotDir(scopeProject, kbId),
-    resolvePath(scopeProject, '_源', '知识快照'),
-  )
+  const snapHit = getSnapHit(kbId)
   if (snapHit != null) {
-    const resolvedTitle = readKbSnapshotMetaTitle(snapHit.root)
+    const resolvedTitle = getSnapTitle(kbId, snapHit.root)
       || boundTitleById.get(kbId)
       || indexById.get(kbId)?.title
       || kbTitleFromName
@@ -912,7 +1026,10 @@ function resolveProjectKnowledgeAttachment(opts: {
  * - 所有命中均经过 `withinDir(abs, root)` + `statSync().isFile()` + `withinDir(realpathSync(abs), realpathSync(root))` 三重校验；
  * - 返回的 `abs` 仅供服务端内部打开/读取，绝不向外暴露。
  */
-export function resolveImAttachmentPath(input: ResolveImAttachmentInput): ResolvedImAttachment | null {
+export function resolveImAttachmentPath(
+  input: ResolveImAttachmentInput,
+  memoCtx?: ImAttachmentResolveContext,
+): ResolvedImAttachment | null {
   const rawProject = String(input.project ?? '').trim()
   const threadId = String(input.threadId ?? '').trim()
   const rawName = String(input.name ?? '').trim()
@@ -922,53 +1039,91 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
 
   if (checkStrictScopeMismatch(rawProject, threadId) != null) return null
   const { scopeProject, isHome } = resolveEffectiveScope(rawProject)
+  const stateDir = String(input.stateDir ?? '').trim()
+  const activeMemo = memoCtx != null
+    && memoCtx.scopeProject === scopeProject
+    && memoCtx.isHome === isHome
+    && memoCtx.stateDir === stateDir
+    && memoCtx.dataRoot === input.dataRoot
+    ? memoCtx
+    : undefined
+  const memoKey = activeMemo != null ? `${threadId}\0${rawRef}\0${rawName}` : ''
+  if (activeMemo != null && activeMemo.resolvedCache.has(memoKey)) {
+    const cached = activeMemo.resolvedCache.get(memoKey) ?? null
+    return cached != null ? { ...cached } : null
+  }
+  const finish = (res: ResolvedImAttachment | null): ResolvedImAttachment | null => {
+    if (activeMemo != null) {
+      activeMemo.resolvedCache.set(memoKey, res != null ? { ...res } : null)
+    }
+    return res
+  }
 
   if (rawRef.replace(/\\/g, '/').startsWith('_orig/')) {
     const origId = parseImOriginalRef(rawRef)
-    if (origId == null) return null
+    if (origId == null) return finish(null)
     const orig = resolveImOriginalAttachment({ dataRoot: input.dataRoot, projectDir: isHome ? undefined : scopeProject, origId })
-    return orig != null ? { abs: orig.abs, root: orig.root, name: orig.name, ref: orig.ref, bytes: orig.bytes, isHome } : null
+    return finish(orig != null ? { abs: orig.abs, root: orig.root, name: orig.name, ref: orig.ref, bytes: orig.bytes, isHome } : null)
   }
 
   if (isHome) {
-    const stateDir = String(input.stateDir ?? '').trim()
-    if (stateDir === '') return null
-    const root = resolvePath(join(stateDir, 'home-im-uploads'))
-    if (!existsSync(root)) return null
-    let realRoot: string
-    try { realRoot = realpathSync(root) } catch { return null }
+    if (stateDir === '') return finish(null)
+    let homeRootInfo: { root: string; realRoot: string } | null
+    if (activeMemo != null && activeMemo.homeRootLoaded) {
+      homeRootInfo = activeMemo.homeRoot
+    } else {
+      const root = resolvePath(join(stateDir, 'home-im-uploads'))
+      if (!existsSync(root)) {
+        homeRootInfo = null
+      } else {
+        try {
+          homeRootInfo = { root, realRoot: realpathSync(root) }
+        } catch {
+          homeRootInfo = null
+        }
+      }
+      if (activeMemo != null) {
+        activeMemo.homeRootLoaded = true
+        activeMemo.homeRoot = homeRootInfo
+      }
+    }
+    if (homeRootInfo == null) return finish(null)
+    const { root, realRoot } = homeRootInfo
 
     const refSegs = rawRef !== '' ? parseSafeAttachRelSegments(rawRef) : null
     const nameSegs = rawName !== '' ? parseSafeAttachRelSegments(rawName) : null
     const base = (refSegs != null ? refSegs[refSegs.length - 1] : '')
       || (nameSegs != null ? nameSegs[nameSegs.length - 1] : '')
-    if (base === '' || base === '.' || base === '..' || base.startsWith('.')) return null
+    if (base === '' || base === '.' || base === '..' || base.startsWith('.')) return finish(null)
 
     const abs = resolvePath(root, base)
-    if (!withinDir(abs, root) || normPathOf(abs) === normPathOf(root)) return null
-    if (normPathOf(dirname(abs)) !== normPathOf(root)) return null
+    if (!withinDir(abs, root) || normPathOf(abs) === normPathOf(root)) return finish(null)
+    if (normPathOf(dirname(abs)) !== normPathOf(root)) return finish(null)
     let st: ReturnType<typeof statSync>
-    try { st = statSync(abs) } catch { return null }
-    if (!st.isFile()) return null
+    try { st = statSync(abs) } catch { return finish(null) }
+    if (!st.isFile()) return finish(null)
     let realAbs: string
-    try { realAbs = realpathSync(abs) } catch { return null }
-    if (!withinDir(realAbs, realRoot) || normPathOf(realAbs) === normPathOf(realRoot)) return null
+    try { realAbs = realpathSync(abs) } catch { return finish(null) }
+    if (!withinDir(realAbs, realRoot) || normPathOf(realAbs) === normPathOf(realRoot)) return finish(null)
     const realRel = relativePath(realRoot, realAbs).replace(/\\/g, '/')
-    if (realRel === '' || realRel.startsWith('..') || isAbsolute(realRel)) return null
-    if (realRel.split('/').some((seg) => seg === '' || seg === '.' || seg === '..' || seg.startsWith('.'))) return null
+    if (realRel === '' || realRel.startsWith('..') || isAbsolute(realRel)) return finish(null)
+    if (realRel.split('/').some((seg) => seg === '' || seg === '.' || seg === '..' || seg.startsWith('.'))) return finish(null)
     const cleanName = baseName(abs)
-    return {
+    return finish({
       abs: realAbs,
       root: realRoot,
       name: cleanName,
       ref: cleanName,
       bytes: st.size,
       isHome: true,
-    }
+    })
   }
 
-  if (isUncPath(scopeProject) || !isAbsolute(scopeProject)) return null
-  if (!existsSync(boardFile(scopeProject))) return null
+  if (isUncPath(scopeProject) || !isAbsolute(scopeProject)) return finish(null)
+  const boardExists = activeMemo != null
+    ? (activeMemo.boardExists ??= existsSync(boardFile(scopeProject)))
+    : existsSync(boardFile(scopeProject))
+  if (!boardExists) return finish(null)
 
   const refSegs = rawRef !== '' ? parseSafeAttachRelSegments(rawRef) : null
   const isKbRefAttempt = refSegs != null && refSegs[0] === '_kb'
@@ -979,14 +1134,15 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
     ? rawName.slice(KB_ATTACH_PREFIX.length).trim()
     : ''
   if (isKbRefAttempt) {
-    if (kbIdFromRef == null) return null
-    return resolveProjectKnowledgeAttachment({
+    if (kbIdFromRef == null) return finish(null)
+    return finish(resolveProjectKnowledgeAttachment({
       scopeProject,
       rawName,
       kbIdFromRef,
       kbTitleFromName,
       dataRoot: input.dataRoot,
-    })
+      memoCtx: activeMemo,
+    }))
   }
   if (kbTitleFromName !== '') {
     const kbHit = resolveProjectKnowledgeAttachment({
@@ -995,14 +1151,32 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
       kbIdFromRef: null,
       kbTitleFromName,
       dataRoot: input.dataRoot,
+      memoCtx: activeMemo,
     })
-    if (kbHit != null) return kbHit
+    if (kbHit != null) return finish(kbHit)
   }
 
-  const libRoot = resolvePath(libraryDir(scopeProject))
-  if (!existsSync(libRoot)) return null
-  let realLibRoot: string
-  try { realLibRoot = realpathSync(libRoot) } catch { return null }
+  let libInfo: ImLibRootMemo | null
+  if (activeMemo != null && activeMemo.libRootLoaded) {
+    libInfo = activeMemo.libRootInfo
+  } else {
+    const libRoot = resolvePath(libraryDir(scopeProject))
+    if (!existsSync(libRoot)) {
+      libInfo = null
+    } else {
+      try {
+        libInfo = { libRoot, realLibRoot: realpathSync(libRoot), subdirs: null }
+      } catch {
+        libInfo = null
+      }
+    }
+    if (activeMemo != null) {
+      activeMemo.libRootLoaded = true
+      activeMemo.libRootInfo = libInfo
+    }
+  }
+  if (libInfo == null) return finish(null)
+  const { libRoot, realLibRoot } = libInfo
 
   const tryCandidate = (segs: readonly string[]): ResolvedImAttachment | null => {
     if (segs.length === 0) return null
@@ -1037,20 +1211,20 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
   // 1) 若传入安全相对 ref：直接匹配 <素材库>/<ref>
   if (refSegs != null) {
     const hit = tryCandidate(refSegs)
-    if (hit != null) return hit
+    if (hit != null) return finish(hit)
   }
 
   // 2) 若 name 本身含合法一级子目录（如待发送区的 `_im/xxx.docx` 或 `<unitId>/xxx.docx`）：匹配 <素材库>/<name>
   const nameSegs = rawName !== '' ? parseSafeAttachRelSegments(rawName) : null
   if (nameSegs != null && nameSegs.length === 2) {
     const hit = tryCandidate(nameSegs)
-    if (hit != null) return hit
+    if (hit != null) return finish(hit)
   }
 
   // 3) 按纯 basename 依次回退匹配
   const base = (nameSegs != null ? nameSegs[nameSegs.length - 1] : '')
     || (refSegs != null ? refSegs[refSegs.length - 1] : '')
-  if (base === '' || base === '.' || base === '..' || base.startsWith('.')) return null
+  if (base === '' || base === '.' || base === '..' || base.startsWith('.')) return finish(null)
 
   const triedDirs = new Set<string>()
   if (threadId.startsWith('unit:')) {
@@ -1058,29 +1232,37 @@ export function resolveImAttachmentPath(input: ResolveImAttachmentInput): Resolv
     if (unitId !== '' && !unitId.startsWith('.') && isSafeInstructionId(unitId)) {
       triedDirs.add(unitId)
       const hit = tryCandidate([unitId, base])
-      if (hit != null) return hit
+      if (hit != null) return finish(hit)
     }
   }
 
   triedDirs.add('_im')
   const imHit = tryCandidate(['_im', base])
-  if (imHit != null) return imHit
+  if (imHit != null) return finish(imHit)
 
   const rootHit = tryCandidate([base])
-  if (rootHit != null) return rootHit
+  if (rootHit != null) return finish(rootHit)
 
   // 遍历 <素材库>/ 下一级非隐藏子目录中匹配 <base> 的文件（兼容历史旧消息与从素材库关联的附件）
-  try {
-    const entries = readdirSync(libRoot, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && !d.name.startsWith('.') && !triedDirs.has(d.name))
-      .sort((a, b) => a.name.localeCompare(b.name))
-    for (const entry of entries) {
-      const hit = tryCandidate([entry.name, base])
-      if (hit != null) return hit
+  let subdirs = libInfo.subdirs
+  if (subdirs == null) {
+    try {
+      subdirs = readdirSync(libRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
+        .map((d) => d.name)
+        .sort((a, b) => a.localeCompare(b))
+    } catch {
+      subdirs = []
     }
-  } catch { /* ignore */ }
+    libInfo.subdirs = subdirs
+  }
+  for (const subName of subdirs) {
+    if (triedDirs.has(subName)) continue
+    const hit = tryCandidate([subName, base])
+    if (hit != null) return finish(hit)
+  }
 
-  return null
+  return finish(null)
 }
 
 export interface HealedConfirmPatch {
@@ -1257,6 +1439,11 @@ export function enrichMessageAttachments(
     }
   }
   const healedPatches: HealedConfirmPatch[] = []
+  const attachMemoCtx = createImAttachmentResolveContext({
+    project: opts.project,
+    stateDir: opts.stateDir,
+    dataRoot: opts.dataRoot,
+  })
   let cachedRegistryProjects: Array<{ path: string; name: string; at: string }> | null = null
   const getRegistryProjects = (): Array<{ path: string; name: string; at: string }> => {
     if (cachedRegistryProjects != null) return cachedRegistryProjects
@@ -1320,7 +1507,7 @@ export function enrichMessageAttachments(
         ref: lookupRef,
         stateDir: opts.stateDir,
         dataRoot: opts.dataRoot,
-      })
+      }, attachMemoCtx)
       if (resolved != null) {
         return {
           name: resolved.name,
@@ -1439,8 +1626,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const alert = lp?.alert ?? null
           const displayStep = lp != null ? Math.max(lp.step, lp.toolCalls ?? 0) : 0
           const activeEvs = busy && idea.sessionId !== '' ? readActiveEventsFast(deps, idea.sessionId) : []
-          const liveStream = activeEvs.length > 0
-            ? extractLiveStreamStateFromEvents(activeEvs, isHome ? undefined : { projectDir: project })
+          const liveStream = busy && idea.sessionId !== ''
+            ? resolveLiveStreamForSession(activeEvs, idea.sessionId, isHome ? undefined : { projectDir: project })
             : null
           const phaseText = busy ? resolveLivePhaseText(lp, liveStream?.livePhaseText) : ''
           const livePhase = busy && (lp != null || phaseText !== '')
@@ -1502,8 +1689,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const activeEvs = (status === 'doing' || status === 'review') && activeSid !== ''
             ? readActiveEventsFast(deps, activeSid)
             : []
-          const liveStream = activeEvs.length > 0
-            ? extractLiveStreamStateFromEvents(activeEvs, { projectDir: project })
+          const liveStream = (status === 'doing' || status === 'review') && activeSid !== ''
+            ? resolveLiveStreamForSession(activeEvs, activeSid, { projectDir: project })
             : null
           const phaseText = (status === 'doing' || status === 'review')
             ? resolveLivePhaseText(lp, liveStream?.livePhaseText)
@@ -1690,8 +1877,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           const lp = idea.sessionId !== '' ? getLiveProgress(idea.sessionId) : null
           const metrics = mergeMetricsWithSnapshot(extracted.metrics, lp, snapshot?.metrics)
           const liveEvs = busy && idea.sessionId !== '' ? readEventsForSession(deps, idea.sessionId) : []
-          const liveStream = busy && liveEvs.length > 0
-            ? extractLiveStreamStateFromEvents(liveEvs, isHome ? undefined : { projectDir: scopeProject })
+          const liveStream = busy && idea.sessionId !== ''
+            ? resolveLiveStreamForSession(liveEvs, idea.sessionId, isHome ? undefined : { projectDir: scopeProject })
             : null
           const phaseText = busy ? resolveLivePhaseText(lp, liveStream?.livePhaseText, extracted.lastPhase) : ''
           const livePhase = busy && (lp != null || phaseText !== '')
@@ -1736,13 +1923,22 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           return sendErr(res, 404, '工作台助手仅支持日常会话（home:* / idea:*）：' + threadId)
         }
 
-        // 节点 / AI审查会话
-        let loaded
-        try { loaded = load(project) } catch (e) {
+        // 节点 / AI审查会话：优先复用项目级 IM 线程底座缓存（避免重复 load(project) 与全量 readAllEvents）
+        let projectBase: ReturnType<typeof getProjectImThreadsBase>
+        try { projectBase = getProjectImThreadsBase(project) } catch (e) {
           const code = (e as { code?: string }).code
           return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
         }
-        const node = parseUnitIdFromThreadId(threadId, loaded.board.nodes)
+        let node = parseUnitIdFromThreadId(threadId, projectBase.taskNodes)
+        if (node == null) {
+          try {
+            const loaded = load(project)
+            node = parseUnitIdFromThreadId(threadId, loaded.board.nodes)
+          } catch (e) {
+            const code = (e as { code?: string }).code
+            return sendErr(res, code === 'BOARD_NOT_FOUND' ? 404 : 500, e instanceof Error ? e.message : String(e))
+          }
+        }
         if (node == null) return sendErr(res, 404, '会话不存在：' + threadId)
 
         // AI审查会话：review:<unitId>
@@ -1783,8 +1979,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
             }
             : null
           const liveEvs = status === 'review' && reviewSid !== '' ? readEventsForSession(deps, reviewSid) : []
-          const liveStream = status === 'review' && liveEvs.length > 0
-            ? extractLiveStreamStateFromEvents(liveEvs, { projectDir: project })
+          const liveStream = status === 'review' && reviewSid !== ''
+            ? resolveLiveStreamForSession(liveEvs, reviewSid, { projectDir: project })
             : null
           const phaseText = status === 'review'
             ? resolveLivePhaseText(lp, liveStream?.livePhaseText, extracted.lastPhase)
@@ -1833,8 +2029,7 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
           ? (getLiveProgress(reviewSid) ?? getUnitLiveProgress(project, node.id, reviewSid))
           : getUnitLiveProgress(project, node.id, node.childId)
         const memAlert = getUnitAlert(project, node.id, status === 'review' && reviewSid !== '' ? reviewSid : node.childId)
-        const allEvents = readAllEvents(project)
-        const unitNotes = collectNotesByUnit(allEvents).get(node.id) ?? []
+        const unitNotes = projectBase.notesByUnit.get(node.id) ?? []
         const materials = resolveMaterials(project, node).map((m) => ({
           name: m.name,
           rel: m.rel,
@@ -1943,8 +2138,8 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         const isUnitActive = effectiveStatus === 'doing' || effectiveStatus === 'review'
         const activeUnitSid = effectiveStatus === 'review' && reviewSid !== '' ? reviewSid : sid
         const liveEvs = isUnitActive && activeUnitSid !== '' ? readEventsForSession(deps, activeUnitSid) : []
-        const liveStream = isUnitActive && liveEvs.length > 0
-          ? extractLiveStreamStateFromEvents(liveEvs, { projectDir: project })
+        const liveStream = isUnitActive && activeUnitSid !== ''
+          ? resolveLiveStreamForSession(liveEvs, activeUnitSid, { projectDir: project })
           : null
         const phaseText = isUnitActive
           ? resolveLivePhaseText(lp, liveStream?.livePhaseText, extracted.lastPhase)
@@ -2932,6 +3127,43 @@ export function createImHandlers(ctx: ImRouteCtx): RouteHandler[] {
         const body = await readBody(req)
         if (body == null) return sendErr(res, 400, 'JSON 体非法')
         const rawScope = imScopeFromBody(body) || targetOf(body)
+        if (body.clearAll === true) {
+          if (rawScope === '') return sendErr(res, 400, '需要 project')
+          if (rawScope === HOME_IM_SCOPE) {
+            const { scopeProject, homeMeta } = resolveScopeWithMeta(HOME_IM_SCOPE)
+            const homeThreads = readIdeaThreads(HOME_IM_SCOPE, homeMeta?.threadsFile)
+            let cleared = 0
+            for (const idea of homeThreads) {
+              const sid = String(idea.sessionId ?? '').trim()
+              if (sid !== '' && clearSessionAlert(sid, { onlyNonAbort: true })) cleared += 1
+            }
+            emitImEvent(scopeProject, { type: 'thread_updated', threadId: '' })
+            return sendJson(res, 200, { ok: true, cleared })
+          }
+          let cleared = clearProjectNonAbortAlerts(rawScope)
+          const seenSids = new Set<string>()
+          const tryClearSid = (sidRaw: string | null | undefined): void => {
+            const sid = String(sidRaw ?? '').trim()
+            if (sid === '' || seenSids.has(sid)) return
+            seenSids.add(sid)
+            if (clearSessionAlert(sid, { onlyNonAbort: true })) cleared += 1
+          }
+          try {
+            const ideas = readIdeaThreads(rawScope)
+            for (const idea of ideas) tryClearSid(idea.sessionId)
+          } catch { /* 忽略日常会话读取异常 */ }
+          try {
+            const { board } = load(rawScope)
+            for (const node of board.nodes) {
+              if (node.childId) tryClearSid(node.childId)
+              if (node.review?.childId) tryClearSid(node.review.childId)
+            }
+          } catch { /* 忽略板子读取异常 */ }
+          if (cleared > 0) bumpLiveStamp(rawScope)
+          invalidateStateSnapshot(rawScope)
+          emitImEvent(rawScope, { type: 'thread_updated', threadId: '' })
+          return sendJson(res, 200, { ok: true, cleared })
+        }
         const rawThreadId = String(body.threadId ?? '').trim()
         const rawUnitId = String(body.unitId ?? body.id ?? '').trim()
         const explicitSid = String(body.sessionId ?? '').trim()

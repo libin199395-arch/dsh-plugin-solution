@@ -7,6 +7,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { AiModelRoleId } from '../api.js'
 import { projectKey } from '../artifact.js'
+import { clearAllLiveAssistantStreams, clearLiveAssistantStream, getLiveAssistantStreamState, ingestAssistantStreamFrame } from './assistant-stream.js'
 import { resolveEffectiveAiModel } from './ai-model-config.js'
 import { parseModelField, parseReasoningEffort, type Board, type Unit, type ReasoningEffort } from '../schema.js'
 import type { Scenario } from '../scenario.js'
@@ -23,7 +24,7 @@ import type { SpawnFn } from '../spawn.js'
 import { appendEvent, readAllEvents } from '../store.js'
 import { existingMaterials, libraryDir, resolveMaterials } from '../materials.js'
 import { attachMaterials, imageMediaTypeOf, type AttachBlock, type AttachOutcome } from '../attach.js'
-import { desensitizePaths, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly, isReadscopeDenialText, matchPendingToPersisted, summarizeToolArgs, toolDoneLabel, toolPhaseLabel, type ChatMessageItem, type ChatToolSummary, type DiagAlert, type DiagCategory, type ImModelErrorSource } from '../session-diag.js'
+import { desensitizePaths, extractChatMessagesFromEvents, formatLivePhase, inspectToolResultAnomaly, isHostIsolationDenialText, isReadscopeDenialText, isStructuredOutputToolName, matchPendingToPersisted, summarizeToolArgs, toolDoneLabel, toolPhaseLabel, type ChatMessageItem, type ChatToolSummary, type DiagAlert, type DiagCategory, type ImModelErrorSource } from '../session-diag.js'
 import { estimateCallCost, normalizeModelRoute } from '../usage.js'
 import { normalizeWorkspacePath } from '../workspaces.js'
 
@@ -73,7 +74,7 @@ export interface DriverDeps {
   listProtectedProjects?: () => string[]
   /** Prompt 398：是否强制启用直连对话驱动器（真实宿主设为 true；未传时按能力探测平滑兼容旧离线单测替身） */
   directAgent?: boolean
-  /** Prompt 404：仅用于工作台 IM 助手（im 角色）在 setup(agentCtx) 中局部注册 16 个 solution_* 工具（由 bootstrap 层注入，保持 schedule 不依赖 adapter） */
+  /** Prompt 404：仅用于工作台 IM 助手（im 角色）在 setup(agentCtx) 中局部注册 22 个 solution_* 工具（由 bootstrap 层注入，保持 schedule 不依赖 adapter） */
   registerImSessionTools?: (agentCtx: unknown) => void
   /** Prompt 460：可选真公式 .xlsx 生成器（由 bootstrap 层注入，供脚本直出沙箱 ctx.kit.buildXlsxBuffer 使用，避免 schedule 反向依赖 docout） */
   buildXlsxBuffer?: BuildXlsxBufferFn
@@ -501,6 +502,76 @@ export async function disposeAllDirectAgents(): Promise<void> {
     try { entry.cancel({ kind: 'disposed' }) } catch { /* 忽略 */ }
     try { await entry.dispose() } catch { /* 忽略 */ }
   }
+}
+
+/**
+ * DSH 0.4.0-rc.2 `workspace/session-stop` 协调释放：
+ * 按宿主请求的 `sessionIds` 列表取消并释放命中的活体直连代理、IM 句柄与锚点句柄，
+ * 避免归档（`stopActivity: true`）或永久删除会话时写锁被插件句柄阻塞。
+ */
+export async function disposeLiveSessions(
+  sessionIds: readonly string[],
+  timeoutMs = 5000,
+): Promise<number> {
+  const targets = new Set<string>()
+  for (const raw of sessionIds) {
+    const sid = String(raw ?? '').trim()
+    if (sid !== '') targets.add(sid)
+  }
+  if (targets.size === 0) return 0
+
+  let released = 0
+  const tasks: Array<Promise<void>> = []
+
+  for (const sid of targets) {
+    const direct = activeDirectAgents.get(sid)
+    if (direct != null) {
+      activeDirectAgents.delete(sid)
+      released += 1
+      tasks.push((async () => {
+        try { direct.cancel({ kind: 'disposed' }) } catch { /* 忽略取消异常 */ }
+        await disposeActivationWithStatus({ dispose: direct.dispose }, timeoutMs)
+      })())
+    }
+    tasks.push((async () => {
+      const hit = await disposeImSessionHandle(sid, timeoutMs)
+      if (hit) released += 1
+    })())
+  }
+
+  const anchorSidOf = (entry: CachedAnchor): string => {
+    const direct = String(entry.sessionId ?? '').trim()
+    if (direct !== '') return direct
+    const ag = entry.handle?.agent as { id?: unknown; session?: { id?: unknown } } | undefined
+    if (typeof ag?.id === 'string' && ag.id.trim() !== '') return ag.id.trim()
+    if (typeof ag?.session?.id === 'string' && ag.session.id.trim() !== '') return ag.session.id.trim()
+    return ''
+  }
+  const disposedAnchors = new Set<unknown>()
+  for (const [k, entry] of [...anchors.entries()]) {
+    if (!targets.has(anchorSidOf(entry))) continue
+    anchors.delete(k)
+    clearDialog(k)
+    if (!disposedAnchors.has(entry.handle)) {
+      disposedAnchors.add(entry.handle)
+      released += 1
+      tasks.push(disposeActivationWithStatus(entry.handle, timeoutMs).then(() => undefined))
+    }
+  }
+  for (const [ck, entry] of [...sharedAnchors.entries()]) {
+    if (!targets.has(anchorSidOf(entry))) continue
+    sharedAnchors.delete(ck)
+    if (!disposedAnchors.has(entry.handle)) {
+      disposedAnchors.add(entry.handle)
+      released += 1
+      tasks.push(disposeActivationWithStatus(entry.handle, timeoutMs).then(() => undefined))
+    }
+  }
+
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks)
+  }
+  return released
 }
 
 /** 插件卸载时统一释放（对共享锚点句柄做去重，避免多次 dispose） */
@@ -1285,6 +1356,7 @@ export interface LiveProgressEntry {
   contextTokens?: number
   cost?: number
   tokPerSec: number
+  lastTokPerSec?: number
   turns?: number
   provider?: string
   model?: string
@@ -1310,9 +1382,13 @@ export interface ActiveChildMeta {
   deps: DriverDeps
   ac?: AbortController
   readscopeDenials: number
+  hostIsolationDenials: number
   consecutiveToolErrors: number
   lastErrorTool: string
   lastStepStartMs: number
+  stepFirstChunkMs?: number
+  stepLastChunkMs?: number
+  stepChunkCount?: number
   totalGenMs: number
   totalGenOut: number
   abortedBySentinel?: boolean
@@ -1636,6 +1712,7 @@ export async function disposeImSessionHandle(sessionId: string, timeoutMs = 5000
   clearImChatGuard(sid)
   clearReadScope(sid)
   clearScopedAgentLlmTarget(sid)
+  clearLiveAssistantStream(sid)
   unregisterPluginSession(sid)
   unregisterLiveChild(sid)
   return true
@@ -2075,16 +2152,20 @@ export function emitImEvent(project: string, ev: Omit<ImPushEvent, 'project' | '
 
 export function registerLiveChild(
   childId: string,
-  meta: Omit<ActiveChildMeta, 'readscopeDenials' | 'consecutiveToolErrors' | 'lastErrorTool' | 'lastStepStartMs' | 'totalGenMs' | 'totalGenOut'>,
+  meta: Omit<ActiveChildMeta, 'readscopeDenials' | 'hostIsolationDenials' | 'consecutiveToolErrors' | 'lastErrorTool' | 'lastStepStartMs' | 'totalGenMs' | 'totalGenOut'>,
 ): void {
   const cid = childId.trim()
   if (cid === '') return
   activeChildMeta.set(cid, {
     ...meta,
     readscopeDenials: 0,
+    hostIsolationDenials: 0,
     consecutiveToolErrors: 0,
     lastErrorTool: '',
     lastStepStartMs: Date.now(),
+    stepFirstChunkMs: 0,
+    stepLastChunkMs: 0,
+    stepChunkCount: 0,
     totalGenMs: 0,
     totalGenOut: 0,
     hasStepEvents: false,
@@ -2130,6 +2211,7 @@ export function registerLiveChild(
 export function unregisterLiveChild(childId: string): void {
   const cid = childId.trim()
   if (cid === '') return
+  clearLiveAssistantStream(cid)
   const meta = activeChildMeta.get(cid)
   activeChildMeta.delete(cid)
   const entry = liveProgressByChild.get(cid)
@@ -2252,6 +2334,47 @@ export function clearUnitTransientAlert(project: string, unitId: string, childId
   if (cleared) {
     bumpLiveStamp(project)
     emitImEvent(project, { type: 'thread_updated', threadId: 'unit:' + unitId, unitId })
+  }
+  return cleared
+}
+
+/** 批量清理指定项目下全部非熔断（shouldAbort !== true）告警（不误删高危哨兵止损告警），返回清理条数 */
+export function clearProjectNonAbortAlerts(project: string): number {
+  const raw = String(project ?? '').trim()
+  if (raw === '' || raw === HOME_IM_SCOPE) return 0
+  const pk = projectKey(raw)
+  if (pk === '') return 0
+  const prefix = pk + '::'
+  const clearedUnits = new Set<string>()
+  let cleared = 0
+  for (const [k, alert] of [...unitAlertByKey.entries()]) {
+    if (!k.startsWith(prefix)) continue
+    if (alert.shouldAbort === true) continue
+    unitAlertByKey.delete(k)
+    const unitId = k.slice(prefix.length)
+    if (unitId !== '') clearedUnits.add(unitId)
+    cleared += 1
+  }
+  for (const [cid, entry] of [...liveProgressByChild.entries()]) {
+    if (entry.alert == null || entry.alert.shouldAbort === true) continue
+    const meta = activeChildMeta.get(cid)
+    const owner = liveChildOwner.get(cid)
+    const matchedMeta = meta != null && projectKey(meta.project) === pk
+    const matchedOwner = owner != null && owner.projectKey === pk
+    if (!matchedMeta && !matchedOwner && !sessionBelongsToProject(cid, pk)) continue
+    const uid = meta?.unitId ?? owner?.unitId ?? ''
+    delete entry.alert
+    if (!activeChildMeta.has(cid)) {
+      liveProgressByChild.delete(cid)
+      liveChildOwner.delete(cid)
+    }
+    if (uid === '' || !clearedUnits.has(uid)) {
+      if (uid !== '') clearedUnits.add(uid)
+      cleared += 1
+    }
+  }
+  if (cleared > 0) {
+    bumpLiveStamp(raw)
   }
   return cleared
 }
@@ -2477,13 +2600,116 @@ function resolveCarrierSessionId(raw: unknown): string {
 const processedHostSessionEvents = new WeakSet<object>()
 const processedHostToolResults = new WeakSet<object>()
 
+/** Prompt 720：直连子代理双总线实时事件捕获白名单（排除流式 chunk 防止冲掉关键事件） */
+const DIRECT_CAPTURE_EVENT_TYPES = new Set([
+  'assistant/message',
+  'turn/end',
+  'turn/start',
+  'user/message',
+  'tool/call',
+  'tool/result',
+])
+const DIRECT_CAPTURE_MAX_EVENTS = 200
+
+interface DirectSessionEventBuffer {
+  events: unknown[]
+  seen: WeakSet<object>
+}
+
+const directSessionEventBuffers = new Map<string, DirectSessionEventBuffer>()
+
+function appendDirectSessionCapturedEvent(cid: string, inner: Record<string, unknown>): void {
+  const buf = directSessionEventBuffers.get(cid)
+  if (buf == null) return
+  const type = typeof inner.type === 'string' ? inner.type : ''
+  if (!DIRECT_CAPTURE_EVENT_TYPES.has(type)) return
+  if (buf.seen.has(inner)) return
+  buf.seen.add(inner)
+  if (buf.events.length >= DIRECT_CAPTURE_MAX_EVENTS) {
+    let evictIdx = buf.events.findIndex((ev) => {
+      const t = ev != null && typeof ev === 'object' ? (ev as { type?: unknown }).type : ''
+      return t !== 'turn/end' && t !== 'assistant/message'
+    })
+    if (evictIdx < 0) {
+      evictIdx = buf.events.findIndex((ev) => {
+        const t = ev != null && typeof ev === 'object' ? (ev as { type?: unknown }).type : ''
+        return t !== 'turn/end'
+      })
+    }
+    if (evictIdx >= 0) {
+      buf.events.splice(evictIdx, 1)
+    } else {
+      buf.events.shift()
+    }
+  }
+  buf.events.push(inner)
+}
+
+/** 启动指定直连会话的轻量关键事件捕获缓冲（防 `liveAgent.session.events` 未落入时漏采正文与终态） */
+export function beginDirectSessionEventCapture(sessionId: string): void {
+  const sid = String(sessionId ?? '').trim()
+  if (sid === '') return
+  if (!directSessionEventBuffers.has(sid)) {
+    directSessionEventBuffers.set(sid, { events: [], seen: new WeakSet<object>() })
+  }
+}
+
+/** 兼容 `agents.create` / `agents.resume` 返回 `actualId !== createId` 时的事件缓冲平滑迁移 */
+export function migrateDirectSessionEventCapture(oldSessionId: string, nextSessionId: string): void {
+  const oldSid = String(oldSessionId ?? '').trim()
+  const nextSid = String(nextSessionId ?? '').trim()
+  if (oldSid === nextSid) {
+    if (nextSid !== '') beginDirectSessionEventCapture(nextSid)
+    return
+  }
+  const oldBuf = oldSid !== '' ? directSessionEventBuffers.get(oldSid) : undefined
+  if (oldSid !== '') directSessionEventBuffers.delete(oldSid)
+  if (nextSid === '') return
+  const existingNext = directSessionEventBuffers.get(nextSid)
+  if (oldBuf == null) {
+    if (existingNext == null) {
+      directSessionEventBuffers.set(nextSid, { events: [], seen: new WeakSet<object>() })
+    }
+    return
+  }
+  if (existingNext == null) {
+    directSessionEventBuffers.set(nextSid, oldBuf)
+    return
+  }
+  for (const ev of oldBuf.events) {
+    if (ev != null && typeof ev === 'object') {
+      appendDirectSessionCapturedEvent(nextSid, ev as Record<string, unknown>)
+    }
+  }
+}
+
+/** 读取指定直连会话当前捕获到的关键事件快照（按到达顺序） */
+export function getDirectSessionCapturedEvents(sessionId: string): readonly unknown[] {
+  const sid = String(sessionId ?? '').trim()
+  if (sid === '') return []
+  const buf = directSessionEventBuffers.get(sid)
+  return buf != null ? buf.events.slice() : []
+}
+
+/** 结束并回收指定直连会话的实时事件捕获缓冲 */
+export function endDirectSessionEventCapture(sessionId: string): void {
+  const sid = String(sessionId ?? '').trim()
+  if (sid === '') return
+  directSessionEventBuffers.delete(sid)
+}
+
 const LIVE_RECENT_TOOLS_LIMIT = 30
 /** 标记已在实时轨迹中回填结果的条目（WeakSet 避免污染 JSON 序列化字段） */
 const settledLiveTools = new WeakSet<ChatToolSummary>()
 /** recordReadscopeDenial 与随后宿主 tools/result 去重窗口（毫秒） */
 const READSCOPE_DENIAL_DEDUPE_WINDOW_MS = 10_000
 /** 标记由 recordReadscopeDenial 写入的拒单条目，供随后的 tools/result 复用并去重 */
-const readscopeDenialRecords = new WeakMap<ChatToolSummary, { atMs: number; toolName: string; matchedHostResult: boolean }>()
+const readscopeDenialRecords = new WeakMap<ChatToolSummary, {
+  atMs: number
+  toolName: string
+  kind: 'host_isolation' | 'readscope'
+  matchedHostResult: boolean
+}>()
 
 function effectiveDisplayStep(meta: ActiveChildMeta, entry: LiveProgressEntry): number {
   return meta.hasStepEvents ? entry.step : Math.max(entry.step, entry.toolCalls ?? 0)
@@ -2568,13 +2794,18 @@ function settleOrPushLiveTool(
   }, true, true)
 }
 
-/** 供 index.ts `tools.guard` 在取材闸门拦截时即时累计 readscope 拦截次数 */
+/** 供 index.ts `tools.guard` 在取材闸门或角色工具隔离拦截时即时累计拒单次数 */
 export function recordReadscopeDenial(childId: string, toolName: string, reason: string, rawArgs?: unknown): void {
   const cid = childId.trim()
   if (cid === '') return
   const meta = activeChildMeta.get(cid)
   if (meta == null) return
-  meta.readscopeDenials += 1
+  const isHostIso = isHostIsolationDenialText(reason)
+  if (isHostIso) {
+    meta.hostIsolationDenials += 1
+  } else {
+    meta.readscopeDenials += 1
+  }
   const now = Date.now()
   const entry = liveProgressByChild.get(cid) ?? {
     step: 0, phaseText: toolPhaseLabel(toolName), lastTool: toolName, updatedAt: now,
@@ -2614,7 +2845,12 @@ export function recordReadscopeDenial(childId: string, toolName: string, reason:
     }
     pushRecentLiveTool(entry, denialItem, true, true)
   }
-  readscopeDenialRecords.set(denialItem, { atMs: now, toolName: cleanName.toLowerCase(), matchedHostResult: false })
+  readscopeDenialRecords.set(denialItem, {
+    atMs: now,
+    toolName: cleanName.toLowerCase(),
+    kind: isHostIso ? 'host_isolation' : 'readscope',
+    matchedHostResult: false,
+  })
   liveProgressByChild.set(cid, entry)
   const alert = inspectToolResultAnomaly({
     toolName: cleanName,
@@ -2623,6 +2859,7 @@ export function recordReadscopeDenial(childId: string, toolName: string, reason:
     step: entry.step || undefined,
     projectDir: meta.project,
     readscopeDenials: meta.readscopeDenials,
+    hostIsolationDenials: meta.hostIsolationDenials,
     recentTools: entry.recentTools,
     toolCounts: entry.toolCounts,
     at: now,
@@ -2684,15 +2921,20 @@ export function recordHostToolResult(raw: unknown, extraEvent?: unknown, explici
   entry.updatedAt = now
   const target = rawArgs !== undefined ? summarizeToolArgs(toolName, rawArgs, meta.project) : ''
   const brief = isError ? firstLineBriefForLive(resultText || errorCode, meta.project, 160) : ''
-  const isReadscopeDenial = isError && isReadscopeDenialText(resultText)
+  const isHostIsolationDenial = isError && isHostIsolationDenialText(resultText)
+  const isReadscopeDenial = isError && !isHostIsolationDenial && isReadscopeDenialText(resultText)
+  const denialKind: 'host_isolation' | 'readscope' | null = isHostIsolationDenial
+    ? 'host_isolation'
+    : (isReadscopeDenial ? 'readscope' : null)
   const resolvedName = toolName || entry.lastTool || 'tool'
   const resolvedNameLower = resolvedName.toLowerCase()
-  let dedupedReadscopeDenial = false
-  if (isReadscopeDenial && entry.recentTools != null && entry.recentTools.length > 0) {
+  let dedupedGuardDenial = false
+  if (denialKind != null && entry.recentTools != null && entry.recentTools.length > 0) {
     for (let i = entry.recentTools.length - 1; i >= 0; i -= 1) {
       const cand = entry.recentTools[i]
       const rec = readscopeDenialRecords.get(cand)
       if (rec == null || rec.matchedHostResult) continue
+      if (rec.kind !== denialKind) continue
       if (rec.toolName !== resolvedNameLower) continue
       if (now - rec.atMs > READSCOPE_DENIAL_DEDUPE_WINDOW_MS) continue
       if (cand.callId != null && cand.callId !== '' && callId !== '' && cand.callId !== callId) continue
@@ -2701,11 +2943,11 @@ export function recordHostToolResult(raw: unknown, extraEvent?: unknown, explici
       if (brief !== '') cand.brief = brief
       if (cand.target == null && target !== '') cand.target = target
       if (cand.step == null && entry.step > 0) cand.step = entry.step
-      dedupedReadscopeDenial = true
+      dedupedGuardDenial = true
       break
     }
   }
-  if (!dedupedReadscopeDenial) {
+  if (!dedupedGuardDenial) {
     settleOrPushLiveTool(entry, {
       callId,
       name: resolvedName,
@@ -2718,10 +2960,13 @@ export function recordHostToolResult(raw: unknown, extraEvent?: unknown, explici
   }
   liveProgressByChild.set(cid, entry)
 
-  if (isReadscopeDenial) {
-    if (!dedupedReadscopeDenial) meta.readscopeDenials += 1
+  if (isHostIsolationDenial) {
+    if (!dedupedGuardDenial) meta.hostIsolationDenials += 1
+  } else if (isReadscopeDenial) {
+    if (!dedupedGuardDenial) meta.readscopeDenials += 1
   } else if (!isError) {
     meta.readscopeDenials = 0
+    meta.hostIsolationDenials = 0
   }
 
   if (isError) {
@@ -2735,8 +2980,8 @@ export function recordHostToolResult(raw: unknown, extraEvent?: unknown, explici
     meta.lastErrorTool = ''
   }
 
-  // 受控子代理通过 structured_output 正常交卷时，自动清除非熔断瞬时告警（含 entry.alert 与 unitAlertByKey）且不再触发新告警检测
-  if (toolName.toLowerCase() === 'structured_output' && !isError && errorCode === '') {
+  // 受控子代理通过结构化交卷工具正常交卷时，自动清除非熔断瞬时告警（含 entry.alert 与 unitAlertByKey）且不再触发新告警检测
+  if (isStructuredOutputToolName(toolName) && !isError && errorCode === '') {
     if (entry.alert != null && !entry.alert.shouldAbort) {
       delete entry.alert
     }
@@ -2786,6 +3031,7 @@ export function recordHostToolResult(raw: unknown, extraEvent?: unknown, explici
     cwd: cwd || undefined,
     projectDir: meta.project,
     readscopeDenials: meta.readscopeDenials,
+    hostIsolationDenials: meta.hostIsolationDenials,
     consecutiveToolErrors: meta.consecutiveToolErrors,
     recentTools: entry.recentTools,
     toolCounts: entry.toolCounts,
@@ -2813,6 +3059,9 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
     cid = resolveChildIdFromHostEvent(outer) || resolveChildIdFromHostEvent(inner) || explicitCid
   }
   if (inner == null || cid === '') return
+  if (directSessionEventBuffers.has(cid)) {
+    appendDirectSessionCapturedEvent(cid, inner)
+  }
   if (processedHostSessionEvents.has(inner)) return
   const meta = activeChildMeta.get(cid)
   if (meta == null) return
@@ -2821,6 +3070,8 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
   const type = typeof inner.type === 'string' ? inner.type : ''
   const data = (inner.data != null && typeof inner.data === 'object' ? inner.data : {}) as Record<string, unknown>
   const now = Date.now()
+  const hasExplicitEvTime = typeof inner.time === 'number' && Number.isFinite(inner.time) && inner.time > 0
+  const evTimeOrNow = hasExplicitEvTime ? (inner.time as number) : now
   const entry = liveProgressByChild.get(cid) ?? {
     step: 0, phaseText: '正在处理任务', lastTool: '', updatedAt: now,
     inputTokens: 0, cachedTokens: 0, outputTokens: 0, tokPerSec: 0,
@@ -2834,8 +3085,13 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
     meta.turnSteps = 0
     meta.turnToolSteps = 0
     meta.readscopeDenials = 0
+    meta.hostIsolationDenials = 0
     meta.consecutiveToolErrors = 0
     meta.lastErrorTool = ''
+    meta.stepFirstChunkMs = 0
+    meta.stepLastChunkMs = 0
+    meta.stepChunkCount = 0
+    meta.lastStepStartMs = 0
     meta.streamingToolNames = undefined
     if (entry.alert != null && !entry.alert.shouldAbort) {
       delete entry.alert
@@ -2843,12 +3099,16 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
     entry.updatedAt = now
     changed = true
   } else if (type === 'step/start') {
+    clearLiveAssistantStream(cid)
     meta.hasStepEvents = true
     meta.turnSteps = (meta.turnSteps ?? 0) + 1
     meta.streamingToolNames = undefined
     const s = typeof data.step === 'number' && Number.isFinite(data.step) ? Math.floor(data.step) : (entry.step + 1)
     entry.step = Math.max(entry.step + 1, s)
-    meta.lastStepStartMs = now
+    meta.stepFirstChunkMs = 0
+    meta.stepLastChunkMs = 0
+    meta.stepChunkCount = 0
+    meta.lastStepStartMs = evTimeOrNow
     entry.updatedAt = now
     changed = true
     const spinAlert = inspectToolResultAnomaly({
@@ -2859,6 +3119,14 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
       at: now,
     })
     if (spinAlert != null) applyAlertToChild(cid, meta, entry, spinAlert)
+  } else if (type === 'step/end' || type === 'turn/end') {
+    clearLiveAssistantStream(cid)
+    meta.stepFirstChunkMs = 0
+    meta.stepLastChunkMs = 0
+    meta.stepChunkCount = 0
+    meta.lastStepStartMs = 0
+    meta.streamingToolNames = undefined
+    return
   } else if (type === 'tool/call') {
     const name = typeof data.name === 'string' ? data.name.trim() : ''
     if (name !== '') {
@@ -2920,18 +3188,28 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
     if (actProvider !== '') entry.provider = actProvider
     if (actModel !== '') entry.model = actModel
     if (actEffort !== '') entry.reasoningEffort = actEffort
-    const mismatch = inspectToolResultAnomaly({
-      expectedModel: meta.expectedModel,
-      actualModel: actModel || undefined,
-      expectedReasoningEffort: meta.expectedReasoningEffort,
-      actualReasoningEffort: actEffort || undefined,
-      step: entry.step || undefined,
-      at: now,
-    })
-    if (mismatch != null) applyAlertToChild(cid, meta, entry, mismatch)
+    if (meta.role !== 'idea') {
+      const mismatch = inspectToolResultAnomaly({
+        expectedModel: meta.expectedModel,
+        actualModel: actModel || undefined,
+        expectedReasoningEffort: meta.expectedReasoningEffort,
+        actualReasoningEffort: actEffort || undefined,
+        step: entry.step || undefined,
+        at: now,
+      })
+      if (mismatch != null) applyAlertToChild(cid, meta, entry, mismatch)
+    }
     entry.updatedAt = now
     changed = true
   } else if (type === 'assistant/chunk') {
+    const chunkTs = evTimeOrNow
+    if ((meta.stepFirstChunkMs ?? 0) === 0 || chunkTs < meta.stepFirstChunkMs!) {
+      meta.stepFirstChunkMs = chunkTs
+    }
+    if (chunkTs > (meta.stepLastChunkMs ?? 0)) {
+      meta.stepLastChunkMs = chunkTs
+    }
+    meta.stepChunkCount = (meta.stepChunkCount ?? 0) + 1
     const chunk = (data.chunk != null && typeof data.chunk === 'object' ? data.chunk : data) as Record<string, unknown>
     const chunkType = typeof chunk.type === 'string' ? chunk.type : ''
     let nextPhase = ''
@@ -2978,6 +3256,10 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
     }
     return
   } else if (type === 'llm/retry-started' || type === 'llm/retry') {
+    meta.stepFirstChunkMs = 0
+    meta.stepLastChunkMs = 0
+    meta.stepChunkCount = 0
+    meta.lastStepStartMs = evTimeOrNow
     const attempt = typeof data.attempt === 'number' && Number.isFinite(data.attempt) && data.attempt > 0
       ? Math.floor(data.attempt)
       : (typeof data.retryCount === 'number' && Number.isFinite(data.retryCount) && data.retryCount > 0
@@ -2995,6 +3277,7 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
     } catch { /* 静默降级 */ }
     return
   } else if (type === 'assistant/message') {
+    clearLiveAssistantStream(cid)
     meta.streamingToolNames = undefined
     try {
       const ext = extractChatMessagesFromEvents([inner])
@@ -3036,13 +3319,35 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
       if (stepCost > 0) {
         entry.cost = Math.round(((entry.cost ?? 0) + stepCost) * 10000) / 10000
       }
-      const dur = Math.max(0, now - meta.lastStepStartMs)
+      const firstChunk = meta.stepFirstChunkMs ?? 0
+      const lastChunk = meta.stepLastChunkMs ?? 0
+      const chunkCount = meta.stepChunkCount ?? 0
+      let dur = 0
+      if (firstChunk > 0 && lastChunk > firstChunk) {
+        dur = lastChunk - firstChunk
+      } else if (firstChunk > 0 && chunkCount === 1) {
+        if (evTime > firstChunk) {
+          dur = evTime - firstChunk
+        } else if (!hasExplicitEvTime || (now > firstChunk && now - firstChunk <= 30 * 60_000)) {
+          dur = Math.max(0, now - firstChunk)
+        }
+      } else if (firstChunk === 0 && meta.lastStepStartMs > 0) {
+        dur = Math.max(0, evTime - meta.lastStepStartMs)
+      }
       if (out > 0 && dur >= 50) {
+        const isFirstValidStep = meta.totalGenMs === 0
         meta.totalGenOut += out
         meta.totalGenMs += dur
         entry.tokPerSec = Math.round((meta.totalGenOut * 1000) / meta.totalGenMs)
+        if (dur >= 200 || isFirstValidStep) {
+          entry.lastTokPerSec = Math.round((out * 1000) / dur)
+        }
       }
     }
+    meta.stepFirstChunkMs = 0
+    meta.stepLastChunkMs = 0
+    meta.stepChunkCount = 0
+    meta.lastStepStartMs = 0
     const asstText = extractTextFromUnknown(msgObj.content ?? data.text).trim()
     if (asstText !== '' && entry.alert != null && !entry.alert.shouldAbort && entry.alert.category === 'model_network') {
       delete entry.alert
@@ -3081,3 +3386,17 @@ export function recordHostSessionEvent(raw: unknown, extraEvent?: unknown, expli
     })
   }
 }
+
+/**
+ * DSH 0.4.0-rc.2 `agent/assistant-stream` 宿主事件入口：
+ * 消费实时流式帧，维护按会话分区的流式预览缓冲，并将 `chunk` 帧桥接至既有 `recordHostSessionEvent`
+ * 以驱动 tok/s 测速、实时阶段标签与 400ms 节流 SSE 推送。
+ */
+export function recordHostAssistantStream(payload: unknown): void {
+  const ingested = ingestAssistantStreamFrame(payload)
+  if (ingested?.chunkEvent != null) {
+    recordHostSessionEvent(ingested.chunkEvent, undefined, ingested.sessionId)
+  }
+}
+
+export { clearAllLiveAssistantStreams, clearLiveAssistantStream, getLiveAssistantStreamState }

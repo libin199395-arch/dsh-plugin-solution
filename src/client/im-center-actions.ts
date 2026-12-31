@@ -11,12 +11,22 @@ import { stampName } from './unit-content.js'
 import { formatBatchConfirmToast, reconcileIncomingImDetail } from './im-transcript.js'
 import { computeImResizeFrame, setDocumentImDockWidthFast, setDocumentImResizing } from './im-dock-state.js'
 import { resolveLocalProjectDir } from './ui-shared.js'
-import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImDockSide, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, PendingConfirmReceiptEntry, SerialConfirmItemOutcome } from './im-center.js'
+import type { ChatUiActionView, ConfirmAutoReceiptOption, ConfirmLocalEntry, ImAttachmentView, ImCenterModalProps, ImDockSide, ImMessagesResp, ImResizeDir, ImTab, ImThreadView, ImThreadsScopeCacheEntry, PendingConfirmReceiptEntry, SerialConfirmItemOutcome } from './im-center.js'
 
 const IM_DETAIL_CACHE_MAX = 20
 
-export function buildImCenterActionsBlock1(ctx: { activeId: string; activeIdRef: any; imDetailCacheRef: { current: Map<string, ImMessagesResp> }; imLastThreadByDir: any; imThreadCacheKey: (dir: string, tid: string) => string; loadMsgsSeqRef: { current: Map<string, number> }; modelPickSeqRef: { current: number }; pickDefaultActiveThreadId: any; props: ImCenterModalProps; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setCounts: any; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setLoadingMsgs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setThreads: (value: (ImThreadView[]) | ((prev: ImThreadView[]) => ImThreadView[])) => void; tabRef: { current: ImTab }; userPickedModelThreadRef: { current: { key: string; provider: string; model: string; effort: string; seq: number } | null } }) {
-  const { activeId, activeIdRef, imDetailCacheRef, imLastThreadByDir, imThreadCacheKey, loadMsgsSeqRef, modelPickSeqRef, pickDefaultActiveThreadId, props, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef, userPickedModelThreadRef } = ctx
+function computeImThreadCounts(threads: readonly ImThreadView[]): ImThreadsScopeCacheEntry['counts'] {
+  return {
+    total: threads.length,
+    ideas: threads.filter((t) => t.kind === 'idea').length,
+    units: threads.filter((t) => t.kind === 'unit').length,
+    running: threads.filter((t) => t.status === 'doing' || t.status === 'review').length,
+    alerts: threads.filter((t) => t.alert != null).length,
+  }
+}
+
+export function buildImCenterActionsBlock1(ctx: { activeId: string; activeIdRef: any; imDetailCacheRef: { current: Map<string, ImMessagesResp> }; imLastThreadByDir: any; imThreadCacheKey: (dir: string, tid: string) => string; loadMsgsSeqRef: { current: Map<string, number> }; modelPickSeqRef: { current: number }; pickDefaultActiveThreadId: any; props: ImCenterModalProps; putCachedImThreadsForScope: (scope: string, entry: ImThreadsScopeCacheEntry) => void; scopeDirRef: any; setActiveId: (value: (string) | ((prev: string) => string)) => void; setCounts: any; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setLoadingMsgs: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setThreads: (value: (ImThreadView[]) | ((prev: ImThreadView[]) => ImThreadView[])) => void; tabRef: { current: ImTab }; userPickedModelThreadRef: { current: { key: string; provider: string; model: string; effort: string; seq: number } | null } }) {
+  const { activeId, activeIdRef, imDetailCacheRef, imLastThreadByDir, imThreadCacheKey, loadMsgsSeqRef, modelPickSeqRef, pickDefaultActiveThreadId, props, putCachedImThreadsForScope, scopeDirRef, setActiveId, setCounts, setDetail, setLoadingMsgs, setStreamError, setThreads, tabRef, userPickedModelThreadRef } = ctx
 activeIdRef.current = activeId
 
   const getCachedDetail = (dir: string, tid: string): ImMessagesResp | undefined => {
@@ -52,17 +62,21 @@ activeIdRef.current = activeId
         threads?: ImThreadView[]
         counts?: { total: number; ideas: number; units?: number; running: number; alerts: number }
       }>(API + '/im/threads?project=' + encodeURIComponent(reqDir))
-      if (scopeDirRef.current !== reqDir) return []
       if (j.ok === true && Array.isArray(j.threads)) {
-        setThreads(j.threads)
-        if (j.counts != null) {
-          setCounts({
+        const nextCounts = j.counts != null
+          ? {
             total: j.counts.total,
             ideas: j.counts.ideas,
             units: j.counts.units ?? j.threads.filter((t) => t.kind === 'unit').length,
             running: j.counts.running,
             alerts: j.counts.alerts,
-          })
+          }
+          : computeImThreadCounts(j.threads)
+        putCachedImThreadsForScope(reqDir, { threads: j.threads, counts: nextCounts })
+        if (scopeDirRef.current !== reqDir) return []
+        setThreads(j.threads)
+        if (j.counts != null) {
+          setCounts(nextCounts)
         }
         setActiveId((cur) => pickDefaultActiveThreadId({
           scopeDir: reqDir,
@@ -74,6 +88,7 @@ activeIdRef.current = activeId
         }))
         return j.threads
       }
+      if (scopeDirRef.current !== reqDir) return []
     } catch { /* 静默容错，下次轮询重试 */ }
     return []
   }
@@ -148,7 +163,7 @@ activeIdRef.current = activeId
   return { loadMessages, loadThreads }
 }
 
-export function buildImCenterActionsBlock2(ctx: { activeId: string; activeIdRef: any; clipboardImageExtOf: any; deletingThreadId: string; detail: ImMessagesResp | null; displayAttachFileName: any; dragOver: boolean; editingTitle: boolean; extractClipboardUploadFiles: any; imDetailCacheRef: { current: Map<string, ImMessagesResp> }; imDraftByThread: any; imFreshUploadsByThread: any; imLastThreadByDir: any; imStagedByThread: any; imThreadCacheKey: any; isAnonymousClipboardImage: any; isPreviewableImageExt: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusPos: { bottom: number; left: number } | null; props: ImCenterModalProps; readAsDataUrl: any; renamingTitle: boolean; scopeDirRef: any; selModelSpecRef: { current: { provider: string; model: string; effort: string } }; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setDeletingThreadId: (value: (string) | ((prev: string) => string)) => void; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setDragOver: (value: (boolean) | ((prev: boolean) => boolean)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigItems: (value: (OriginalItemMeta[]) | ((prev: OriginalItemMeta[]) => OriginalItemMeta[])) => void; setOrigLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigSearch: (value: (string) | ((prev: string) => string)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setPreviewImg: (value: ({
+export function buildImCenterActionsBlock2(ctx: { activeId: string; activeIdRef: any; clipboardImageExtOf: any; deletingThreadId: string; detail: ImMessagesResp | null; displayAttachFileName: any; dragOver: boolean; editingTitle: boolean; extractClipboardUploadFiles: any; imDetailCacheRef: { current: Map<string, ImMessagesResp> }; imDraftByThread: any; imFreshUploadsByThread: any; imLastThreadByDir: any; imStagedByThread: any; imThreadCacheKey: any; imThreadsCacheByScope: Map<string, ImThreadsScopeCacheEntry>; isAnonymousClipboardImage: any; isPreviewableImageExt: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; plusBtnRef: { current: HTMLButtonElement | null }; plusPos: { bottom: number; left: number } | null; props: ImCenterModalProps; putCachedImThreadsForScope: (scope: string, entry: ImThreadsScopeCacheEntry) => void; readAsDataUrl: any; renamingTitle: boolean; scopeDirRef: any; selModelSpecRef: { current: { provider: string; model: string; effort: string } }; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setDeletingThreadId: (value: (string) | ((prev: string) => string)) => void; setDetail: (value: (ImMessagesResp | null) | ((prev: ImMessagesResp | null) => ImMessagesResp | null)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setDragOver: (value: (boolean) | ((prev: boolean) => boolean)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigItems: (value: (OriginalItemMeta[]) | ((prev: OriginalItemMeta[]) => OriginalItemMeta[])) => void; setOrigLoading: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setOrigSearch: (value: (string) | ((prev: string) => string)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setPreviewImg: (value: ({
     name: string
     ref?: string
     bytes?: number
@@ -164,7 +179,7 @@ export function buildImCenterActionsBlock2(ctx: { activeId: string; activeIdRef:
     bytes?: number
     url: string
   } | null)) => void; setPreviewImgErr: (value: (boolean) | ((prev: boolean) => boolean)) => void; setRenamingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; setUploading: (value: (boolean) | ((prev: boolean) => boolean)) => void; stagedBytesRef: { current: Map<string, number> }; taRef: { current: HTMLTextAreaElement | null }; titleDraft: string }) {
-  const { activeId, activeIdRef, clipboardImageExtOf, deletingThreadId, detail, displayAttachFileName, dragOver, editingTitle, extractClipboardUploadFiles, imDetailCacheRef, imDraftByThread, imFreshUploadsByThread, imLastThreadByDir, imStagedByThread, imThreadCacheKey, isAnonymousClipboardImage, isPreviewableImageExt, loadThreads, plusBtnRef, plusPos, props, readAsDataUrl, renamingTitle, scopeDirRef, selModelSpecRef, setActiveId, setConfirmDeleteId, setDeletingThreadId, setDetail, setDraft, setDragOver, setEditingTitle, setMobileView, setOrigItems, setOrigLoading, setOrigPopOpen, setOrigSearch, setPlusOpen, setPlusPos, setPreviewImg, setPreviewImgErr, setRenamingTitle, setStagedFiles, setTab, setTitleDraft, setUploading, stagedBytesRef, taRef, titleDraft } = ctx
+  const { activeId, activeIdRef, clipboardImageExtOf, deletingThreadId, detail, displayAttachFileName, dragOver, editingTitle, extractClipboardUploadFiles, imDetailCacheRef, imDraftByThread, imFreshUploadsByThread, imLastThreadByDir, imStagedByThread, imThreadCacheKey, imThreadsCacheByScope, isAnonymousClipboardImage, isPreviewableImageExt, loadThreads, plusBtnRef, plusPos, props, putCachedImThreadsForScope, readAsDataUrl, renamingTitle, scopeDirRef, selModelSpecRef, setActiveId, setConfirmDeleteId, setDeletingThreadId, setDetail, setDraft, setDragOver, setEditingTitle, setMobileView, setOrigItems, setOrigLoading, setOrigPopOpen, setOrigSearch, setPlusOpen, setPlusPos, setPreviewImg, setPreviewImgErr, setRenamingTitle, setStagedFiles, setTab, setTitleDraft, setUploading, stagedBytesRef, taRef, titleDraft } = ctx
 const createNewIdea = async (successToast?: string): Promise<void> => {
     const reqDir = scopeDirRef.current
     const curModelSpec = selModelSpecRef.current
@@ -181,6 +196,11 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
       if (j.ok !== true || j.thread == null) {
         props.toast(j.error ?? '新建日常会话失败')
         return
+      }
+      const cachedScope = imThreadsCacheByScope.get(reqDir)
+      if (cachedScope != null && !cachedScope.threads.some((x) => x.id === j.thread!.id)) {
+        const nextList = [j.thread, ...cachedScope.threads]
+        putCachedImThreadsForScope(reqDir, { threads: nextList, counts: computeImThreadCounts(nextList) })
       }
       setTab('idea')
       await loadThreads(reqDir)
@@ -220,6 +240,13 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
       const ck = imThreadCacheKey(reqDir, detail.threadId)
       const cached = imDetailCacheRef.current.get(ck)
       if (cached != null) imDetailCacheRef.current.set(ck, { ...cached, title: applied })
+      const cachedScope = imThreadsCacheByScope.get(reqDir)
+      if (cachedScope != null) {
+        const nextList = cachedScope.threads.map((item) => (
+          item.id === detail.threadId ? { ...item, title: applied } : item
+        ))
+        putCachedImThreadsForScope(reqDir, { threads: nextList, counts: cachedScope.counts })
+      }
       setDetail((cur) => (cur != null && cur.threadId === detail.threadId ? { ...cur, title: applied } : cur))
       void loadThreads(reqDir)
     } catch (e) {
@@ -248,6 +275,11 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
       imStagedByThread.delete(imThreadCacheKey(reqDir, t.id))
       imFreshUploadsByThread.delete(imThreadCacheKey(reqDir, t.id))
       imDetailCacheRef.current.delete(imThreadCacheKey(reqDir, t.id))
+      const cachedScope = imThreadsCacheByScope.get(reqDir)
+      if (cachedScope != null) {
+        const nextList = cachedScope.threads.filter((item) => item.id !== t.id)
+        putCachedImThreadsForScope(reqDir, { threads: nextList, counts: computeImThreadCounts(nextList) })
+      }
       if (imLastThreadByDir.get(reqDir) === t.id) imLastThreadByDir.delete(reqDir)
       props.onApprovalChange?.()
       const next = await loadThreads(reqDir)
@@ -528,20 +560,20 @@ const createNewIdea = async (successToast?: string): Promise<void> => {
 
 export function buildImCenterActionsBlock3(ctx: { aborting: boolean; activeId: string; activeIdRef: any; batchConfirmState: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
-  }; buildConfirmReceiptMessage: (results: ReadonlyArray<{ title?: string; message?: string }>) => string; confirmBusyMap: { [token: string]: boolean }; confirmReceiptBusyRef: { current: boolean }; diagDismissKeyOf: (threadId: string, diag: { code?: string; at?: string } | null | undefined) => string; draft: string; enqueuePendingConfirmReceipt: (current: PendingConfirmReceiptEntry | null, next: PendingConfirmReceiptEntry) => PendingConfirmReceiptEntry; imDraftByThread: any; imFreshUploadsByThread: any; imStagedByThread: any; imThreadCacheKey: any; isThinkingRef: { current: boolean }; loadMessages: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; pendingConfirmReceiptRef: { current: PendingConfirmReceiptEntry | null }; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; props: ImCenterModalProps; runSerialConfirmBatch: any; savingNote: boolean; scopeDirRef: any; selEffort: string; selModel: string; selProvider: string; sending: boolean; sendingRef: { current: boolean }; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setActiveId: (value: (string) | ((prev: string) => string)) => void; setBatchConfirmState: (value: ({
+  }; buildConfirmReceiptMessage: (results: ReadonlyArray<{ title?: string; message?: string }>) => string; clearingAlerts?: boolean; confirmBusyMap: { [token: string]: boolean }; confirmReceiptBusyRef: { current: boolean }; detail?: ImMessagesResp | null; diagDismissKeyOf: (threadId: string, diag: { code?: string; at?: string } | null | undefined) => string; draft: string; enqueuePendingConfirmReceipt: (current: PendingConfirmReceiptEntry | null, next: PendingConfirmReceiptEntry) => PendingConfirmReceiptEntry; imDraftByThread: any; imFreshUploadsByThread: any; imStagedByThread: any; imThreadCacheKey: any; isThinkingRef: { current: boolean }; loadMessages: any; loadThreads: (dirOverride?: string) => Promise<ImThreadView[]>; pendingConfirmReceiptRef: { current: PendingConfirmReceiptEntry | null }; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; props: ImCenterModalProps; runSerialConfirmBatch: any; savingNote: boolean; scopeDirRef: any; selEffort: string; selModel: string; selProvider: string; sending: boolean; sendingRef: { current: boolean }; setAborting: (value: (boolean) | ((prev: boolean) => boolean)) => void; setActiveId: (value: (string) | ((prev: string) => string)) => void; setBatchConfirmState: (value: ({
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
   }) | ((prev: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
   }) => {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
-  })) => void; setConfirmBusyMap: (value: ({ [token: string]: boolean }) | ((prev: { [token: string]: boolean }) => { [token: string]: boolean })) => void; setConfirmLocalMap: (value: ({
+  })) => void; setClearingAlerts?: (value: (boolean) | ((prev: boolean) => boolean)) => void; setConfirmBusyMap: (value: ({ [token: string]: boolean }) | ((prev: { [token: string]: boolean }) => { [token: string]: boolean })) => void; setConfirmLocalMap: (value: ({
     [token: string]: ConfirmLocalEntry | undefined
   }) | ((prev: {
     [token: string]: ConfirmLocalEntry | undefined
   }) => {
     [token: string]: ConfirmLocalEntry | undefined
-  })) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDismissedDiagMap: (value: (Record<string, 1>) | ((prev: Record<string, 1>) => Record<string, 1>)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setLibPopOpen?: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSavingNote: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSending: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; stagedFiles: string[]; taRef: { current: HTMLTextAreaElement | null }; writeDismissedDiagMap: (map: Record<string, 1>) => void }) {
-  const { aborting, activeId, activeIdRef, batchConfirmState, buildConfirmReceiptMessage, confirmBusyMap, confirmReceiptBusyRef, diagDismissKeyOf, draft, enqueuePendingConfirmReceipt, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, isThinkingRef, loadMessages, loadThreads, pendingConfirmReceiptRef, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, sendingRef, setAborting, setActiveId, setBatchConfirmState, setConfirmBusyMap, setConfirmLocalMap, setDiagExpanded, setDismissedDiagMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef, writeDismissedDiagMap } = ctx
+  })) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDismissedDiagMap: (value: (Record<string, 1>) | ((prev: Record<string, 1>) => Record<string, 1>)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setLibPopOpen?: (value: (boolean) | ((prev: boolean) => boolean)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setOrigPopOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setPlusPos: (value: ({ bottom: number; left: number } | null) | ((prev: { bottom: number; left: number } | null) => { bottom: number; left: number } | null)) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSavingNote: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSending: (value: (boolean) | ((prev: boolean) => boolean)) => void; setStagedFiles: (value: (string[]) | ((prev: string[]) => string[])) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; stagedFiles: string[]; taRef: { current: HTMLTextAreaElement | null }; threads?: readonly ImThreadView[]; writeDismissedDiagMap: (map: Record<string, 1>) => void }) {
+  const { aborting, activeId, activeIdRef, batchConfirmState, buildConfirmReceiptMessage, clearingAlerts, confirmBusyMap, confirmReceiptBusyRef, detail, diagDismissKeyOf, draft, enqueuePendingConfirmReceipt, imDraftByThread, imFreshUploadsByThread, imStagedByThread, imThreadCacheKey, isThinkingRef, loadMessages, loadThreads, pendingConfirmReceiptRef, plusBtnRef, plusOpen, props, runSerialConfirmBatch, savingNote, scopeDirRef, selEffort, selModel, selProvider, sending, sendingRef, setAborting, setActiveId, setBatchConfirmState, setClearingAlerts, setConfirmBusyMap, setConfirmLocalMap, setDiagExpanded, setDismissedDiagMap, setDraft, setLibPopOpen, setMobileView, setOrigPopOpen, setPlusOpen, setPlusPos, setSaveTargetMsgId, setSavingNote, setSending, setStagedFiles, setStreamError, setTab, stagedFiles, taRef, threads, writeDismissedDiagMap } = ctx
 const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boolean; fromAutoReceipt?: boolean }): Promise<void> => {
     if (sending || sendingRef.current) return
     const text = (typeof overrideText === 'string' ? overrideText : draft).trim()
@@ -936,6 +968,47 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
     void loadThreads()
   }
 
+  const clearAllNonAbortAlerts = async (): Promise<void> => {
+    if (clearingAlerts === true) return
+    const reqDir = scopeDirRef.current
+    if (reqDir === '') return
+    setClearingAlerts?.(true)
+    try {
+      const keysToDismiss: string[] = []
+      if (Array.isArray(threads)) {
+        for (const t of threads) {
+          if (t?.alert != null && t.alert.shouldAbort !== true) {
+            keysToDismiss.push(diagDismissKeyOf(t.id, { code: t.alert.code, at: t.alert.at }))
+          }
+        }
+      }
+      if (detail?.diagCard != null && detail.diagCard.shouldAbort !== true) {
+        keysToDismiss.push(diagDismissKeyOf(detail.threadId, { code: detail.diagCard.code, at: detail.diagCard.at }))
+        setDiagExpanded(false)
+      }
+      if (keysToDismiss.length > 0) {
+        setDismissedDiagMap((prev) => {
+          const next: Record<string, 1> = { ...prev }
+          for (const k of keysToDismiss) next[k] = 1
+          writeDismissedDiagMap(next)
+          return next
+        })
+      }
+      try {
+        await apiPost(API + '/im/alert/clear', { project: reqDir, clearAll: true })
+      } catch { /* 忽略远端清理失败，本地已记住忽略态 */ }
+      const curTid = activeIdRef.current || activeId
+      await loadThreads(reqDir)
+      if (curTid !== '') {
+        void loadMessages(curTid, true, reqDir)
+      }
+      props.onRefreshState?.()
+      props.toast('已清除全部非阻断提示')
+    } finally {
+      setClearingAlerts?.(false)
+    }
+  }
+
   const togglePlusMenu = (): void => {
     if (plusOpen) {
       setPlusOpen(false)
@@ -953,7 +1026,7 @@ const handleSend = async (overrideText?: string, sendOpts?: { ignoreStaged?: boo
     setOrigPopOpen(false)
     setPlusOpen(true)
   }
-  return { clearAlertAndRerun, dismissDiagAlert, handleAbort, handleBatchConfirmUiActions, handleConfirmUiAction, handleSend, saveReplyToUnitNote, togglePlusMenu }
+  return { clearAlertAndRerun, clearAllNonAbortAlerts, dismissDiagAlert, handleAbort, handleBatchConfirmUiActions, handleConfirmUiAction, handleSend, saveReplyToUnitNote, togglePlusMenu }
 }
 
 export function buildImCenterActionsBlock4(ctx: { HOME_IM_SCOPE: any; IM_DOCK_MIN_VP_W: number; IM_MOBILE_BP: any; IM_MODAL_MARGIN: any; IM_MODAL_MIN_H: any; IM_MODAL_MIN_W: any; IM_MODAL_NARROW_W: any; IM_MODAL_TOP_SAFE: any; activeId: string; activeThread: any; clampImModalOffset: any; clampImModalSize: any; computeImDockBox: any; customSize: { w: number; h: number } | null; detail: ImMessagesResp | null; dockSide: ImDockSide | null; dockedRight: boolean; dockedUnitId: string; draft: string; fileInputRef: { current: HTMLInputElement | null }; getImViewport: any; handleModalCloseRef: { current: () => void }; imSvg: any; isGlobalImThreadId: any; isHomeDir: boolean; isSameProjectDir: any; maskDownRef: { current: boolean }; maximized: boolean; modalRef: { current: HTMLDivElement | null }; moveStateRef: { current: {

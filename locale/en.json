@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Solution Workbench",
+    "description": "Structured proposal and long-document workbench with section dependency orchestration, WYSIWYG layout preview, review-and-revision loops, and local-first .docx/.pdf/.xlsx export. Open from the left sidebar or the conversation header toolbar."
+  }
+}

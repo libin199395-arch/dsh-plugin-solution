@@ -517,9 +517,10 @@ function materialsBlockOf(
   const noMaterials = spec.must.materials.length === 0 && spec.must.prev == null && localUpstreams.length === 0 && !hasExistingExternal
   if (lines.length === 0) lines.push('（无）')
   lines.push('可读范围 = 上面这些 + 本节产物 + 本节 `.work/` + 本节技能目录（选了技能才有）；其余会被工具拒绝。')
+  lines.push('联网说明：上述本地可读范围仅约束项目文件读写工具，不限制通过 web_search / web_fetch 检索公开权威外部资料（区域统计、财政债务、现行政策法规、公开行业标准等）；查得公开权威数据时须注明来源与年份；联网检索须克制收敛（最多 2–3 轮，查无权威公开口径或遇无法直读的 PDF/反爬即止损并标【待确认】，严禁用 pwsh/curl 强抓外部 PDF 或网页图片，也禁止访问本机回环地址）。')
   lines.push('当前工作目录为项目根目录；禁止用命令列举或试探素材清单之外的项目目录与文件，引用路径请直接使用上面给出的绝对路径或相对于项目根目录的路径，不要使用「..」猜测相对路径。')
   if (noMaterials) {
-    lines.push('当前未关联任何外部素材或上游产物：严禁调用 bash/glob/read 探索项目其他目录，严禁调用跨项目工作台工具；若正文所需口径或数据缺失，请直接按格式要求用【待确认】标注并尽快写出本节正文落盘。')
+    lines.push('当前未关联任何外部素材或上游产物：严禁调用 bash/glob/read 探索项目其他目录，严禁调用跨项目工作台工具；项目内部口径缺失直接按格式要求标【待确认】，公开政策/统计/标准类信息在当前工具支持联网时可简短查证（最多 2–3 轮），查无权威口径即标【待确认】并尽快写出本节正文落盘。')
   }
   lines.push('插图纪律：严禁编造不存在的图片路径；复用素材/知识库原图可直接引用原文件名或 assets/<文件名>（支持 png/jpg/emf/wmf/svg），若无现成图且未配置绘图技能/无法实际生成文件，请写【待确认】说明待补插图，不要留断链。')
   return lines.join('\n')

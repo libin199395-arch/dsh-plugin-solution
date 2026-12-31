@@ -16,7 +16,7 @@
 import { isAbsolute, posix as pathPosix, resolve, win32 as pathWin32 } from 'node:path'
 
 import { outputAbs, projectKey } from './artifact.js'
-import { canRead, canWrite, canonicalScopePath, resolvePrivateSkillMd, scopeOf, type ScopeSpec } from './scope.js'
+import { canRead, canWrite, canonicalScopePath, isDeniedWriteFile, resolvePrivateSkillMd, scopeOf, type ScopeSpec } from './scope.js'
 import type { Unit } from './schema.js'
 
 /** 单会话写后即时自检提示上限（防止模型反复修稿陷入死循环） */
@@ -103,7 +103,7 @@ export function readAllowed(scope: ReadScope, abs: string): boolean {
 export interface BuildScopeInput {
   project: string
   unit: Pick<Unit, 'id' | 'output' | 'figures' | 'products' | 'deps' | 'externalDeps' | 'skills' | 'lastReject'>
-  nodes: ReadonlyArray<Pick<Unit, 'id' | 'output' | 'type' | 'form'>>
+  nodes: ReadonlyArray<Pick<Unit, 'id' | 'output' | 'type' | 'form'> & Partial<Pick<Unit, 'figures' | 'products'>>>
   /** 本节材料（绝对路径，已解析） */
   materials?: readonly string[]
   /** true = 打回重做（上一版进必读；审稿等不需要） */
@@ -648,18 +648,228 @@ export function isProtectedProjectReadSource(project: string, absPath: string): 
   return matchesRel(norm(projRaw), norm(absRaw)) || matchesRel(canonicalScopePath(projRaw), canonicalScopePath(absRaw))
 }
 
+const SHELL_NON_PATH_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-filter',
+  '-pattern',
+  '-include',
+  '-exclude',
+  '-depth',
+  '-encoding',
+  '-totalcount',
+  '-tail',
+  '-first',
+  '-last',
+  '-head',
+  '-context',
+  '-attributes',
+  '-delimiter',
+  '-readcount',
+  '-n',
+  '-c',
+  '-m',
+  '-a',
+  '-b',
+  '-e',
+  '-f',
+])
+
+const SHELL_BUILTIN_IGNORE_VARS: ReadonlySet<string> = new Set([
+  '_',
+  'psitem',
+  'null',
+  'true',
+  'false',
+])
+
+const SHELL_PATH_POSITIONAL_READ_CMDS: ReadonlySet<string> = new Set([
+  ...SHELL_DIR_LIST_CMDS,
+  'get-content',
+  'gc',
+  'cat',
+  'type',
+  'get-item',
+  'gi',
+  'test-path',
+  'resolve-path',
+])
+
+const SHELL_VAR_MUTATION_CMDS: ReadonlySet<string> = new Set([
+  'set-variable',
+  'sv',
+  'set',
+  'remove-variable',
+  'rv',
+  'clear-variable',
+  'clv',
+])
+
+function resolveShellVarLiteralPath(raw: string, cwd: string): string {
+  const clean = raw.trim()
+  if (clean === '') return ''
+  if (UNC_PATH_PREFIX_RE.test(clean)) return clean
+  return isAbsolute(clean) ? resolve(clean) : resolve(cwd, clean)
+}
+
+function joinShellVarBaseAndChild(basePath: string, childLiteral: string): string {
+  const child = childLiteral.trim().replace(/\\/g, '/')
+  if (basePath === '' || child === '') return ''
+  if (UNC_PATH_PREFIX_RE.test(basePath)) {
+    return `${basePath.replace(/[\\/]+$/, '')}\\${child.replace(/\//g, '\\')}`
+  }
+  return resolve(basePath, child)
+}
+
+function tryMatchSimpleJoinPath(
+  rhs: string,
+  varMap: ReadonlyMap<string, string>,
+): { matched: true; resolved: string | null } | { matched: false } {
+  const s = rhs.trim()
+  let inner = s
+  if (s.startsWith('$(') && s.endsWith(')')) {
+    inner = s.slice(2, -1).trim()
+  } else if (s.startsWith('(') && s.endsWith(')')) {
+    inner = s.slice(1, -1).trim()
+  }
+  const m = /^join-path\s+(?:-(?:path|literalpath)\s+)?(?:\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)\})\s+(?:-childpath\s+)?(?:'([^']*)'|"([^"$`]*)")$/i.exec(inner)
+  if (m == null) return { matched: false }
+  const baseKey = (m[1] ?? m[2] ?? '').toLowerCase()
+  const base = varMap.get(baseKey)
+  const child = m[3] ?? m[4] ?? ''
+  if (base == null || child.trim() === '') return { matched: true, resolved: null }
+  const joined = joinShellVarBaseAndChild(base, child)
+  return { matched: true, resolved: joined !== '' ? joined : null }
+}
+
+/**
+ * 顺序遍历 shell 子句，按 fail-closed 原则收集每个子句执行前有效的 PowerShell 字面路径变量快照：
+ *  - 仅采信显式单/双引号纯字面赋值（不含 `$` / `` ` `` 变量展开，不采信 `$env:...`）与简单 `Join-Path $var 'literal'`；
+ *  - 同一变量被非字面量表达式重赋值、追加赋值或经变量修改 cmdlet 变更时立即失效。
+ */
+function collectShellLiteralVarPaths(
+  clauses: readonly ShellClauseItem[],
+  cwd: string,
+): { snapshots: ReadonlyArray<ReadonlyMap<string, string>>; pureAssignIdx: ReadonlySet<number> } {
+  const varMap = new Map<string, string>()
+  const snapshots: Array<ReadonlyMap<string, string>> = []
+  const pureAssignIdx = new Set<number>()
+
+  for (let i = 0; i < clauses.length; i += 1) {
+    snapshots.push(new Map(varMap))
+    const text = clauses[i].text.trim()
+    const assignMatch = /^\$([A-Za-z_][A-Za-z0-9_]*)\s*(\+=|=(?!=))([\s\S]*)$/.exec(text)
+    if (assignMatch != null) {
+      const varKey = assignMatch[1].toLowerCase()
+      const op = assignMatch[2]
+      const rhs = assignMatch[3].trim()
+      if (op === '=') {
+        const litMatch = /^(?:'([^']*)'|"([^"$`]*)")$/.exec(rhs)
+        if (litMatch != null) {
+          pureAssignIdx.add(i)
+          const resolved = resolveShellVarLiteralPath(litMatch[1] ?? litMatch[2] ?? '', cwd)
+          if (resolved !== '') varMap.set(varKey, resolved)
+          else varMap.delete(varKey)
+          continue
+        }
+        const jp = tryMatchSimpleJoinPath(rhs, varMap)
+        if (jp.matched) {
+          pureAssignIdx.add(i)
+          if (jp.resolved != null) varMap.set(varKey, jp.resolved)
+          else varMap.delete(varKey)
+          continue
+        }
+      }
+      varMap.delete(varKey)
+    }
+
+    const stripped = text.replace(/'[^']*'/g, ' ').replace(/"[^"]*"/g, ' ')
+    for (const emb of stripped.matchAll(/\$([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+=|=(?!=))/g)) {
+      varMap.delete(emb[1].toLowerCase())
+    }
+    const parsed = extractClauseCommand(text)
+    if (parsed != null && SHELL_VAR_MUTATION_CMDS.has(parsed.cmd)) {
+      varMap.clear()
+    }
+  }
+
+  return { snapshots, pureAssignIdx }
+}
+
+/** 从只读子句参数段解析已绑定的 PowerShell 路径变量（直接 `$var` 与简单 `Join-Path $var 'child'`），未绑定路径变量记入 fail-closed 清单 */
+function resolveClauseVarPaths(
+  rest: string,
+  varMap: ReadonlyMap<string, string>,
+  cwd: string,
+): { paths: string[]; unresolvedPathVars: string[] } {
+  const paths: string[] = []
+  const unresolvedPathVars: string[] = []
+  if (rest.trim() === '') return { paths, unresolvedPathVars }
+
+  const afterJoinPath = rest.replace(
+    /\bjoin-path\s+(?:-(?:path|literalpath)\s+)?(?:\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)\})\s+(?:-childpath\s+)?(?:'([^']*)'|"([^"$`]*)")/gi,
+    (_m, v1: string | undefined, v2: string | undefined, sq: string | undefined, dq: string | undefined) => {
+      const varName = (v1 ?? v2 ?? '').trim()
+      const key = varName.toLowerCase()
+      const base = varMap.get(key)
+      const child = (sq ?? dq ?? '').trim()
+      if (base != null && child !== '') {
+        const joined = joinShellVarBaseAndChild(base, child)
+        if (joined !== '') paths.push(joined)
+      } else if (varName !== '' && !SHELL_BUILTIN_IGNORE_VARS.has(key)) {
+        unresolvedPathVars.push('$' + varName)
+      }
+      return ' '
+    },
+  )
+
+  const cleaned = afterJoinPath
+    .replace(/'[^']*'/g, ' ')
+    .replace(/"(?:\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)\})"/g, (_m, v1: string | undefined, v2: string | undefined) => {
+      const v = (v1 ?? v2 ?? '').trim()
+      return v !== '' ? '$' + v : ' '
+    })
+    .replace(/"[^"]*"/g, ' ')
+
+  for (const m of cleaned.matchAll(/(?:^|[\s=,:(\[@])(?:\$([A-Za-z_][A-Za-z0-9_]*)|\$\{([A-Za-z_][A-Za-z0-9_]*)\})(?=$|[\s,;)@\]])/g)) {
+    const varName = (m[1] ?? m[2] ?? '').trim()
+    const key = varName.toLowerCase()
+    if (varName === '' || SHELL_BUILTIN_IGNORE_VARS.has(key)) continue
+    const matchIdx = m.index ?? 0
+    const prefixLen = m[0].startsWith('$') ? 0 : 1
+    const before = cleaned.slice(0, matchIdx + prefixLen).trimEnd().replace(/[:=]+$/, '').trimEnd()
+    const prevFlag = /(?:^|\s)(-[A-Za-z][A-Za-z0-9_-]*)$/.exec(before)?.[1]?.toLowerCase() ?? ''
+    if (prevFlag !== '' && SHELL_NON_PATH_VALUE_FLAGS.has(prevFlag)) continue
+    const resolved = varMap.get(key)
+    if (resolved != null) {
+      paths.push(isAbsolute(resolved) || UNC_PATH_PREFIX_RE.test(resolved) ? resolved : resolve(cwd, resolved))
+    } else {
+      unresolvedPathVars.push('$' + varName)
+    }
+  }
+
+  return {
+    paths: [...new Set(paths)],
+    unresolvedPathVars: [...new Set(unresolvedPathVars)],
+  }
+}
+
 /** 规则 A：校验命令中命中的只读列举/读取子句，所有路径严格要求命中 `canRead`（不因 `canWrite(projectRoot)` 豁免） */
 function shellReadCommandDenialOf(scope: ReadScope, command: string, cwd: string): string | undefined {
-  for (const clause of collectShellClauses(command)) {
+  const clauses = collectShellClauses(command)
+  const { snapshots, pureAssignIdx } = collectShellLiteralVarPaths(clauses, cwd)
+  for (let i = 0; i < clauses.length; i += 1) {
+    if (pureAssignIdx.has(i)) continue
+    const clause = clauses[i]
     const parsed = extractClauseCommand(clause.text)
     if (parsed == null) continue
     const isDirList = SHELL_DIR_LIST_CMDS.has(parsed.cmd)
     const isReadFile = SHELL_READ_FILE_CMDS.has(parsed.cmd)
     if (!isDirList && !isReadFile) continue
+    const varResolved = resolveClauseVarPaths(parsed.rest, snapshots[i] ?? new Map(), cwd)
     const clausePaths = [
       ...new Set([
         ...shellPathsOf(clause.text, cwd),
         ...shellProjectRelPathsOf(clause.text, cwd),
+        ...varResolved.paths,
       ]),
     ]
     if (isDirList && clausePaths.length === 0) {
@@ -675,6 +885,12 @@ function shellReadCommandDenialOf(scope: ReadScope, command: string, cwd: string
         return scope.spec.denyText + '（禁止搜索工作目录）：' + cwdAbs
       }
       continue
+    }
+    if (
+      varResolved.unresolvedPathVars.length > 0
+      && (isDirList || (!clause.piped && SHELL_PATH_POSITIONAL_READ_CMDS.has(parsed.cmd)))
+    ) {
+      return scope.spec.denyText + '（只读命令含未绑定路径变量）：' + varResolved.unresolvedPathVars[0]
     }
     for (const abs of clausePaths) {
       if (isTrustedRuntimeExecutable(abs)) continue
@@ -789,7 +1005,8 @@ export function denialOf(scope: ReadScope, input: DenialInput): string | undefin
   const cwd = String(input.cwd ?? '').trim() === '' ? scope.project : String(input.cwd)
 
   if (FORBIDDEN_SUBAGENT_COORD_TOOLS.has(name)) {
-    return '受控写手/审稿子代理禁止调用多代理协同/等待工具（' + name + '）；请勿等待其他节点，直接基于当前已授权素材与上游产物完成本节（缺失项写入【待确认】）并尽快通过 structured_output 提交'
+    const submitTool = scope.spec.readOnly === true ? 'structured_output_reviewer' : 'structured_output_writer'
+    return '受控写手/审稿子代理禁止调用多代理协同/等待工具（' + name + '）；请勿等待其他节点，直接基于当前已授权素材与上游产物完成本节（缺失项写入【待确认】）并尽快通过 ' + submitTool + ' 提交'
   }
 
   if (SOLUTION_CHAT_TOOLS.has(name)) {
@@ -830,10 +1047,16 @@ export function denialOf(scope: ReadScope, input: DenialInput): string | undefin
       }
       return undefined
     }
+    const targetHint = (scope.targetMdPaths ?? [])[0] ?? ''
     for (const raw of paths) {
       const abs = isAbsolute(raw) ? raw : resolve(cwd, raw)
       if (!canWrite(scope.spec, abs)) {
-        return '写范围外：本节只允许写项目目录内（且禁止写 .plan-board/、素材库/）：' + abs
+        if (isDeniedWriteFile(scope.spec, abs)) {
+          return '写范围外：禁止覆盖其他节点的产物文件'
+            + (targetHint !== '' ? '（本节目标产物为 ' + targetHint + '）' : '')
+            + '：' + abs
+        }
+        return '写范围外：本节只允许写项目目录内（且禁止写 .plan-board/、素材库/ 及其他节点产物）：' + abs
       }
     }
     return undefined

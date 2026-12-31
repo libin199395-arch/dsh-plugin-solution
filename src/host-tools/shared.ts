@@ -81,6 +81,8 @@ export const SOLUTION_HOST_TOOL_NAMES = [
   'solution_originals',
 ] as const
 
+export type SolutionHostToolName = (typeof SOLUTION_HOST_TOOL_NAMES)[number]
+
 export interface ProjectCandidate {
   name: string
   project: string
@@ -1719,10 +1721,46 @@ export type FixedTemplateSummary =
     missingVars: string[]
     aiSlotCount: number
     tableAiSlotCount: number
+    warnings: string[]
     summaryText: string
   }
 
-/** 固定模板静态预检：校验占位符闭合语法，并统计变量、缺失变量与独立行/表格内 AI 槽位。 */
+const EXPLICIT_SCALAR_OR_CALC_SLOT_RE = /(?:仅输出|只输出|只填|仅填|直接填|填一个).{0,6}(?:数字|数值|金额|年份|日期|百分比|占比|人数|数量)|(?:求和|相加|相减|乘以|除以|四则运算|算数|算术|加总|累加)/
+const SCALAR_METRIC_SLOT_RE = /(?:单一数值|数值|金额|投资额|总投资|造价|费用|占比|比例|百分比|合计|总计|小计|数量|总数|个数|台套数|年份|日期|时间|工期|周期|面积|长度|人数|单价|税率|利率|增长率|计算|求和|乘以|除以|仅输出数字|只填数值)/
+const PROSE_INTENT_SLOT_RE = /(?:分析|概述|概括|综述|简述|阐述|论述|论证|剖析|评价|评估|总结|提炼|说明|介绍|描述|建议|措施|对策|策略|方案|亮点|优势|风险|机制|理由|依据|背景|要点|思路|成效|效益)/
+
+function collectFixedTemplateWarnings(slots: ReturnType<typeof extractAiSlotsWithContext>): string[] {
+  const warnings: string[] = []
+  if (slots.length >= 4) {
+    warnings.push(
+      `含 ${slots.length} 个 AI 槽位（运行时将串行逐个调用模型），建议合并为 1–2 个语义完整的块级槽位，或将确定性数据改为前置表单变量 / 表格公式 / 脚本直出`,
+    )
+  }
+  const fragmentedNames: string[] = []
+  const seenFrag = new Set<string>()
+  for (const s of slots) {
+    if (s.inTableCell !== true && s.inlineInText !== true) continue
+    const combined = `${s.key.trim()} ${s.guide.trim()}`
+    const isExplicitScalarOrCalc = EXPLICIT_SCALAR_OR_CALC_SLOT_RE.test(combined)
+    const isPureScalarMetric = SCALAR_METRIC_SLOT_RE.test(combined) && !PROSE_INTENT_SLOT_RE.test(combined)
+    if (!isExplicitScalarOrCalc && !isPureScalarMetric) continue
+    const name = s.key.trim()
+    if (name !== '' && !seenFrag.has(name)) {
+      seenFrag.add(name)
+      fragmentedNames.push(name)
+    }
+  }
+  if (fragmentedNames.length > 0) {
+    const shown = fragmentedNames.slice(0, 6).join('、')
+    const suffix = fragmentedNames.length > 6 ? ` 等 ${fragmentedNames.length} 项` : ''
+    warnings.push(
+      `疑似单值/算术类碎片 AI 槽位（${shown}${suffix}），建议优先改为前置表单 \`{{key}}\`、Markdown 表格公式或 \`script\` 脚本直出`,
+    )
+  }
+  return warnings
+}
+
+/** 固定模板静态预检：校验占位符闭合语法，统计变量/缺失变量/AI 槽位，并对过多或疑似单值/算术碎片 AI 槽位给出温和预警。 */
 export function inspectFixedTemplateSummary(tpl: string, vars: VarTable): FixedTemplateSummary {
   const pv = previewVars(tpl, vars)
   if (pv.error != null && pv.error !== '') {
@@ -1733,18 +1771,24 @@ export function inspectFixedTemplateSummary(tpl: string, vars: VarTable): FixedT
   const slots = extractAiSlotsWithContext(tpl)
   const aiSlotCount = slots.length
   const tableAiSlotCount = slots.filter((s) => s.inTableCell).length
+  const warnings = collectFixedTemplateWarnings(slots)
   const aiPart = tableAiSlotCount > 0
     ? `AI 槽位 ${aiSlotCount} 个（其中 ${tableAiSlotCount} 个在表格单元格内）`
     : `AI 槽位 ${aiSlotCount} 个`
   const missingPart = missingVars.length > 0
     ? `；当前未填变量：${missingVars.slice(0, 12).join('、')}${missingVars.length > 12 ? ` 等 ${missingVars.length} 项` : ''}`
     : ''
+  const baseSummary = `变量 ${usedVars.length} 个，${aiPart}${missingPart}`
+  const summaryText = warnings.length > 0
+    ? `${baseSummary}；提示：${warnings.join('；')}`
+    : baseSummary
   return {
     ok: true,
     usedVars,
     missingVars,
     aiSlotCount,
     tableAiSlotCount,
-    summaryText: `变量 ${usedVars.length} 个，${aiPart}${missingPart}`,
+    warnings,
+    summaryText,
   }
 }

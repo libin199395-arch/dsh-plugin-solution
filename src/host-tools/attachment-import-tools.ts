@@ -24,6 +24,7 @@ import { renderXlsxForEdit, searchXlsxWorkbook } from '../xlsxedit.js'
 import { parseXlsxFile, renderXlsxToMarkdown } from '../xlsxparse.js'
 import { agentCwdOf, assertNotScopedSubagent, castImageAttachmentRef, hostAssetRootOf, hostProjectBaseOf, type HostToolsDeps, imageAttachmentRefSchema, imageMetaSchema, inspectRasterImageMeta, listRegisteredProjects, MAX_SVG_READ_BYTES, parseSvgReadableInfo, RASTER_IMAGE_EXTS, readFileHeadBytes, resolveScenarioByQuery, resolveWhitelistedAttachment, scenarioCandidateSchema, textBlock, uiActionSchema } from './shared.js'
 import { buildConfirmTargetKey, checkLibraryConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter } from './confirm-guard.js'
+import { formatToolManualPointer } from './assistant-manuals.js'
 import {
   buildAttachmentCacheKey,
   estimateWorkbookCacheBytes,
@@ -118,34 +119,34 @@ function parsePageNumberQuery(queryRaw: string): number | null {
 export function buildReadAttachmentTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_read_attachment',
-    description: '只读解析用户上传的附件（100% 纯 TS、零 Python/原生二进制，兼容鸿蒙）：支持 .docx（最高 200MB，自动跳过大图媒体仅极速提取正文、表格与目录结构；默认 mode="full" 全量无损读取，完整保留首个标题前的前置条款/表格与文本框内容，兼容无标题纯段落文档）、.doc（支持标准 OLE2、RTF、HTML/MHTML/XML 与最高 200MB 改后缀 .docx 全部变体）、.xlsx（工作表清单与带坐标 Markdown 表格；sectionQuery 未命中工作表名时自动降级全工作簿单元格关键词检索，亦支持只读解析当前项目 _源/...xlsx 与 成果/...xlsx）、.pptx（每页标题、要点、表格与演讲备注）、.pdf（文字层与中文 CMap 提取及扫描件自动识别）、.md / .txt / .json / .csv，以及图片附件 .png / .jpg / .jpeg / .webp / .gif 与 .svg。支持 offset 分页续读超长文档，以及 sectionQuery 标题/页号/表名匹配与正文/单元格关键词智能降级检索。严格限定在 home-im-uploads、当前项目素材库及项目 _源/成果 .xlsx 白名单内。',
+    description: `纯 TS 只读解析白名单上传附件（home-im-uploads/项目素材库/项目 _源与成果 .xlsx）：支持 .docx/.doc（最高 200MB，自动跳过大图媒体，默认 mode="full" 全量无损含前置表格/文本框）、.xlsx（支持单/多表与关键词降级检索）、.pptx、.pdf（文字层/扫描件识别）、.md/.txt/.json/.csv 及图片/.svg。大文档先 tocOnly=true 看目录再按 sectionQuery 或 offset 分段精读。${formatToolManualPointer('solution_read_attachment')}`,
     parameters: {
-      file: { type: 'string', required: true, description: '附件文件名、相对路径或上传消息里的路径' },
-      project: { type: 'string', description: '关联方案项目名称或路径标识（省略时自动按当前会话目录匹配）' },
+      file: { type: 'string', required: true, description: '附件文件名或相对路径' },
+      project: { type: 'string', description: '可选：关联项目名或路径（省时按会话目录匹配）' },
       mode: {
         type: 'string',
         enum: ['full', 'outline'],
-        description: "可选（仅影响 .docx）：'full'（默认，全量无损读取含文首条款/表格/文本框，兼容无标题文档）或 'outline'（沿用方案建树口径跳过封面/目录前置内容）",
+        description: "可选（.docx）：'full'（默认全量无损）或 'outline'（跳过封面目录）",
       },
-      sectionQuery: { type: 'string', description: '可选：按章节号/标题/页号精准读取；对 .xlsx 按工作表名或 1 起序号筛选；标题未命中时自动降级为表格感知全文关键词/条款号段落检索并返回精确 offset' },
+      sectionQuery: { type: 'string', description: '可选：章节号/标题/页号/表名查询（未命中降级全文关键词检索）' },
       sheets: {
         type: 'array',
         items: { type: 'string' },
-        description: '可选（仅 .xlsx）：单次批量读取多张工作表，支持传入多个表名、1 起序号字符串、子串或 ["*"] 全部工作表；匹配多张表且未传 maxRows 时默认每表取前 30 行',
+        description: '可选（.xlsx）：批量读多表（表名/1 起序号/["*"]，默认每表 30 行）',
       },
       includeToc: {
         type: 'boolean',
-        description: '可选：是否输出完整章节目录（最多渲染 400 节）/工作表清单；默认仅首次全览或查询未命中时输出目录，续读（offset>0）或定向查询命中时自动折叠为 1 行摘要以节省上下文',
+        description: '可选：是否输出完整目录/表清单（最多 400 节；续读/定向命中默认折叠）',
       },
       tocOnly: {
         type: 'boolean',
-        description: '可选：设为 true 时仅返回完整章节目录树（.docx / .pptx / .pdf / .md，最多 400 节）或工作表清单（.xlsx），不返回正文内容，适合 100+ 节大模板先看全貌再按 sectionQuery 分章精读',
+        description: '可选：true 仅返完整目录树或工作表清单，适合大文档先看全貌',
       },
-      rowStart: { type: 'integer', description: '可选（仅 .xlsx）：1 起 Excel 行号，读取大表指定行区间（与首行表头一并返回）' },
-      maxRows: { type: 'integer', description: '可选（仅 .xlsx）：单表最大返回行数（范围 10–2000；省略时单表精准读取默认 2000 行，sheets 批量多表默认 30 行，整本浏览默认 200 行）' },
-      tailRows: { type: 'integer', description: '可选（仅 .xlsx）：大于 0 时直读每张匹配工作表的首行表头 + 末尾 N 个非空行（便于查看底部合计行）' },
-      offset: { type: 'integer', description: '可选：分页续读起始字符偏移量（非负整数，默认 0）；当上次返回 truncated=true 时传入 nextOffset 续读后文' },
-      maxChars: { type: 'integer', description: '返回正文的最大字符数（默认 12000，范围 500–40000）' },
+      rowStart: { type: 'integer', description: '可选（.xlsx）：1 起起始行号（含首行表头）' },
+      maxRows: { type: 'integer', description: '可选（.xlsx）：单表最大行数（10–2000）' },
+      tailRows: { type: 'integer', description: '可选（.xlsx）：直读表头+末尾 N 非空行' },
+      offset: { type: 'integer', description: '可选：分页续读字符偏移（默认 0，传 nextOffset 续读）' },
+      maxChars: { type: 'integer', description: '可选：最大字符数（默认 12000，500–40000）' },
     },
     output: {
       schema: {
@@ -1354,16 +1355,16 @@ export function buildImportProjectConfirmPresentation(
 export function buildImportProjectTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_import_project',
-    description: '基于用户上传的已有方案文档（.docx / .md / .txt）导入并创建新的方案项目。支持 scenario（默认，按所选场景匹配章节并将已匹配章节直接标为已完成）与 original（按原文档目录直接建树）两种模式。强制二次确认：首次调用省略 confirmed（或传 false）仅解析文档并返回导入预览摘要，绝不写盘；须先向用户展示建议项目名、识别章节数、自动匹配直标完成节点数、待生成节点数与未匹配摘要，获得明确同意后再传 confirmed=true 执行导入并返回打开项目动作。',
+    description: `导入白名单已有方案文档（.docx/.md/.txt）创建新项目：支持 scenario（默认按场景匹配并直标已完成）与 original（按原文档目录建树）。须跨轮 confirmToken 二次确认（首次仅返回导入预览不写盘）。${formatToolManualPointer('solution_import_project')}`,
     parameters: {
-      file: { type: 'string', required: true, description: '待导入的方案文档（.docx / .md / .txt，位于 home-im-uploads 或当前项目素材库）' },
-      scenario: { type: 'string', description: '目标场景名称（mode=scenario 时必填，支持精确或唯一模糊匹配；mode=original 时可省略）' },
-      name: { type: 'string', description: '新方案项目名称（省略时根据原文件名自动推导建议项目名）' },
-      mode: { type: 'string', enum: ['scenario', 'original'], description: '导入模式：scenario（默认，按场景匹配）或 original（按原文档目录直接建树）' },
-      includePrereqs: { type: 'boolean', description: '可选（mode=original 时生效，默认开启）：优先带入指定或自动匹配的场景前置环节，无场景时自动带入内置通用前置环节（不进正文合稿）；传 false 可关闭' },
-      maxTreeDepth: { type: 'integer', description: '可选（mode=original 时生效）：目录树最大拆分深度（1–9，默认 4；传 9 表示全部层级展开）；超出深度的 5–9 级子标题自动无损折入对应上级节点正文' },
-      confirmed: { type: 'boolean', description: '确认标志：仅当用户明确同意后传 true；未传或 false 时只返回待确认预览' },
-      confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认导入时原样回传（严禁同轮自批）' },
+      file: { type: 'string', required: true, description: '待导入白名单文档（.docx/.md/.txt）' },
+      scenario: { type: 'string', description: '目标场景名（mode=scenario 必填；original 可省）' },
+      name: { type: 'string', description: '可选：新项目名（省时自动推导）' },
+      mode: { type: 'string', enum: ['scenario', 'original'], description: '导入模式：scenario（默认）或 original' },
+      includePrereqs: { type: 'boolean', description: '可选（original 默认 true）：带入场景或通用前置环节' },
+      maxTreeDepth: { type: 'integer', description: '可选（original）：最大目录深度（1–9，默认 4，超深自动折入正文）' },
+      confirmed: { type: 'boolean', description: '确认标志：用户同意后传 true；否则仅预览' },
+      confirmToken: { type: 'string', description: '跨轮确认令牌（原样回传上次预览值）' },
     },
     output: {
       schema: {

@@ -47,6 +47,8 @@ export interface ScopeSpec {
   writeFiles: string[]
   /** 闸门用：禁止写的目录（绝对路径，优先级高于 writeRoots，例如 .plan-board/、素材库/） */
   writeDenyRoots: string[]
+  /** 闸门用：禁止写的具体文件（绝对路径，优先级高于 writeRoots，例如其他任务节点产物与表单产物） */
+  writeDenyFiles?: string[]
   /** 本节允许的技能名（同时用于 skill 工具白名单） */
   skills: string[]
   /** 命中工作台私有版本的技能映射（skillName -> 私有 SKILL.md 绝对路径）；存在时禁止调用全局 skill 工具 */
@@ -61,8 +63,8 @@ export interface ScopeInput {
   /** 项目根（绝对） */
   project: string
   unit: Pick<Unit, 'id' | 'output' | 'figures' | 'products' | 'deps' | 'externalDeps' | 'skills' | 'lastReject'>
-  /** 板子上的全部节点（把 deps 的 id 换成产物路径） */
-  nodes: ReadonlyArray<Pick<Unit, 'id' | 'output' | 'type' | 'form'>>
+  /** 板子上的全部节点（把 deps 的 id 换成产物路径，并收集其他任务节点产物用于防误覆盖禁写） */
+  nodes: ReadonlyArray<Pick<Unit, 'id' | 'output' | 'type' | 'form'> & Partial<Pick<Unit, 'figures' | 'products'>>>
   /** 本节材料（绝对路径，已解析） */
   materials?: readonly string[]
   /** true = 打回重做，上一版进必读 */
@@ -338,12 +340,60 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
     ? [...kbAssetDirs]
     : [work, snapshotRoot, ...skillDirs, ...kbAssetDirs].filter((x) => x !== '')
   // 2026-11-26（配了必检、多写不拦）：写手在项目目录内均可写，仅禁止写出项目目录外及 .plan-board/、素材库/；审稿保持只读
+  // Prompt 726：同时将板子上所有其他任务节点已声明的产物加入文件级禁写清单（writeDenyFiles），防止跨节点覆盖
   const projectRoot = String(project ?? '').trim() === '' ? '' : resolve(project)
   const writeFiles: string[] = []
   const writeRoots = readOnly || projectRoot === '' ? [] : [projectRoot]
   const writeDenyRoots = readOnly || projectRoot === ''
     ? []
     : [join(projectRoot, '.plan-board'), join(projectRoot, '素材库')]
+  const writeDenyFiles: string[] = []
+  if (!readOnly && projectRoot !== '') {
+    const ownWriteKeys = new Set<string>()
+    for (const ownAbs of [output, ...figuresAbs, ...productsAbs]) {
+      if (String(ownAbs ?? '').trim() === '') continue
+      const lex = lexicalScopePath(ownAbs)
+      const can = canonicalScopePath(ownAbs)
+      if (lex !== '') ownWriteKeys.add(lex)
+      if (can !== '') ownWriteKeys.add(can)
+    }
+    const seenDenyFile = new Set<string>()
+    const addDenyFile = (absPath: string): void => {
+      const clean = String(absPath ?? '').trim()
+      if (clean === '') return
+      const lex = lexicalScopePath(clean)
+      const can = canonicalScopePath(clean)
+      if ((lex !== '' && ownWriteKeys.has(lex)) || (can !== '' && ownWriteKeys.has(can))) return
+      const dedupKey = can !== '' ? can : lex
+      if (dedupKey === '' || seenDenyFile.has(dedupKey)) return
+      seenDenyFile.add(dedupKey)
+      writeDenyFiles.push(clean)
+    }
+    const selfId = String(input.unit.id ?? '')
+    for (const n of input.nodes) {
+      if (n == null || n.type !== 'task') continue
+      if (String(n.id ?? '') === selfId) continue
+      if (n.form != null) {
+        addDenyFile(outputAbs(project, formOutputRel(n)))
+      }
+      const outRel = String(n.output ?? '').trim()
+      if (outRel !== '') {
+        addDenyFile(outputAbs(project, outRel))
+      }
+      if (Array.isArray(n.figures)) {
+        for (const f of n.figures) {
+          const rel = String(f ?? '').trim()
+          if (rel !== '') addDenyFile(outputAbs(project, rel))
+        }
+      }
+      if (Array.isArray(n.products)) {
+        for (const p of n.products) {
+          const rel = String(p ?? '').trim()
+          if (rel !== '') addDenyFile(outputAbs(project, rel))
+        }
+      }
+    }
+  }
 
   const denyText = readOnly
     ? '审稿只读范围外：只允许读「本节生成内容 / 上游依赖产物 / 本节关联素材」（请勿继续搜索其他路径，缺参考直接标「无法核对（缺参考）」）'
@@ -355,6 +405,7 @@ export function scopeOf(input: ScopeInput): ScopeSpec {
     writeRoots,
     writeFiles,
     writeDenyRoots,
+    writeDenyFiles,
     skills: readOnly ? [] : [...skillNameSet],
     ...(!readOnly && Object.keys(privateSkillFiles).length > 0 ? { privateSkillFiles } : {}),
     ...(readOnly ? { readOnly: true } : {}),
@@ -380,7 +431,30 @@ export function canRead(spec: ScopeSpec, abs: string): boolean {
   return false
 }
 
-/** 允许写的绝对路径（禁止目录优先级高于允许目录；词法与真实路径双重核验） */
+/** 判断绝对路径是否命中单文件禁写清单（词法 + 真实路径双重核验，防 symlink / 目录联接指向兄弟节点产物绕过） */
+export function isDeniedWriteFile(spec: ScopeSpec, abs: string): boolean {
+  const raw = String(abs ?? '').trim()
+  if (raw === '') return false
+  const list = spec.writeDenyFiles ?? []
+  if (list.length === 0) return false
+  const targetLex = lexicalScopePath(raw)
+  const targetCan = canonicalScopePath(raw)
+  if (targetLex === '' && targetCan === '') return false
+  for (const f of list) {
+    if (String(f ?? '').trim() === '') continue
+    const denyLex = lexicalScopePath(f)
+    const denyCan = canonicalScopePath(f)
+    if (
+      (denyLex !== '' && targetLex !== '' && targetLex === denyLex)
+      || (denyCan !== '' && targetCan !== '' && targetCan === denyCan)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/** 允许写的绝对路径（禁止目录与禁止文件优先级高于允许目录；词法与真实路径双重核验） */
 export function canWrite(spec: ScopeSpec, abs: string): boolean {
   if (spec.readOnly === true) return false
   const raw = String(abs ?? '').trim()
@@ -399,6 +473,7 @@ export function canWrite(spec: ScopeSpec, abs: string): boolean {
       return false
     }
   }
+  if (isDeniedWriteFile(spec, raw)) return false
   for (const f of spec.writeFiles) {
     if (String(f ?? '').trim() === '') continue
     if (canonicalScopePath(f) === target) return true

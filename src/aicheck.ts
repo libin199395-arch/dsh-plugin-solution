@@ -163,7 +163,7 @@ export function buildAuditPrompt(input: AuditPromptInput): string {
     for (const m of materials) {
       lines.push('- 本节素材：' + m.path)
       if (m.sidecar != null && m.sidecar !== '') {
-        lines.push('  └─ 表格预解析文本：' + m.sidecar + '（只读审稿请直接 read 此文本，不要直接 read .xlsx 二进制文件）')
+        lines.push('  └─ 表格预解析文本：' + m.sidecar + '（只读审稿优先直接 read 此预解析文本，兼容不支持直读 .xlsx 二进制的环境）')
       }
     }
     for (const u of upstreams) {
@@ -173,7 +173,7 @@ export function buildAuditPrompt(input: AuditPromptInput): string {
           : '- 上游产物：' + u.path,
       )
       if (u.sidecar != null && u.sidecar !== '') {
-        lines.push('  └─ 表格预解析文本：' + u.sidecar + '（只读审稿请直接 read 此文本，不要直接 read .xlsx 二进制文件）')
+        lines.push('  └─ 表格预解析文本：' + u.sidecar + '（只读审稿优先直接 read 此预解析文本，兼容不支持直读 .xlsx 二进制的环境）')
       }
     }
   }

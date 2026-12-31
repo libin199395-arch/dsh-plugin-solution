@@ -38,7 +38,7 @@ import {
   type ExtractedSessionChat,
   type SessionMetrics,
 } from '../session-diag.js'
-import { readSessionLog, statSessionLog } from '../sessionlog.js'
+import { readSessionLog, statSessionLog, withSessionLogLookupBatch } from '../sessionlog.js'
 import { boardFile, eventsFile, load, readAllEvents, type Event } from '../store.js'
 import { assetRootOf, dirKey, type RouteDeps } from './shared.js'
 
@@ -290,7 +290,9 @@ export function resolveImSessionMessagesCached(
   const hasLive = live != null && live.length > 0
 
   let injected: unknown[] | null = null
+  let triedInjected = false
   if (sid !== '' && !hasLive && typeof deps.readSessionEvents === 'function') {
+    triedInjected = true
     try {
       const r = deps.readSessionEvents(sid)
       if (Array.isArray(r) && r.length > 0) injected = r
@@ -299,7 +301,12 @@ export function resolveImSessionMessagesCached(
   const hasInjected = injected != null && injected.length > 0
 
   const dshHome = resolveDshHomeForIm(deps)
-  const logStat = (!hasLive && !hasInjected && sid !== '') ? statSessionLog(dshHome, sid) : null
+  // 防御性加固：若外部注入的 readSessionEvents 已探测过且返回空数组，在批量窗口内做 O(1) 增量查盘，避免触发重复 force=true 全盘扫描
+  const logStat = (!hasLive && !hasInjected && sid !== '')
+    ? (triedInjected
+      ? withSessionLogLookupBatch(dshHome, () => statSessionLog(dshHome, sid))
+      : statSessionLog(dshHome, sid))
+    : null
 
   // 快路径 1：空闲、无活跃报错且无 pending 时，磁盘 im-history 快照已存在、匹配 sessionId 且留足安全时间裕度不落后于 sessionLog → 跳过解压与事件扫描
   let snapshot: ImHistorySnapshot | null = null

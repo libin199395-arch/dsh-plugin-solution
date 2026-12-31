@@ -6,6 +6,7 @@
  */
 import { isAbsolute } from 'node:path'
 import { inflight } from '../control.js'
+import { getLiveSessionEvents } from '../driver.js'
 import { isDeliverableNode } from '../schema.js'
 import { load, readAllEvents, type Event } from '../store.js'
 import { HOME_IM_SCOPE, homeImThreadsFile, readIdeaThreads } from '../imstore.js'
@@ -141,11 +142,53 @@ export function createImSearchHandlers(cb: ImSearchRouteCallbacks): RouteHandler
         // 1) 扫描日常会话（首页 home:* 或项目内 idea:*）
         const threadsFile = isHome ? homeImThreadsFile(deps.stateDir) : undefined
         const ideas = readIdeaThreads(project, threadsFile)
+
+        let board = null as ReturnType<typeof load>['board'] | null
+        if (!isHome) {
+          try { board = load(project).board } catch { board = null }
+        }
+        const taskNodes = board != null
+          ? board.nodes.filter((n) => n.type === 'task' && !isDeliverableNode(board!.nodes, n))
+          : []
+
+        // DSH 0.4.0-rc.2：当冷会话数量较多且查询 >= 3 字时，借助宿主 `ctx.sessionSearch` FTS5 索引预筛冷盘会话，
+        // 仅在索引 `complete && !hasMore` 时跳过无命中的冷盘 zstd 解压；标题/快照/活体/笔记仍全量精确扫描。
+        let coldSessionFilter: Set<string> | null = null
+        const liveSidSet = new Set<string>()
+        if (deps.hostSessionSearch != null && rawQ.length >= 3) {
+          const coldSet = new Set<string>()
+          const classifySid = (sid: string): void => {
+            const clean = sid.trim()
+            if (clean === '' || liveSidSet.has(clean) || coldSet.has(clean)) return
+            const live = getLiveSessionEvents(clean, deps.driver)
+            if (live != null && live.length > 0) liveSidSet.add(clean)
+            else coldSet.add(clean)
+          }
+          for (const idea of ideas) classifySid(idea.sessionId)
+          for (const n of taskNodes) {
+            classifySid(String(n.childId ?? ''))
+            classifySid(String(n.review?.childId ?? ''))
+          }
+          if (coldSet.size >= 6) {
+            try {
+              coldSessionFilter = await deps.hostSessionSearch.filterMatchingSessionIds(rawQ, [...coldSet], 1500)
+            } catch {
+              coldSessionFilter = null
+            }
+          }
+        }
+        const shouldReadSessionEvents = (sid: string): boolean => {
+          const clean = sid.trim()
+          if (clean === '') return false
+          if (coldSessionFilter == null || liveSidSet.has(clean)) return true
+          return coldSessionFilter.has(clean)
+        }
+
         for (const idea of ideas) {
           const titleHits = countSubstringOccurrences(idea.title, qLow)
           const snapshot = readThreadHistorySnapshot(deps, project, isHome, idea.id)
           let msgs: ChatMessageItem[] = snapshot?.messages ?? []
-          if (idea.sessionId !== '') {
+          if (shouldReadSessionEvents(idea.sessionId)) {
             const rawEv = readEventsForSession(deps, idea.sessionId)
             if (rawEv.length > 0) {
               const extracted = extractChatMessagesFromEvents(rawEv, isHome ? {} : { projectDir: project })
@@ -169,13 +212,10 @@ export function createImSearchHandlers(cb: ImSearchRouteCallbacks): RouteHandler
 
         // 2) 项目作用域下扫描有会话/补充记录的节点会话（含 AI 审查历史）
         if (!isHome) {
-          let board = null as ReturnType<typeof load>['board'] | null
-          try { board = load(project).board } catch { board = null }
           if (board != null) {
             const events = readAllEvents(project)
             const notesByUnit = collectNotesByUnit(events)
             const inflightIds = new Set(inflight(project).map((x) => x.id))
-            const taskNodes = board.nodes.filter((n) => n.type === 'task' && !isDeliverableNode(board!.nodes, n))
             for (const n of taskNodes) {
               const sid = String(n.childId ?? '').trim()
               const reviewSid = String(n.review?.childId ?? '').trim()
@@ -186,7 +226,7 @@ export function createImSearchHandlers(cb: ImSearchRouteCallbacks): RouteHandler
               const fullTid = 'unit:' + n.id
               const titleHits = countSubstringOccurrences(n.title, qLow) + countSubstringOccurrences(n.id, qLow)
               const snap = readThreadHistorySnapshot(deps, project, false, fullTid)
-              const rawEv = sid !== '' ? readEventsForSession(deps, sid) : []
+              const rawEv = shouldReadSessionEvents(sid) ? readEventsForSession(deps, sid) : []
               const exMsgs = rawEv.length > 0
                 ? extractChatMessagesFromEvents(rawEv, { projectDir: project }).messages
                 : []
@@ -216,7 +256,7 @@ export function createImSearchHandlers(cb: ImSearchRouteCallbacks): RouteHandler
               let revRes = { count: 0, snippet: '', matchedIn: 'message' as 'message' | 'attachment' }
               if (reviewSid !== '') {
                 const revSnap = readThreadHistorySnapshot(deps, project, false, 'review:' + n.id)
-                const revEv = readEventsForSession(deps, reviewSid)
+                const revEv = shouldReadSessionEvents(reviewSid) ? readEventsForSession(deps, reviewSid) : []
                 const rexMsgs = revEv.length > 0
                   ? extractChatMessagesFromEvents(revEv, { projectDir: project }).messages
                   : []

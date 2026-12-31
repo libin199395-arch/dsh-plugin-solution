@@ -144,23 +144,23 @@ export interface LibraryFormatActionArgs {
 
 export const projectFormatIdParamSchema = {
   oneOf: [{ type: 'string' }, { type: 'null' }],
-  description: '可选：edit_format 时要绑定的全局合稿格式 ID 或精确名称；传空字符串 "" 或 null（或 resetFormat=true）表示恢复跟随场景/全局默认',
+  description: 'edit_format 绑定格式 ID/名（""/null 恢复默认）',
 } as const
 
 export const projectHeaderOverrideParamSchema = {
   oneOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }],
-  description: '可选：edit_format 时设置当前项目级页眉覆盖对象（支持 enabled/text/align/font/westFont/size/underline/showOnToc），传 null 表示清空项目级页眉覆盖',
+  description: 'edit_format 页眉覆盖（null 清空）',
 } as const
 
 export const projectFooterOverrideParamSchema = {
   oneOf: [{ type: 'object', additionalProperties: true }, { type: 'null' }],
-  description: '可选：edit_format 时设置当前项目级页脚覆盖对象（支持 pageNumber/text/align/font/westFont/size），传 null 表示清空项目级页脚覆盖',
+  description: 'edit_format 页脚覆盖（null 清空）',
 } as const
 
 export const formatPatchParamSchema = {
   type: 'object',
   additionalProperties: true,
-  description: '可选：edit_format（仅修改本项目 _源/格式.json，不改动全局格式库）或 create_format / update_format 时的格式补丁对象，支持 page / header / footer / toc / body / headings / headingNumbering / table / image（含 image.pageRules 数组，每项含 pattern/target("image"|"table"|"both")/size("A3"|"A4")/orientation("landscape"|"portrait")/ownPage）/ figureCaption / tableCaption / overrides',
+  description: '格式模块补丁（page/header/footer/toc/body/headings/headingNumbering/table/image.pageRules/figureCaption/tableCaption/overrides）',
 } as const
 
 export const projectFormatReadSchema = {

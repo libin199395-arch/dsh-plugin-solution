@@ -83,9 +83,25 @@ function renderImErrorCard(
   )
 }
 
+function formatImSpeedMetricTitle(m: {
+  turns: number
+  steps: number
+  tokPerSec: number
+  lastTokPerSec?: number
+}): string {
+  const lines = [`对话统计：${m.turns} 轮 ${m.steps} 步`]
+  if (m.tokPerSec > 0) {
+    if (typeof m.lastTokPerSec === 'number' && Number.isFinite(m.lastTokPerSec) && m.lastTokPerSec > 0) {
+      lines.push(`最近一步吐字速度：${m.lastTokPerSec} tok/s`)
+    }
+    lines.push(`会话平均吐字速度：${m.tokPerSec} tok/s（按模型流式首尾分片耗时计算，含思考输出，不含首字等待与工具执行耗时）`)
+  }
+  return lines.join('\n')
+}
+
 export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_STARTERS: any; IM_RESIZE_DIRS: any; aborting: boolean; activeId: string; activeRenderBlocks: any[]; activeThread: any; batchConfirmState: {
     [msgKey: string]: { decision: 'confirm' | 'cancel'; done: number; total: number } | undefined
-  }; buildConfirmFailureFeedbackMessage: (input: ConfirmFailureFeedbackInput) => string; canDesktopResize: any; canDockRight: boolean; canRenameActive: boolean; canSend: any; classifyMessageUiActions: any; clearAlertAndRerun: (unitId: string) => Promise<void>; commitRenameIdea: () => Promise<void>; confirmBusyMap: { [token: string]: boolean }; confirmDelRef: { current: HTMLDivElement | null }; confirmDeleteId: string; confirmLocalMap: {
+  }; buildConfirmFailureFeedbackMessage: (input: ConfirmFailureFeedbackInput) => string; canDesktopResize: any; canDockRight: boolean; canRenameActive: boolean; canSend: any; classifyMessageUiActions: any; clearAlertAndRerun: (unitId: string) => Promise<void>; clearAllAlerts?: () => Promise<void> | void; clearingAlerts?: boolean; commitRenameIdea: () => Promise<void>; confirmBusyMap: { [token: string]: boolean }; confirmDelRef: { current: HTMLDivElement | null }; confirmDeleteId: string; confirmLocalMap: {
     [token: string]: ConfirmLocalEntry | undefined
   }; copiedTranscript: boolean; imOrigNameByRef: Map<string, string>; imSearch: any; copiedTranscriptTimerRef: any; copyPlainText: any; counts: any; createNewIdea: (successToast?: string) => Promise<void>; deleteIdea: (t: ImThreadView) => Promise<void>; deletingThreadId: string; detail: ImMessagesResp | null; diagExpanded: boolean; dismissDiagAlert: (target: { threadId: string; unitId?: string | null; sessionId?: string | null; code?: string; at?: string }) => Promise<void>; displayAttachFileName: any; dockSide?: ImDockSide | null; dockedRight: boolean; dockedUnitId: string; doneLabelOfImTool: any; draft: string; dragOver: boolean; editingTitle: boolean; enterDock?: (side?: ImDockSide, unitId?: string, preserveScopeSwitch?: boolean) => void; enterRightDock: (unitId?: string, preserveScopeSwitch?: boolean) => void; exitDockMode: (opts?: { restoreModal?: boolean }) => void; expandedConfirmDetailMap: Record<string, boolean>; expandedConfirmGroupMap: Record<string, boolean>; expandedExpiredMap: Record<string, boolean>; expandedProcKeys: Record<string, boolean>; expandedShortcutMap: Record<string, boolean>; fileInputRef: { current: HTMLInputElement | null }; filteredResult: any; filteredThreads: any; fmtAttachBytes: any; fmtShortTime: any; focusAndDockUnit: (uid: string) => void; formatConfirmActionTitle: (act: ChatUiActionView) => string; formatImTokenMetricLabel: any; formatImTokenMetricTitle: any; formatImTranscriptMarkdown: any; formatToolArgsReadable: (argsText?: string) => ReadableToolArgsResult; getAttachFileBadge: any; getIdeaStarterPrompts: any; handleAbort: () => Promise<void>; handleAttachmentPrimaryClick: (att: ImAttachmentView) => void; handleBatchConfirmUiActions: (msgKey: string, tokens: readonly string[], decision: 'confirm' | 'cancel', opts?: { autoReceipt?: boolean; titlesByToken?: Record<string, string>; priorConfirmedItems?: ReadonlyArray<{ title?: string; message?: string }> }) => Promise<void>; handleCompDragLeave: (e: { currentTarget?: HTMLElement | null; relatedTarget?: unknown }) => void; handleCompDragOver: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleCompDrop: (e: { dataTransfer?: DataTransfer | null; preventDefault?: () => void; stopPropagation?: () => void }) => void; handleConfirmUiAction: (token: string, decision: 'confirm' | 'cancel', opts?: { silentToast?: boolean; skipReload?: boolean; onConfirmedMessage?: (message: string) => void; autoReceipt?: ConfirmAutoReceiptOption }) => Promise<SerialConfirmItemOutcome>; handleModalClose: () => void; handleModelPickerChange: (next: { provider: string; model: string; effort: string }) => void; handlePaste: (e: { clipboardData?: DataTransfer | null; preventDefault?: () => void }) => void; handleSend: (overrideText?: string, sendOpts?: { ignoreStaged?: boolean; fromAutoReceipt?: boolean }) => Promise<void>; hasAnyMetric: any; hasCriticalAlert: any; imSvg: any; imgLightboxPortal: any; interacting: boolean; isCompactDock: any; isDesktop: boolean; isGlobalActive: any; isHomeDir: any; isNarrowModal: any; isPinnedActive: any; isPreviewableImageExt: any; isReviewView: boolean; isThinking: boolean; jumpToDiagAlert: () => void; libPortal?: unknown; loadingMsgs: boolean; maskDownRef: { current: boolean }; maximized: boolean; metrics: any; mobileView: 'list' | 'chat'; modalInlineStyle: Record<string, string> | undefined; modalRef: { current: HTMLDivElement | null }; modelCatalog: any; modelCatalogLoading: any; onHeaderDoubleClick: (e: { target: unknown }) => void; onHeaderPointerDown: (e: {
     pointerId: number
@@ -95,8 +111,22 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
     clientY: number
     target: unknown
     currentTarget: HTMLElement
-  }) => void; onHeaderPointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onHeaderPointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; onResizePointerDown: any; onResizePointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onResizePointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; openLibraryQuickPicker?: () => Promise<void>; openOriginalsQuickPicker?: () => Promise<void>; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; openToolOutputModal: (tool: ImToolSummaryView) => void; origPortal: any; pinnedWindow: boolean; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; plusPortal: any; props: ImCenterModalProps; removeStagedFile: (fname: string) => void; saveReplyToUnitNote: (targetUnitId: string, text: string) => Promise<void>; saveTargetMsgId: string; saveTargetUnitId: any; savingNote: boolean; scopeDir: any; scopeFilter: string; scopeMenuOpen: boolean; scopeWrapRef: { current: HTMLDivElement | null }; search: string; selEffort: string; selModel: string; selProvider: string; sendActionLabel: any; sending: boolean; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setCopiedTranscript: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setExpandedConfirmDetailMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedConfirmGroupMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedExpiredMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedProcKeys: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedShortcutMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSaveTargetUnitId: any; setScopeFilter: (value: (string) | ((prev: string) => string)) => void; setScopeMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearch: (value: (string) | ((prev: string) => string)) => void; setSelEffort: (value: (string) | ((prev: string) => string)) => void; setSelModel: (value: (string) | ((prev: string) => string)) => void; setSelProvider: (value: (string) | ((prev: string) => string)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; setVisibleBlockLimit: (value: number | ((prev: number) => number)) => void; showHighContextHint: any; showStopBtn: any; showTokens: any; showTurnStep: any; showUnitMat: any; stageUploadFiles: (files: File[]) => Promise<void>; stagedBytesRef: { current: Map<string, number> }; stagedFiles: string[]; startRenameIdea: () => void; statusText: any; streamError: string; streamRef: { current: HTMLDivElement | null }; switchDockSide?: () => void; taRef: { current: HTMLTextAreaElement | null }; tab: ImTab; titleDraft: string; toggleMaximized: () => void; togglePinnedWindow: () => void; togglePlusMenu: () => void; toolOutputPortal: any; triggerUiAction: (act: ChatUiActionView) => void; uiActionLabelOf: any; uploading: boolean; visibleBlockLimit: number }): any {
-  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, buildConfirmFailureFeedbackMessage, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockSide, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterDock, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, isThinking, jumpToDiagAlert, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOriginalsQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, switchDockSide, taRef, tab, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit } = ctx
+  }) => void; onHeaderPointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onHeaderPointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; onResizePointerDown: any; onResizePointerMove: (e: { pointerId: number; clientX: number; clientY: number }) => void; onResizePointerUp: (e: { pointerId: number; currentTarget: HTMLElement }) => void; openLibraryQuickPicker?: () => Promise<void>; openOriginalsQuickPicker?: () => Promise<void>; openOrLocateImAttachment: (att: { name: string; ref?: string; bytes?: number }, action: 'open' | 'locate' | 'share') => Promise<void>; openToolOutputModal: (tool: ImToolSummaryView) => void; origPortal: any; pinnedWindow: boolean; plusBtnRef: { current: HTMLButtonElement | null }; plusOpen: boolean; plusPortal: any; props: ImCenterModalProps; removeStagedFile: (fname: string) => void; saveReplyToUnitNote: (targetUnitId: string, text: string) => Promise<void>; saveTargetMsgId: string; saveTargetUnitId: any; savingNote: boolean; scopeDir: any; scopeFilter: string; scopeMenuOpen: boolean; scopeWrapRef: { current: HTMLDivElement | null }; search: string; selEffort: string; selModel: string; selProvider: string; sendActionLabel: any; sending: boolean; setActiveId: (value: (string) | ((prev: string) => string)) => void; setConfirmDeleteId: (value: (string) | ((prev: string) => string)) => void; setCopiedTranscript: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDiagExpanded: (value: (boolean) | ((prev: boolean) => boolean)) => void; setDraft: (value: (string) | ((prev: string) => string)) => void; setEditingTitle: (value: (boolean) | ((prev: boolean) => boolean)) => void; setExpandedConfirmDetailMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedConfirmGroupMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedExpiredMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedProcKeys: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setExpandedShortcutMap: (value: (Record<string, boolean>) | ((prev: Record<string, boolean>) => Record<string, boolean>)) => void; setMobileView: (value: ('list' | 'chat') | ((prev: 'list' | 'chat') => 'list' | 'chat')) => void; setSaveTargetMsgId: (value: (string) | ((prev: string) => string)) => void; setSaveTargetUnitId: any; setScopeFilter: (value: (string) | ((prev: string) => string)) => void; setScopeMenuOpen: (value: (boolean) | ((prev: boolean) => boolean)) => void; setSearch: (value: (string) | ((prev: string) => string)) => void; setSelEffort: (value: (string) | ((prev: string) => string)) => void; setSelModel: (value: (string) | ((prev: string) => string)) => void; setSelProvider: (value: (string) | ((prev: string) => string)) => void; setStreamError: (value: (string) | ((prev: string) => string)) => void; setTab: (value: (ImTab) | ((prev: ImTab) => ImTab)) => void; setTitleDraft: (value: (string) | ((prev: string) => string)) => void; setVisibleBlockLimit: (value: number | ((prev: number) => number)) => void; showHighContextHint: any; showStopBtn: any; showTokens: any; showTurnStep: any; showUnitMat: any; stageUploadFiles: (files: File[]) => Promise<void>; stagedBytesRef: { current: Map<string, number> }; stagedFiles: string[]; startRenameIdea: () => void; statusText: any; streamError: string; streamRef: { current: HTMLDivElement | null }; switchDockSide?: () => void; taRef: { current: HTMLTextAreaElement | null }; tab: ImTab; threads?: readonly ImThreadView[]; titleDraft: string; toggleMaximized: () => void; togglePinnedWindow: () => void; togglePlusMenu: () => void; toolOutputPortal: any; triggerUiAction: (act: ChatUiActionView) => void; uiActionLabelOf: any; uploading: boolean; visibleBlockLimit: number }): any {
+  const { HOME_IM_SCOPE, IM_HOME_STARTERS, IM_RESIZE_DIRS, aborting, activeId, activeRenderBlocks, activeThread, batchConfirmState, buildConfirmFailureFeedbackMessage, canDesktopResize, canDockRight, canRenameActive, canSend, classifyMessageUiActions, clearAlertAndRerun, clearAllAlerts, clearingAlerts, commitRenameIdea, confirmBusyMap, confirmDelRef, confirmDeleteId, confirmLocalMap, copiedTranscript, imOrigNameByRef, imSearch, copiedTranscriptTimerRef, copyPlainText, counts, createNewIdea, deleteIdea, deletingThreadId, detail, diagExpanded, dismissDiagAlert, displayAttachFileName, dockSide, dockedRight, dockedUnitId, doneLabelOfImTool, draft, dragOver, editingTitle, enterDock, enterRightDock, exitDockMode, expandedConfirmDetailMap, expandedConfirmGroupMap, expandedExpiredMap, expandedProcKeys, expandedShortcutMap, fileInputRef, filteredResult, filteredThreads, fmtAttachBytes, fmtShortTime, focusAndDockUnit, formatConfirmActionTitle, formatImTokenMetricLabel, formatImTokenMetricTitle, formatImTranscriptMarkdown, formatToolArgsReadable, getAttachFileBadge, getIdeaStarterPrompts, handleAbort, handleAttachmentPrimaryClick, handleBatchConfirmUiActions, handleCompDragLeave, handleCompDragOver, handleCompDrop, handleConfirmUiAction, handleModalClose, handleModelPickerChange, handlePaste, handleSend, hasAnyMetric, hasCriticalAlert, imSvg, imgLightboxPortal, interacting, isCompactDock, isDesktop, isGlobalActive, isHomeDir, isNarrowModal, isPinnedActive, isPreviewableImageExt, isReviewView, isThinking, jumpToDiagAlert, libPortal, loadingMsgs, maskDownRef, maximized, metrics, mobileView, modalInlineStyle, modalRef, modelCatalog, modelCatalogLoading, onHeaderDoubleClick, onHeaderPointerDown, onHeaderPointerMove, onHeaderPointerUp, onResizePointerDown, onResizePointerMove, onResizePointerUp, openLibraryQuickPicker, openOriginalsQuickPicker, openOrLocateImAttachment, openToolOutputModal, origPortal, pinnedWindow, plusBtnRef, plusOpen, plusPortal, props, removeStagedFile, saveReplyToUnitNote, saveTargetMsgId, saveTargetUnitId, savingNote, scopeDir, scopeFilter, scopeMenuOpen, scopeWrapRef, search, selEffort, selModel, selProvider, sendActionLabel, sending, setActiveId, setConfirmDeleteId, setCopiedTranscript, setDiagExpanded, setDraft, setEditingTitle, setExpandedConfirmDetailMap, setExpandedConfirmGroupMap, setExpandedExpiredMap, setExpandedProcKeys, setExpandedShortcutMap, setMobileView, setSaveTargetMsgId, setSaveTargetUnitId, setScopeFilter, setScopeMenuOpen, setSearch, setStreamError, setTab, setTitleDraft, setVisibleBlockLimit, showHighContextHint, showStopBtn, showTokens, showTurnStep, showUnitMat, stageUploadFiles, stagedBytesRef, stagedFiles, startRenameIdea, statusText, streamError, streamRef, switchDockSide, taRef, tab, threads, titleDraft, toggleMaximized, togglePinnedWindow, togglePlusMenu, toolOutputPortal, triggerUiAction, uiActionLabelOf, uploading, visibleBlockLimit } = ctx
+  const scopeThreads: readonly ImThreadView[] = Array.isArray(threads)
+    ? threads
+    : (Array.isArray(filteredThreads) ? filteredThreads : [])
+  let unitAlertCount = 0
+  let unitHasCriticalAlert = false
+  let dismissibleAlertCount = 0
+  for (const t of scopeThreads) {
+    if (t?.alert == null) continue
+    if (t.alert.shouldAbort !== true) dismissibleAlertCount += 1
+    if (t.kind === 'unit') {
+      unitAlertCount += 1
+      if (t.alert.shouldAbort === true) unitHasCriticalAlert = true
+    }
+  }
   const activeDockSide: ImDockSide | null = dockSide !== undefined ? dockSide : (dockedRight ? 'right' : null)
   const isDockedDesktop = activeDockSide != null && isDesktop
   const dockSideCls = isDockedDesktop ? (activeDockSide === 'left' ? ' is-docked-left' : ' is-docked-right') : ''
@@ -356,7 +386,17 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                 'aria-selected': tab === 'unit',
                 className: tab === 'unit' ? 'on' : '',
                 onClick: () => setTab('unit'),
-              }, '节点会话')
+              },
+                '节点会话',
+                unitAlertCount > 0
+                  ? h('span', {
+                    className: 'sw-im-seg-cnt ' + (unitHasCriticalAlert ? 'is-alert' : 'is-warn'),
+                    title: unitHasCriticalAlert
+                      ? `${unitAlertCount} 个节点有异常提示（含哨兵止损）`
+                      : `${unitAlertCount} 个节点有异常提示`,
+                  }, String(unitAlertCount))
+                  : null,
+              )
               : null,
             h('button', {
               type: 'button',
@@ -372,6 +412,18 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
             ),
           ),
         ),
+        dismissibleAlertCount > 0 && typeof clearAllAlerts === 'function'
+          ? h('div', { className: 'sw-im-alert-strip', role: 'status', 'aria-live': 'polite' },
+            h('span', { className: 'sw-im-alert-strip-txt' }, `${dismissibleAlertCount} 项异常提示`),
+            h('button', {
+              type: 'button',
+              className: 'sw-im-alert-strip-btn',
+              disabled: clearingAlerts === true,
+              title: '清除当前全部非阻断异常提示（高危哨兵止损将保留）',
+              onClick: () => { void clearAllAlerts() },
+            }, clearingAlerts === true ? '清除中…' : '全部清除'),
+          )
+          : null,
         h('div', { className: 'sw-im-list', role: 'listbox', 'aria-label': '会话列表' },
           filteredThreads.length === 0
             ? h('div', { className: 'sw-im-empty' },
@@ -919,8 +971,35 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         ]
                         : '暂无消息记录',
                 )
-                : [
-                  ...(() => {
+                : (() => {
+                    const isStreamRunning = detail.status === 'doing' || detail.status === 'review'
+                    let activeTailBlockIdx = -1
+                    let activeTailBlock: (typeof activeRenderBlocks)[number] | null = null
+                    let activeTailProc: ImProcessGroupView | null = null
+                    if (isStreamRunning) {
+                      for (let idx = activeRenderBlocks.length - 1; idx >= 0; idx -= 1) {
+                        const blk = activeRenderBlocks[idx]
+                        if (blk == null) continue
+                        if (blk.kind === 'user') break
+                        if (blk.process != null) {
+                          activeTailBlockIdx = idx
+                          activeTailBlock = blk
+                          activeTailProc = blk.process
+                          break
+                        }
+                      }
+                    }
+                    const livePhaseText = detail.livePhase != null && detail.livePhase !== ''
+                      ? detail.livePhase
+                      : (detail.status === 'review' ? '正在执行 AI 审查…' : '正在思考…')
+                    const candidateMergeLiveTail = isStreamRunning
+                      && activeTailProc != null
+                      && activeTailBlock != null
+                      && activeTailBlockIdx === activeRenderBlocks.length - 1
+                      && activeTailBlock.kind === 'process_only'
+                      && detail.diagCard == null
+                    let mergedLiveIntoTailProc = false
+
                     const searchFiltering = imSearch.chatSearchOpen && String(imSearch.chatSearchQ ?? '').trim() !== ''
                     const totalBlockCount = activeRenderBlocks.length
                     const hiddenBlockCount = !searchFiltering && totalBlockCount > visibleBlockLimit
@@ -983,7 +1062,7 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                     const hasProjectDeliverables = Array.isArray(props.nodes) && props.nodes.some(
                       (n) => n.deliverable === true && n.status !== 'canceled',
                     )
-                    return [...prefix, ...renderedBlocks.map((block, blockIdx) => {
+                    const blockNodes = renderedBlocks.map((block, blockIdx) => {
                     const isLatestAssistantMsg = (block.kind === 'assistant' || block.kind === 'process_only')
                       && blockIdx === renderedBlocks.length - 1
                     const isLastVisibleAssistantBlock = (block.kind === 'assistant' || block.kind === 'process_only')
@@ -1083,22 +1162,38 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         h('div', { className: 'sw-im-think-body' }, txt),
                       )
                     }
-                    const renderProcessBar = (proc: ImProcessGroupView, trailingThinking?: string): unknown => {
+                    const renderProcessBar = (proc: ImProcessGroupView, trailingThinking?: string, livePhaseForBar?: string): unknown => {
                       const expanded = expandedProcKeys[proc.key] === true
                       const trimmedTrailing = typeof trailingThinking === 'string' ? trailingThinking.trim() : ''
                       const lastStepThinking = proc.steps.length > 0 && typeof proc.steps[proc.steps.length - 1].thinking === 'string'
                         ? proc.steps[proc.steps.length - 1].thinking!.trim()
                         : ''
                       const showTrailingThinking = trimmedTrailing !== '' && trimmedTrailing !== lastStepThinking
-                      return h('div', { key: proc.key, className: 'sw-im-proc' },
+                      const livePhase = typeof livePhaseForBar === 'string' ? livePhaseForBar.trim() : ''
+                      const isLive = livePhase !== ''
+                      const compactProcSummary = isLive ? proc.summaryText.replace(/^执行过程\s*·\s*/, '').trim() : ''
+                      const headSummaryText = isLive
+                        ? (compactProcSummary !== '' ? `${livePhase} · ${compactProcSummary}` : livePhase)
+                        : proc.summaryText
+                      const headSummaryTitle = isLive
+                        ? `${livePhase}\n${proc.summaryText}`
+                        : proc.summaryText
+                      return h('div', {
+                        key: proc.key,
+                        className: 'sw-im-proc' + (isLive ? ' is-live' : ''),
+                        'data-proc-key': proc.key,
+                      },
                         h('button', {
                           type: 'button',
                           className: 'sw-im-proc-hd',
                           'aria-expanded': expanded,
                           onClick: () => setExpandedProcKeys((prev) => ({ ...prev, [proc.key]: !prev[proc.key] })),
                         },
-                          h('span', { className: 'sw-im-proc-dot' + (proc.hasError ? ' is-err' : ''), 'aria-hidden': 'true' }),
-                          h('span', { className: 'sw-im-proc-sum', title: proc.summaryText }, proc.summaryText),
+                          h('span', {
+                            className: 'sw-im-proc-dot' + (isLive ? ' is-run' : '') + (proc.hasError ? ' is-err' : ''),
+                            'aria-hidden': 'true',
+                          }),
+                          h('span', { className: 'sw-im-proc-sum', title: headSummaryTitle }, headSummaryText),
                           h('span', { className: 'sw-im-proc-tog' }, expanded ? '收起 ▴' : '展开 ▾'),
                         ),
                         expanded
@@ -1208,6 +1303,17 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                             showTrailingThinking
                               ? h('div', { key: proc.key + '-final-think', className: 'sw-im-proc-step' },
                                 renderThinkingBlock(trimmedTrailing, 'think-final-' + proc.key),
+                              )
+                              : null,
+                            isLive
+                              ? h('div', {
+                                key: proc.key + '-live-foot',
+                                className: 'sw-im-proc-livefoot',
+                                role: 'status',
+                                'aria-live': 'polite',
+                              },
+                                h('span', { className: 'sw-im-thinking-dot', 'aria-hidden': 'true' }),
+                                h('span', { className: 'sw-im-thinking-txt' }, livePhase),
                               )
                               : null,
                           )
@@ -2046,9 +2152,18 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                     }
                     const precedingFollowKeys = collectPrecedingReceiptFollowKeys(renderedBlocks, blockIdx, confirmLocalMap)
                     if (block.kind === 'process_only') {
+                      const uiActionsNode = renderUiActions(block.uiActions, block.process.key, precedingFollowKeys)
+                      const canMergeLiveIntoTailProc = candidateMergeLiveTail
+                        && blockIdx === renderedBlocks.length - 1
+                        && activeTailProc != null
+                        && block.process.key === activeTailProc.key
+                        && uiActionsNode == null
+                      if (canMergeLiveIntoTailProc) {
+                        mergedLiveIntoTailProc = true
+                      }
                       return h('div', { key: block.process.key, 'data-im-block-key': bKey, className: 'sw-im-msg is-ai' + searchHitCls },
-                        renderProcessBar(block.process),
-                        renderUiActions(block.uiActions, block.process.key, precedingFollowKeys),
+                        renderProcessBar(block.process, undefined, canMergeLiveIntoTailProc ? livePhaseText : undefined),
+                        uiActionsNode,
                       )
                     }
                     const m = block.msg
@@ -2140,9 +2255,11 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                         )
                         : null,
                     )
-                  })]
-                  })(),
-                  detail.diagCard != null
+                    })
+                    return [
+                      ...prefix,
+                      ...blockNodes,
+                      detail.diagCard != null
                     ? (() => {
                       const dc = detail.diagCard!
                       const isCrit = dc.severity === 'critical' || dc.shouldAbort === true || dc.category === 'sandbox'
@@ -2158,7 +2275,26 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                               type: 'button',
                               className: 'sw-im-alert-btn',
                               'aria-expanded': diagExpanded,
-                              onClick: () => setDiagExpanded((v) => !v),
+                              onClick: () => {
+                                const willExpand = !diagExpanded
+                                setDiagExpanded((v) => !v)
+                                if (willExpand) {
+                                  const scrollNow = (): void => {
+                                    const stream = streamRef?.current
+                                    if (stream == null) return
+                                    const bar = typeof stream.querySelector === 'function'
+                                      ? (stream.querySelector('.sw-im-alertbar') as HTMLElement | null)
+                                      : null
+                                    if (bar != null && typeof bar.scrollIntoView === 'function') {
+                                      bar.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+                                    } else if (typeof stream.scrollHeight === 'number') {
+                                      stream.scrollTop = stream.scrollHeight
+                                    }
+                                  }
+                                  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(scrollNow)
+                                  else setTimeout(scrollNow, 0)
+                                }
+                              },
                             }, diagExpanded ? '收起 ▴' : '详情 ▾'),
                             h('button', {
                               type: 'button',
@@ -2202,13 +2338,128 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                       )
                     })()
                     : null,
-                  (detail.status === 'doing' || detail.status === 'review')
-                    ? h('div', { key: 'im-thinking', className: 'sw-im-thinking', role: 'status', 'aria-live': 'polite' },
-                      h('span', { className: 'sw-im-thinking-dot', 'aria-hidden': 'true' }),
-                      h('span', null, detail.livePhase != null && detail.livePhase !== ''
-                        ? detail.livePhase
-                        : (detail.status === 'review' ? '正在执行 AI 审查…' : '正在思考…')),
-                    )
+                  isStreamRunning && !mergedLiveIntoTailProc
+                    ? (() => {
+                      const liveRecentTools: ImToolSummaryView[] = Array.isArray(detail.liveProgress?.recentTools)
+                        ? detail.liveProgress!.recentTools!
+                        : []
+                      const safeExpandedMap = expandedProcKeys ?? {}
+                      if (activeTailProc != null) {
+                        const tailKey = activeTailProc.key
+                        const tailExpanded = safeExpandedMap[tailKey] === true
+                        return h('button', {
+                          key: 'im-thinking',
+                          type: 'button',
+                          className: 'sw-im-thinking is-clickable is-inline' + (tailExpanded ? ' is-open' : ''),
+                          'aria-live': 'polite',
+                          'aria-expanded': tailExpanded,
+                          title: tailExpanded ? '点击收起当前执行过程' : '点击展开并定位当前执行过程',
+                          onClick: () => {
+                            const willExpand = safeExpandedMap[tailKey] !== true
+                            setExpandedProcKeys((prev) => ({ ...prev, [tailKey]: !prev[tailKey] }))
+                            if (willExpand) {
+                              const scrollToProc = (): void => {
+                                const stream = streamRef?.current
+                                if (stream == null || typeof stream.querySelectorAll !== 'function') return
+                                const nodes = stream.querySelectorAll('.sw-im-proc')
+                                let target: HTMLElement | null = null
+                                for (let i = 0; i < nodes.length; i += 1) {
+                                  const el = nodes[i] as HTMLElement
+                                  if (typeof el.getAttribute === 'function' && el.getAttribute('data-proc-key') === tailKey) {
+                                    target = el
+                                    break
+                                  }
+                                }
+                                if (target != null && typeof target.scrollIntoView === 'function') {
+                                  target.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+                                }
+                              }
+                              if (typeof requestAnimationFrame === 'function') requestAnimationFrame(scrollToProc)
+                              else setTimeout(scrollToProc, 0)
+                            }
+                          },
+                        },
+                          h('span', { className: 'sw-im-thinking-dot', 'aria-hidden': 'true' }),
+                          h('span', { className: 'sw-im-thinking-txt' }, livePhaseText),
+                          h('span', { className: 'sw-im-thinking-tog' }, tailExpanded ? '收起过程 ▴' : '展开过程 ▾'),
+                        )
+                      }
+                      if (liveRecentTools.length > 0) {
+                        const liveExpanded = safeExpandedMap.__live__ === true
+                        const labelOfTool = typeof doneLabelOfImTool === 'function'
+                          ? doneLabelOfImTool
+                          : ((t: ImToolSummaryView) => t.doneLabel || t.phase || t.name || '调用工具')
+                        return h('div', {
+                          key: 'im-thinking',
+                          className: 'sw-im-thinking-card' + (liveExpanded ? ' is-open' : ''),
+                        },
+                          h('button', {
+                            type: 'button',
+                            className: 'sw-im-thinking is-clickable' + (liveExpanded ? ' is-open' : ''),
+                            'aria-live': 'polite',
+                            'aria-expanded': liveExpanded,
+                            title: liveExpanded ? '点击收起实时工具步骤' : '点击展开查看实时执行步骤',
+                            onClick: () => {
+                              const willExpand = safeExpandedMap.__live__ !== true
+                              setExpandedProcKeys((prev) => ({ ...prev, __live__: !prev.__live__ }))
+                              if (willExpand) {
+                                const scrollToLive = (): void => {
+                                  const stream = streamRef?.current
+                                  if (stream == null) return
+                                  const card = typeof stream.querySelector === 'function'
+                                    ? (stream.querySelector('.sw-im-thinking-card') as HTMLElement | null)
+                                    : null
+                                  if (card != null && typeof card.scrollIntoView === 'function') {
+                                    card.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+                                  } else if (typeof stream.scrollHeight === 'number') {
+                                    stream.scrollTop = stream.scrollHeight
+                                  }
+                                }
+                                if (typeof requestAnimationFrame === 'function') requestAnimationFrame(scrollToLive)
+                                else setTimeout(scrollToLive, 0)
+                              }
+                            },
+                          },
+                            h('span', { className: 'sw-im-thinking-dot', 'aria-hidden': 'true' }),
+                            h('span', { className: 'sw-im-thinking-txt' }, livePhaseText),
+                            h('span', { className: 'sw-im-thinking-tog' }, liveExpanded ? '收起 ▴' : `展开 (${liveRecentTools.length}) ▾`),
+                          ),
+                          liveExpanded
+                            ? h('div', { className: 'sw-im-proc-body' },
+                              h('div', { className: 'sw-im-proc-tools' },
+                                ...liveRecentTools.map((t, tIdx) => {
+                                  const lbl = labelOfTool(t)
+                                  const isErr = t.ok === false
+                                  const targetText = typeof t.target === 'string' ? t.target.trim() : ''
+                                  const briefText = typeof t.brief === 'string' ? t.brief.trim() : ''
+                                  const pillTitle = isErr && briefText !== ''
+                                    ? `${t.name || lbl}${targetText !== '' ? `(${targetText})` : ''}（失败：${briefText}）`
+                                    : `${t.name || lbl}${targetText !== '' ? `(${targetText})` : ''}（${isErr ? '失败' : '成功'}）`
+                                  return h('span', {
+                                    key: (t.callId || t.name || 'live-tool') + '-' + String(tIdx),
+                                    className: 'sw-im-proc-tool' + (isErr ? ' is-err' : ''),
+                                    title: pillTitle,
+                                  },
+                                    h('span', { className: 'sw-im-proc-mark', 'aria-hidden': 'true' }, isErr ? '✗' : '✓'),
+                                    h('span', null, lbl),
+                                    targetText !== '' && !lbl.includes(targetText)
+                                      ? h('span', { className: 'sw-im-proc-brief' }, targetText)
+                                      : null,
+                                    isErr && briefText !== '' && briefText !== targetText
+                                      ? h('span', { className: 'sw-im-proc-brief' }, briefText)
+                                      : null,
+                                  )
+                                }),
+                              ),
+                            )
+                            : null,
+                        )
+                      }
+                      return h('div', { key: 'im-thinking', className: 'sw-im-thinking', role: 'status', 'aria-live': 'polite' },
+                        h('span', { className: 'sw-im-thinking-dot', 'aria-hidden': 'true' }),
+                        h('span', { className: 'sw-im-thinking-txt' }, livePhaseText),
+                      )
+                    })()
                     : null,
                   ((detail.lastError != null && detail.lastError !== '') || streamError !== '')
                     ? renderImErrorCard(
@@ -2222,7 +2473,8 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
                       },
                     )
                     : null,
-                ],
+                    ]
+                  })(),
         ),
 
         /* DSH 原生同款一体化圆角输入区 */
@@ -2368,7 +2620,10 @@ export function renderImCenterModalNode(ctx: { HOME_IM_SCOPE: any; IM_HOME_START
         hasAnyMetric
           ? h('div', { className: 'sw-im-metrics' },
             showTurnStep
-              ? h('span', { className: 'sw-im-metric' },
+              ? h('span', {
+                className: 'sw-im-metric',
+                title: formatImSpeedMetricTitle(metrics!),
+              },
                 imSvg(['M2.5 8h2.5l1.8-4.5 2.4 9 1.8-4.5h2.5'], 13),
                 `${metrics!.turns} 轮 ${metrics!.steps} 步` + (metrics!.tokPerSec > 0 ? ` · ${metrics!.tokPerSec} tok/s` : ''),
               )

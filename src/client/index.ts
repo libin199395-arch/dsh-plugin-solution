@@ -810,9 +810,13 @@ function Work(props: {
     void reloadAudit()
   }, [path])
 
-  // 当任意节点 status / outputVersion / deps 或 running 发生真实变化时，精准联动刷新 /audit（空闲轮询零额外请求）
+  // 当任意节点 status / outputVersion / deps 或 running 发生真实变化时，精准联动刷新 /audit（空闲轮询与首帧 state 到达均零额外请求）
   useEffect(() => {
     if (auditSyncSig === '' || auditSyncSig === lastAuditSigRef.current) return
+    if (lastAuditSigRef.current === '') {
+      lastAuditSigRef.current = auditSyncSig
+      return
+    }
     lastAuditSigRef.current = auditSyncSig
     void reloadAudit()
   }, [auditSyncSig, path])
@@ -1349,8 +1353,9 @@ function Work(props: {
   const onImBridgeRef = useRef(props.onImBridge)
   onImBridgeRef.current = props.onImBridge
   const imReady = state != null
-  const imAnomalyCount = state?.stats?.anomalyCount ?? 0
-  const imFirstAnomalyUnitId = (state?.units ?? []).find((u) => u.liveAlert != null)?.id ?? ''
+  const criticalAlertUnits = (state?.units ?? []).filter((u) => u.liveAlert?.shouldAbort === true)
+  const imAnomalyCount = criticalAlertUnits.length
+  const imFirstAnomalyUnitId = criticalAlertUnits[0]?.id ?? ''
   const imRunningCount = imReady ? all.filter((n) => n.status === 'doing' || n.stage === 'writing').length : 0
   useEffect(() => {
     onImBridgeRef.current?.({
@@ -2143,12 +2148,13 @@ function Dock(props?: { sessionId?: string }): unknown {
       const detail = (ev as CustomEvent<SwLightPalette>).detail
       if (isSwLightPalette(detail)) setLightPalette(detail)
     }
+    const syncHost = (): void => {
+      setHostDark(detectHostDarkTheme())
+    }
     if (typeof window !== 'undefined') {
       window.addEventListener(SW_THEME_CHANGE_EVENT, onExternalTheme)
       window.addEventListener(SW_PALETTE_CHANGE_EVENT, onExternalPalette)
-    }
-    const syncHost = (): void => {
-      setHostDark(detectHostDarkTheme())
+      window.addEventListener('sw-host-theme-sync', syncHost)
     }
     let hostObs: MutationObserver | null = null
     try {
@@ -2156,7 +2162,7 @@ function Dock(props?: { sessionId?: string }): unknown {
         hostObs = new MutationObserver(syncHost)
         const obsOpts: MutationObserverInit = {
           attributes: true,
-          attributeFilter: ['class', 'data-theme', 'data-color-scheme', 'data-mode', 'style'],
+          attributeFilter: ['class', 'data-theme', 'data-color-scheme', 'data-mode', 'data-ds-dark-theme', 'data-ds-theme-source', 'style'],
         }
         if (document.documentElement != null) hostObs.observe(document.documentElement, obsOpts)
         if (document.body != null) hostObs.observe(document.body, obsOpts)
@@ -2173,6 +2179,7 @@ function Dock(props?: { sessionId?: string }): unknown {
       if (typeof window !== 'undefined') {
         window.removeEventListener(SW_THEME_CHANGE_EVENT, onExternalTheme)
         window.removeEventListener(SW_PALETTE_CHANGE_EVENT, onExternalPalette)
+        window.removeEventListener('sw-host-theme-sync', syncHost)
       }
       try { hostObs?.disconnect() } catch { /* 忽略 */ }
       try { mediaQuery?.removeEventListener?.('change', syncHost) } catch { /* 忽略 */ }
@@ -2300,61 +2307,70 @@ function Dock(props?: { sessionId?: string }): unknown {
   /** 页签列表变了就记住（下次打开还在） */
   useEffect(() => { writeTabs(tabs) }, [tabs])
 
-  /** 拉取全部项目并同步到页签条：严格保留用户已排好的页签顺序，仅刷新元数据/删失效项/末尾补新增 */
+  const lastDialogsSyncAtRef = useRef(0)
+  const allProjectsCountRef = useRef(0)
+  allProjectsCountRef.current = allProjects.length
+
+  /** 将项目列表同步到页签条：严格保留用户已排好的页签顺序，仅刷新元数据/删失效项/末尾补新增 */
+  const applySyncedDialogs = (raw: readonly DialogListResponse['dialogs'][number][]): void => {
+    lastDialogsSyncAtRef.current = Date.now()
+    const sorted: ProjTab[] = [...raw]
+      .sort((a, b) => {
+        const ta = Date.parse(a.updatedAt || '')
+        const tb = Date.parse(b.updatedAt || '')
+        return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta)
+      })
+      .map((d) => ({
+        dir: d.dir,
+        name: d.name !== '' ? d.name : dialogName(d.dir),
+        updatedAt: d.updatedAt,
+        done: d.done,
+        total: d.tasks,
+        running: d.running === true,
+      }))
+    let cur = dialogRef.current
+    const pendingHeal = pendingHealDirRef.current
+    pendingHealDirRef.current = null
+    const candidateCur = cur ?? pendingHeal
+    if (candidateCur != null && !sorted.some((p) => sameProjDir(p.dir, candidateCur))) {
+      const healedDir = resolveLocalProjectDir(candidateCur, { projects: sorted })
+      const matchedHealed = healedDir !== '' ? sorted.find((p) => sameProjDir(p.dir, healedDir)) : undefined
+      if (matchedHealed != null) {
+        cur = matchedHealed.dir
+        dialogRef.current = matchedHealed.dir
+        writeCurrent(matchedHealed.dir)
+        setDialog(matchedHealed.dir)
+      } else if (isForeignOsPath(candidateCur, { projects: sorted })) {
+        cur = null
+        dialogRef.current = null
+        writeCurrent(null)
+        setOpenManagerReq(null)
+        setProjManagerReq(null)
+        setDialog(null)
+      } else if (cur != null) {
+        sorted.unshift({ dir: cur, name: dialogName(cur) })
+      }
+    } else if (candidateCur != null) {
+      const matched = sorted.find((p) => sameProjDir(p.dir, candidateCur))
+      if (matched != null && (cur == null || matched.dir !== cur)) {
+        cur = matched.dir
+        dialogRef.current = matched.dir
+        writeCurrent(matched.dir)
+        setDialog(matched.dir)
+      }
+    }
+    setAllProjects(sorted)
+    setTabs((prev) => {
+      const cleanedPrev = prev.filter((t) => !isForeignOsPath(t.dir, { projects: sorted }))
+      return mergeSyncedProjTabs(cleanedPrev, sorted, hiddenRef.current, cur)
+    })
+  }
+
   const syncDialogsToTabs = async (): Promise<void> => {
     try {
       const j = await apiGet<DialogListResponse & { ok?: boolean }>(API + '/dialogs')
       const raw = Array.isArray(j.dialogs) ? j.dialogs : []
-      const sorted: ProjTab[] = [...raw]
-        .sort((a, b) => {
-          const ta = Date.parse(a.updatedAt || '')
-          const tb = Date.parse(b.updatedAt || '')
-          return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta)
-        })
-        .map((d) => ({
-          dir: d.dir,
-          name: d.name !== '' ? d.name : dialogName(d.dir),
-          updatedAt: d.updatedAt,
-          done: d.done,
-          total: d.tasks,
-          running: d.running === true,
-        }))
-      let cur = dialogRef.current
-      const pendingHeal = pendingHealDirRef.current
-      pendingHealDirRef.current = null
-      const candidateCur = cur ?? pendingHeal
-      if (candidateCur != null && !sorted.some((p) => sameProjDir(p.dir, candidateCur))) {
-        const healedDir = resolveLocalProjectDir(candidateCur, { projects: sorted })
-        const matchedHealed = healedDir !== '' ? sorted.find((p) => sameProjDir(p.dir, healedDir)) : undefined
-        if (matchedHealed != null) {
-          cur = matchedHealed.dir
-          dialogRef.current = matchedHealed.dir
-          writeCurrent(matchedHealed.dir)
-          setDialog(matchedHealed.dir)
-        } else if (isForeignOsPath(candidateCur, { projects: sorted })) {
-          cur = null
-          dialogRef.current = null
-          writeCurrent(null)
-          setOpenManagerReq(null)
-          setProjManagerReq(null)
-          setDialog(null)
-        } else if (cur != null) {
-          sorted.unshift({ dir: cur, name: dialogName(cur) })
-        }
-      } else if (candidateCur != null) {
-        const matched = sorted.find((p) => sameProjDir(p.dir, candidateCur))
-        if (matched != null && (cur == null || matched.dir !== cur)) {
-          cur = matched.dir
-          dialogRef.current = matched.dir
-          writeCurrent(matched.dir)
-          setDialog(matched.dir)
-        }
-      }
-      setAllProjects(sorted)
-      setTabs((prev) => {
-        const cleanedPrev = prev.filter((t) => !isForeignOsPath(t.dir, { projects: sorted }))
-        return mergeSyncedProjTabs(cleanedPrev, sorted, hiddenRef.current, cur)
-      })
+      applySyncedDialogs(raw)
     } catch { /* 接口失败时沿用本地缓存页签 */ }
   }
 
@@ -2364,6 +2380,10 @@ function Dock(props?: { sessionId?: string }): unknown {
   }
 
   useEffect(() => {
+    // 首页已挂载 Entry 时由 Entry.load() 统一拉取 /dialogs 并回调 applySyncedDialogs，消除同毫秒双发
+    if (!inProj && pendingHealDirRef.current == null) return
+    // 从首页点进项目且 5s 内刚同步过项目列表时跳过冗余 /dialogs 请求
+    if (inProj && allProjectsCountRef.current > 0 && Date.now() - lastDialogsSyncAtRef.current < 5000) return
     void syncDialogsToTabs()
   }, [inProj])
 
@@ -2588,7 +2608,7 @@ function Dock(props?: { sessionId?: string }): unknown {
       alive = false
       clearInterval(timer)
     }
-  }, [props?.sessionId, approvalRefreshSeq, imOpen])
+  }, [props?.sessionId, approvalRefreshSeq])
 
   /** Prompt 253 + 全场景并排升级：顶层统一维护右贴边分栏宽度，同步驱动 .sw-root、首页、全站 Sheet 与 Portal 顶层弹层 */
   const imDockLayoutRef = useRef<ImDockLayoutState>({ active: false, width: 0 })
@@ -2879,6 +2899,7 @@ function Dock(props?: { sessionId?: string }): unknown {
         ? h(Entry, {
           onOpen: openFromEntry,
           toast,
+          onDialogsLoaded: applySyncedDialogs,
           openManagerReq,
           onConsumeOpenManagerReq: (seq) => setOpenManagerReq((cur) => (cur != null && cur.seq === seq ? null : cur)),
           refreshSeq: homeRefreshSeq,
@@ -3120,13 +3141,69 @@ export function apply(ctx: SlotsCtx): void {
     })
   } catch { /* 旧 version 无 inject 时忽略 */ }
 
+  // DSH 0.4.0-rc.2：软注入宿主 `ctx.theme` 服务并订阅 `theme/change`，精准同步亮/暗色外观（旧宿主静默退回 DOM 探测）
+  try {
+    const syncHostScheme = (scheme: SwThemeMode | null): void => {
+      const g = globalThis as { __swHostThemeScheme?: SwThemeMode | null }
+      if (g.__swHostThemeScheme === scheme) return
+      g.__swHostThemeScheme = scheme
+      try {
+        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent('sw-host-theme-sync', { detail: scheme }))
+        }
+      } catch { /* 忽略非浏览器环境异常 */ }
+    }
+    ;(ctx as unknown as {
+      inject?: (names: string[], cb: (s: unknown) => unknown) => void
+    }).inject?.(['theme'], (tSub) => {
+      const sub = tSub as {
+        theme?: {
+          getTheme?: () => { active?: { colorScheme?: unknown } }
+          snapshot?: () => { active?: { colorScheme?: unknown } }
+        }
+        on?: (event: string, listener: (snap: { active?: { colorScheme?: unknown } }) => void) => (() => void) | void
+      }
+      const applySnap = (snap: { active?: { colorScheme?: unknown } } | null | undefined): void => {
+        const cs = snap?.active?.colorScheme
+        if (cs === 'dark' || cs === 'light') {
+          syncHostScheme(cs)
+        }
+      }
+      try {
+        applySnap(sub.theme?.getTheme?.() ?? sub.theme?.snapshot?.())
+      } catch { /* 静默降级 */ }
+      let offChange: (() => void) | void
+      try {
+        offChange = sub.on?.('theme/change', (snap) => { applySnap(snap) })
+      } catch { /* 静默降级 */ }
+      return () => {
+        if (typeof offChange === 'function') {
+          try { offChange() } catch { /* 卸载幂等 */ }
+        }
+        syncHostScheme(null)
+      }
+    })
+  } catch { /* 旧版本无 theme 服务或无 inject 时忽略 */ }
+
   // 侧栏入口不再改宿主样式：shell 的 panellist 行自己负责高度、对齐、选中与图钉。
   // （旧实现注入过一条 :has(...) 覆盖把整行变成大按钮，是本次错位的根因，已删除。）
 
-  // 右侧栏 tab 类型
+  // 右侧栏 tab 类型（DSH 0.4.0-rc.2：开启 keepMounted 保活状态并贡献右侧引导页卡片）
   ctx.effect(() => {
     if (ctx.sidebarRightTabs == null) return
-    const off = ctx.sidebarRightTabs.register({ id: TAB_ID, kind: TAB_KIND, title: () => '方案工作台' })
+    const off = ctx.sidebarRightTabs.register({
+      id: TAB_ID,
+      kind: TAB_KIND,
+      keepMounted: true,
+      title: () => '方案工作台',
+      guide: [{
+        id: 'solution-workbench',
+        order: 20,
+        title: () => '方案工作台',
+        description: () => '在当前会话右侧并排查看项目进度、章节成稿与一键合稿',
+        icon: IconSolution,
+      }],
+    })
     return () => { try { off() } catch { /* 幂等 */ } }
   }, NS + ':tab')
 
@@ -3140,6 +3217,10 @@ export function apply(ctx: SlotsCtx): void {
     ctx.slots.inject('sidebar.panellist', () =>
       ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: -10, label: () => '方案工作台' }, IconSolution),
     )
+    // DSH 0.4.0-rc.2：侧栏展开态尾部实时状态计数（运行中节点 / 待审批）
+    ctx.slots.inject('sidebar.panellist.trailing', () =>
+      ctx.slots.register({ name: 'sidebar.panellist.trailing', id: PANEL_ID }, SidebarPanelTrailingBadge),
+    )
     // 主列：项目台（无会话也能用；定项目、看汇总、预览可视化）
     ctx.slots.inject('main', () =>
       ctx.slots.register({ name: 'main', key: PANEL_ID }, () => h(Boundary, null, h(Dock))),
@@ -3149,6 +3230,46 @@ export function apply(ctx: SlotsCtx): void {
       ctx.slots.register({ name: 'conversation.session.header.utilities', id: NS + ':entry', order: -0.5 }, () => h(HeaderButton)),
     )
   }, NS + ':ui')
+}
+
+function SidebarPanelTrailingBadge(props: { wide?: boolean; active?: boolean }): unknown {
+  type LiveSnap = { runningProjects: number; runningUnits: number; pendingApprovals: number }
+  const readInitial = (): LiveSnap => {
+    const raw = (globalThis as { __swLiveStatus?: Partial<LiveSnap> }).__swLiveStatus
+    return {
+      runningProjects: typeof raw?.runningProjects === 'number' && raw.runningProjects > 0 ? Math.floor(raw.runningProjects) : 0,
+      runningUnits: typeof raw?.runningUnits === 'number' && raw.runningUnits > 0 ? Math.floor(raw.runningUnits) : 0,
+      pendingApprovals: typeof raw?.pendingApprovals === 'number' && raw.pendingApprovals > 0 ? Math.floor(raw.pendingApprovals) : 0,
+    }
+  }
+  const [live, setLive] = useState<LiveSnap>(readInitial)
+  useEffect(() => {
+    const onStatus = (ev: Event): void => {
+      const d = (ev as CustomEvent<Partial<LiveSnap> | null> | null)?.detail
+      if (d == null || typeof d !== 'object') return
+      setLive({
+        runningProjects: typeof d.runningProjects === 'number' && d.runningProjects > 0 ? Math.floor(d.runningProjects) : 0,
+        runningUnits: typeof d.runningUnits === 'number' && d.runningUnits > 0 ? Math.floor(d.runningUnits) : 0,
+        pendingApprovals: typeof d.pendingApprovals === 'number' && d.pendingApprovals > 0 ? Math.floor(d.pendingApprovals) : 0,
+      })
+    }
+    if (typeof window === 'undefined') return
+    window.addEventListener('sw-workbench-live-status', onStatus)
+    window.addEventListener('sw-workbench-live-sync', onStatus)
+    return () => {
+      window.removeEventListener('sw-workbench-live-status', onStatus)
+      window.removeEventListener('sw-workbench-live-sync', onStatus)
+    }
+  }, [])
+  if (props?.wide !== true) return null
+  const hasApproval = live.pendingApprovals > 0
+  const runCount = Math.max(live.runningUnits, live.runningProjects)
+  if (!hasApproval && runCount === 0) return null
+  const count = hasApproval ? live.pendingApprovals : runCount
+  return h('span', {
+    className: 'sw-nav-trail ' + (hasApproval ? 'is-approval' : 'is-run'),
+    'aria-hidden': 'true',
+  }, count > 99 ? '99+' : String(count))
 }
 
 /** 会话头入口：会话存在时它才挂载。

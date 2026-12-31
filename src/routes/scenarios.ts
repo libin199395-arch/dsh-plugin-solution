@@ -372,18 +372,85 @@ function parseSyncGroups(raw: unknown): Set<SyncGroup> {
   return out
 }
 
+interface CachedScenarioSummary {
+  id: string
+  dir: string
+  name: string
+  aliases?: string[]
+  version: string
+  description: string
+  presets: Array<{ name: string; file: string; nodes: number }>
+  nodes: number
+}
+
+interface CachedScenariosListEntry {
+  at: number
+  rootsFp: string
+  filesFp: string
+  watchedFiles: string[]
+  scenarios: CachedScenarioSummary[]
+  errors: Array<{ dir: string; error: string }>
+}
+
+const SCENARIOS_LIST_CACHE_TTL_MS = 4000
+const MAX_SCENARIOS_LIST_CACHE = 32
+const scenariosListCache = new Map<string, CachedScenariosListEntry>()
+
+/** 主动清理 `GET /scenarios` 短 TTL / 指纹缓存（场景增删改、结构保存、同步或云拉取全局资产后调用） */
+export function invalidateScenariosCache(): void {
+  scenariosListCache.clear()
+}
+
+function statRootsFingerprint(roots: readonly string[] | undefined): string {
+  const list = roots ?? []
+  return list.map((r) => {
+    try { return String(statSync(r).mtimeMs) } catch { return '0' }
+  }).join('|')
+}
+
+function statWatchedFilesFingerprint(files: readonly string[]): string {
+  return files.map((f) => {
+    try {
+      const st = statSync(f)
+      return `${st.mtimeMs}:${st.size}`
+    } catch {
+      return '0:0'
+    }
+  }).join('|')
+}
+
 export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
   const { deps } = ctx
   return [
     {
       match: (method, sub) => method === 'GET' && sub === '/scenarios',
-      run: async (req, res, u) => {
+      run: async (_req, res) => {
+        const roots = deps.scenarioRoots ?? []
+        const rootsKey = roots.map((r) => dirKey(r)).join('\0')
+        const now = Date.now()
+        const rootsFp = statRootsFingerprint(roots)
+        const hit = scenariosListCache.get(rootsKey)
+        if (
+          hit != null
+          && now - hit.at < SCENARIOS_LIST_CACHE_TTL_MS
+          && hit.rootsFp === rootsFp
+          && statWatchedFilesFingerprint(hit.watchedFiles) === hit.filesFp
+        ) {
+          scenariosListCache.delete(rootsKey)
+          scenariosListCache.set(rootsKey, hit)
+          return sendJson(res, 200, { ok: true, roots: deps.scenarioRoots, scenarios: hit.scenarios, errors: hit.errors })
+        }
+
         const scanned = scanScenarioRoots(deps.scenarioRoots)
-        const scenarios = scanned.scenarios.map((s) => {
+        const watchedFiles: string[] = []
+        const scenarios: CachedScenarioSummary[] = scanned.scenarios.map((s) => {
+          watchedFiles.push(join(s.dir, 'scenario.json'))
           const presets = s.presets.map((p) => {
+            const pFile = resolveFrom(s.dir, p.file)
+            watchedFiles.push(pFile)
             let nodes = 0
             try {
-              const j = JSON.parse(readFileSync(resolveFrom(s.dir, p.file), 'utf8')) as { nodes?: unknown[] }
+              const j = JSON.parse(readFileSync(pFile, 'utf8')) as { nodes?: unknown[] }
               nodes = Array.isArray(j.nodes) ? j.nodes.length : 0
             } catch { nodes = 0 }
             return { name: p.name, file: p.file, nodes }
@@ -399,6 +466,21 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
             nodes: s.nodes,
           }
         })
+        const entry: CachedScenariosListEntry = {
+          at: now,
+          rootsFp,
+          filesFp: statWatchedFilesFingerprint(watchedFiles),
+          watchedFiles,
+          scenarios,
+          errors: scanned.errors,
+        }
+        if (scenariosListCache.has(rootsKey)) {
+          scenariosListCache.delete(rootsKey)
+        } else if (scenariosListCache.size >= MAX_SCENARIOS_LIST_CACHE) {
+          const oldest = scenariosListCache.keys().next().value
+          if (oldest !== undefined) scenariosListCache.delete(oldest)
+        }
+        scenariosListCache.set(rootsKey, entry)
         return sendJson(res, 200, { ok: true, roots: deps.scenarioRoots, scenarios, errors: scanned.errors })
       },
     },
@@ -609,6 +691,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
               return sendErr(res, 500, '空白场景初始化或校验失败，已回滚：' + errText(e))
             }
             invalidateDialogsCache()
+            invalidateScenariosCache()
             deps.log('scenario create (blank) ' + dir)
             return sendJson(res, 200, { ok: true, dir, name, copied: 0, skipped: [] })
           })
@@ -652,6 +735,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
             return sendErr(res, 500, '复制完成但改写新场景名失败，已回滚：' + errText(e))
           }
           invalidateDialogsCache()
+          invalidateScenariosCache()
           deps.log('scenario create ' + dir + ' from=' + fromDir + ' copied=' + String(out.copied) + ' skipped=' + String(out.skipped.length))
           return sendJson(res, 200, { ok: true, dir, name, copied: out.copied, skipped: out.skipped })
         })
@@ -722,6 +806,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
             return sendErr(res, 500, '删除场景失败：' + errText(e))
           }
           invalidateDialogsCache()
+          invalidateScenariosCache()
           deps.log('scenario delete ' + dir)
           return sendJson(res, 200, { ok: true, dir })
         })
@@ -784,6 +869,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
             return sendErr(res, 500, '写 scenario.json 失败：' + errText(e))
           }
           invalidateDialogsCache()
+          invalidateScenariosCache()
           deps.log('scenario update ' + dir + ' name=' + name)
           return sendJson(res, 200, {
             ok: true,
@@ -928,6 +1014,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
             parseScenario(scenario.dir)
             invalidateDocHiddenCache(file)
             invalidateAllStateSnapshots()
+            invalidateScenariosCache()
             deps.log('scenario save ' + scenario.dir + ' framework=' + ref.name + ' slots=' + String(next.slots.length))
             return sendJson(res, 200, {
               ok: true,
@@ -1003,6 +1090,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
             writeFileAtomic(scFile, JSON.stringify(scRaw, null, 2) + '\n', 'utf8')
             parseScenario(scenario.dir)
             invalidateAllStateSnapshots()
+            invalidateScenariosCache()
             deps.log('scenario knowledge ' + scenario.dir)
             return sendJson(res, 200, {
               ok: true,
@@ -1251,6 +1339,7 @@ export function createScenariosHandlers(ctx: ScenariosCtx): RouteHandler[] {
           results.push(outcome)
         }
         const okCount = results.filter((x) => x.ok === true).length
+        if (okCount > 0) invalidateScenariosCache()
         return sendJson(res, 200, { ok: true, synced: okCount, failed: results.length - okCount, results })
       },
     },

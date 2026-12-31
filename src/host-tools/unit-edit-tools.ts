@@ -31,6 +31,7 @@ import { buildXlsxBuffer, sanitizeSheetName, type XlsxExportSheet } from '../xls
 import { ensureXlsxSidecar, MAX_XLSX_BYTES, parseCellRef, parseXlsxBuffer, type XlsxWorkbook } from '../xlsxparse.js'
 import { agentCwdOf, assertNotScopedSubagent, formatUnitCandidateLine, hasPathTraversalToken, headingNumOf, type HostToolsDeps, isStrictlyWithinDir, projectCandidateSchema, resolveNodeOrModuleInBoard, resolveRegisteredProject, resolveUnitInBoard, resolveWhitelistedAttachment, textBlock, uiActionSchema, unitCandidateSchema } from './shared.js'
 import { buildConfirmTargetKey, checkImRequiredConfirmGuard, confirmBlockSuffix, formatConfirmPendingFooter, setPendingConfirmContext } from './confirm-guard.js'
+import { formatToolErrorManualHint, formatToolManualPointer } from './assistant-manuals.js'
 import {
   ABSENT_FILE_SHA1,
   applyEditModeToText,
@@ -60,70 +61,70 @@ function sha1OfDiskFile(absPath: string): string {
 export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
   return defineTool({
     name: 'solution_edit_unit',
-    description: '精准编辑或批量更新方案节点正文并自动建立版本快照。同一轮需修订 2 个及以上章节节点时，**优先使用 batch=[...] 一次性原子提交**（整批干跑预检、仅生成 1 张聚合审批卡，单次确认原子落盘全部节点，且勿对已纳入 batch 改名的同一节点同时混发重叠的 batch_replace + patch）。修改前应先调用 solution_read_unit 读取原文（优先使用 mode="patch" 局部精准替换以保留既有表格与未改动段落）。正文排版指令（渲染与导出时自动解析不残留）：1）局部纸张方向与分页（独占一行）：`<!-- orientation: landscape -->` / `<!-- orientation: portrait -->` 将紧随其后的表格或内容切为 A4 横向页面并在结束后切回纵向（把当前项目特定几张宽表改为 A4 横向时的首选方案，零副作用、不影响其他章节与全局格式）；方向指令为跨节持续生效的状态机（一直有效直至遇到下一个方向指令，不会在节点边界自动重置）；置于某节正文首行时引擎会自动提升到该节自身标题前，若需将整章（含父章标题）连续设为横向，把 `<!-- orientation: landscape -->` 放到前一节正文末尾、把 `<!-- orientation: portrait -->` 放到本章末节末尾并移除章内各表独立方向标记即可；Word 切换纸张方向必然产生分节换页（nextPage），整章连续横向仅在章首/章尾切换一次，章内各表之间不再分页；`<!-- pagebreak -->` 在下一块前强制分页（导出为 w:pageBreakBefore，无多余空白页）；2）表级排版与公式指令（紧邻 Markdown 表格上方独占一行）：`<!-- 表格|框线=外双内单|字号=9|列宽=2.5,3,3|行高=20,- -->`（框线可选 外双内单|全网格|三线表|无边框，字号 6–72pt，列宽单位 cm，行高单位 pt 或 - 自动）；表注须独占一行置于表格上方 `〖表〗纯表名〖/表〗`，插图题注须独占一行置于图片下方 `〖图〗纯图名〖/图〗`（`![alt](路径)` 中的 `alt` 仅作隐藏图片说明，不会渲染为图注，且 `〖图〗`/`〖表〗` 内只写纯图名/纯表名、勿写“图4-1/表4-1”等静态编号）；新建或整体更新投资估算表、财务分析表等计算表时，建议在表头上一行写入 `<!-- 表格|公式={"C5":"=SUM(C2:C4)"} -->` 元数据，后续仅调整原始参数即可由引擎自动重算合计、税费、IRR 与 NPV；3）段落/标题/图片行内样式：`<!-- fmt: font=黑体; size=14; align=center; indent=0; line=1.5; color=#1E3A8A -->`（置于段首或标题文字前），图片旋转与裁剪 `<!-- fmt: rotate=90; crop=l,t,r,b -->`（置于图片上方独立行或行内 `![...]` 前）；4）选型区分：单个或少量指定表格改横向优先直接用本工具插入 `<!-- orientation: landscape -->` / `<!-- orientation: portrait -->`；需按表名/图名关键词自动匹配整本或多项目复用的 A3/A4 横向规则时，改走格式库的 `image.pageRules`。全部支持的正文排版语法均已完整列于本工具说明中，严禁联网搜索或拉取源码确认语法。Markdown 表格支持的单元格属性标记（渲染与导出时自动剥离不残留）：【合并左】（横向跨列）、【合并上】（纵向跨行，含分类列同类项需要合并时显式填写）、【底纹=#RRGGBB】（6位十六进制，支持语义色别名：浅灰/#D9D9D9、中灰/#BFBFBF、深灰/#7F7F7F、浅蓝/#D9E1F2、浅绿/#E2EFDA、浅黄/#FFF2CC、浅红/#FCE4D6、无；甘特图进度格优先用【底纹=#7F7F7F】，如 `| 阶段一 | 【底纹=#7F7F7F】 |  |`）、【框线=上:双,下:双,左:无,右:无】、【对齐=左|中|右】、【垂直=顶|中|底】、【字体=黑体】、【字号=9pt】。在 IM 对话中强制跨轮 confirmToken 二次确认：首次调用省略 confirmed（或传 false，且不要传 dryRun=true）仅校验并返回改动预览、字数变化、confirmToken 与前端确认按钮，绝不落盘；须先结束本轮等待用户下一轮明确同意，再携带 confirmed=true 与 confirmToken 落盘（严禁同轮自批）。落盘前自动备份改前基线版本并归档新版本、把已确认节点转为待确认，同时自动重算 Markdown 表格公式并通知工作台实时刷新与云端同步。',
+    description: `精准编辑或批量更新章节节点正文（自动备份/归档版本快照、重置确认态并重算 Markdown 表格公式）。支持单节 mode="patch"（推荐）/ "replace" / "append"，同轮修订 ≥2 节必用 batch=[...] 一次性原子合卡提交（勿对同节混用 batch_replace 与 patch）。改前应先调 solution_read_unit 读原文；涉及横向/分页、表级排版/公式、行内样式、图表注与单元格标记等完整正文排版语法已收录对应分册，严禁联网搜索或查源码确认语法（仅限排版语法；查外部政策/标准/公开数据可正常用 web_search/web_fetch）。须跨轮 confirmToken+confirmed=true 确认落盘（首次勿传 dryRun=true）。${formatToolManualPointer('solution_edit_unit')}`,
     parameters: {
-      project: { type: 'string', description: '可选：目标项目路径标识或唯一项目名称；省略时自动按当前会话所在项目目录匹配' },
-      unit: { type: 'string', description: '单节点编辑时必填：目标节点 unitId、章节编号（如 "4.4.3"）或节点标题（传入 batch 时可省略）' },
+      project: { type: 'string', description: '可选：项目路径或名称（省时按会话目录匹配）' },
+      unit: { type: 'string', description: '单节必填（传 batch 可省）：unitId/章节编号/标题' },
       batch: {
         type: 'array',
-        description: '可选：多节点原子批量修订（1–30 个互不重复的目标节点）；同一轮修改 ≥2 个章节节点时优先使用，整批预检通过后仅生成 1 张聚合审批卡并一次性原子落盘',
+        description: '可选：多节原子批改（1–30 个不重复节点），≥2 节必用单卡提交',
         items: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            unit: { type: 'string', required: true, description: '目标节点 unitId、章节编号或节点标题' },
-            mode: { type: 'string', enum: ['patch', 'replace', 'append'], description: "可选：编辑模式，默认 'patch'" },
+            unit: { type: 'string', required: true, description: '节点 ID/编号/标题' },
+            mode: { type: 'string', enum: ['patch', 'replace', 'append'], description: "可选：默认 'patch'" },
             edits: {
               type: 'array',
-              description: "mode='patch' 时必填：1–30 条局部替换规则",
+              description: '同顶层 edits（1–30 条）',
               items: {
                 type: 'object',
                 additionalProperties: false,
                 properties: {
-                  target: { type: 'string', required: true, description: '要查找替换的原文本片段（非空，精确匹配）' },
-                  replacement: { type: 'string', required: true, description: '替换后的新文本片段' },
-                  replaceAll: { type: 'boolean', description: '可选：是否替换全部命中项（默认 false）' },
+                  target: { type: 'string', required: true },
+                  replacement: { type: 'string', required: true },
+                  replaceAll: { type: 'boolean' },
                 },
               },
             },
-            content: { type: 'string', description: "mode='replace' 或 'append' 时必填的新正文内容" },
-            note: { type: 'string', description: '可选：该节点的版本备注（默认沿用顶层 note）' },
-            allowLargeShrink: { type: 'boolean', description: '可选：该节点的大幅缩减防呆开关' },
+            content: { type: 'string', description: '同顶层 content' },
+            note: { type: 'string', description: '可选：节点版本备注' },
+            allowLargeShrink: { type: 'boolean', description: '可选：大幅缩减放行' },
           },
         },
       },
       mode: {
         type: 'string',
         enum: ['patch', 'replace', 'append'],
-        description: "可选：编辑模式，默认 'patch'（按 edits 精准局部替换，推荐）；'replace' 为整篇替换；'append' 为空行拼接追加到正文末尾",
+        description: "可选：默认 'patch'（局部替换，推荐）；'replace' 整篇替换；'append' 末尾追加",
       },
       edits: {
         type: 'array',
-        description: "mode='patch' 时必填：1–30 条顺序执行的精准局部替换；replaceAll 不为 true 时要求 target 在当前正文中精确唯一命中 1 次",
+        description: "mode='patch' 必填：1–30 条顺序局部替换（默认要求唯一命中）",
         items: {
           type: 'object',
           additionalProperties: false,
           properties: {
-            target: { type: 'string', required: true, description: '要查找替换的原文本片段（非空，精确匹配）' },
-            replacement: { type: 'string', required: true, description: '替换后的新文本片段（允许空字符串表示删除）' },
-            replaceAll: { type: 'boolean', description: '可选：为 true 时替换全部命中项（仍要求至少命中 1 次）；默认 false' },
+            target: { type: 'string', required: true, description: '精确原文本片段（非空）' },
+            replacement: { type: 'string', required: true, description: '替换新片段（允许 "" 删除）' },
+            replaceAll: { type: 'boolean', description: '替换全部命中（默认 false）' },
           },
         },
       },
-      content: { type: 'string', description: "mode='replace' 或 mode='append' 时必填的新正文内容（非空，<= 8MB）" },
-      note: { type: 'string', description: "可选：本次修改说明，写入版本历史备注（默认 'AI 对话修订'，自动截断到 120 字）" },
-      dryRun: { type: 'boolean', description: '可选：为 true 时仅执行校验、公式重算预览与增删字数统计，不落盘、不改板子（默认 false）' },
+      content: { type: 'string', description: "mode='replace'/'append' 必填：新正文（非空，<=8MB）" },
+      note: { type: 'string', description: "可选：版本备注（默认 'AI 对话修订'，<=120 字）" },
+      dryRun: { type: 'boolean', description: '可选：true 仅预演不落盘（默认 false）' },
       allowLargeShrink: {
         type: 'boolean',
-        description: '可选：安全防呆开关；原正文 > 500 字且新正文低于原正文 30% 时默认拦截，确需整篇精简时显式传 true（默认 false）',
+        description: '可选：原 >500 字且缩至 <30% 时的防呆放行开关（默认 false）',
       },
       confirmed: {
         type: 'boolean',
-        description: '确认标志：IM 对话中须在用户下一轮明确同意后传 true；首次调用省略或传 false 时仅返回改动预览与 confirmToken',
+        description: '确认标志：用户明确同意后传 true；首次省略仅返回预览与 confirmToken',
       },
       confirmToken: {
         type: 'string',
-        description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）',
+        description: '跨轮确认令牌（原样回传上次预览值）',
       },
     },
     output: {
@@ -185,7 +186,8 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
       presentationMeta: (_args, value) => (value.uiAction != null ? { uiAction: value.uiAction } : null),
       render: (_args, value) => {
         if (!value.ok) {
-          const lines = [`修订节点正文失败：${value.error ?? '未知错误'}`]
+          const errText = value.error ?? '未知错误'
+          const lines = [`修订节点正文失败：${errText}`]
           if (value.projectCandidates != null && value.projectCandidates.length > 0) {
             lines.push('', '可选项目：')
             for (const c of value.projectCandidates) lines.push(`- ${c.name} | ${c.project}`)
@@ -193,6 +195,9 @@ export function buildEditUnitTool(deps: HostToolsDeps): ToolDefinition {
           if (value.unitCandidates != null && value.unitCandidates.length > 0) {
             lines.push('', '可选节点：')
             for (const u of value.unitCandidates) lines.push(formatUnitCandidateLine(u))
+          }
+          if (!errText.includes('node_guide')) {
+            lines.push(formatToolErrorManualHint('solution_edit_unit'))
           }
           return textBlock(lines.join('\n'))
         }
@@ -1104,13 +1109,13 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
       },
       sheet: { type: 'string' },
       cell: { type: 'string' },
-      range: { type: 'string', description: '用于 merge_cells / unmerge_cells / style_range（如 "A1" 或 "A57:D60"，单次 style_range 最多 2000 格）' },
+      range: { type: 'string', description: 'merge/unmerge/style_range 区域（如 A1:D10，style_range<=2000 格）' },
       value: { type: 'json' },
       formula: { type: 'string' },
       preserveStyle: { type: 'boolean' },
-      fill: { type: 'string', description: '可选（适用于 set_cell / set_range / insert_rows / style_range）：单元格背景色，支持 #FFFF00 / FFFF00 / yellow / 黄色 / 浅黄 / 浅红 / 浅绿 / 浅蓝 / 浅橙 / 浅灰，传 none 清除底色' },
-      fontColor: { type: 'string', description: '可选（适用于 set_cell / set_range / insert_rows / style_range）：字体颜色，支持 #RRGGBB / RRGGBB / 语义色名，传 none 清除显式字色' },
-      bold: { type: 'boolean', description: '可选（适用于 set_cell / set_range / insert_rows / style_range）：是否加粗（true/false）' },
+      fill: { type: 'string', description: '背景色（#RRGGBB/语义色名；none 清底色）' },
+      fontColor: { type: 'string', description: '字体色（#RRGGBB/语义色名；none 清除）' },
+      bold: { type: 'boolean', description: '是否加粗' },
       startCell: { type: 'string' },
       values: { type: 'array', items: { type: 'array', items: { type: 'json' } } },
       atRow: { type: 'integer' },
@@ -1129,27 +1134,27 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
     type: 'object',
     additionalProperties: false,
     properties: {
-      name: { type: 'string', required: true, description: '工作表名称（1–31 字，不含 []:*?/\\）' },
-      headers: { type: 'array', required: true, items: { type: 'string' }, description: '第 1 行表头数组' },
+      name: { type: 'string', required: true, description: '表名（1–31 字）' },
+      headers: { type: 'array', required: true, items: { type: 'string' }, description: '第 1 行表头' },
       rows: {
         type: 'array',
         items: { type: 'array', items: { type: 'json' } },
-        description: '可选：数据行二维数组（支持数字/文本/【合并上】/【合并左】/以 = 开头的公式）',
+        description: '可选：数据行二维数组（支持【合并上】/【合并左】与 =公式）',
       },
       aligns: {
         type: 'array',
         items: { type: 'string', enum: ['left', 'center', 'right'] },
-        description: '可选：各列水平对齐方式',
+        description: '可选：各列对齐',
       },
       colWidths: {
         type: 'array',
         items: { type: 'number' },
-        description: '可选：各列建议宽度（cm）',
+        description: '可选：各列宽（cm）',
       },
       formulas: {
         type: 'object',
         additionalProperties: true,
-        description: '可选：单元格坐标到公式串映射（如 {"D4": "=SUM(D2:D3)", "C2": "=SUM(\'分项表\'!D2:D10)"}）',
+        description: '可选：坐标到公式映射（如 {"D4":"=SUM(D2:D3)"}）',
       },
     },
   } as const
@@ -1183,27 +1188,27 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
 
   return defineTool({
     name: 'solution_edit_xlsx',
-    description: '100% 纯 TS 外科式原位保真编辑（或为尚无 .xlsx 产物的任务节点新建）方案项目中的 .xlsx 表格（零外部依赖，无损保留原样式/主题/图表/列宽/合并区，自动重算同表与跨表公式缓存并写入 fullCalcOnLoad="1"）。严禁新建未绑定节点的散落 .xlsx 文件或“评审稿/修订稿/增补稿”副本：修改已有节点表格必须直接传该节点 unit 或既有 .xlsx 路径并用 operations 原位调整；仅当目标任务节点尚无现存 .xlsx 产物时，才可传 unit + createIfMissing=true 新建并绑定。原位编辑支持 set_cell / set_range / style_range / insert_rows / delete_rows / merge_cells / unmerge_cells / rename_sheet / add_sheet（其中 set_cell / set_range / insert_rows / style_range 均原生支持 fill 底色、fontColor 字体色与 bold 加粗，色值支持 #FFFF00 / FFFF00 / yellow / 黄色 / 浅黄 / 浅红 / 浅绿 / 浅蓝 / 浅橙 / 浅灰，传 fill: "none" 可清除底色；批量标色优先用 style_range，1 条操作覆盖整片区域且无损保留原值/公式/边框/对齐；insert_rows / delete_rows 自动顺移下方行与合并区、复制模板行样式并联动更新本表及跨表公式行引用；add_sheet 支持 headers、colWidths 与【合并左】/【合并上】合并标记）。大胆原位修订原则：每次落盘前均经审批卡确认且自动归档完整版本历史可随时回滚，不存在改坏原表风险；用户本轮显式修订指令优先级高于历史初版素材或节点默认“不改不并”口径，当用户要求在原表调整或按总投资不变融入新内容时，应直接在原分项表与总表做出完整、配平且公式自洽的原位修订方案，严禁仅加孤立备忘表或改表注敷衍。',
+    description: `纯 TS 原位保真编辑（或为无 .xlsx 任务节点新建）项目 Excel 表格：保留原样式/图表/合并区并自动重算同表与跨表公式。严禁散建未绑定文件或“评审稿/修订稿”副本；仅目标任务节点尚无 .xlsx 时可传 unit+createIfMissing=true 新建绑定。支持 set_cell / set_range / style_range / insert_rows / delete_rows / merge_cells / unmerge_cells / rename_sheet / add_sheet（支持底色/字色/加粗与 fill:"none"；增删行自动联动公式引用）。坚持大胆原位修订原则（审批留痕可随时回滚，直接在原表配平修订，勿仅加孤立备忘表）。${formatToolManualPointer('solution_edit_xlsx')}`,
     parameters: {
-      project: { type: 'string', description: '可选：目标方案项目名称或路径标识（省略时按当前会话目录自动匹配）' },
-      unit: { type: 'string', description: '目标任务节点的 unitId、章节编号或标题；新建 .xlsx 时必传且该节点须尚无现存 .xlsx 产物（严禁绑定章节目录或表单节点）' },
-      file: { type: 'string', description: '可选（与 unit 至少提供其一，可同传）：项目内 _源/... 或 成果/... 相对路径（仅限 .xlsx，严禁越界）；省略且传 unit+createIfMissing=true 时自动推导至 _源/表格/...' },
-      createIfMissing: { type: 'boolean', description: '可选：默认 false；仅在同时传合法 unit 且该节点尚无现存 .xlsx 产物时允许从零新建并绑定（禁止无 unit 散建独立 .xlsx）' },
-      overwrite: { type: 'boolean', description: '可选：默认 false；当目标 .xlsx 已存在且传入 sheets 时须显式传 true 才允许重建覆盖，防止误毁原样式与图表' },
+      project: { type: 'string', description: '可选：项目名或路径（省时按会话目录匹配）' },
+      unit: { type: 'string', description: '任务节点 ID/编号/标题（新建时必传且须尚无 .xlsx，禁章/表单）' },
+      file: { type: 'string', description: '可选（与 unit 至少其一）：项目内 _源/... 或 成果/... 的 .xlsx 路径' },
+      createIfMissing: { type: 'boolean', description: '可选：默认 false；仅 unit 尚无 .xlsx 时传 true 新建并绑定' },
+      overwrite: { type: 'boolean', description: '可选：默认 false；目标已存在且传 sheets 时须显式 true 重建' },
       sheets: {
         type: 'array',
         items: createSheetSchema,
-        description: '可选（与 operations 至少提供其一）：新建或重建工作簿时的结构化多表定义（1–30 张表，支持【合并上】/【合并左】与 formulas 活公式）',
+        description: '可选（与 operations 至少其一）：新建/重建多表定义（1–30 张）',
       },
       operations: {
         type: 'array',
         items: xlsxOpSchema,
-        description: '可选（与 sheets 至少提供其一）：原子编辑操作数组（1–500 条），支持 set_cell / set_range / style_range / insert_rows / delete_rows / merge_cells / unmerge_cells / rename_sheet / add_sheet（set_cell/set_range/insert_rows/style_range 支持 fill/fontColor/bold，如 #FFFF00 / FFFF00 / yellow / 黄色 / none 清除底色；批量标色优先用 style_range，1 条操作覆盖整片区域）；修改已有表格优先原位操作',
+        description: '可选（与 sheets 至少其一）：1–500 条原位原子操作（批量标色优先 style_range）',
       },
-      dryRun: { type: 'boolean', description: '可选：默认 false；为 true 时仅在内存中校验建表/编辑与重算公式并返回按表变更总览与 diff，绝不落盘或改板' },
-      note: { type: 'string', description: '可选：版本历史备注，默认 "AI 新建 Excel" / "AI 修订 Excel"' },
-      confirmed: { type: 'boolean', description: '确认标志：须获用户明确同意后传 true；首次调用省略或传 false 时仅返回变更预览与 confirmToken' },
-      confirmToken: { type: 'string', description: '跨轮确认令牌：由上一次待确认预览返回，确认落盘时原样回传（严禁同轮自批）' },
+      dryRun: { type: 'boolean', description: '可选：true 仅预演不落盘（默认 false）' },
+      note: { type: 'string', description: '可选：版本历史备注' },
+      confirmed: { type: 'boolean', description: '确认标志：用户同意后传 true；首次省略仅预览' },
+      confirmToken: { type: 'string', description: '跨轮确认令牌（原样回传上次预览值）' },
     },
     output: {
       schema: {
@@ -1251,7 +1256,8 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
       presentationMeta: (_args, value) => (value.uiAction != null ? { uiAction: value.uiAction } : null),
       render: (_args, value) => {
         if (!value.ok) {
-          const lines = [`操作 Excel 失败：${value.error ?? '未知错误'}`]
+          const errText = value.error ?? '未知错误'
+          const lines = [`操作 Excel 失败：${errText}`]
           if (value.projectCandidates != null && value.projectCandidates.length > 0) {
             lines.push('', '可选项目：')
             for (const c of value.projectCandidates) lines.push(`- ${c.name} | ${c.project}`)
@@ -1259,6 +1265,9 @@ export function buildEditXlsxTool(deps: HostToolsDeps): ToolDefinition {
           if (value.unitCandidates != null && value.unitCandidates.length > 0) {
             lines.push('', '可选节点：')
             for (const u of value.unitCandidates) lines.push(formatUnitCandidateLine(u))
+          }
+          if (!errText.includes('node_guide')) {
+            lines.push(formatToolErrorManualHint('solution_edit_xlsx'))
           }
           return textBlock(lines.join('\n'))
         }

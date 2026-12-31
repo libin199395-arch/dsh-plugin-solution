@@ -94,6 +94,8 @@ const MAX_SESSION_PARSE_CACHE = 24
 export interface SessionLogIndex {
   /** sessionId -> 已解析的 `.jsonl.zstd` 绝对路径 */
   fileBySid: Map<string, string>
+  /** sessionId -> 解析 `fileBySid` 时所属会话目录的 `mtimeMs`（用于感知 v3→v4 同目录升级） */
+  dirMtimeBySid: Map<string, number>
   /** sessionId -> 所属工作区会话目录路径（具体 `.jsonl.zstd` 文件名在首次命中时懒解析） */
   dirBySid: Map<string, string>
   /** 工作区子目录名 -> 上次扫描时的 `mtimeMs` */
@@ -108,6 +110,51 @@ const sessionLogIndexByHome = new Map<string, SessionLogIndex>()
 const batchDepthByHome = new Map<string, number>()
 const sessionParseCache = new Map<string, { size: number; mtimeMs: number; events: readonly unknown[] }>()
 
+const SESSION_LOG_VERSION_RE = /^session\.v?(\d+)\.jsonl\.zstd$/i
+
+/** 解析 `session.v4.jsonl.zstd` / `session.0.jsonl.zstd` 中的格式代数；非数字命名返回 -1 */
+export function parseSessionLogVersion(fileName: string): number {
+  const m = SESSION_LOG_VERSION_RE.exec(fileName)
+  if (m == null) return -1
+  const n = Number(m[1])
+  return Number.isSafeInteger(n) && n >= 0 ? n : -1
+}
+
+/**
+ * 在同一会话目录存在多代日志文件（如 DSH 0.4.0-rc.2 升级后同时保留 `session.v3.jsonl.zstd` 与
+ * `session.v4.jsonl.zstd`）时，优先选择最高代数；代数相同则按 `mtimeMs` 降序兜底。
+ */
+export function pickLatestSessionLogFile(sidDir: string, files: readonly string[]): string | null {
+  const candidates = files.filter((f) => f.startsWith('session.') && f.endsWith('.jsonl.zstd'))
+  if (candidates.length === 0) return null
+  if (candidates.length === 1) return join(sidDir, candidates[0])
+  let bestFile = candidates[0]
+  let bestVer = parseSessionLogVersion(bestFile)
+  let bestMtime = -1
+  const mtimeOf = (name: string): number => {
+    try { return statSync(join(sidDir, name)).mtimeMs } catch { return -1 }
+  }
+  for (let i = 1; i < candidates.length; i += 1) {
+    const cur = candidates[i]
+    const curVer = parseSessionLogVersion(cur)
+    if (curVer > bestVer) {
+      bestFile = cur
+      bestVer = curVer
+      bestMtime = -1
+      continue
+    }
+    if (curVer === bestVer) {
+      if (bestMtime < 0) bestMtime = mtimeOf(bestFile)
+      const curMtime = mtimeOf(cur)
+      if (curMtime > bestMtime || (curMtime === bestMtime && cur > bestFile)) {
+        bestFile = cur
+        bestMtime = curMtime
+      }
+    }
+  }
+  return join(sidDir, bestFile)
+}
+
 function normalizeHomeKey(dshHome: string): string {
   const s = String(dshHome ?? '').trim()
   if (s === '') return ''
@@ -120,6 +167,7 @@ function getOrCreateSessionLogIndex(homeKey: string): SessionLogIndex {
   if (idx == null) {
     idx = {
       fileBySid: new Map<string, string>(),
+      dirMtimeBySid: new Map<string, number>(),
       dirBySid: new Map<string, string>(),
       wsMtimeByDir: new Map<string, number>(),
       sidsByWs: new Map<string, Set<string>>(),
@@ -147,11 +195,16 @@ export function refreshSessionLogIndex(dshHome: string, force = false): SessionL
   const root = join(cleanHome, 'sessions')
   if (!existsSync(root)) {
     idx.fileBySid.clear()
+    idx.dirMtimeBySid.clear()
     idx.dirBySid.clear()
     idx.wsMtimeByDir.clear()
     idx.sidsByWs.clear()
     idx.lastScanAt = Date.now()
     return idx
+  }
+  if (force) {
+    idx.fileBySid.clear()
+    idx.dirMtimeBySid.clear()
   }
 
   let wsEntries: Dirent[]
@@ -199,6 +252,7 @@ export function refreshSessionLogIndex(dshHome: string, force = false): SessionL
       if (idx.dirBySid.get(sid) !== sidDir) {
         idx.dirBySid.set(sid, sidDir)
         idx.fileBySid.delete(sid)
+        idx.dirMtimeBySid.delete(sid)
       }
     }
 
@@ -209,6 +263,7 @@ export function refreshSessionLogIndex(dshHome: string, force = false): SessionL
         if (idx.dirBySid.get(oldSid) === join(wsPath, oldSid)) {
           idx.dirBySid.delete(oldSid)
           idx.fileBySid.delete(oldSid)
+          idx.dirMtimeBySid.delete(oldSid)
         }
       }
     }
@@ -225,6 +280,7 @@ export function refreshSessionLogIndex(dshHome: string, force = false): SessionL
         if (idx.dirBySid.get(oldSid) === join(wsPath, oldSid)) {
           idx.dirBySid.delete(oldSid)
           idx.fileBySid.delete(oldSid)
+          idx.dirMtimeBySid.delete(oldSid)
         }
       }
     }
@@ -252,8 +308,34 @@ export function withSessionLogLookupBatch<T>(dshHome: string | undefined, fn: ()
   try {
     return fn()
   } finally {
-    if (prevDepth === 0) batchDepthByHome.delete(homeKey)
-    else batchDepthByHome.set(homeKey, prevDepth)
+    const nextDepth = (batchDepthByHome.get(homeKey) ?? 0) - 1
+    if (nextDepth <= 0) batchDepthByHome.delete(homeKey)
+    else batchDepthByHome.set(homeKey, nextDepth)
+  }
+}
+
+/**
+ * 异步批量会话查找窗口：在入口处增量刷新一次 `SessionLogIndex`，
+ * 窗口内未命中索引的 `sessionId` 直接 O(1) 返回 `null`（支持并发与异常安全引用计数）。
+ */
+export async function withSessionLogLookupBatchAsync<T>(
+  dshHome: string | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const cleanHome = typeof dshHome === 'string' ? dshHome.trim() : ''
+  if (cleanHome === '') return await fn()
+  const homeKey = normalizeHomeKey(cleanHome)
+  const prevDepth = batchDepthByHome.get(homeKey) ?? 0
+  if (prevDepth === 0) {
+    refreshSessionLogIndex(cleanHome, false)
+  }
+  batchDepthByHome.set(homeKey, prevDepth + 1)
+  try {
+    return await fn()
+  } finally {
+    const nextDepth = (batchDepthByHome.get(homeKey) ?? 0) - 1
+    if (nextDepth <= 0) batchDepthByHome.delete(homeKey)
+    else batchDepthByHome.set(homeKey, nextDepth)
   }
 }
 
@@ -279,12 +361,25 @@ export function clearSessionLogCacheForTest(): void {
 }
 
 function resolveSessionFileFromIndex(idx: SessionLogIndex, sessionId: string): string | null {
+  const sidDir = idx.dirBySid.get(sessionId)
+  let currentDirMtime: number | undefined
+  if (sidDir != null) {
+    try {
+      currentDirMtime = statSync(sidDir).mtimeMs
+    } catch {
+      idx.fileBySid.delete(sessionId)
+      idx.dirMtimeBySid.delete(sessionId)
+      return null
+    }
+  }
   const cachedFile = idx.fileBySid.get(sessionId)
   if (cachedFile != null) {
-    if (existsSync(cachedFile)) return cachedFile
+    const prevDirMtime = idx.dirMtimeBySid.get(sessionId)
+    const dirUnchanged = currentDirMtime === undefined || (prevDirMtime !== undefined && prevDirMtime === currentDirMtime)
+    if (dirUnchanged && existsSync(cachedFile)) return cachedFile
     idx.fileBySid.delete(sessionId)
+    idx.dirMtimeBySid.delete(sessionId)
   }
-  const sidDir = idx.dirBySid.get(sessionId)
   if (sidDir == null) return null
   let files: string[]
   try {
@@ -292,10 +387,12 @@ function resolveSessionFileFromIndex(idx: SessionLogIndex, sessionId: string): s
   } catch {
     return null
   }
-  const hit = files.find((f) => f.startsWith('session.') && f.endsWith('.jsonl.zstd'))
-  if (hit == null) return null
-  const fullPath = join(sidDir, hit)
+  const fullPath = pickLatestSessionLogFile(sidDir, files)
+  if (fullPath == null) return null
   idx.fileBySid.set(sessionId, fullPath)
+  if (currentDirMtime !== undefined) {
+    idx.dirMtimeBySid.set(sessionId, currentDirMtime)
+  }
   return fullPath
 }
 

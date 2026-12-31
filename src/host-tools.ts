@@ -68,6 +68,7 @@ export {
   scenarioDefaultInfo,
   scenarioLibraryPaths,
   SOLUTION_HOST_TOOL_NAMES,
+  type SolutionHostToolName,
   textBlock,
   toUnitCandidate,
   uiActionSchema,
@@ -271,7 +272,7 @@ export function initConfirmStore(deps: HostToolsDeps): void {
 }
 
 /**
- * 向宿主 `tools` 服务注册全部 16 个原生工具，并返回幂等卸载函数。
+ * 向宿主 `tools` 服务注册全部 22 个原生工具，并返回幂等卸载函数。
  *  - 若目标 `tools` 中已存在同名工具（`tools.get?.(def.name) != null`）自动跳过，防全局开关热切换期间重复注册抛错；
  *  - 旧宿主未提供 `tools.register` 时静默降级，不阻塞插件加载。
  */
